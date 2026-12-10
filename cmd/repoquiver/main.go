@@ -195,6 +195,9 @@ func runSync(args []string) int {
 	cfg := config.Default()
 	cfg.ProjectPath = *projectFlag
 	cfg.Watch = false
+	if h := strings.TrimSpace(os.Getenv("HISTORY_DIR")); h != "" {
+		cfg.HistoryDir = h
+	}
 	if err := cfg.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid project: %v\n", err)
 		return 1
@@ -236,6 +239,9 @@ func runDoctor(args []string) int {
 	cfg := config.Default()
 	cfg.ProjectPath = *projectFlag
 	cfg.Watch = false
+	if h := strings.TrimSpace(os.Getenv("HISTORY_DIR")); h != "" {
+		cfg.HistoryDir = h
+	}
 	if err := cfg.Normalize(); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid project: %v\n", err)
 		return 1

@@ -353,10 +353,11 @@ test('server/cli.ts executes init, doctor, and sync end-to-end', () => {
   try {
     fs.writeFileSync(path.join(tmpDir, 'app.ts'), 'export function greet(name: string) { return `Hi ${name}`; }\n', 'utf8');
     const cliPath = path.resolve(process.cwd(), 'server', 'cli.ts');
+    const tsxCli = path.resolve(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
 
     const initOut = execFileSync(
       process.execPath,
-      [cliPath, 'init', '--project', tmpDir, '--harness', 'universal', '--json'],
+      [tsxCli, cliPath, 'init', '--project', tmpDir, '--harness', 'universal', '--json'],
       { encoding: 'utf8', timeout: 15_000 }
     );
     const initJson = JSON.parse(initOut) as { ok: boolean; writtenFiles: string[]; indexedFiles: number; toolCount: number };
@@ -367,7 +368,7 @@ test('server/cli.ts executes init, doctor, and sync end-to-end', () => {
 
     const doctorOut = execFileSync(
       process.execPath,
-      [cliPath, 'doctor', '--project', tmpDir, '--json'],
+      [tsxCli, cliPath, 'doctor', '--project', tmpDir, '--json'],
       { encoding: 'utf8', timeout: 15_000 }
     );
     const doctorJson = JSON.parse(doctorOut) as { ok: boolean; installedHarnesses: string[]; toolCount: number };
@@ -377,7 +378,7 @@ test('server/cli.ts executes init, doctor, and sync end-to-end', () => {
 
     const syncOut = execFileSync(
       process.execPath,
-      [cliPath, 'sync', '--project', tmpDir, '--summary', 'CLI post-edit sync test', '--json'],
+      [tsxCli, cliPath, 'sync', '--project', tmpDir, '--summary', 'CLI post-edit sync test', '--json'],
       { encoding: 'utf8', timeout: 15_000 }
     );
     const syncJson = JSON.parse(syncOut) as { ok: boolean; event: { trigger: string; memoryRecorded: boolean } };

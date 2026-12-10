@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -1997,7 +1998,7 @@ func buildHarnessBriefText(maxTokens int) (string, error) {
 		return "", err
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "# Autonomous RepoQuiver Brief — %s\n", path.Base(index.Root()))
+	fmt.Fprintf(&out, "# Autonomous RepoQuiver Brief — %s\n", filepath.Base(index.Root()))
 	fmt.Fprintf(&out, "Workspace: %s\n", index.Root())
 	fmt.Fprintf(&out, "Indexed files: %d | Auto-Watch: %v\n", index.NodeCount(), CurrentConfig().Watch)
 

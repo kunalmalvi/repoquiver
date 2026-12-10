@@ -46,9 +46,13 @@ jobs:
       - name: Smoke-test the binary
         shell: bash
         run: |
-          go build -o repoquiver ./cmd/repoquiver
-          ./repoquiver --version
-          test "$(./repoquiver --list-tools | wc -l | tr -d ' ')" = "40"
+          BIN=./repoquiver
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            BIN=./repoquiver.exe
+          fi
+          go build -o "$BIN" ./cmd/repoquiver
+          "$BIN" --version
+          test "$("$BIN" --list-tools | wc -l | tr -d ' \r')" = "40"
 
   workbench:
     name: workbench (Node.js)
@@ -61,10 +65,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Typecheck
         run: npm run lint
@@ -78,7 +81,7 @@ jobs:
   # Checks that the install command in the README works for the pushed commit.
   go-install:
     name: go install
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.repository == 'kunalmalvi/repoquiver'
     runs-on: ubuntu-latest
     steps:
       - name: Set up Go
@@ -96,4 +99,4 @@ jobs:
         run: |
           go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@${{ github.sha }}
           "$(go env GOPATH)/bin/repoquiver" --version
-          test "$("$(go env GOPATH)/bin/repoquiver" --list-tools | wc -l)" = "40"
+          test "$("$(go env GOPATH)/bin/repoquiver" --list-tools | wc -l | tr -d ' \r')" = "40"

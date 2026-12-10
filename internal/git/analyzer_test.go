@@ -230,3 +230,43 @@ func TestBlameCoChangeChurnAndHunks(t *testing.T) {
 	}
 }
 
+func TestGetStatus(t *testing.T) {
+	repo := newTestRepo(t)
+	repo.write("keep.go", "package a\n")
+	repo.write("remove.go", "package a\n")
+	repo.commit("initial")
+
+	repo.write("keep.go", "package a\n\n// modified\n")
+	repo.write("staged.go", "package a\n")
+	repo.git("add", "staged.go")
+	repo.write("untracked.go", "package a\n")
+	if err := os.Remove(filepath.Join(repo.root, "remove.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	analyzer, err := NewGitAnalyzer(repo.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := analyzer.GetStatus()
+	if err != nil {
+		t.Fatalf("GetStatus: %v", err)
+	}
+	if status.Branch != "main" {
+		t.Fatalf("expected branch main, got %q", status.Branch)
+	}
+	if len(status.Modified) != 1 || status.Modified[0] != "keep.go" {
+		t.Fatalf("unexpected modified: %+v", status.Modified)
+	}
+	if len(status.Added) != 1 || status.Added[0] != "staged.go" {
+		t.Fatalf("unexpected added: %+v", status.Added)
+	}
+	if len(status.Deleted) != 1 || status.Deleted[0] != "remove.go" {
+		t.Fatalf("unexpected deleted: %+v", status.Deleted)
+	}
+	if len(status.Untracked) != 1 || status.Untracked[0] != "untracked.go" {
+		t.Fatalf("unexpected untracked: %+v", status.Untracked)
+	}
+}
+
+

@@ -229,7 +229,7 @@ func TestOutputIsCapped(t *testing.T) {
 // messages over a byte stream.
 func TestStdioProtocol(t *testing.T) {
 	setupProject(t)
-	mcpServer := server.NewMCPServer("test", "0", server.WithToolCapabilities(false), server.WithInstructions(Instructions))
+	mcpServer := server.NewMCPServer("test", "0", server.WithToolCapabilities(false), server.WithResourceCapabilities(false, true), server.WithInstructions(Instructions))
 	if err := RegisterTools(mcpServer, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -399,6 +399,16 @@ func TestGitReviewBlameAndHotspotsTools(t *testing.T) {
 	hotspots, isErr := call(t, handleGetCodeHotspots, map[string]interface{}{"days": 30, "limit": 5})
 	if isErr || !strings.Contains(hotspots, "store/store.go") {
 		t.Fatalf("get_code_hotspots failed (err=%v):\n%s", isErr, hotspots)
+	}
+
+	brief, isErr := call(t, handleGetHarnessBrief, map[string]interface{}{"max_tokens": 2000})
+	if isErr || !strings.Contains(brief, "Git branch: main") {
+		t.Fatalf("get_harness_brief failed (err=%v):\n%s", isErr, brief)
+	}
+
+	syncOut, isErr := call(t, handleSyncAfterEdit, map[string]interface{}{"summary": "git auto-detect sync"})
+	if isErr || !strings.Contains(syncOut, "store/store.go") {
+		t.Fatalf("sync_after_edit failed (err=%v):\n%s", isErr, syncOut)
 	}
 }
 

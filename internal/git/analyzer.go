@@ -202,6 +202,103 @@ func (g *GitAnalyzer) GetCurrentChanges() (string, error) {
 	return runGitCommand(g.repoPath, "status", "--short")
 }
 
+// RepoStatus summarizes the active branch and working-tree file changes.
+type RepoStatus struct {
+	Branch    string
+	Modified  []string
+	Added     []string
+	Deleted   []string
+	Untracked []string
+}
+
+// GetStatus parses `git status --porcelain=v1 -b` into structured branch and
+// file status lists normalized to forward slashes.
+func (g *GitAnalyzer) GetStatus() (*RepoStatus, error) {
+	output, err := runGitCommandRaw(g.repoPath, "status", "--porcelain=v1", "-b", "--untracked-files=all")
+	if err != nil {
+		return nil, err
+	}
+	return parsePorcelainStatus(output), nil
+}
+
+func parsePorcelainStatus(output string) *RepoStatus {
+	status := &RepoStatus{
+		Modified:  []string{},
+		Added:     []string{},
+		Deleted:   []string{},
+		Untracked: []string{},
+	}
+	seenMod := make(map[string]bool)
+	seenAdd := make(map[string]bool)
+	seenDel := make(map[string]bool)
+	seenUnt := make(map[string]bool)
+
+	for _, line := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			header := strings.TrimSpace(strings.TrimPrefix(line, "## "))
+			if strings.HasPrefix(header, "No commits yet on ") {
+				header = strings.TrimPrefix(header, "No commits yet on ")
+			} else if strings.HasPrefix(header, "Initial commit on ") {
+				header = strings.TrimPrefix(header, "Initial commit on ")
+			}
+			if idx := strings.Index(header, "..."); idx >= 0 {
+				header = header[:idx]
+			}
+			if idx := strings.Index(header, " ["); idx >= 0 {
+				header = header[:idx]
+			}
+			status.Branch = strings.TrimSpace(header)
+			continue
+		}
+		if len(line) < 4 {
+			continue
+		}
+		x := line[0]
+		y := line[1]
+		rawPath := strings.TrimSpace(line[3:])
+		if rawPath == "" {
+			continue
+		}
+		if idx := strings.Index(rawPath, " -> "); idx >= 0 {
+			rawPath = rawPath[idx+4:]
+		}
+		rawPath = strings.Trim(rawPath, "\"")
+		filePath := filepath.ToSlash(rawPath)
+
+		if x == '?' && y == '?' {
+			if !seenUnt[filePath] {
+				seenUnt[filePath] = true
+				status.Untracked = append(status.Untracked, filePath)
+			}
+			continue
+		}
+		if x == '!' && y == '!' {
+			continue
+		}
+		switch {
+		case x == 'D' || y == 'D':
+			if !seenDel[filePath] {
+				seenDel[filePath] = true
+				status.Deleted = append(status.Deleted, filePath)
+			}
+		case x == 'A' || y == 'A':
+			if !seenAdd[filePath] {
+				seenAdd[filePath] = true
+				status.Added = append(status.Added, filePath)
+			}
+		default:
+			if !seenMod[filePath] {
+				seenMod[filePath] = true
+				status.Modified = append(status.Modified, filePath)
+			}
+		}
+	}
+	return status
+}
+
 func (g *GitAnalyzer) GetStagedChanges() (string, error) {
 	return runGitCommand(g.repoPath, "diff", "--cached", "--stat")
 }
