@@ -3,6 +3,7 @@ package indexer
 import (
 	"math"
 	"path"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -42,11 +43,17 @@ type WeightedTerm struct {
 	Weight float64
 }
 
-// SearchOptions configures a ranked search.
+// SearchOptions configures a ranked or regex search.
 type SearchOptions struct {
 	Query string
 	// Scope limits results to a project-relative directory or file.
 	Scope string
+	// Language restricts results to one language (e.g. "go", "ts", "py").
+	Language string
+	// Exclude drops files whose path matches this glob or substring.
+	Exclude string
+	// Regex treats Query as a Go RE2 regular expression instead of ranked terms.
+	Regex bool
 	Limit int
 	// ExtraTerms broaden recall without dominating the ranking.
 	ExtraTerms []WeightedTerm
@@ -56,8 +63,9 @@ type SearchOptions struct {
 
 // LineMatch is one matching line in a file.
 type LineMatch struct {
-	Line int
-	Text string
+	Line   int
+	Text   string
+	Symbol string
 }
 
 // SearchResult is one ranked file.
@@ -75,6 +83,58 @@ type SearchResult struct {
 	Lines []LineMatch
 	// Terms lists the query terms found in the file.
 	Terms []string
+}
+
+type cachedFile struct {
+	file    graph.FileSnapshot
+	lowered string
+	symbols []preparedSymbol
+}
+
+type searchCache struct {
+	graph         *graph.Graph
+	entries       []cachedFile
+	averageLength float64
+}
+
+func (i *Indexer) getSearchCache() *searchCache {
+	i.graphMu.RLock()
+	g := i.graph
+	cache := i.searchCache
+	i.graphMu.RUnlock()
+	if cache != nil && cache.graph == g {
+		return cache
+	}
+
+	files := g.Snapshot().Files
+	entries := make([]cachedFile, len(files))
+	parallelFor(len(files), func(idx int) {
+		f := files[idx]
+		entries[idx] = cachedFile{
+			file:    f,
+			lowered: strings.ToLower(f.Content),
+			symbols: prepareSymbols(f.Symbols),
+		}
+	})
+	avg := 1.0
+	if len(entries) > 0 {
+		total := 0
+		for idx := range entries {
+			total += len(entries[idx].lowered)
+		}
+		avg = math.Max(float64(total)/float64(len(entries)), 1)
+	}
+	built := &searchCache{
+		graph:         g,
+		entries:       entries,
+		averageLength: avg,
+	}
+	i.graphMu.Lock()
+	if i.graph == g {
+		i.searchCache = built
+	}
+	i.graphMu.Unlock()
+	return built
 }
 
 type searchTerm struct {
@@ -123,14 +183,33 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		}
 	}
 
-	files := make([]graph.FileSnapshot, 0)
-	for _, file := range i.snapshotFiles() {
-		if inScope(file.Path, scope) {
-			files = append(files, file)
+	langFilter := NormalizeLanguageFilter(opts.Language)
+	excludeFilter := strings.ToLower(strings.TrimSpace(opts.Exclude))
+
+	cache := i.getSearchCache()
+	entries := make([]cachedFile, 0, len(cache.entries))
+	for _, entry := range cache.entries {
+		if !inScope(entry.file.Path, scope) {
+			continue
 		}
+		if langFilter != "" && entry.file.Language != langFilter {
+			continue
+		}
+		if excludeFilter != "" && pathExcluded(entry.file.Path, excludeFilter) {
+			continue
+		}
+		entries = append(entries, entry)
 	}
 	query := strings.TrimSpace(opts.Query)
+	if opts.Regex {
+		results, _ := regexSearchEntries(entries, query, limit, maxLines)
+		return results
+	}
 	if isGlob(query) {
+		files := make([]graph.FileSnapshot, len(entries))
+		for idx, e := range entries {
+			files[idx] = e.file
+		}
 		return globSearch(files, query, limit)
 	}
 
@@ -139,21 +218,18 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		return []SearchResult{}
 	}
 
-	hits := make([][]termHit, len(files))
-	lowered := make([]string, len(files))
+	hits := make([][]termHit, len(entries))
 	// Scoring is independent per file, so spread it across CPUs.
-	parallelFor(len(files), func(fileIndex int) {
-		file := files[fileIndex]
-		lowered[fileIndex] = strings.ToLower(file.Content)
-		symbols := prepareSymbols(file.Symbols)
+	parallelFor(len(entries), func(fileIndex int) {
+		entry := entries[fileIndex]
 		fileHits := make([]termHit, len(terms))
 		for termIndex, term := range terms {
-			fileHits[termIndex] = scoreTerm(file, symbols, lowered[fileIndex], term.text)
+			fileHits[termIndex] = scoreTerm(entry.file, entry.symbols, entry.lowered, term.text)
 		}
 		hits[fileIndex] = fileHits
 	})
 	df := make([]int, len(terms))
-	for fileIndex := range files {
+	for fileIndex := range entries {
 		for termIndex := range terms {
 			if hits[fileIndex][termIndex].any() {
 				df[termIndex]++
@@ -161,12 +237,12 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		}
 	}
 
-	n := float64(len(files))
+	n := float64(len(entries))
 	averageLength := 1.0
-	if len(files) > 0 {
+	if len(entries) > 0 {
 		total := 0
-		for _, content := range lowered {
-			total += len(content)
+		for _, entry := range entries {
+			total += len(entry.lowered)
 		}
 		averageLength = math.Max(float64(total)/n, 1)
 	}
@@ -191,7 +267,8 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 	wantsGenerated := strings.Contains(lowerQuery, "generated")
 
 	results := make([]SearchResult, 0)
-	for fileIndex, file := range files {
+	for fileIndex, entry := range entries {
+		file := entry.file
 		score := 0.0
 		matchedWeight := 0.0
 		matchedTerms := make([]string, 0)
@@ -206,7 +283,7 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 				// BM25 term frequency: repeated mentions saturate, and long
 				// files need more mentions to score the same as short ones.
 				tf := float64(hit.contentCount)
-				lengthRatio := float64(len(lowered[fileIndex])) / averageLength
+				lengthRatio := float64(len(entry.lowered)) / averageLength
 				content = tf * (bm25K1 + 1) / (tf + bm25K1*(1-bm25B+bm25B*lengthRatio))
 			}
 			score += idf[termIndex] * term.weight * (hit.pathScore + hit.symbolScore + content)
@@ -228,7 +305,7 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		// Linear so a strong path or symbol hit on some terms is not buried by
 		// a file that merely mentions every term once.
 		score *= 0.4 + 0.6*coverage
-		score += phraseBonus(file, lowered[fileIndex], phrase, pairs)
+		score += phraseBonus(file, entry.lowered, phrase, pairs)
 		if !wantsTests && isTestPath(file.Path) {
 			score *= 0.8
 		}
@@ -261,9 +338,9 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		results = results[:limit]
 	}
 
-	byPath := make(map[string]int, len(files))
-	for fileIndex, file := range files {
-		byPath[file.Path] = fileIndex
+	byPath := make(map[string]int, len(entries))
+	for fileIndex, entry := range entries {
+		byPath[entry.file.Path] = fileIndex
 	}
 	// Drop the long tail of incidental matches; they bury the useful hits.
 	if len(results) > 1 {
@@ -277,7 +354,7 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		results = kept
 	}
 	for index := range results {
-		file := files[byPath[results[index].FilePath]]
+		file := entries[byPath[results[index].FilePath]].file
 		lines, best := bestLines(file, terms, maxLines)
 		results[index].Lines = lines
 		if results[index].Match == "" {
@@ -290,6 +367,152 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		}
 	}
 	return results
+}
+
+// RegexSearch runs a regular expression across indexed files and returns an
+// error if the pattern fails to compile.
+func (i *Indexer) RegexSearch(opts SearchOptions) ([]SearchResult, error) {
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = defaultSearchLimit
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+	maxLines := opts.MaxLines
+	if maxLines <= 0 {
+		maxLines = 5
+	}
+	scope := ""
+	if strings.TrimSpace(opts.Scope) != "" {
+		rel, err := i.ResolvePath(opts.Scope)
+		if err != nil {
+			return nil, err
+		}
+		if rel != "." {
+			scope = rel
+		}
+	}
+	langFilter := NormalizeLanguageFilter(opts.Language)
+	excludeFilter := strings.ToLower(strings.TrimSpace(opts.Exclude))
+
+	cache := i.getSearchCache()
+	entries := make([]cachedFile, 0, len(cache.entries))
+	for _, entry := range cache.entries {
+		if !inScope(entry.file.Path, scope) {
+			continue
+		}
+		if langFilter != "" && entry.file.Language != langFilter {
+			continue
+		}
+		if excludeFilter != "" && pathExcluded(entry.file.Path, excludeFilter) {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return regexSearchEntries(entries, strings.TrimSpace(opts.Query), limit, maxLines)
+}
+
+func regexSearchEntries(entries []cachedFile, pattern string, limit, maxLines int) ([]SearchResult, error) {
+	if pattern == "" {
+		return []SearchResult{}, nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	type fileHit struct {
+		matched bool
+		result  SearchResult
+	}
+	found := make([]fileHit, len(entries))
+	parallelFor(len(entries), func(idx int) {
+		file := entries[idx].file
+		if !re.MatchString(file.Content) {
+			return
+		}
+		lines := strings.Split(file.Content, "\n")
+		matches := make([]LineMatch, 0, maxLines)
+		totalHits := 0
+		for lineIdx, line := range lines {
+			if !re.MatchString(line) {
+				continue
+			}
+			totalHits++
+			if len(matches) < maxLines {
+				encName := ""
+				if sym, ok := EnclosingSymbol(file, lineIdx+1); ok {
+					encName = sym.QualifiedName()
+				}
+				matches = append(matches, LineMatch{
+					Line:   lineIdx + 1,
+					Text:   snippet(line),
+					Symbol: encName,
+				})
+			}
+		}
+		if len(matches) == 0 {
+			return
+		}
+		score := float64(totalHits)
+		if isTestPath(file.Path) {
+			score *= 0.85
+		}
+		found[idx] = fileHit{
+			matched: true,
+			result: SearchResult{
+				FilePath: file.Path,
+				Language: file.Language,
+				Score:    score,
+				Line:     matches[0].Line,
+				Match:    matches[0].Text,
+				Symbol:   matches[0].Symbol,
+				Lines:    matches,
+			},
+		}
+	})
+	results := make([]SearchResult, 0)
+	for _, item := range found {
+		if item.matched {
+			results = append(results, item.result)
+		}
+	}
+	sort.Slice(results, func(a, b int) bool {
+		if results[a].Score != results[b].Score {
+			return results[a].Score > results[b].Score
+		}
+		return results[a].FilePath < results[b].FilePath
+	})
+	if len(results) > limit {
+		results = results[:limit]
+	}
+	return results, nil
+}
+
+func pathExcluded(filePath, exclude string) bool {
+	lower := strings.ToLower(filePath)
+	for _, raw := range strings.Split(exclude, ",") {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			continue
+		}
+		if strings.ContainsAny(pat, "*?[") {
+			if ok, _ := path.Match(pat, path.Base(lower)); ok {
+				return true
+			}
+			if ok, _ := path.Match(pat, lower); ok {
+				return true
+			}
+			if strings.Contains(pat, "**") && matchDoubleStar(pat, lower) {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 type preparedSymbol struct {

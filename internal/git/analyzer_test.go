@@ -186,3 +186,47 @@ func TestNotARepository(t *testing.T) {
 		t.Fatal("expected an error outside a repository")
 	}
 }
+
+func TestBlameCoChangeChurnAndHunks(t *testing.T) {
+	repo := newTestRepo(t)
+	repo.write("a.go", "package a\n\nfunc One() int {\n\treturn 1\n}\n")
+	repo.write("b.go", "package a\n\nfunc Two() int {\n\treturn 2\n}\n")
+	repo.commit("initial")
+
+	repo.write("a.go", "package a\n\nfunc One() int {\n\treturn 10\n}\n")
+	repo.write("b.go", "package a\n\nfunc Two() int {\n\treturn 20\n}\n")
+	repo.commit("update both 1")
+
+	repo.write("a.go", "package a\n\nfunc One() int {\n\treturn 100\n}\n")
+	repo.write("b.go", "package a\n\nfunc Two() int {\n\treturn 200\n}\n")
+	repo.commit("update both 2")
+
+	// Uncommitted change in a.go
+	repo.write("a.go", "package a\n\nfunc One() int {\n\treturn 999\n}\n")
+
+	analyzer, err := NewGitAnalyzer(repo.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blame, err := analyzer.GetBlameLines("b.go", 1, 5)
+	if err != nil || len(blame) != 5 || blame[0].Author != "Test User" || blame[3].Summary != "update both 2" {
+		t.Fatalf("GetBlameLines: err=%v lines=%+v", err, blame)
+	}
+
+	co, err := analyzer.GetCoChangedFiles("a.go", 20, 5)
+	if err != nil || len(co) == 0 || co[0].Path != "b.go" || co[0].CoChangeCount != 3 {
+		t.Fatalf("GetCoChangedFiles: err=%v co=%+v", err, co)
+	}
+
+	churn, err := analyzer.GetFileChurn(30, 10)
+	if err != nil || len(churn) < 2 {
+		t.Fatalf("GetFileChurn: err=%v churn=%+v", err, churn)
+	}
+
+	hunks, err := analyzer.GetChangedHunks("", "")
+	if err != nil || len(hunks) != 1 || hunks[0].Path != "a.go" || len(hunks[0].Ranges) == 0 {
+		t.Fatalf("GetChangedHunks: err=%v hunks=%+v", err, hunks)
+	}
+}
+

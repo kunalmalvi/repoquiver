@@ -197,27 +197,41 @@ func detectLanguageFromPath(path string) string {
 	ext := ""
 	for i := len(path) - 1; i >= 0; i-- {
 		if path[i] == '.' {
-			ext = path[i:]
+			ext = strings.ToLower(path[i:])
 			break
 		}
 	}
 
 	langMap := map[string]string{
-		".go":    "Go",
-		".js":    "JavaScript",
-		".ts":    "TypeScript",
-		".jsx":   "React (JSX)",
-		".tsx":   "React (TSX)",
-		".py":    "Python",
-		".rs":    "Rust",
-		".java":  "Java",
-		".rb":    "Ruby",
-		".php":   "PHP",
-		".cs":    "C#",
-		".cpp":   "C++",
-		".c":     "C",
-		".swift": "Swift",
-		".kt":    "Kotlin",
+		".go":      "Go",
+		".js":      "JavaScript",
+		".mjs":     "JavaScript",
+		".cjs":     "JavaScript",
+		".ts":      "TypeScript",
+		".mts":     "TypeScript",
+		".cts":     "TypeScript",
+		".jsx":     "React (JSX)",
+		".tsx":     "React (TSX)",
+		".py":      "Python",
+		".rs":      "Rust",
+		".java":    "Java",
+		".rb":      "Ruby",
+		".php":     "PHP",
+		".cs":      "C#",
+		".cpp":     "C++",
+		".cc":      "C++",
+		".cxx":     "C++",
+		".hpp":     "C++",
+		".hh":      "C++",
+		".c":       "C",
+		".h":       "C",
+		".swift":   "Swift",
+		".kt":      "Kotlin",
+		".kts":     "Kotlin",
+		".proto":   "Protobuf",
+		".graphql": "GraphQL",
+		".gql":     "GraphQL",
+		".sql":     "SQL",
 	}
 
 	if lang, ok := langMap[ext]; ok {
@@ -227,22 +241,22 @@ func detectLanguageFromPath(path string) string {
 }
 
 func (s *Summarizer) GenerateQuickSummary(summary *FileSummary) string {
-	output := fmt.Sprintf("📄 %s\n", summary.FilePath)
-	output += fmt.Sprintf("   Language: %s | Lines: %d | Complexity: %s\n\n",
+	output := fmt.Sprintf("File: %s\n", summary.FilePath)
+	output += fmt.Sprintf("Language: %s | Lines: %d | Complexity: %s\n\n",
 		summary.Language, summary.LineCount, summary.Complexity)
 
-	output += fmt.Sprintf("🎯 Purpose: %s\n\n", summary.Purpose)
+	output += fmt.Sprintf("Purpose: %s\n\n", summary.Purpose)
 
 	if len(summary.MainFeatures) > 0 {
-		output += "✨ Features:\n"
+		output += "Features:\n"
 		for _, f := range summary.MainFeatures {
-			output += fmt.Sprintf("   • %s\n", f)
+			output += fmt.Sprintf("  - %s\n", f)
 		}
 		output += "\n"
 	}
 
 	if len(summary.Concepts) > 0 {
-		output += "🔍 Detected Concepts: "
+		output += "Detected concepts: "
 		output += strings.Join(summary.Concepts, ", ")
 		output += "\n"
 	}

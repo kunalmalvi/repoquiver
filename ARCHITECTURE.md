@@ -112,8 +112,8 @@ All Git access goes through `runGitCommand`: a 30-second timeout, stdin from the
 
 ## MCP layer (`internal/mcp`)
 
-- `tools.go` declares the 31 tools as data: name, description, parameters, and handler. `RegisterTools` wraps every handler with `safe`, which turns a panic into an error result. `Instructions` is sent to clients at initialization.
-- `handlers.go` validates arguments, confines paths to the project with `resolveProjectPath` (which also follows symlinks), calls the domain packages, and formats text responses capped at about 100,000 characters.
+- `tools.go` declares the 38 tools as data: name, description, parameters, and handler. `RegisterTools` wraps every handler with `safe`, which turns a panic into an error result. `Instructions` is sent to clients at initialization.
+- `handlers.go` validates arguments, confines paths to the project with `resolveProjectPath` (which also follows symlinks), calls the domain packages (`indexer` for BM25/regex search, PageRank repo maps, symbol definitions, references, and blast-radius impact; `contextpack` for graph-expanded token-budgeted context; `git` for diffs, hunks, blame, co-change coupling, and churn hotspots; `smartsearch` for static security/complexity checks), and formats text responses capped at about 100,000 characters.
 - `runtime.go` holds the process-wide runtime behind a read-write lock and provides `freshIndexer()`.
 
 ## Concurrency

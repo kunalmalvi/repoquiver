@@ -103,8 +103,9 @@ type Indexer struct {
 	// storageErr explains why persistence is unavailable, if it is.
 	storageErr error
 
-	graphMu sync.RWMutex
-	graph   *graph.Graph
+	graphMu     sync.RWMutex
+	graph       *graph.Graph
+	searchCache *searchCache
 
 	// indexMu serializes scans, incremental updates, and persistence.
 	indexMu sync.Mutex
@@ -151,17 +152,21 @@ func New(root string, workers int, store storage.Storage) *Indexer {
 	if store == nil {
 		store = storage.NewMemoryStorage()
 	}
+	parsers := map[string]parser.Parser{
+		"go": parser.NewGoParser(),
+		"js": parser.NewJSParser(),
+		"ts": parser.NewJSParser(),
+		"py": parser.NewPythonParser(),
+		"rs": parser.NewRustParser(),
+	}
+	for lang, p := range parser.AllGenericLanguages() {
+		parsers[lang] = p
+	}
 	idx := &Indexer{
 		root:    filepath.Clean(root),
 		gitRepo: isGitWorkTree(root),
 		workers: workers,
-		parsers: map[string]parser.Parser{
-			"go": parser.NewGoParser(),
-			"js": parser.NewJSParser(),
-			"ts": parser.NewJSParser(),
-			"py": parser.NewPythonParser(),
-			"rs": parser.NewRustParser(),
-		},
+		parsers: parsers,
 		storage: store,
 		graph:   graph.NewGraph(),
 		stop:    make(chan struct{}),
@@ -461,6 +466,7 @@ func (i *Indexer) installLocked(files []graph.FileSnapshot) {
 	next.Restore(graph.Snapshot{Version: 1, Files: files})
 	i.graphMu.Lock()
 	i.graph = next
+	i.searchCache = nil
 	i.graphMu.Unlock()
 	i.stateMu.Lock()
 	i.dirty = true
@@ -811,7 +817,19 @@ func (i *Indexer) GetFileContext(filePath, contextType string) string {
 	if contextType == "all" && len(file.Symbols) > 0 {
 		out.WriteString("\nSymbols:\n")
 		for _, symbol := range file.Symbols {
-			fmt.Fprintf(&out, "  - %s %s (line %d)\n", symbol.Type, symbol.Name, symbol.Location.Line)
+			loc := fmt.Sprintf("L%d", symbol.Location.Line)
+			if symbol.Location.EndLine > symbol.Location.Line {
+				loc = fmt.Sprintf("L%d-%d", symbol.Location.Line, symbol.Location.EndLine)
+			}
+			label := symbol.QualifiedName()
+			if symbol.Signature != "" {
+				fmt.Fprintf(&out, "  - [%s] %s (%s)\n", symbol.Type, symbol.Signature, loc)
+			} else {
+				fmt.Fprintf(&out, "  - %s %s (%s)\n", symbol.Type, label, loc)
+			}
+			if symbol.Doc != "" {
+				fmt.Fprintf(&out, "      %s\n", symbol.Doc)
+			}
 		}
 	}
 	return out.String()
@@ -863,6 +881,28 @@ func LanguageName(key string) string {
 		return "Python"
 	case "rs":
 		return "Rust"
+	case "java":
+		return "Java"
+	case "c":
+		return "C"
+	case "cpp":
+		return "C++"
+	case "cs":
+		return "C#"
+	case "rb":
+		return "Ruby"
+	case "php":
+		return "PHP"
+	case "kt":
+		return "Kotlin"
+	case "swift":
+		return "Swift"
+	case "proto":
+		return "Protobuf"
+	case "graphql":
+		return "GraphQL"
+	case "sql":
+		return "SQL"
 	case "":
 		return "Unknown"
 	default:
@@ -870,34 +910,70 @@ func LanguageName(key string) string {
 	}
 }
 
-func detectLanguage(filePath string) string {
-	switch strings.ToLower(path.Ext(filePath)) {
-	case ".go":
+// NormalizeLanguageFilter converts user input like "typescript", "golang", or "rs"
+// into the canonical indexer language key.
+func NormalizeLanguageFilter(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "go", "golang":
 		return "go"
-	case ".js", ".jsx", ".mjs", ".cjs":
+	case "js", "javascript", "jsx", "mjs", "cjs":
 		return "js"
-	case ".ts", ".tsx", ".mts", ".cts":
+	case "ts", "typescript", "tsx", "mts", "cts":
 		return "ts"
-	case ".py":
+	case "py", "python":
 		return "py"
-	case ".rs":
+	case "rs", "rust":
 		return "rs"
+	case "java":
+		return "java"
+	case "c":
+		return "c"
+	case "cpp", "c++", "cc", "cxx", "hpp":
+		return "cpp"
+	case "cs", "csharp", "c#":
+		return "cs"
+	case "rb", "ruby":
+		return "rb"
+	case "php":
+		return "php"
+	case "kt", "kotlin":
+		return "kt"
+	case "swift":
+		return "swift"
+	case "proto", "protobuf":
+		return "proto"
+	case "graphql", "gql":
+		return "graphql"
+	case "sql":
+		return "sql"
 	default:
-		return ""
+		return strings.ToLower(strings.TrimSpace(raw))
 	}
+}
+
+func detectLanguage(filePath string) string {
+	return parser.DetectLanguage(path.Base(filePath))
 }
 
 func convertSymbols(rel string, symbols []parser.Symbol) []graph.Symbol {
 	converted := make([]graph.Symbol, len(symbols))
 	for index, symbol := range symbols {
+		endLine := symbol.Location.EndLine
+		if endLine < symbol.Location.Line {
+			endLine = symbol.Location.Line
+		}
 		converted[index] = graph.Symbol{
-			Name: symbol.Name,
-			Type: symbol.Type,
+			Name:      symbol.Name,
+			Type:      symbol.Type,
+			Signature: symbol.Signature,
+			Doc:       symbol.Doc,
+			Parent:    symbol.Parent,
+			Exported:  symbol.Exported,
 			Location: graph.Location{
 				File:      rel,
 				Line:      symbol.Location.Line,
 				Column:    symbol.Location.Column,
-				EndLine:   symbol.Location.EndLine,
+				EndLine:   endLine,
 				EndColumn: symbol.Location.EndColumn,
 			},
 		}

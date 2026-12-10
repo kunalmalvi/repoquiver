@@ -1,6 +1,6 @@
 # API Reference
 
-RepoQuiver exposes 31 MCP tools. This page lists every parameter, its default, and what the tool returns.
+RepoQuiver exposes 38 MCP tools. This page lists every parameter, its default, and what the tool returns.
 
 Conventions:
 
@@ -12,9 +12,9 @@ Conventions:
 
 ## Contents
 
-- [Code search and structure](#code-search-and-structure): `get_task_context`, `search_codebase`, `semantic_search`, `get_related_files`, `get_file_context`, `get_project_graph`, `index_project`
+- [Code search and structure](#code-search-and-structure): `get_repo_map`, `find_symbol`, `find_references`, `analyze_impact`, `review_changes`, `get_task_context`, `search_codebase`, `semantic_search`, `get_related_files`, `get_file_context`, `get_project_graph`, `index_project`
 - [Analysis](#analysis): `analyze_code`, `get_code_summary`, `detect_patterns`
-- [Git](#git): `get_git_info`, `get_commits`, `get_file_history`, `search_commits`, `get_contributors`, `get_diff`, `get_changed_files`
+- [Git](#git): `get_git_info`, `get_commits`, `get_file_history`, `get_git_blame`, `get_code_hotspots`, `search_commits`, `get_contributors`, `get_diff`, `get_changed_files`
 - [Sessions](#sessions): `create_session`, `add_message`, `get_conversation_history`, `get_session`, `list_sessions`
 - [Cross-project history](#cross-project-history): `list_projects`, `search_projects`, `register_project`, `get_project_activity`
 - [Tokens](#tokens): `estimate_tokens`, `optimize_context`, `get_token_stats`
@@ -24,22 +24,81 @@ Conventions:
 
 ## Code search and structure
 
+### get_repo_map
+
+Computes PageRank centrality over the local import graph and returns a token-budgeted skeleton of key files and their public symbol signatures.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `scope` | string | no | whole project | Directory to restrict the map to |
+| `max_tokens` | number | no | 3000 | Token budget (300 to 30,000) |
+| `max_files` | number | no | 40 | Maximum files to include (1 to 150) |
+| `focus_files` | string | no | | Comma-separated file paths to personalize PageRank centrality toward |
+
+### find_symbol
+
+Finds symbol definitions (functions, methods, structs, classes, interfaces, types, enums, traits) across the codebase with signatures, line ranges, doc comments, and optional source bodies.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | | Symbol name, partial name, or qualified name (`Store.Save`, `Client::connect`) |
+| `kind` | string | no | | Optional filter (`function`, `method`, `type`, `struct`, `class`, `interface`, `enum`, `trait`, `constant`) |
+| `scope` | string | no | whole project | Directory or file to search within |
+| `language` | string | no | | Language filter (`go`, `ts`, `js`, `py`, `rs`, `java`, `cpp`, ...) |
+| `exported_only` | boolean | no | `false` | Only return exported/public symbols |
+| `include_body` | boolean | no | `false` | Include the full source body of each matched symbol (up to 120 lines) |
+| `limit` | number | no | 20 | Maximum symbols to return (1 to 100) |
+
+### find_references
+
+Finds word-boundary occurrences and call sites of a symbol across the indexed codebase, masking out comments and string literals, and tagging each hit with its enclosing caller symbol.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `symbol` | string | yes | | Symbol name or qualified name (`Save` or `Store.Save`) |
+| `file_path` | string | no | | Optional defining file to prioritize its importers |
+| `scope` | string | no | whole project | Directory to restrict the search to |
+| `include_tests` | boolean | no | `true` | Include references in test files |
+| `limit` | number | no | 60 | Maximum non-test references (1 to 300) |
+
+### analyze_impact
+
+Computes the blast radius before editing a file or symbol: direct and transitive dependents, symbol callers, affected test files, historical git co-change coupling, and risk tier (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`).
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | Target file to analyze |
+| `symbol` | string | no | | Optional symbol inside the file to trace exact callers |
+| `depth` | number | no | 3 | Maximum transitive dependent hops (1 to 6) |
+
+### review_changes
+
+Performs a one-shot review of uncommitted worktree changes or a commit/branch diff: changed hunks mapped to modified symbols, external callers, downstream dependents, recommended tests to run, and static security/quality findings on modified lines.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `from` | string | no | `HEAD` | Base ref |
+| `to` | string | no | `WORKTREE` | Target ref (`WORKTREE` for uncommitted changes, or a commit/branch) |
+| `include_analysis` | boolean | no | `true` | Run static security and warning-level checks on modified lines |
+
 ### get_task_context
 
-Finds the code most relevant to a task and returns it packed into a token budget. This is the recommended first call for a new task.
+Finds the code most relevant to a task using BM25 ranked search plus 1-hop import graph expansion, and returns it packed into a token budget.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
 | `task` | string | one of `task` or `file_path` | | What you are trying to do |
 | `file_path` | string | one of `task` or `file_path` | | Anchor file. It is included first, and the files it imports or that import it are boosted |
+| `scope` | string | no | whole project | Directory to restrict candidates to |
+| `exclude_tests` | boolean | no | `false` | Exclude test files from packed context |
 | `max_tokens` | number | no | 8000 | Budget for the returned code (500 to 100,000) |
 | `max_files` | number | no | 12 | Maximum files to include (1 to 50) |
 
 How files are packed, in ranked order:
 
 1. **full**: the whole file, while it fits in the remaining budget.
-2. **excerpt**: windows of about 25 lines around the matching lines, for files too large to include whole. One file's excerpts use at most 40% of the budget.
-3. **outline**: the file's symbols with line numbers, when an excerpt does not fit.
+2. **excerpt**: symbol-boundary-aware windows around the matching lines (plus file header/imports when room allows), using at most 40% of the budget per file.
+3. **outline**: signature-rich symbol outlines with line ranges when an excerpt does not fit.
 
 Response (abridged):
 
@@ -63,12 +122,15 @@ package session
 
 ### search_codebase
 
-Ranked search over file paths, symbol definitions, and file contents.
+Ranked search over file paths, symbol definitions, and file contents, with optional language/exclude filtering and RE2 regular expression search.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `query` | string | yes | | Words, an identifier, or a glob |
+| `query` | string | yes | | Words, an identifier, a glob, or a regex (with `regex: true`) |
 | `scope` | string | no | whole project | Directory or file to search within |
+| `language` | string | no | | Language filter (`go`, `ts`, `js`, `py`, `rs`, `java`, `cpp`, ...) |
+| `exclude` | string | no | | Comma-separated path substrings or globs to exclude (`*_test.go,vendor`) |
+| `regex` | boolean | no | `false` | Treat `query` as a Go RE2 regular expression |
 | `limit` | number | no | 10 | Maximum files (1 to 100) |
 
 Query forms:

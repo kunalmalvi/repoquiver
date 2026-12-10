@@ -59,6 +59,18 @@ func (p *GoParser) ParseSource(path string, src []byte) (*ParseResult, error) {
 		}
 	}
 
+	sliceText := func(start, end token.Pos) string {
+		if !start.IsValid() || !end.IsValid() {
+			return ""
+		}
+		startOff := fset.Position(start).Offset
+		endOff := fset.Position(end).Offset
+		if startOff < 0 || endOff <= startOff || endOff > len(src) {
+			return ""
+		}
+		return string(src[startOff:endOff])
+	}
+
 	for _, decl := range node.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
@@ -66,18 +78,38 @@ func (p *GoParser) ParseSource(path string, src []byte) (*ParseResult, error) {
 				continue
 			}
 			symbolType := "function"
+			parent := ""
 			if d.Recv != nil {
 				symbolType = "method"
+				parent = receiverTypeName(d.Recv)
 			}
+			sigEnd := d.End()
+			if d.Body != nil {
+				sigEnd = d.Body.Lbrace
+			}
+			sig := normalizeSignature(sliceText(d.Pos(), sigEnd))
+			doc := ""
+			if d.Doc != nil {
+				doc = cleanDocComment(d.Doc.Text())
+			}
+			exported := d.Name.IsExported()
 			result.Symbols = append(result.Symbols, Symbol{
-				Name:     d.Name.Name,
-				Type:     symbolType,
-				Location: location(d.Pos(), d.End()),
+				Name:      d.Name.Name,
+				Type:      symbolType,
+				Signature: sig,
+				Doc:       doc,
+				Parent:    parent,
+				Exported:  exported,
+				Location:  location(d.Pos(), d.End()),
 			})
-			if d.Recv == nil && d.Name.IsExported() {
+			if d.Recv == nil && exported {
 				result.Exports = append(result.Exports, d.Name.Name)
 			}
 		case *ast.GenDecl:
+			declDoc := ""
+			if d.Doc != nil {
+				declDoc = cleanDocComment(d.Doc.Text())
+			}
 			for _, spec := range d.Specs {
 				switch s := spec.(type) {
 				case *ast.TypeSpec:
@@ -85,34 +117,59 @@ func (p *GoParser) ParseSource(path string, src []byte) (*ParseResult, error) {
 						continue
 					}
 					symbolType := "type"
+					sig := "type " + s.Name.Name
 					switch s.Type.(type) {
 					case *ast.StructType:
 						symbolType = "struct"
+						sig = "type " + s.Name.Name + " struct"
 					case *ast.InterfaceType:
 						symbolType = "interface"
+						sig = "type " + s.Name.Name + " interface"
+					default:
+						if raw := normalizeSignature("type " + sliceText(s.Pos(), s.End())); raw != "" {
+							sig = raw
+						}
 					}
+					doc := declDoc
+					if s.Doc != nil {
+						doc = cleanDocComment(s.Doc.Text())
+					}
+					exported := s.Name.IsExported()
 					result.Symbols = append(result.Symbols, Symbol{
-						Name:     s.Name.Name,
-						Type:     symbolType,
-						Location: location(s.Pos(), s.End()),
+						Name:      s.Name.Name,
+						Type:      symbolType,
+						Signature: sig,
+						Doc:       doc,
+						Exported:  exported,
+						Location:  location(s.Pos(), s.End()),
 					})
-					if s.Name.IsExported() {
+					if exported {
 						result.Exports = append(result.Exports, s.Name.Name)
 					}
 				case *ast.ValueSpec:
 					symbolType := "variable"
+					keyword := "var"
 					if d.Tok == token.CONST {
 						symbolType = "constant"
+						keyword = "const"
 					}
+					doc := declDoc
+					if s.Doc != nil {
+						doc = cleanDocComment(s.Doc.Text())
+					}
+					specSig := normalizeSignature(keyword + " " + sliceText(s.Pos(), s.End()))
 					for _, name := range s.Names {
 						if !name.IsExported() {
 							continue
 						}
 						result.Exports = append(result.Exports, name.Name)
 						result.Symbols = append(result.Symbols, Symbol{
-							Name:     name.Name,
-							Type:     symbolType,
-							Location: location(name.Pos(), s.End()),
+							Name:      name.Name,
+							Type:      symbolType,
+							Signature: specSig,
+							Doc:       doc,
+							Exported:  true,
+							Location:  location(name.Pos(), s.End()),
 						})
 					}
 				}
@@ -122,6 +179,27 @@ func (p *GoParser) ParseSource(path string, src []byte) (*ParseResult, error) {
 
 	result.Dependencies = append([]string(nil), result.Imports...)
 	return result, nil
+}
+
+func receiverTypeName(recv *ast.FieldList) string {
+	if recv == nil || len(recv.List) == 0 {
+		return ""
+	}
+	expr := recv.List[0].Type
+	for {
+		switch t := expr.(type) {
+		case *ast.StarExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		case *ast.Ident:
+			return t.Name
+		default:
+			return ""
+		}
+	}
 }
 
 func (p *GoParser) SupportedExtensions() []string {

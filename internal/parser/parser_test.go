@@ -306,4 +306,140 @@ func TestDetectLanguage(t *testing.T) {
 			t.Errorf("DetectLanguage(%s) = %s; want %s", tt.path, result, tt.expected)
 		}
 	}
+	extra := map[string]string{
+		"App.java":     "java",
+		"engine.cpp":   "cpp",
+		"header.h":     "c",
+		"Program.cs":   "cs",
+		"worker.rb":    "rb",
+		"index.php":    "php",
+		"Main.kt":      "kt",
+		"View.swift":   "swift",
+		"api.proto":    "proto",
+		"schema.gql":   "graphql",
+		"init.sql":     "sql",
+	}
+	for file, want := range extra {
+		if got := DetectLanguage(file); got != want {
+			t.Errorf("DetectLanguage(%s) = %s; want %s", file, got, want)
+		}
+	}
+}
+
+func TestRichSymbolMetadataAndGenericLanguages(t *testing.T) {
+	dir := t.TempDir()
+
+	// Go method receiver, signature, doc comment, and line range.
+	goFile := filepath.Join(dir, "store.go")
+	goSrc := `package store
+
+// Store persists values.
+type Store struct{}
+
+// Save writes one item to disk.
+func (s *Store) Save(id string, data []byte) error {
+	_ = id
+	_ = data
+	return nil
+}
+`
+	if err := os.WriteFile(goFile, []byte(goSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	goRes, err := NewGoParser().ParseFile(goFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saveSym *Symbol
+	for i := range goRes.Symbols {
+		if goRes.Symbols[i].Name == "Save" {
+			saveSym = &goRes.Symbols[i]
+		}
+	}
+	if saveSym == nil {
+		t.Fatalf("Save symbol missing: %+v", goRes.Symbols)
+	}
+	if saveSym.Parent != "Store" || !saveSym.Exported || saveSym.Location.EndLine <= saveSym.Location.Line || saveSym.Signature == "" || saveSym.Doc == "" {
+		t.Fatalf("incomplete Go symbol metadata: %+v", *saveSym)
+	}
+
+	// Rust impl parent + grouped use expansion.
+	rsFile := filepath.Join(dir, "lib.rs")
+	rsSrc := `use crate::auth::{login, logout};
+
+pub struct Client {}
+
+impl Client {
+    /// Connects to the backend.
+    pub fn connect(&self, addr: &str) -> bool {
+        !addr.is_empty()
+    }
+}
+`
+	if err := os.WriteFile(rsFile, []byte(rsSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	rsRes, err := NewRustParser().ParseFile(rsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rsRes.Imports) < 2 {
+		t.Fatalf("expected grouped use expansion, got %v", rsRes.Imports)
+	}
+	foundConnect := false
+	for _, s := range rsRes.Symbols {
+		if s.Name == "connect" && s.Parent == "Client" && s.Location.EndLine > s.Location.Line {
+			foundConnect = true
+		}
+	}
+	if !foundConnect {
+		t.Fatalf("expected Client.connect method with range, got %+v", rsRes.Symbols)
+	}
+
+	// Java via GenericParser.
+	javaFile := filepath.Join(dir, "OrderService.java")
+	javaSrc := `package com.example;
+import java.util.List;
+
+/** Handles customer orders. */
+public class OrderService {
+    public String createOrder(String id) {
+        return id;
+    }
+}
+`
+	if err := os.WriteFile(javaFile, []byte(javaSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	javaRes, err := NewGenericParser("java", []string{".java"}).ParseFile(javaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(javaRes.Symbols) < 2 || len(javaRes.Imports) != 1 {
+		t.Fatalf("unexpected Java parse: symbols=%+v imports=%v", javaRes.Symbols, javaRes.Imports)
+	}
+
+	// Protobuf via GenericParser.
+	protoFile := filepath.Join(dir, "user.proto")
+	protoSrc := `syntax = "proto3";
+import "common/types.proto";
+
+service UserService {
+  rpc GetUser(GetUserRequest) returns (User);
+}
+
+message User {
+  string id = 1;
+}
+`
+	if err := os.WriteFile(protoFile, []byte(protoSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	protoRes, err := NewGenericParser("proto", []string{".proto"}).ParseFile(protoFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(protoRes.Symbols) < 3 || len(protoRes.Imports) != 1 {
+		t.Fatalf("unexpected Proto parse: symbols=%+v imports=%v", protoRes.Symbols, protoRes.Imports)
+	}
 }

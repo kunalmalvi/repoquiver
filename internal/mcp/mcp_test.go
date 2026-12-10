@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -65,8 +66,8 @@ func call(t *testing.T, handler server.ToolHandlerFunc, args map[string]interfac
 
 func TestToolSurface(t *testing.T) {
 	names := ToolNames()
-	if len(names) != 31 {
-		t.Fatalf("expected 31 tools, got %d: %v", len(names), names)
+	if len(names) != 38 {
+		t.Fatalf("expected 38 tools, got %d: %v", len(names), names)
 	}
 	seen := make(map[string]bool)
 	for _, name := range names {
@@ -270,7 +271,7 @@ func TestStdioProtocol(t *testing.T) {
 	send(map[string]interface{}{"jsonrpc": "2.0", "method": "notifications/initialized"})
 	send(map[string]interface{}{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	tools := receive(2)["result"].(map[string]interface{})["tools"].([]interface{})
-	if len(tools) != 31 {
+	if len(tools) != 38 {
 		t.Fatalf("tools/list returned %d tools", len(tools))
 	}
 	send(map[string]interface{}{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": map[string]interface{}{
@@ -290,3 +291,113 @@ func TestStdioProtocol(t *testing.T) {
 		t.Fatal("stdio server did not stop")
 	}
 }
+
+func TestNewNavigationImpactAndSearchTools(t *testing.T) {
+	root := setupProject(t)
+	writeProjectFile(t, root, "store/store_test.go", "package store\n\nimport \"testing\"\n\nfunc TestSave(t *testing.T) { _ = Save(\"ok\") }\n")
+	writeProjectFile(t, root, "web/service.ts", "export class UserService {\n  async fetchUser(id: string): Promise<string> {\n    return id;\n  }\n}\n")
+
+	// get_repo_map
+	repoMap, isErr := call(t, handleGetRepoMap, map[string]interface{}{"max_tokens": 2000})
+	if isErr || !strings.Contains(repoMap, "store/store.go") || !strings.Contains(repoMap, "func Save(record string) error") {
+		t.Fatalf("get_repo_map failed (err=%v):\n%s", isErr, repoMap)
+	}
+
+	// find_symbol with include_body and Type.Method lookup
+	symText, isErr := call(t, handleFindSymbol, map[string]interface{}{
+		"query":        "UserService.fetchUser",
+		"include_body": true,
+	})
+	if isErr || !strings.Contains(symText, "UserService.fetchUser") || !strings.Contains(symText, "return id;") {
+		t.Fatalf("find_symbol failed (err=%v):\n%s", isErr, symText)
+	}
+
+	// find_references
+	refText, isErr := call(t, handleFindReferences, map[string]interface{}{
+		"symbol":    "Save",
+		"file_path": "store/store.go",
+	})
+	if isErr || !strings.Contains(refText, "main.go") || !strings.Contains(refText, "Test usages") {
+		t.Fatalf("find_references failed (err=%v):\n%s", isErr, refText)
+	}
+
+	// analyze_impact
+	impactText, isErr := call(t, handleAnalyzeImpact, map[string]interface{}{
+		"file_path": "store/store.go",
+		"symbol":    "Save",
+	})
+	if isErr || !strings.Contains(impactText, "main.go") || !strings.Contains(impactText, "store/store_test.go") {
+		t.Fatalf("analyze_impact failed (err=%v):\n%s", isErr, impactText)
+	}
+
+	// search_codebase with regex, language, and exclude
+	regexText, isErr := call(t, handleSearch, map[string]interface{}{
+		"query":    `func\s+Save\(`,
+		"regex":    true,
+		"language": "go",
+		"exclude":  "*_test.go",
+	})
+	if isErr || !strings.Contains(regexText, "store/store.go") || strings.Contains(regexText, "store_test.go") {
+		t.Fatalf("regex search failed (err=%v):\n%s", isErr, regexText)
+	}
+	if _, isErr := call(t, handleSearch, map[string]interface{}{"query": "[unclosed", "regex": true}); !isErr {
+		t.Fatal("invalid regex must return a tool error")
+	}
+
+	// get_task_context with exclude_tests
+	ctxText, isErr := call(t, handleGetTaskContext, map[string]interface{}{
+		"task":          "Save record",
+		"exclude_tests": true,
+	})
+	if isErr || strings.Contains(ctxText, "store_test.go") {
+		t.Fatalf("exclude_tests did not filter test file (err=%v):\n%s", isErr, ctxText)
+	}
+}
+
+func TestGitReviewBlameAndHotspotsTools(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		full := append([]string{"-c", "user.name=Dev", "-c", "user.email=dev@example.com", "-c", "commit.gpgsign=false"}, args...)
+		cmd := exec.Command("git", full...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q", "-b", "main")
+	writeProjectFile(t, root, "go.mod", "module example.com/app\n\ngo 1.23\n")
+	writeProjectFile(t, root, "store/store.go", "package store\n\nfunc Save(v string) error {\n\treturn nil\n}\n")
+	writeProjectFile(t, root, "main.go", "package main\n\nimport \"example.com/app/store\"\n\nfunc main() { _ = store.Save(\"a\") }\n")
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "initial commit")
+
+	// Modify store.go in working tree (uncommitted) to test review_changes
+	writeProjectFile(t, root, "store/store.go", "package store\n\nfunc Save(v string) error {\n\tif v == \"\" {\n\t\treturn nil\n\t}\n\treturn nil\n}\n")
+
+	cfg := &config.Config{ProjectPath: root, Workers: 2, HistoryDir: filepath.Join(t.TempDir(), "history")}
+	if err := Initialize(cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = Close() })
+
+	review, isErr := call(t, handleReviewChanges, map[string]interface{}{})
+	if isErr || !strings.Contains(review, "store/store.go") || !strings.Contains(review, "Save") || !strings.Contains(review, "main.go") {
+		t.Fatalf("review_changes failed (err=%v):\n%s", isErr, review)
+	}
+
+	blame, isErr := call(t, handleGetGitBlame, map[string]interface{}{"file_path": "main.go", "start_line": 1, "end_line": 5})
+	if isErr || !strings.Contains(blame, "Dev") || !strings.Contains(blame, "initial commit") {
+		t.Fatalf("get_git_blame failed (err=%v):\n%s", isErr, blame)
+	}
+
+	hotspots, isErr := call(t, handleGetCodeHotspots, map[string]interface{}{"days": 30, "limit": 5})
+	if isErr || !strings.Contains(hotspots, "store/store.go") {
+		t.Fatalf("get_code_hotspots failed (err=%v):\n%s", isErr, hotspots)
+	}
+}
+
+

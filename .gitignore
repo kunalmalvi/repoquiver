@@ -42,3 +42,8 @@ Thumbs.db
 
 # Config with secrets
 config.local.yaml
+
+# Node workbench & browser verification artifacts
+node_modules/
+.playwright-cli/
+.vite/

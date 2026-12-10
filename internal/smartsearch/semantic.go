@@ -87,6 +87,60 @@ var Concepts = []CodeConcept{
 		Patterns: []string{`.*Queue$`, `.*Consumer$`, `.*Producer$`},
 		Category: "integration",
 	},
+	{
+		Name:     "networking",
+		Keywords: []string{"socket", "tcp", "udp", "grpc", "websocket", "tls", "proxy", "dns", "dial", "client"},
+		Patterns: []string{`.*Client$`, `.*Socket.*`, `.*Grpc.*`},
+		Category: "infrastructure",
+	},
+	{
+		Name:     "filesystem",
+		Keywords: []string{"filepath", "directory", "folder", "readfile", "writefile", "mkdir", "stat", "walk", "watch"},
+		Patterns: []string{`.*File.*`, `.*Watcher.*`},
+		Category: "infrastructure",
+	},
+	{
+		Name:     "serialization",
+		Keywords: []string{"json", "yaml", "xml", "protobuf", "marshal", "unmarshal", "encode", "decode", "serialize", "deserialize"},
+		Patterns: []string{`.*Codec$`, `.*Serializer$`, `.*Parser$`},
+		Category: "data",
+	},
+	{
+		Name:     "cli",
+		Keywords: []string{"command", "subcommand", "flag", "argv", "stdin", "stdout", "terminal", "cobra", "clap"},
+		Patterns: []string{`^cmd/`, `.*cli.*`},
+		Category: "interface",
+	},
+	{
+		Name:     "metrics",
+		Keywords: []string{"metric", "prometheus", "telemetry", "tracing", "span", "counter", "histogram", "gauge", "opentelemetry"},
+		Patterns: []string{`.*Metrics.*`, `.*Telemetry.*`},
+		Category: "observability",
+	},
+	{
+		Name:     "middleware",
+		Keywords: []string{"middleware", "interceptor", "ratelimit", "cors", "throttle", "circuit", "retry", "backoff"},
+		Patterns: []string{`.*Middleware.*`, `.*Interceptor.*`},
+		Category: "web",
+	},
+	{
+		Name:     "scheduling",
+		Keywords: []string{"cron", "schedule", "scheduler", "timer", "ticker", "job", "worker", "background"},
+		Patterns: []string{`.*Scheduler.*`, `.*Worker.*`, `.*Job.*`},
+		Category: "performance",
+	},
+	{
+		Name:     "crypto",
+		Keywords: []string{"encrypt", "decrypt", "cipher", "aes", "rsa", "hmac", "sha256", "hash", "signature", "certificate"},
+		Patterns: []string{`.*Crypto.*`, `.*Cipher.*`},
+		Category: "security",
+	},
+	{
+		Name:     "ui",
+		Keywords: []string{"component", "render", "props", "state", "hook", "dom", "button", "modal", "form", "layout"},
+		Patterns: []string{`\.tsx$`, `\.jsx$`, `.*Component.*`},
+		Category: "interface",
+	},
 }
 
 type SemanticSearch struct {

@@ -48,7 +48,7 @@ jobs:
         run: |
           go build -o repoquiver ./cmd/repoquiver
           ./repoquiver --version
-          test "$(./repoquiver --list-tools | wc -l | tr -d ' ')" = "31"
+          test "$(./repoquiver --list-tools | wc -l | tr -d ' ')" = "38"
 
   # Checks that the install command in the README works for the pushed commit.
   go-install:
@@ -71,4 +71,4 @@ jobs:
         run: |
           go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@${{ github.sha }}
           "$(go env GOPATH)/bin/repoquiver" --version
-          test "$("$(go env GOPATH)/bin/repoquiver" --list-tools | wc -l)" = "31"
+          test "$("$(go env GOPATH)/bin/repoquiver" --list-tools | wc -l)" = "38"

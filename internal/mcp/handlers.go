@@ -129,10 +129,479 @@ func boundedInt(value, defaultValue, min, max int) int {
 }
 
 func emptyIndexMessage(index *indexer.Indexer) string {
-	return fmt.Sprintf("The index for %s has no supported source files (Go, JavaScript, TypeScript, Python, Rust).", index.Root())
+	return fmt.Sprintf("The index for %s has no supported source files (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.Root())
 }
 
-// ---- Project intelligence ----
+// ---- Project intelligence & symbol navigation ----
+
+func handleGetRepoMap(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
+	}
+	args := req.Params.Arguments
+	scope := getStringArg(args, "scope", "")
+	if scope != "" {
+		if _, _, err := resolveProjectPath(scope, true); err != nil {
+			return errorResult("Invalid scope: %v", err), nil
+		}
+	}
+	maxTokens := boundedInt(getIntArg(args, "max_tokens", 3000), 3000, 300, 30000)
+	maxFiles := boundedInt(getIntArg(args, "max_files", 40), 40, 1, 150)
+
+	var focusFiles []string
+	if rawFocus := getStringArg(args, "focus_files", ""); rawFocus != "" {
+		for _, part := range strings.Split(rawFocus, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if _, rel, err := resolveProjectPath(part, false); err == nil {
+				focusFiles = append(focusFiles, rel)
+			}
+		}
+	}
+
+	result := index.BuildRepoMap(indexer.RepoMapOptions{
+		Scope:      scope,
+		MaxTokens:  maxTokens,
+		MaxFiles:   maxFiles,
+		FocusFiles: focusFiles,
+	})
+	if result.TotalFiles == 0 {
+		return textResult("No indexed files match the requested scope."), nil
+	}
+	return textResult(result.Rendered), nil
+}
+
+func handleFindSymbol(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := req.Params.Arguments
+	if err := validateRequired(args, "query"); err != nil {
+		return errorResult("%v", err), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
+	}
+	scope := getStringArg(args, "scope", "")
+	if scope != "" {
+		if _, _, err := resolveProjectPath(scope, true); err != nil {
+			return errorResult("Invalid scope: %v", err), nil
+		}
+	}
+	query := getStringArg(args, "query", "")
+	kind := getStringArg(args, "kind", "")
+	language := getStringArg(args, "language", "")
+	exportedOnly := getBoolArg(args, "exported_only", false)
+	includeBody := getBoolArg(args, "include_body", false)
+	limit := boundedInt(getIntArg(args, "limit", 20), 20, 1, 100)
+
+	matches := index.FindSymbols(indexer.SymbolSearchOptions{
+		Query:        query,
+		Kind:         kind,
+		Scope:        scope,
+		Language:     language,
+		ExportedOnly: exportedOnly,
+		IncludeBody:  includeBody,
+		Limit:        limit,
+	})
+	if len(matches) == 0 {
+		return textResult(fmt.Sprintf("No symbol definitions found for %q. Try a shorter query, remove kind/language filters, or use search_codebase.", query)), nil
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "Found %d symbol definition(s) for %q:\n", len(matches), query)
+	for idx, m := range matches {
+		loc := fmt.Sprintf("L%d", m.Symbol.Location.Line)
+		if m.Symbol.Location.EndLine > m.Symbol.Location.Line {
+			loc = fmt.Sprintf("L%d-%d", m.Symbol.Location.Line, m.Symbol.Location.EndLine)
+		}
+		vis := ""
+		if m.Symbol.Exported {
+			vis = " [exported]"
+		}
+		fmt.Fprintf(&out, "\n%d. %s (%s)%s — %s:%s\n",
+			idx+1, m.Symbol.QualifiedName(), m.Symbol.Type, vis, m.FilePath, loc)
+		if m.Symbol.Signature != "" {
+			fmt.Fprintf(&out, "   %s\n", m.Symbol.Signature)
+		}
+		if m.Symbol.Doc != "" {
+			fmt.Fprintf(&out, "   // %s\n", truncate(m.Symbol.Doc, 180))
+		}
+		if includeBody && m.Body != "" {
+			fmt.Fprintf(&out, "```%s\n%s\n```\n", m.Language, m.Body)
+			if m.Truncated {
+				out.WriteString("   [body truncated at 120 lines]\n")
+			}
+		}
+	}
+	return textResult(out.String()), nil
+}
+
+func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := req.Params.Arguments
+	if err := validateRequired(args, "symbol"); err != nil {
+		return errorResult("%v", err), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
+	}
+	scope := getStringArg(args, "scope", "")
+	if scope != "" {
+		if _, _, err := resolveProjectPath(scope, true); err != nil {
+			return errorResult("Invalid scope: %v", err), nil
+		}
+	}
+	filePath := getStringArg(args, "file_path", "")
+	if filePath != "" {
+		if _, _, err := resolveProjectPath(filePath, false); err != nil {
+			return errorResult("Invalid file_path: %v", err), nil
+		}
+	}
+	symbol := getStringArg(args, "symbol", "")
+	includeTests := getBoolArg(args, "include_tests", true)
+	limit := boundedInt(getIntArg(args, "limit", 60), 60, 1, 300)
+
+	result := index.FindReferences(indexer.ReferenceOptions{
+		Symbol:       symbol,
+		FilePath:     filePath,
+		Scope:        scope,
+		IncludeTests: includeTests,
+		Limit:        limit,
+	})
+	if result.TotalHits == 0 {
+		return textResult(fmt.Sprintf("No references found for %q.", symbol)), nil
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "References for %q (%d total hits across %d files):\n", symbol, result.TotalHits, result.TotalFiles)
+	if len(result.Definitions) > 0 {
+		fmt.Fprintf(&out, "\nDefinitions (%d):\n", len(result.Definitions))
+		for _, d := range result.Definitions {
+			fmt.Fprintf(&out, "  - %s:%d: %s\n", d.FilePath, d.Line, d.Text)
+		}
+	}
+	if len(result.References) > 0 {
+		fmt.Fprintf(&out, "\nUsages (%d):\n", len(result.References))
+		for _, r := range result.References {
+			caller := ""
+			if r.EnclosingSymbol != "" {
+				caller = fmt.Sprintf(" in %s", r.EnclosingSymbol)
+			}
+			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", r.FilePath, r.Line, r.Kind, caller, r.Text)
+		}
+	}
+	if len(result.TestRefs) > 0 {
+		fmt.Fprintf(&out, "\nTest usages (%d):\n", len(result.TestRefs))
+		for _, t := range result.TestRefs {
+			caller := ""
+			if t.EnclosingSymbol != "" {
+				caller = fmt.Sprintf(" in %s", t.EnclosingSymbol)
+			}
+			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", t.FilePath, t.Line, t.Kind, caller, t.Text)
+		}
+	}
+	if result.Truncated {
+		out.WriteString("\n[additional references omitted; pass scope or raise limit]\n")
+	}
+	return textResult(out.String()), nil
+}
+
+func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := req.Params.Arguments
+	if err := validateRequired(args, "file_path"); err != nil {
+		return errorResult("%v", err), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	filePath := getStringArg(args, "file_path", "")
+	if _, _, err := resolveProjectPath(filePath, false); err != nil {
+		return errorResult("Invalid file path: %v", err), nil
+	}
+	symbol := getStringArg(args, "symbol", "")
+	depth := boundedInt(getIntArg(args, "depth", 3), 3, 1, 6)
+
+	report, ok := index.AnalyzeImpact(indexer.ImpactOptions{
+		FilePath: filePath,
+		Symbol:   symbol,
+		Depth:    depth,
+	})
+	if !ok {
+		return errorResult("File not found in index: %s", filePath), nil
+	}
+
+	var out strings.Builder
+	target := report.TargetFile
+	if report.TargetSymbol != "" {
+		target += " :: " + report.TargetSymbol
+	}
+	fmt.Fprintf(&out, "Impact analysis for %s\n", target)
+	fmt.Fprintf(&out, "Risk level: %s\n", strings.ToUpper(report.RiskLevel))
+	fmt.Fprintf(&out, "Direct dependents: %d | Transitive dependents: %d | Affected tests: %d\n",
+		len(report.DirectDependents), len(report.TransitiveDependents), len(report.AffectedTests))
+
+	if len(report.ExportedSymbols) > 0 && report.TargetSymbol == "" {
+		out.WriteString("\nExported API surface:\n")
+		for idx, sym := range report.ExportedSymbols {
+			if idx >= 15 {
+				fmt.Fprintf(&out, "  ... +%d more exported symbols\n", len(report.ExportedSymbols)-15)
+				break
+			}
+			label := sym.Signature
+			if label == "" {
+				label = sym.Type + " " + sym.QualifiedName()
+			}
+			fmt.Fprintf(&out, "  - %s (L%d)\n", label, sym.Location.Line)
+		}
+	}
+
+	if len(report.DirectDependents) > 0 {
+		out.WriteString("\nDirect dependents (distance 1):\n")
+		for _, dep := range report.DirectDependents {
+			fmt.Fprintf(&out, "  - %s\n", dep)
+		}
+	}
+	if len(report.TransitiveDependents) > 0 {
+		fmt.Fprintf(&out, "\nTransitive dependents (distance 2..%d):\n", depth)
+		for idx, dep := range report.TransitiveDependents {
+			if idx >= 25 {
+				fmt.Fprintf(&out, "  ... +%d more\n", len(report.TransitiveDependents)-25)
+				break
+			}
+			fmt.Fprintf(&out, "  - %s (distance %d)\n", dep.FilePath, dep.Distance)
+		}
+	}
+	if report.SymbolReferences != nil {
+		refs := report.SymbolReferences
+		fmt.Fprintf(&out, "\nSymbol callers & references for %q (%d non-test, %d test):\n",
+			report.TargetSymbol, len(refs.References), len(refs.TestRefs))
+		for idx, r := range refs.References {
+			if idx >= 25 {
+				fmt.Fprintf(&out, "  ... +%d more references\n", len(refs.References)-25)
+				break
+			}
+			caller := ""
+			if r.EnclosingSymbol != "" {
+				caller = fmt.Sprintf(" in %s", r.EnclosingSymbol)
+			}
+			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", r.FilePath, r.Line, r.Kind, caller, r.Text)
+		}
+	}
+	if len(report.AffectedTests) > 0 {
+		out.WriteString("\nAffected tests to run:\n")
+		for _, t := range report.AffectedTests {
+			fmt.Fprintf(&out, "  - %s\n", t)
+		}
+	}
+
+	if analyzer := getGitAnalyzer(); analyzer != nil {
+		if coChanged, err := analyzer.GetCoChangedFiles(report.TargetFile, 50, 8); err == nil && len(coChanged) > 0 {
+			out.WriteString("\nHistorical co-change coupling (files often modified together in git):\n")
+			for _, cc := range coChanged {
+				fmt.Fprintf(&out, "  - %s (%d/%d commits, %.0f%%)\n",
+					cc.Path, cc.CoChangeCount, cc.TotalCommits, cc.CouplingRatio*100)
+			}
+		}
+	}
+	return textResult(out.String()), nil
+}
+
+func handleReviewChanges(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	analyzer := getGitAnalyzer()
+	if analyzer == nil {
+		return gitUnavailable(), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+
+	args := req.Params.Arguments
+	from := getStringArg(args, "from", "")
+	to := getStringArg(args, "to", "")
+	includeAnalysis := getBoolArg(args, "include_analysis", true)
+
+	hunks, err := analyzer.GetChangedHunks(from, to)
+	if err != nil {
+		return errorResult("Failed to inspect changes: %v", err), nil
+	}
+	if len(hunks) == 0 {
+		return textResult("No diff changes found for the requested range."), nil
+	}
+
+	totalAdd, totalDel := 0, 0
+	for _, h := range hunks {
+		totalAdd += h.Additions
+		totalDel += h.Deletions
+	}
+	label := "working tree vs HEAD"
+	if from != "" || to != "" {
+		label = fmt.Sprintf("%s..%s", from, to)
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "# Change Review (%s)\n\n", label)
+	fmt.Fprintf(&out, "Changed files: %d (+%d / -%d lines)\n", len(hunks), totalAdd, totalDel)
+
+	_, _, detector, refactor := getSmartSearch()
+	affectedTests := make(map[string]bool)
+	externalDependents := make(map[string]bool)
+	changedSet := make(map[string]bool, len(hunks))
+	for _, h := range hunks {
+		changedSet[h.Path] = true
+	}
+
+	var findings []string
+
+	out.WriteString("\n## Modified Files & Symbols\n")
+	for _, h := range hunks {
+		fmt.Fprintf(&out, "\n- %s [%s, +%d/-%d]\n", h.Path, h.Status, h.Additions, h.Deletions)
+		if h.Status == "deleted" {
+			continue
+		}
+		fileSnap, indexed := index.GetFileInfo(h.Path)
+		if !indexed {
+			continue
+		}
+
+		// Map changed hunks to exact touched symbols.
+		ranges := make([][2]int, 0, len(h.Ranges))
+		for _, r := range h.Ranges {
+			ranges = append(ranges, [2]int{r.Start, r.End})
+		}
+		touched := indexer.SymbolsTouchingLines(fileSnap, ranges)
+		if len(touched) > 0 {
+			out.WriteString("  Modified symbols:\n")
+			for idx, sym := range touched {
+				if idx >= 12 {
+					fmt.Fprintf(&out, "    ... +%d more symbols\n", len(touched)-12)
+					break
+				}
+				sig := sym.Signature
+				if sig == "" {
+					sig = sym.Type + " " + sym.QualifiedName()
+				}
+				fmt.Fprintf(&out, "    * %s (L%d)\n", sig, sym.Location.Line)
+				if sym.Exported {
+					refs := index.FindReferences(indexer.ReferenceOptions{
+						Symbol:       sym.QualifiedName(),
+						FilePath:     fileSnap.Path,
+						IncludeTests: true,
+						Limit:        15,
+					})
+					extCallers := 0
+					for _, r := range refs.References {
+						if !changedSet[r.FilePath] {
+							extCallers++
+						}
+					}
+					if extCallers > 0 {
+						fmt.Fprintf(&out, "      external callers: %d reference(s) outside changed files\n", extCallers)
+					}
+					for _, tr := range refs.TestRefs {
+						affectedTests[tr.FilePath] = true
+					}
+				}
+			}
+		}
+
+		// Blast radius for this changed file.
+		if impact, ok := index.AnalyzeImpact(indexer.ImpactOptions{FilePath: fileSnap.Path, Depth: 2}); ok {
+			for _, dep := range impact.DirectDependents {
+				if !changedSet[dep] {
+					externalDependents[dep] = true
+				}
+			}
+			for _, t := range impact.AffectedTests {
+				affectedTests[t] = true
+			}
+		}
+
+		// Static security & high-signal quality findings on changed lines (or file).
+		if includeAnalysis {
+			inChangedLine := func(line int) bool {
+				if h.Status == "added" || len(h.Ranges) == 0 {
+					return true
+				}
+				for _, r := range h.Ranges {
+					if line >= r.Start-2 && line <= r.End+2 {
+						return true
+					}
+				}
+				return false
+			}
+			for _, m := range detector.AnalyzeFile(fileSnap.Content) {
+				if (m.Category == "security" || m.Severity == "warning") && inChangedLine(m.Line) {
+					findings = append(findings, fmt.Sprintf("[%s/%s] %s:%d %s: %s",
+						m.Severity, m.Category, h.Path, m.Line, m.Pattern, truncate(m.Content, 120)))
+				}
+			}
+			for _, r := range refactor.AnalyzeFile(fileSnap.Content) {
+				if r.Severity == "warning" && inChangedLine(r.Line) {
+					findings = append(findings, fmt.Sprintf("[warning/%s] %s:%d %s: %s",
+						r.Type, h.Path, r.Line, r.Title, r.Description))
+				}
+			}
+		}
+	}
+
+	if len(externalDependents) > 0 {
+		deps := make([]string, 0, len(externalDependents))
+		for d := range externalDependents {
+			deps = append(deps, d)
+		}
+		sort.Strings(deps)
+		fmt.Fprintf(&out, "\n## Downstream Dependents Not In This Diff (%d)\n", len(deps))
+		for idx, d := range deps {
+			if idx >= 25 {
+				fmt.Fprintf(&out, "  ... +%d more\n", len(deps)-25)
+				break
+			}
+			fmt.Fprintf(&out, "  - %s\n", d)
+		}
+	}
+
+	if len(affectedTests) > 0 {
+		tests := make([]string, 0, len(affectedTests))
+		for t := range affectedTests {
+			tests = append(tests, t)
+		}
+		sort.Strings(tests)
+		fmt.Fprintf(&out, "\n## Recommended Tests To Run (%d)\n", len(tests))
+		for _, t := range tests {
+			fmt.Fprintf(&out, "  - %s\n", t)
+		}
+	}
+
+	if includeAnalysis {
+		out.WriteString("\n## Static Analysis Findings on Changed Code\n")
+		if len(findings) == 0 {
+			out.WriteString("  No security or warning-level issues detected on modified lines.\n")
+		} else {
+			for idx, f := range findings {
+				if idx >= 40 {
+					fmt.Fprintf(&out, "  ... +%d more findings\n", len(findings)-40)
+					break
+				}
+				fmt.Fprintf(&out, "  - %s\n", f)
+			}
+		}
+	}
+
+	return textResult(out.String()), nil
+}
 
 func handleSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
@@ -153,10 +622,31 @@ func handleSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResu
 			return errorResult("Invalid scope: %v", err), nil
 		}
 	}
+	language := getStringArg(args, "language", "")
+	exclude := getStringArg(args, "exclude", "")
+	isRegex := getBoolArg(args, "regex", false)
 	limit := boundedInt(getIntArg(args, "limit", 10), 10, 1, 100)
-	results := index.Search(indexer.SearchOptions{Query: query, Scope: scope, Limit: limit})
+
+	opts := indexer.SearchOptions{
+		Query:    query,
+		Scope:    scope,
+		Language: language,
+		Exclude:  exclude,
+		Regex:    isRegex,
+		Limit:    limit,
+	}
+
+	var results []indexer.SearchResult
+	if isRegex {
+		results, err = index.RegexSearch(opts)
+		if err != nil {
+			return errorResult("Invalid regular expression %q: %v", query, err), nil
+		}
+	} else {
+		results = index.Search(opts)
+	}
 	if len(results) == 0 {
-		return textResult(fmt.Sprintf("No results for %q. Try fewer or different words, or semantic_search for concepts.", query)), nil
+		return textResult(fmt.Sprintf("No results for %q. Try fewer or different words, adjust filters, or use semantic_search for concepts.", query)), nil
 	}
 	return textResult(formatSearchResults(fmt.Sprintf("Found %d results for %q", len(results), query), results)), nil
 }
@@ -174,7 +664,11 @@ func formatSearchResults(title string, results []indexer.SearchResult) string {
 			fmt.Fprintf(&out, "   %s\n", result.Match)
 		}
 		for _, line := range result.Lines {
-			fmt.Fprintf(&out, "   %d: %s\n", line.Line, line.Text)
+			if line.Symbol != "" {
+				fmt.Fprintf(&out, "   %d [%s]: %s\n", line.Line, line.Symbol, line.Text)
+			} else {
+				fmt.Fprintf(&out, "   %d: %s\n", line.Line, line.Text)
+			}
 		}
 	}
 	return out.String()
@@ -387,15 +881,24 @@ func handleGetTaskContext(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 			return errorResult("Invalid file path: %v", err), nil
 		}
 	}
+	scope := getStringArg(args, "scope", "")
+	if scope != "" {
+		if _, _, err := resolveProjectPath(scope, true); err != nil {
+			return errorResult("Invalid scope: %v", err), nil
+		}
+	}
+	excludeTests := getBoolArg(args, "exclude_tests", false)
 	budget := boundedInt(getIntArg(args, "max_tokens", contextpack.DefaultBudget), contextpack.DefaultBudget, 500, contextpack.MaxBudget)
 	maxFiles := boundedInt(getIntArg(args, "max_files", contextpack.DefaultMaxFiles), contextpack.DefaultMaxFiles, 1, 50)
 	// No concept expansion here: a task description already carries enough
 	// specific words, and expanding "session" into auth terms adds noise.
 	result, err := contextpack.Build(index, contextpack.Request{
-		Task:     task,
-		Anchor:   anchor,
-		Budget:   budget,
-		MaxFiles: maxFiles,
+		Task:         task,
+		Anchor:       anchor,
+		Scope:        scope,
+		ExcludeTests: excludeTests,
+		Budget:       budget,
+		MaxFiles:     maxFiles,
 	})
 	if err != nil {
 		return errorResult("%v", err), nil
@@ -783,7 +1286,15 @@ func handleGetCodeSummary(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 				output += fmt.Sprintf("  ... %d more\n", len(file.Symbols)-40)
 				break
 			}
-			output += fmt.Sprintf("  - %s %s (line %d)\n", symbol.Type, symbol.Name, symbol.Location.Line)
+			loc := fmt.Sprintf("L%d", symbol.Location.Line)
+			if symbol.Location.EndLine > symbol.Location.Line {
+				loc = fmt.Sprintf("L%d-%d", symbol.Location.Line, symbol.Location.EndLine)
+			}
+			if symbol.Signature != "" {
+				output += fmt.Sprintf("  - %s (%s)\n", symbol.Signature, loc)
+			} else {
+				output += fmt.Sprintf("  - %s %s (%s)\n", symbol.Type, symbol.QualifiedName(), loc)
+			}
 		}
 	}
 	return textResult(output), nil
@@ -929,6 +1440,153 @@ func handleGetFileHistory(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 		return textResult(fmt.Sprintf("No commits touch %s (it may be untracked).", filePath)), nil
 	}
 	return textResult(formatCommits(fmt.Sprintf("History for %s (%d commits, follows renames)", filePath, len(commits)), commits)), nil
+}
+
+func handleGetGitBlame(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := req.Params.Arguments
+	if err := validateRequired(args, "file_path"); err != nil {
+		return errorResult("%v", err), nil
+	}
+	analyzer := getGitAnalyzer()
+	if analyzer == nil {
+		return gitUnavailable(), nil
+	}
+	filePath, err := repoRelative(getStringArg(args, "file_path", ""))
+	if err != nil {
+		return errorResult("Invalid file path: %v", err), nil
+	}
+	startLine := getIntArg(args, "start_line", 0)
+	endLine := getIntArg(args, "end_line", 0)
+	if startLine < 0 {
+		startLine = 0
+	}
+	if endLine < 0 {
+		endLine = 0
+	}
+	if startLine == 0 && endLine > 0 {
+		startLine = 1
+	}
+	if startLine > 0 && endLine > 0 && endLine < startLine {
+		return errorResult("end_line (%d) must be >= start_line (%d)", endLine, startLine), nil
+	}
+	// Cap huge unbounded blame responses to 200 lines unless explicitly bounded.
+	if startLine == 0 && endLine == 0 {
+		startLine = 1
+		endLine = 200
+	} else if endLine-startLine > 400 {
+		endLine = startLine + 400
+	}
+
+	blameLines, err := analyzer.GetBlameLines(filePath, startLine, endLine)
+	if err != nil {
+		// Retry without -L if file is shorter than default endLine=200.
+		if getIntArg(args, "end_line", 0) == 0 && getIntArg(args, "start_line", 0) == 0 {
+			blameLines, err = analyzer.GetBlameLines(filePath, 0, 0)
+		}
+		if err != nil {
+			return errorResult("Failed to get git blame: %v", err), nil
+		}
+	}
+	if len(blameLines) == 0 {
+		return textResult(fmt.Sprintf("No blame information for %s.", filePath)), nil
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "Git blame for %s (%d lines):\n\n", filePath, len(blameLines))
+	for idx, bl := range blameLines {
+		if idx >= 400 {
+			fmt.Fprintf(&out, "\n... +%d more lines (pass start_line/end_line to inspect further)\n", len(blameLines)-400)
+			break
+		}
+		date := ""
+		if !bl.Date.IsZero() {
+			date = bl.Date.Format("2006-01-02")
+		}
+		fmt.Fprintf(&out, "L%-4d %s | %-18s | %s | %s\n",
+			bl.Line, shortHash(bl.Hash), truncate(bl.Author, 18), date, bl.Code)
+		if idx == 0 || blameLines[idx-1].Hash != bl.Hash {
+			if bl.Summary != "" {
+				fmt.Fprintf(&out, "      commit: %s\n", truncate(bl.Summary, 100))
+			}
+		}
+	}
+	return textResult(out.String()), nil
+}
+
+func handleGetCodeHotspots(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	analyzer := getGitAnalyzer()
+	if analyzer == nil {
+		return gitUnavailable(), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	args := req.Params.Arguments
+	days := boundedInt(getIntArg(args, "days", 90), 90, 1, 3650)
+	limit := boundedInt(getIntArg(args, "limit", 15), 15, 1, 50)
+
+	churnList, err := analyzer.GetFileChurn(days, limit*3)
+	if err != nil {
+		return errorResult("Failed to compute git churn: %v", err), nil
+	}
+	if len(churnList) == 0 {
+		return textResult(fmt.Sprintf("No file changes found in the last %d days.", days)), nil
+	}
+
+	type hotspot struct {
+		churn         git.FileChurn
+		lines         int
+		symbols       int
+		maxComplexity int
+		dependents    int
+		score         float64
+		indexed       bool
+	}
+
+	spots := make([]hotspot, 0, len(churnList))
+	for _, ch := range churnList {
+		h := hotspot{churn: ch}
+		if f, ok := index.GetFileInfo(ch.Path); ok {
+			h.indexed = true
+			h.lines = strings.Count(f.Content, "\n") + 1
+			h.symbols = len(f.Symbols)
+			h.dependents = len(index.GetRelated(f.Path, 1, "dependents"))
+			for _, fn := range smartsearch.ComputeCyclomaticComplexity(f.Content) {
+				if fn.Complexity > h.maxComplexity {
+					h.maxComplexity = fn.Complexity
+				}
+			}
+		}
+		// Hotspot score combines churn frequency, churn volume, complexity, and fan-in.
+		complexityFactor := 1.0 + float64(h.maxComplexity)/10.0
+		fanInFactor := 1.0 + float64(h.dependents)*0.15
+		h.score = float64(ch.Commits*12+ch.Additions+ch.Deletions) * complexityFactor * fanInFactor
+		spots = append(spots, h)
+	}
+
+	sort.Slice(spots, func(a, b int) bool {
+		if spots[a].score != spots[b].score {
+			return spots[a].score > spots[b].score
+		}
+		return spots[a].churn.Path < spots[b].churn.Path
+	})
+	if len(spots) > limit {
+		spots = spots[:limit]
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "Code hotspots (last %d days, top %d by churn x complexity x fan-in):\n\n", days, len(spots))
+	for idx, s := range spots {
+		fmt.Fprintf(&out, "%d. %s\n", idx+1, s.churn.Path)
+		fmt.Fprintf(&out, "   churn: %d commit(s), +%d/-%d lines", s.churn.Commits, s.churn.Additions, s.churn.Deletions)
+		if s.indexed {
+			fmt.Fprintf(&out, " | size: %d lines, %d symbols | max complexity: %d | used by: %d",
+				s.lines, s.symbols, s.maxComplexity, s.dependents)
+		}
+		out.WriteString("\n")
+	}
+	return textResult(out.String()), nil
 }
 
 func handleSearchCommits(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

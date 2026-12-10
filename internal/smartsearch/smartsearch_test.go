@@ -121,3 +121,73 @@ func TestRefactoringDetectorIgnoresIdiomaticNilChecks(t *testing.T) {
 		t.Fatal("JavaScript null checks should still be reported")
 	}
 }
+
+func TestSecurityAndComplexityDetectors(t *testing.T) {
+	source := `package vuln
+
+import (
+	"crypto/md5"
+	"crypto/tls"
+	"fmt"
+	"os/exec"
+)
+
+// apiKey = "sk-1234567890abcdefghijklmnop" comment should be ignored
+const StatusOK = 200
+const Port = 8080
+
+func run(user string) {
+	_ = fmt.Sprintf("SELECT * FROM users WHERE name = '%s'", user)
+	_ = exec.Command("sh", "-c", "ls "+user)
+	_ = tls.Config{InsecureSkipVerify: true}
+	_ = md5.New()
+	if a {
+		if b {
+			if c {
+				if d {
+					if e {
+						_ = 98765
+					}
+				}
+			}
+		}
+	}
+}
+`
+	found := patternsFound(NewPatternDetector().AnalyzeFile(source))
+	for _, want := range []string{"SQLInjection", "CommandInjection", "InsecureTLS", "WeakCrypto", "NestedCallbacks", "MagicNumber"} {
+		if found[want] == 0 {
+			t.Fatalf("expected %s, got %v", want, found)
+		}
+	}
+	if found["HardcodedSecret"] != 0 {
+		t.Fatalf("commented secret must not be flagged: %v", found)
+	}
+	// Only 98765 should trigger MagicNumber, not 200 or 8080.
+	if found["MagicNumber"] != 1 {
+		t.Fatalf("expected exactly 1 magic number (98765), got %d", found["MagicNumber"])
+	}
+
+	// Cyclomatic complexity + duplicate code detection.
+	var complexFn strings.Builder
+	complexFn.WriteString("package complex\n\nfunc branchy(x int) int {\n")
+	for i := 0; i < 18; i++ {
+		complexFn.WriteString("\tif x == 1 {\n\t\treturn 1\n\t}\n")
+	}
+	complexFn.WriteString("\treturn 0\n}\n")
+	refs := NewRefactoringDetector().AnalyzeFile(complexFn.String())
+	hasComplexity := false
+	hasDup := false
+	for _, r := range refs {
+		if r.Title == "High Cyclomatic Complexity" {
+			hasComplexity = true
+		}
+		if r.Title == "Potential Duplicate Code" {
+			hasDup = true
+		}
+	}
+	if !hasComplexity || !hasDup {
+		t.Fatalf("expected complexity & duplicate findings, got %+v", refs)
+	}
+}
+

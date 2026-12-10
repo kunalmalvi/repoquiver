@@ -22,6 +22,7 @@ const (
 	excerptRadius  = 12
 	maxOutlineSyms = 60
 	minExcerpt     = 150
+	maxSymbolSnap  = 80
 )
 
 // Request describes the task to assemble context for.
@@ -29,10 +30,12 @@ type Request struct {
 	Task string
 	// Anchor is an optional file the task is centered on. It is always
 	// included first, and its imports and importers are boosted.
-	Anchor     string
-	Budget     int
-	MaxFiles   int
-	ExtraTerms []indexer.WeightedTerm
+	Anchor       string
+	Scope        string
+	ExcludeTests bool
+	Budget       int
+	MaxFiles     int
+	ExtraTerms   []indexer.WeightedTerm
 }
 
 // Mode says how much of a file was included.
@@ -46,12 +49,13 @@ const (
 
 // Entry is one file in the assembled context.
 type Entry struct {
-	Path   string
-	Reason string
-	Mode   Mode
-	Tokens int
-	Body   string
-	Lang   string
+	Path      string
+	Reason    string
+	Mode      Mode
+	Tokens    int
+	Body      string
+	Lang      string
+	DependsOn []string
 }
 
 // Result is the assembled context.
@@ -72,8 +76,9 @@ type candidate struct {
 }
 
 // Build ranks files for the task and packs them into the budget: full
-// content for the best matches while it fits, focused excerpts around the
-// matching lines when a file is too large, and symbol outlines after that.
+// content for the best matches while it fits, symbol-boundary-aware excerpts
+// around matching lines when a file is too large, and signature-rich outlines
+// after that.
 func Build(idx *indexer.Indexer, req Request) (Result, error) {
 	budget := req.Budget
 	if budget <= 0 {
@@ -114,14 +119,44 @@ func Build(idx *indexer.Indexer, req Request) (Result, error) {
 		result.Used += entry.Tokens + fileOverhead
 		result.Entries = append(result.Entries, entry)
 	}
+
+	// Populate local import links between included entries.
+	included := make(map[string]bool, len(result.Entries))
+	for _, entry := range result.Entries {
+		included[entry.Path] = true
+	}
+	for i := range result.Entries {
+		file, ok := idx.GetFileInfo(result.Entries[i].Path)
+		if !ok {
+			continue
+		}
+		for _, dep := range file.Resolved {
+			if included[dep] && dep != result.Entries[i].Path {
+				result.Entries[i].DependsOn = append(result.Entries[i].DependsOn, dep)
+			}
+		}
+		sort.Strings(result.Entries[i].DependsOn)
+	}
 	return result, nil
 }
 
 func rank(idx *indexer.Indexer, req Request, limit int) ([]candidate, error) {
+	scopeRel := ""
+	if strings.TrimSpace(req.Scope) != "" {
+		resolved, err := idx.ResolvePath(req.Scope)
+		if err != nil {
+			return nil, err
+		}
+		if resolved != "." {
+			scopeRel = resolved
+		}
+	}
+
 	hits := []indexer.SearchResult{}
 	if strings.TrimSpace(req.Task) != "" {
 		hits = idx.Search(indexer.SearchOptions{
 			Query:      req.Task,
+			Scope:      req.Scope,
 			Limit:      limit,
 			ExtraTerms: req.ExtraTerms,
 			MaxLines:   6,
@@ -133,7 +168,23 @@ func rank(idx *indexer.Indexer, req Request, limit int) ([]candidate, error) {
 	if len(hits) > 0 && hits[0].Score > 0 {
 		top = hits[0].Score
 	}
-	add := func(rel string, score float64, reason string, hit *indexer.SearchResult) {
+
+	inScope := func(rel string) bool {
+		if scopeRel == "" {
+			return true
+		}
+		return rel == scopeRel || strings.HasPrefix(rel, scopeRel+"/")
+	}
+
+	add := func(rel string, score float64, reason string, hit *indexer.SearchResult, force bool) {
+		if !force {
+			if !inScope(rel) {
+				return
+			}
+			if req.ExcludeTests && isTestPath(rel) {
+				return
+			}
+		}
 		if existing, ok := byPath[rel]; ok {
 			existing.score += score
 			if hit != nil && existing.hit.FilePath == "" {
@@ -155,9 +206,31 @@ func rank(idx *indexer.Indexer, req Request, limit int) ([]candidate, error) {
 		byPath[rel] = item
 		order = append(order, rel)
 	}
+
 	for index := range hits {
 		hit := hits[index]
-		add(hit.FilePath, hit.Score, "matches "+strings.Join(limitTerms(hit.Terms, 4), ", "), &hit)
+		add(hit.FilePath, hit.Score, "matches "+strings.Join(limitTerms(hit.Terms, 4), ", "), &hit, false)
+	}
+
+	// 1-hop graph expansion from the top 3 search hits pulls in critical
+	// local dependencies and callers that may not repeat the prompt words.
+	expandLimit := 3
+	if len(hits) < expandLimit {
+		expandLimit = len(hits)
+	}
+	for i := 0; i < expandLimit; i++ {
+		hit := hits[i]
+		if req.ExcludeTests && isTestPath(hit.FilePath) {
+			continue
+		}
+		related := idx.GetRelated(hit.FilePath, 1, "both")
+		for _, rel := range related {
+			reason := "dependency of " + hit.FilePath
+			if rel.Type == "dependent" {
+				reason = "used by " + hit.FilePath
+			}
+			add(rel.FilePath, hit.Score*0.35, reason, nil, false)
+		}
 	}
 
 	if strings.TrimSpace(req.Anchor) != "" {
@@ -168,13 +241,13 @@ func rank(idx *indexer.Indexer, req Request, limit int) ([]candidate, error) {
 		if _, ok := idx.GetFileInfo(anchor); !ok {
 			return nil, fmt.Errorf("anchor file is not indexed: %s", req.Anchor)
 		}
-		add(anchor, top*3+10, "anchor file", nil)
+		add(anchor, top*3+10, "anchor file", nil, true)
 		for _, related := range idx.GetRelated(anchor, 1, "both") {
 			reason := "imported by the anchor file"
 			if related.Type == "dependent" {
 				reason = "imports the anchor file"
 			}
-			add(related.FilePath, top*0.6, reason, nil)
+			add(related.FilePath, top*0.6, reason, nil, false)
 		}
 	}
 
@@ -210,7 +283,7 @@ func pack(item candidate, remaining, excerptCap int) (Entry, bool) {
 		excerptBudget = excerptCap
 	}
 	if excerptBudget >= minExcerpt && len(item.hit.Lines) > 0 {
-		if excerpt := buildExcerpt(content, item.hit.Lines, excerptBudget); excerpt != "" {
+		if excerpt := buildExcerpt(item.file, content, item.hit.Lines, excerptBudget); excerpt != "" {
 			entry.Mode, entry.Body, entry.Tokens = ModeExcerpt, excerpt, indexer.EstimateTokens(excerpt)
 			return entry, true
 		}
@@ -223,22 +296,45 @@ func pack(item candidate, remaining, excerptCap int) (Entry, bool) {
 	return entry, false
 }
 
-// buildExcerpt keeps windows of lines around each match, merging overlaps,
-// and stops before exceeding the budget.
-func buildExcerpt(content string, matches []indexer.LineMatch, budget int) string {
+// buildExcerpt snaps windows around matching lines to their enclosing symbol
+// boundaries when the symbol fits cleanly, prepends a brief file header when
+// room allows, merges overlaps, and stops before exceeding the budget.
+func buildExcerpt(file graph.FileSnapshot, content string, matches []indexer.LineMatch, budget int) string {
 	lines := strings.Split(content, "\n")
-	type window struct{ start, end int }
+	type window struct {
+		start int
+		end   int
+		label string
+	}
 	windows := make([]window, 0, len(matches))
 	for _, match := range matches {
 		start := match.Line - 1 - excerptRadius
 		end := match.Line - 1 + excerptRadius
+		label := ""
+
+		if sym, ok := indexer.EnclosingSymbol(file, match.Line); ok {
+			symStart := sym.Location.Line - 1
+			symEnd := sym.Location.EndLine - 1
+			if symEnd < symStart {
+				symEnd = symStart
+			}
+			span := symEnd - symStart + 1
+			if span > 0 && span <= maxSymbolSnap {
+				start = symStart - 2
+				end = symEnd
+				label = sym.Type + " " + sym.QualifiedName()
+			} else {
+				label = sym.Type + " " + sym.QualifiedName()
+			}
+		}
+
 		if start < 0 {
 			start = 0
 		}
 		if end >= len(lines) {
 			end = len(lines) - 1
 		}
-		windows = append(windows, window{start, end})
+		windows = append(windows, window{start: start, end: end, label: label})
 	}
 	sort.Slice(windows, func(a, b int) bool { return windows[a].start < windows[b].start })
 	merged := make([]window, 0, len(windows))
@@ -247,6 +343,9 @@ func buildExcerpt(content string, matches []indexer.LineMatch, budget int) strin
 			if current.end > merged[len(merged)-1].end {
 				merged[len(merged)-1].end = current.end
 			}
+			if merged[len(merged)-1].label == "" {
+				merged[len(merged)-1].label = current.label
+			}
 			continue
 		}
 		merged = append(merged, current)
@@ -254,15 +353,68 @@ func buildExcerpt(content string, matches []indexer.LineMatch, budget int) strin
 
 	var out strings.Builder
 	used := 0
+
+	// Prepend package/import header if the first match is further down in the file.
+	if len(merged) > 0 && merged[0].start > 15 {
+		headerEnd := 11
+		if len(file.Symbols) > 0 && file.Symbols[0].Location.Line-2 < headerEnd && file.Symbols[0].Location.Line > 2 {
+			headerEnd = file.Symbols[0].Location.Line - 2
+		}
+		if headerEnd >= len(lines) {
+			headerEnd = len(lines) - 1
+		}
+		if headerEnd >= 0 {
+			var header strings.Builder
+			fmt.Fprintf(&header, "// ... lines 1-%d (header)\n", headerEnd+1)
+			for i := 0; i <= headerEnd; i++ {
+				header.WriteString(lines[i])
+				header.WriteByte('\n')
+			}
+			tokens := indexer.EstimateTokens(header.String())
+			// Only spend header tokens if plenty of room remains for actual matches.
+			if tokens < budget/4 {
+				out.WriteString(header.String())
+				used += tokens
+			}
+		}
+	}
+
 	for _, current := range merged {
 		var block strings.Builder
-		fmt.Fprintf(&block, "// ... lines %d-%d\n", current.start+1, current.end+1)
+		if current.label != "" {
+			fmt.Fprintf(&block, "// ... lines %d-%d (%s)\n", current.start+1, current.end+1, current.label)
+		} else {
+			fmt.Fprintf(&block, "// ... lines %d-%d\n", current.start+1, current.end+1)
+		}
 		for index := current.start; index <= current.end; index++ {
 			block.WriteString(lines[index])
 			block.WriteByte('\n')
 		}
 		tokens := indexer.EstimateTokens(block.String())
 		if used+tokens > budget {
+			// If nothing has been written yet and this single symbol block
+			// exceeded budget, fall back to a tighter line window around the match.
+			if used == 0 && current.end-current.start > excerptRadius*2 {
+				mid := (current.start + current.end) / 2
+				s := mid - excerptRadius
+				if s < current.start {
+					s = current.start
+				}
+				e := mid + excerptRadius
+				if e > current.end {
+					e = current.end
+				}
+				var tight strings.Builder
+				fmt.Fprintf(&tight, "// ... lines %d-%d\n", s+1, e+1)
+				for idx := s; idx <= e; idx++ {
+					tight.WriteString(lines[idx])
+					tight.WriteByte('\n')
+				}
+				if t := indexer.EstimateTokens(tight.String()); t <= budget {
+					out.WriteString(tight.String())
+					used += t
+				}
+			}
 			break
 		}
 		out.WriteString(block.String())
@@ -282,7 +434,15 @@ func buildOutline(file graph.FileSnapshot) string {
 			fmt.Fprintf(&out, "// ... %d more symbols\n", len(file.Symbols)-maxOutlineSyms)
 			break
 		}
-		fmt.Fprintf(&out, "// line %d: %s %s\n", symbol.Location.Line, symbol.Type, symbol.Name)
+		loc := fmt.Sprintf("L%d", symbol.Location.Line)
+		if symbol.Location.EndLine > symbol.Location.Line {
+			loc = fmt.Sprintf("L%d-%d", symbol.Location.Line, symbol.Location.EndLine)
+		}
+		if symbol.Signature != "" {
+			fmt.Fprintf(&out, "// %s: %s\n", loc, symbol.Signature)
+		} else {
+			fmt.Fprintf(&out, "// %s: %s %s\n", loc, symbol.Type, symbol.QualifiedName())
+		}
 	}
 	return strings.TrimRight(out.String(), "\n")
 }
@@ -306,7 +466,11 @@ func Render(result Result) string {
 	}
 	out.WriteString(".\n\n")
 	for index, entry := range result.Entries {
-		fmt.Fprintf(&out, "%d. %s (%s, ~%d tokens) - %s\n", index+1, entry.Path, entry.Mode, entry.Tokens, entry.Reason)
+		line := fmt.Sprintf("%d. %s (%s, ~%d tokens) - %s", index+1, entry.Path, entry.Mode, entry.Tokens, entry.Reason)
+		if len(entry.DependsOn) > 0 {
+			line += fmt.Sprintf(" [imports: %s]", strings.Join(entry.DependsOn, ", "))
+		}
+		out.WriteString(line + "\n")
 	}
 	if len(result.Omitted) > 0 {
 		shown := result.Omitted
@@ -328,6 +492,22 @@ func limitTerms(terms []string, max int) []string {
 	return terms
 }
 
+func isTestPath(filePath string) bool {
+	lower := strings.ToLower(filePath)
+	base := path.Base(lower)
+	return strings.HasSuffix(base, "_test.go") ||
+		strings.Contains(base, ".test.") ||
+		strings.Contains(base, ".spec.") ||
+		strings.HasPrefix(base, "test_") ||
+		strings.HasSuffix(base, "_test.py") ||
+		strings.HasSuffix(base, "_test.rs") ||
+		strings.HasSuffix(base, "_spec.rb") ||
+		strings.HasSuffix(base, "test.java") ||
+		strings.HasSuffix(base, "tests.cs") ||
+		strings.Contains(lower, "/__tests__/") ||
+		strings.Contains(lower, "/tests/")
+}
+
 func fenceLanguage(filePath string) string {
 	switch strings.ToLower(path.Ext(filePath)) {
 	case ".go":
@@ -344,6 +524,28 @@ func fenceLanguage(filePath string) string {
 		return "python"
 	case ".rs":
 		return "rust"
+	case ".java":
+		return "java"
+	case ".c", ".h":
+		return "c"
+	case ".cc", ".cpp", ".cxx", ".hpp", ".hh":
+		return "cpp"
+	case ".cs":
+		return "csharp"
+	case ".rb":
+		return "ruby"
+	case ".php":
+		return "php"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".swift":
+		return "swift"
+	case ".proto":
+		return "protobuf"
+	case ".graphql", ".gql":
+		return "graphql"
+	case ".sql":
+		return "sql"
 	default:
 		return ""
 	}

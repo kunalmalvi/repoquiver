@@ -27,10 +27,11 @@ It is a single Go binary with no runtime dependencies. It runs locally, talks to
 
 An assistant working in a large repository spends much of its context window, and many tool calls, finding where things are. This server answers those questions directly:
 
-- **"What code matters for this task?"** `get_task_context` ranks the project against a task description and returns the most relevant files packed into a token budget: whole files while they fit, focused excerpts of large files, and symbol outlines after that.
-- **"Where is X?"** `search_codebase` ranks files by how well their paths, symbol definitions, and contents match, and shows the matching lines with line numbers. `semantic_search` expands topics such as "authentication" or "caching" into related terms.
-- **"What uses this file?"** Imports are resolved to real files, so `get_related_files` and `get_file_context` show both what a file depends on and what depends on it.
-- **"What changed?"** `get_diff` with `to: "WORKTREE"` shows uncommitted work; `get_file_history` follows renames.
+- **"How is this repository structured?"** `get_repo_map` ranks files by PageRank centrality over the local import graph and returns a token-budgeted skeleton with key signatures.
+- **"What code matters for this task?"** `get_task_context` ranks the project against a task description with 1-hop import graph expansion and returns the most relevant files packed into a token budget: whole files while they fit, symbol-boundary excerpts of large files, and signature-rich outlines after that.
+- **"Where is symbol X defined and called?"** `find_symbol` locates definitions (including `Type.Method`, filters, and source bodies) and `find_references` finds comment/string-filtered call sites with their enclosing caller symbol. `search_codebase` supports BM25 ranked search, globs, language/exclude filters, and regular expressions (`regex: true`).
+- **"What breaks if I change this?"** `analyze_impact` computes direct and transitive dependents, symbol callers, affected test files, git co-change coupling, and risk tier. `review_changes` performs a one-shot review of your worktree or branch diff.
+- **"What changed and where are the hotspots?"** `get_git_blame` gives structured line-range blame, `get_code_hotspots` combines git churn with cyclomatic complexity and fan-in, and `get_diff` / `get_file_history` trace history across renames.
 - **"Where did we leave off?"** Sessions store conversation notes on disk, and project history is shared across every project on the machine.
 
 You never have to tell it to re-index. Before answering a query it checks the files on disk and picks up edits, new files, and deletions.
@@ -42,14 +43,15 @@ AI client (Claude Code, Cursor, VS Code, ...)
         |  MCP over stdio (JSON-RPC)
         v
 +-------------------------- repoquiver --------------------------+
-|  31 tools                                                      |
-|    search / task context / related files / analysis / git ... |
+|  38 tools                                                      |
+|    repo map / symbols / references / impact / review / git ... |
 |                                                                |
 |  Indexer                                                       |
 |    file list: git ls-files (respects .gitignore), or a walk    |
-|    parsers:  Go (go/ast), JS/TS, Python, Rust                  |
-|    graph:    files, symbols, imports resolved to local files   |
-|    ranking:  BM25-style scoring over paths, symbols, content   |
+|    parsers:  Go (go/ast), JS/TS, Python, Rust, Java, C/C++,    |
+|              C#, Ruby, PHP, Kotlin, Swift, Proto, GraphQL, SQL |
+|    graph:    files, signatures, ranges, local import edges     |
+|    ranking:  BM25 search, PageRank repo map, impact analysis   |
 |                                                                |
 |  Storage (inside the project, git-ignored)                     |
 |    .repoquiver/index            persisted graph (BadgerDB)     |
@@ -90,7 +92,7 @@ To build for every platform, run `./build.sh` (macOS/Linux) or `.\build.ps1` (Wi
 
 ```bash
 repoquiver --version      # prints the version
-repoquiver --list-tools   # prints the 31 tool names
+repoquiver --list-tools   # prints the 38 tool names
 ```
 
 Running `repoquiver` with no flags starts the server and waits for MCP messages on stdin. That is expected; your AI client starts and talks to it.
@@ -249,17 +251,22 @@ Example `get_task_context` header (the full response continues with the code its
 
 ## Tools
 
-All 31 tools, grouped by purpose. Paths can be absolute or relative to the project root and must stay inside the project. [API.md](API.md) documents every parameter and response.
+All 38 tools, grouped by purpose. Paths can be absolute or relative to the project root and must stay inside the project. [API.md](API.md) documents every parameter and response.
 
-### Code search and structure
+### Code search, navigation, and impact
 
 | Tool | What it does | Key parameters |
 |------|--------------|----------------|
-| `get_task_context` | Packs the code most relevant to a task into a token budget | `task`, `file_path` (anchor), `max_tokens` (default 8000), `max_files` (default 12) |
-| `search_codebase` | Ranked search over paths, symbols, and contents; also accepts globs such as `*.test.ts` or `src/**/*.go` | `query`, `scope`, `limit` |
+| `get_repo_map` | PageRank-ranked architectural skeleton of key files and public signatures | `scope`, `max_tokens`, `max_files`, `focus_files` |
+| `get_task_context` | Packs relevant code (ranked search + 1-hop graph expansion) into a token budget with symbol-boundary excerpts and signature outlines | `task`, `file_path` (anchor), `scope`, `exclude_tests`, `max_tokens`, `max_files` |
+| `find_symbol` | Finds symbol definitions (`Type.Method`, signatures, line ranges, docs, optional source body) | `query`, `kind`, `scope`, `language`, `exported_only`, `include_body`, `limit` |
+| `find_references` | Finds word-boundary references & call sites (skipping comments/strings) with enclosing caller symbol | `symbol`, `file_path`, `scope`, `include_tests`, `limit` |
+| `analyze_impact` | Blast radius: direct/transitive dependents, symbol callers, affected tests, git co-change coupling, risk level | `file_path`, `symbol`, `depth` |
+| `review_changes` | One-shot diff review: modified hunks & symbols, external callers, recommended tests, static analysis findings | `from`, `to`, `include_analysis` |
+| `search_codebase` | Ranked search, globs (`*.test.ts`), language/exclude filters, or RE2 regex (`regex: true`) | `query`, `scope`, `language`, `exclude`, `regex`, `limit` |
 | `semantic_search` | Concept search: expands a topic into related terms, then ranks files | `query`, `file_path` (scope), `limit` |
 | `get_related_files` | Files a file imports and files that import it | `file_path`, `depth`, `direction` (`both`, `dependencies`, `dependents`) |
-| `get_file_context` | Imports, exports, dependencies, dependents, symbols with line numbers, and recent commits | `file_path`, `context_type` |
+| `get_file_context` | Imports, exports, dependencies, dependents, symbols with signatures/ranges, and recent commits | `file_path`, `context_type` |
 | `get_project_graph` | Files by directory with language, symbol counts, and import counts | `limit`, `scope` |
 | `index_project` | Forces a rescan and reports what changed (normally not needed) | `path` |
 
@@ -267,9 +274,9 @@ All 31 tools, grouped by purpose. Paths can be absolute or relative to the proje
 
 | Tool | What it does | Key parameters |
 |------|--------------|----------------|
-| `analyze_code` | Summary plus likely issues and refactoring hints | `file_path`, `include_patterns`, `include_summary` |
-| `get_code_summary` | Purpose, size, concepts, and top-level symbols of a file | `file_path` |
-| `detect_patterns` | Issue detection: hardcoded secrets, SQL built by concatenation, swallowed errors, unclosed resources, long functions | `file_path`, `category` |
+| `analyze_code` | Summary plus security/quality checks, cyclomatic complexity, duplicate blocks, and refactoring hints | `file_path`, `include_patterns`, `include_summary` |
+| `get_code_summary` | Purpose, size, concepts, and top-level symbol signatures of a file | `file_path` |
+| `detect_patterns` | Issue detection: hardcoded secrets, SQL/command injection, insecure TLS, weak crypto, swallowed errors, unclosed resources, deep nesting, long functions | `file_path`, `category` |
 
 ### Git
 
@@ -278,6 +285,8 @@ All 31 tools, grouped by purpose. Paths can be absolute or relative to the proje
 | `get_git_info` | Branch, remotes, branches, and uncommitted changes | |
 | `get_commits` | Recent commits | `limit` |
 | `get_file_history` | Commits that touched a file, following renames | `file_path`, `limit` |
+| `get_git_blame` | Structured per-line git blame for a file or line range | `file_path`, `start_line`, `end_line` |
+| `get_code_hotspots` | Maintenance hotspots combining git churn, cyclomatic complexity, and fan-in | `days`, `limit` |
 | `search_commits` | Commits whose message contains text (all branches, case-insensitive) | `query`, `limit` |
 | `get_contributors` | Commit counts per author | |
 | `get_diff` | Last commit by default; `to: "WORKTREE"` for uncommitted changes | `from`, `to`, `file_path` |
@@ -372,10 +381,11 @@ The index contains your source code, and sessions contain whatever you store in 
 
 | Language | Extensions | Structure extracted | Imports resolved to local files |
 |----------|------------|--------------------|---------------------------------|
-| Go | `.go` | Functions, methods, structs, interfaces, types, exported constants and variables (standard library parser) | Module imports, using the module path in `go.mod` |
-| TypeScript / JavaScript | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` | Functions, arrow-function constants, classes, methods, interfaces, types, enums, exports (ES modules and CommonJS) | Relative imports (with `index` files and extension inference) and the `@/` alias for `src/` |
-| Python | `.py` | Classes, functions, methods, module-level constants | Absolute (dotted) and relative imports |
-| Rust | `.rs` | Structs, enums, traits, functions, constants, `pub` exports | `crate::`, `self::`, `super::`, and `mod` declarations |
+| Go | `.go` | Functions, methods (with receiver parent), structs, interfaces, types, constants, variables, signatures, docs, line ranges (`go/ast`) | Single- and multi-module `go.mod` imports |
+| TypeScript / JavaScript | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` | Functions, arrow-function constants, classes, methods (with class parent), interfaces, types, enums, signatures, docs, line ranges | Relative imports, `index.*`, TypeScript ESM `.js`->`.ts` remapping, and `tsconfig.json`/`jsconfig.json` `baseUrl` & `paths` aliases |
+| Python | `.py` | Classes, functions, methods (with class parent), signatures, docstrings, indentation-tracked line ranges | Absolute (including `src/` layout & `__init__.py`) and relative imports |
+| Rust | `.rs` | Structs, enums, traits, functions, `impl` methods (with parent type), grouped `use`, signatures, docs, line ranges | `crate::`, `self::`, `super::`, `mod`, and Cargo workspace `crates/*/src` |
+| Java, C#, Kotlin, Swift, PHP, Ruby, C/C++, Protobuf, GraphQL, SQL | `.java` `.cs` `.kt` `.kts` `.swift` `.php` `.rb` `.c` `.h` `.cc` `.cpp` `.cxx` `.hpp` `.hh` `.proto` `.graphql` `.gql` `.sql` | Classes, interfaces, structs, enums, methods, functions, services, RPCs, messages, tables, views, signatures, docs, line ranges | Local `#include`, Ruby `require_relative`, Java packages, Protobuf imports |
 
 All other files are ignored. Files are also skipped if they are larger than 1 MiB, binary, or minified. Hidden directories, `node_modules`, `vendor`, and `__pycache__` are always skipped. Inside a Git repository the file list comes from `git ls-files`, so `.gitignore` applies exactly. Outside Git, the server also skips `dist`, `build`, `target`, `coverage`, `venv`, `env`, and `out`. A file with a syntax error stays searchable by content.
 

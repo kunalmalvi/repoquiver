@@ -95,3 +95,74 @@ func TestLargeFilesBecomeExcerpts(t *testing.T) {
 		t.Fatalf("unexpected rendering:\n%s", rendered)
 	}
 }
+
+func TestGraphExpansionAndOutlineSignatures(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.com/app\n\ngo 1.23\n",
+		"core/token.go": `package core
+
+// IssueToken mints a signed session token.
+func IssueToken(userID string) string {
+	return "tok:" + userID
+}
+`,
+		"api/login.go": `package api
+
+import "example.com/app/core"
+
+func HandleLogin(user string) string {
+	return core.IssueToken(user)
+}
+`,
+		"api/login_test.go": `package api
+
+import "testing"
+
+func TestHandleLogin(t *testing.T) { _ = HandleLogin("alice") }
+`,
+	}
+	for rel, content := range files {
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx := indexer.New(root, 2, storage.NewMemoryStorage())
+	t.Cleanup(func() { _ = idx.Close() })
+	if _, err := idx.Index(""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query mentions only "HandleLogin", 1-hop graph expansion should pull in core/token.go.
+	res, err := Build(idx, Request{Task: "HandleLogin", ExcludeTests: true, Budget: 4000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCore := false
+	for _, e := range res.Entries {
+		if e.Path == "api/login_test.go" {
+			t.Fatal("ExcludeTests must omit test files")
+		}
+		if e.Path == "core/token.go" {
+			foundCore = true
+		}
+	}
+	if !foundCore {
+		t.Fatalf("expected 1-hop graph expansion to include core/token.go, got %+v", res.Entries)
+	}
+
+	// Outline must include full signatures.
+	fileSnap, ok := idx.GetFileInfo("core/token.go")
+	if !ok {
+		t.Fatal("missing core/token.go")
+	}
+	outline := buildOutline(fileSnap)
+	if !strings.Contains(outline, "func IssueToken(userID string) string") {
+		t.Fatalf("expected signature in outline, got:\n%s", outline)
+	}
+}
+

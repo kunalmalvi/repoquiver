@@ -42,9 +42,22 @@ type Edge struct {
 }
 
 type Symbol struct {
-	Name     string   `json:"name"`
-	Type     string   `json:"type"`
-	Location Location `json:"location"`
+	Name      string   `json:"name"`
+	Type      string   `json:"type"`
+	Signature string   `json:"signature,omitempty"`
+	Doc       string   `json:"doc,omitempty"`
+	Parent    string   `json:"parent,omitempty"`
+	Exported  bool     `json:"exported,omitempty"`
+	Location  Location `json:"location"`
+}
+
+// QualifiedName returns Parent.Name when the symbol belongs to a type/class,
+// or Name otherwise.
+func (s Symbol) QualifiedName() string {
+	if s.Parent != "" {
+		return s.Parent + "." + s.Name
+	}
+	return s.Name
 }
 
 // FileSnapshot is the stable, typed representation persisted to disk.

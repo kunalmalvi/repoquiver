@@ -8,13 +8,16 @@ import (
 
 // Instructions is sent to MCP clients during initialization to explain how
 // the tools fit together.
-const Instructions = `RepoQuiver indexes the project's Go, JavaScript, TypeScript, Python, and Rust sources and keeps the index current automatically (no need to call index_project before searching).
+const Instructions = `RepoQuiver indexes the project's Go, JavaScript, TypeScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, and SQL sources with full symbol signatures, line ranges, and local import graphs. The index stays current automatically (no need to call index_project before searching).
 
 Suggested workflow:
-- Starting a task: call get_task_context with a short task description (and file_path if one file is central). It returns the most relevant code packed into a token budget.
-- Finding code: search_codebase for identifiers or phrases, semantic_search for concepts such as "authentication" or "caching".
-- Understanding a file: get_file_context (imports, dependents, symbols, recent commits) and get_related_files.
-- History: get_diff with to="WORKTREE" shows uncommitted changes; get_file_history and search_commits explain why code changed.
+- Orienting in a repo: call get_repo_map for a PageRank-ranked, token-budgeted architectural skeleton with key signatures.
+- Starting a task: call get_task_context with a short task description (and file_path if one file is central). It uses graph expansion and symbol-boundary excerpts to pack the highest-signal code into a token budget.
+- Navigating symbols: use find_symbol (supports Type.Method, kind/language filters, and include_body=true) to jump to definitions, and find_references to locate callers and usages across the repo.
+- Searching code: search_codebase supports BM25 ranked search, globs (*.test.ts), language/exclude filters, and regex=true; semantic_search expands concepts like "authentication" or "caching".
+- Before changing code: call analyze_impact to see direct/transitive dependents, symbol callers, affected tests, git co-change coupling, and risk level.
+- Reviewing changes: call review_changes (defaults to uncommitted WORKTREE) for a one-shot change review covering modified symbols, callers, affected tests, and static analysis findings.
+- History & hotspots: get_git_blame explains line-level ownership, get_code_hotspots surfaces high-churn complex files, and get_diff / get_file_history / search_commits trace why code changed.
 - Continuity: create_session/add_message/get_conversation_history persist notes across restarts.
 
 Paths may be absolute or relative to the project root and must stay inside the project.`
@@ -63,17 +66,59 @@ func toolSpecs() []toolSpec {
 	}
 
 	return []toolSpec{
-		// Project intelligence
+		// Project intelligence & symbol navigation
+		{tool("get_repo_map",
+			"Architectural skeleton of the repository ranked by PageRank centrality over the local import graph, showing top files and public symbol signatures within a token budget.",
+			str("scope", "Optional directory to restrict the map to", false),
+			num("max_tokens", "Token budget for the map (default 3000, max 30000)"),
+			num("max_files", "Maximum files to include (default 40, max 150)"),
+			str("focus_files", "Optional comma-separated file paths to bias centrality toward", false),
+		), handleGetRepoMap},
+		{tool("find_symbol",
+			"Find symbol definitions (functions, methods, structs, classes, interfaces, types, enums, traits) across the codebase with signatures, line ranges, doc comments, and optional source body.",
+			str("query", "Symbol name, partial name, or qualified name such as Store.Save or Parser::parse", true),
+			str("kind", "Optional filter: function, method, type, struct, class, interface, enum, trait, constant", false),
+			str("scope", "Optional directory or file to search within", false),
+			str("language", "Optional language filter (e.g. go, ts, py, rs, java, cpp)", false),
+			boolean("exported_only", "Only return exported/public symbols (default false)"),
+			boolean("include_body", "Include full source body of matched symbols (default false)"),
+			num("limit", "Maximum symbols to return (default 20, max 100)"),
+		), handleFindSymbol},
+		{tool("find_references",
+			"Find all word-boundary references and call sites of a symbol across the indexed codebase, skipping comments and strings, and tagging each hit with its enclosing caller symbol.",
+			str("symbol", "Symbol name or qualified name (e.g. Save or Store.Save)", true),
+			str("file_path", "Optional defining file path to prioritize its importers", false),
+			str("scope", "Optional directory to restrict the search to", false),
+			boolean("include_tests", "Include references inside test files (default true)"),
+			num("limit", "Maximum non-test references to return (default 60, max 300)"),
+		), handleFindReferences},
+		{tool("analyze_impact",
+			"Blast-radius analysis before modifying a file or symbol: direct and transitive dependents, symbol callers, affected test files, git co-change coupling, and risk level.",
+			str("file_path", "Target file to analyze", true),
+			str("symbol", "Optional symbol inside the file to trace exact callers", false),
+			num("depth", "Maximum transitive dependent hops (default 3, max 6)"),
+		), handleAnalyzeImpact},
+		{tool("review_changes",
+			"One-shot change review of uncommitted worktree changes or a commit/branch range: changed hunks, modified symbols, external callers, affected tests, and static analysis findings.",
+			str("from", "Base ref (default HEAD when reviewing WORKTREE, or parent of 'to')", false),
+			str("to", "Target ref (default WORKTREE for uncommitted changes, or HEAD/branch/commit)", false),
+			boolean("include_analysis", "Run security & maintainability checks on changed files (default true)"),
+		), handleReviewChanges},
 		{tool("search_codebase",
-			"Ranked search over file paths, symbol definitions, and file contents. Use for identifiers (handleSearch, index_project), phrases, or globs (*.test.ts, internal/**/*.go). Returns files with the best matching lines.",
-			str("query", "Identifier, words, or glob pattern", true),
+			"Ranked search over file paths, symbol definitions, and file contents. Supports identifiers, phrases, globs (*.test.ts), language/exclude filters, and regular expressions (regex=true).",
+			str("query", "Identifier, words, glob pattern, or regex pattern (with regex=true)", true),
 			str("scope", "Directory or file to search within (relative to the project)", false),
+			str("language", "Optional language filter (e.g. go, ts, js, py, rs, java, cpp)", false),
+			str("exclude", "Optional comma-separated path substrings or globs to exclude (e.g. '*_test.go,vendor')", false),
+			boolean("regex", "Treat query as a Go RE2 regular expression instead of ranked terms (default false)"),
 			num("limit", "Maximum files to return (default 10, max 100)"),
 		), handleSearch},
 		{tool("get_task_context",
-			"Best first call for a new task. Finds the code most relevant to a task description and returns it packed into a token budget: full files while they fit, focused excerpts for large files, outlines after that.",
+			"Best first call for a new task. Finds relevant code using ranked search + 1-hop import graph expansion and packs it into a token budget using full files, symbol-boundary excerpts, and signature outlines.",
 			str("task", "What you are trying to do, e.g. 'add retry to the HTTP client'", false),
 			str("file_path", "Optional file the task centers on; it and its imports/importers are prioritized", false),
+			str("scope", "Optional directory to restrict context candidates to", false),
+			boolean("exclude_tests", "Exclude test files from packed context (default false)"),
 			num("max_tokens", "Token budget for the returned code (default 8000, max 100000)"),
 			num("max_files", "Maximum files to include (default 12)"),
 		), handleGetTaskContext},
@@ -93,7 +138,7 @@ func toolSpecs() []toolSpec {
 			str("path", "Directory inside the project to rescan (default: whole project)", false),
 		), handleIndexProject},
 		{tool("get_file_context",
-			"Structure of one file: imports, exports, local dependencies, files that use it, symbols with line numbers, and recent commits.",
+			"Structure of one file: imports, exports, local dependencies, files that use it, symbols with signatures and line ranges, doc comments, and recent commits.",
 			str("file_path", "File to describe", true),
 			str("context_type", "all (default), imports, exports, or dependencies", false),
 		), handleGetFileContext},
@@ -138,20 +183,20 @@ func toolSpecs() []toolSpec {
 		), handleGetProjectInfo},
 
 		// Analysis
-		{tool("analyze_code", "Static analysis of one file: purpose and complexity summary, likely issues (hardcoded secrets, swallowed errors, unclosed resources, long functions), and refactoring hints.",
+		{tool("analyze_code", "Static analysis of one file: purpose and complexity summary, security & quality issues (secrets, SQL/command injection, insecure TLS, weak crypto, swallowed errors, unclosed resources, deep nesting), cyclomatic complexity, duplicates, and refactoring hints.",
 			str("file_path", "File to analyze", true),
 			boolean("include_patterns", "Include issue detection (default true)"),
 			boolean("include_summary", "Include the summary (default true)"),
 		), handleAnalyzeCode},
-		{tool("semantic_search", "Concept search: expands a topic such as 'authentication', 'database', or 'error handling' into related terms and ranks matching files.",
+		{tool("semantic_search", "Concept search: expands a topic such as 'authentication', 'database', 'networking', 'serialization', or 'error handling' into related terms and ranks matching files.",
 			str("query", "Concept or natural-language description", true),
 			str("file_path", "Directory or file to search within", false),
 			num("limit", "Maximum files to return (default 10)"),
 		), handleSemanticSearch},
-		{tool("get_code_summary", "Short summary of one file: language, size, purpose, detected concepts, and top-level symbols.",
+		{tool("get_code_summary", "Short summary of one file: language, size, purpose, detected concepts, and top-level symbol signatures.",
 			str("file_path", "File to summarize", true),
 		), handleGetCodeSummary},
-		{tool("detect_patterns", "Pattern-based issue detection for one file, optionally filtered by category.",
+		{tool("detect_patterns", "Pattern-based security, quality, style, and maintainability issue detection for one file.",
 			str("file_path", "File to analyze", true),
 			str("category", "all (default), security, quality, style, or maintainability", false),
 		), handleDetectPatterns},
@@ -165,6 +210,15 @@ func toolSpecs() []toolSpec {
 			str("file_path", "File path", true),
 			num("limit", "Maximum commits (default 10)"),
 		), handleGetFileHistory},
+		{tool("get_git_blame", "Structured git blame for a file or line range, showing commit hash, author, date, commit summary, and code.",
+			str("file_path", "File path", true),
+			num("start_line", "Optional 1-based start line"),
+			num("end_line", "Optional 1-based end line (inclusive)"),
+		), handleGetGitBlame},
+		{tool("get_code_hotspots", "Identify maintenance hotspots combining git churn (commit frequency + lines changed) with file size, symbol count, and cyclomatic complexity.",
+			num("days", "Lookback window in days (default 90, max 3650)"),
+			num("limit", "Maximum hotspot files to return (default 15, max 50)"),
+		), handleGetCodeHotspots},
 		{tool("search_commits", "Find commits whose message contains text (case-insensitive, all branches).",
 			str("query", "Text to look for in commit messages", true),
 			num("limit", "Maximum commits (default 10)"),

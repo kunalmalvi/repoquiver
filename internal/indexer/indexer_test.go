@@ -481,3 +481,82 @@ func TestBuildTermsSplitsIdentifiersAndStems(t *testing.T) {
 		t.Fatalf("expected 3 primary tokens, got %v", tokens)
 	}
 }
+
+func TestTSConfigAliasesAndESMResolution(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "tsconfig.json", `{
+  // comment in tsconfig
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@core/*": ["src/core/*"]
+    }
+  }
+}`)
+	writeFile(t, root, "src/core/auth.ts", "export function verifyToken(t: string) { return t.length > 0; }\n")
+	writeFile(t, root, "src/api/handler.ts", `import { verifyToken } from "@core/auth";
+import { helper } from "./helper.js";
+export function handle() { return verifyToken(helper()); }
+`)
+	writeFile(t, root, "src/api/helper.ts", "export function helper() { return 'ok'; }\n")
+
+	idx := newTestIndexer(t, root)
+	if _, err := idx.Index(""); err != nil {
+		t.Fatal(err)
+	}
+	deps := idx.GetRelated("src/api/handler.ts", 1, "dependencies")
+	got := map[string]bool{}
+	for _, d := range deps {
+		got[d.FilePath] = true
+	}
+	if !got["src/core/auth.ts"] || !got["src/api/helper.ts"] {
+		t.Fatalf("expected tsconfig alias + ESM .js->.ts resolution, got %+v", deps)
+	}
+}
+
+func TestFindSymbolsReferencesRepoMapAndImpact(t *testing.T) {
+	root := sampleProject(t)
+	writeFile(t, root, "lib/util_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fail() } }\n")
+	writeFile(t, root, "lib/comments.go", "package lib\n\n// Add is mentioned in a comment and \"Add\" in a string.\nfunc Noise() string { return \"Add\" }\n")
+	idx := newTestIndexer(t, root)
+	if _, err := idx.Index(""); err != nil {
+		t.Fatal(err)
+	}
+
+	// FindSymbols with IncludeBody
+	syms := idx.FindSymbols(SymbolSearchOptions{Query: "Add", ExportedOnly: true, IncludeBody: true})
+	if len(syms) == 0 || syms[0].FilePath != "lib/util.go" || !strings.Contains(syms[0].Body, "return a + b") {
+		t.Fatalf("FindSymbols: %+v", syms)
+	}
+
+	// FindReferences must skip comment/string mentions in lib/comments.go and catch main.go + lib/util_test.go.
+	refs := idx.FindReferences(ReferenceOptions{Symbol: "Add", FilePath: "lib/util.go", IncludeTests: true})
+	if len(refs.Definitions) != 1 || len(refs.References) != 1 || refs.References[0].FilePath != "main.go" {
+		t.Fatalf("FindReferences unexpected defs/refs: %+v", refs)
+	}
+	if refs.References[0].EnclosingSymbol != "main" || refs.References[0].Kind != "call" {
+		t.Fatalf("expected call inside main, got %+v", refs.References[0])
+	}
+	if len(refs.TestRefs) != 1 || refs.TestRefs[0].FilePath != "lib/util_test.go" {
+		t.Fatalf("expected test ref in lib/util_test.go, got %+v", refs.TestRefs)
+	}
+
+	// RegexSearch with language and exclude
+	regexHits, err := idx.RegexSearch(SearchOptions{Query: `func\s+Add\(`, Language: "go", Exclude: "*_test.go"})
+	if err != nil || len(regexHits) != 1 || regexHits[0].FilePath != "lib/util.go" {
+		t.Fatalf("RegexSearch: err=%v hits=%+v", err, regexHits)
+	}
+
+	// BuildRepoMap ranks lib/util.go (imported by main.go) cleanly with signatures.
+	rm := idx.BuildRepoMap(RepoMapOptions{MaxTokens: 2000})
+	if rm.ShownFiles == 0 || !strings.Contains(rm.Rendered, "func Add(a, b int) int") {
+		t.Fatalf("BuildRepoMap:\n%s", rm.Rendered)
+	}
+
+	// AnalyzeImpact
+	impact, ok := idx.AnalyzeImpact(ImpactOptions{FilePath: "lib/util.go", Symbol: "Add"})
+	if !ok || len(impact.DirectDependents) != 1 || impact.DirectDependents[0] != "main.go" || len(impact.AffectedTests) != 1 {
+		t.Fatalf("AnalyzeImpact: ok=%v report=%+v", ok, impact)
+	}
+}
+

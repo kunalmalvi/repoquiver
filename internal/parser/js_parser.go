@@ -72,22 +72,38 @@ func (p *JSParser) ParseSource(path string, content []byte) (*ParseResult, error
 			result.Exports = append(result.Exports, name)
 		}
 	}
-	addSymbol := func(name, symbolType string, line int) {
+	addSymbol := func(name, symbolType, signature, doc, parent string, exported bool, line int) int {
 		if name == "" {
-			return
+			return -1
 		}
 		result.Symbols = append(result.Symbols, Symbol{
-			Name:     name,
-			Type:     symbolType,
-			Location: Location{File: path, Line: line},
+			Name:      name,
+			Type:      symbolType,
+			Signature: normalizeSignature(signature),
+			Doc:       doc,
+			Parent:    parent,
+			Exported:  exported,
+			Location:  Location{File: path, Line: line, EndLine: line},
 		})
+		return len(result.Symbols) - 1
+	}
+
+	type openBlock struct {
+		symbolIndex int
+		baseDepth   int
+		seenOpen    bool
+	}
+	type classFrame struct {
+		name  string
+		depth int
 	}
 
 	depth := 0
-	// classDepths holds the brace depth at which each open class body starts.
-	classDepths := []int{}
+	classStack := []classFrame{}
+	openBlocks := []openBlock{}
 	inBlockComment := false
-	for index, rawLine := range strings.Split(string(content), "\n") {
+	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
+	for index, rawLine := range lines {
 		lineNumber := index + 1
 		line := strings.TrimSpace(rawLine)
 		if inBlockComment {
@@ -118,7 +134,12 @@ func (p *JSParser) ParseSource(path string, content []byte) (*ParseResult, error
 			}
 		}
 
-		inClassBody := len(classDepths) > 0 && depth == classDepths[len(classDepths)-1]+1
+		inClassBody := len(classStack) > 0 && depth == classStack[len(classStack)-1].depth+1
+		currentClass := ""
+		if inClassBody {
+			currentClass = classStack[len(classStack)-1].name
+		}
+		newSymIdx := -1
 		switch {
 		case declarationRegex.MatchString(line):
 			matches := declarationRegex.FindStringSubmatch(line)
@@ -140,23 +161,27 @@ func (p *JSParser) ParseSource(path string, content []byte) (*ParseResult, error
 				symbolType = ""
 			}
 			if symbolType != "" && (depth == 0 || exported || symbolType != "variable") {
-				addSymbol(name, symbolType, lineNumber)
+				doc := leadingDocComment(lines, index, "//")
+				newSymIdx = addSymbol(name, symbolType, jsHeaderSignature(lines, index), doc, "", exported, lineNumber)
 			}
 			if exported {
 				addExport(name)
 			}
 			if keyword == "class" {
-				classDepths = append(classDepths, depth)
+				classStack = append(classStack, classFrame{name: name, depth: depth})
 			}
 		case inClassBody && classArrowRegex.MatchString(line):
-			addSymbol(classArrowRegex.FindStringSubmatch(line)[1], "method", lineNumber)
+			name := classArrowRegex.FindStringSubmatch(line)[1]
+			doc := leadingDocComment(lines, index, "//")
+			newSymIdx = addSymbol(name, "method", jsHeaderSignature(lines, index), doc, currentClass, !strings.HasPrefix(line, "private "), lineNumber)
 		case inClassBody && methodRegex.MatchString(line):
 			name := methodRegex.FindStringSubmatch(line)[1]
 			// A trailing semicolon means a field or call, except for
 			// abstract and overload signatures.
 			declaration := !strings.HasSuffix(line, ";") || strings.HasPrefix(line, "abstract ")
 			if !notMethodNames[name] && declaration {
-				addSymbol(name, "method", lineNumber)
+				doc := leadingDocComment(lines, index, "//")
+				newSymIdx = addSymbol(name, "method", jsHeaderSignature(lines, index), doc, currentClass, !strings.HasPrefix(line, "private "), lineNumber)
 			}
 		}
 
@@ -174,21 +199,80 @@ func (p *JSParser) ParseSource(path string, content []byte) (*ParseResult, error
 		}
 		if matches := commonJSExport.FindStringSubmatch(line); len(matches) > 1 {
 			addExport(matches[1])
-			addSymbol(matches[1], "export", lineNumber)
+			addSymbol(matches[1], "export", line, leadingDocComment(lines, index, "//"), "", true, lineNumber)
 		}
 
+		baseDepth := depth
 		opens, closes := countBraces(line)
+		if newSymIdx >= 0 {
+			if opens > closes {
+				openBlocks = append(openBlocks, openBlock{symbolIndex: newSymIdx, baseDepth: baseDepth, seenOpen: true})
+			} else if opens == 0 && closes == 0 && !strings.HasSuffix(line, ";") {
+				// Multi-line signature whose opening brace is on a following line.
+				openBlocks = append(openBlocks, openBlock{symbolIndex: newSymIdx, baseDepth: baseDepth, seenOpen: false})
+			}
+		}
 		depth += opens - closes
 		if depth < 0 {
 			depth = 0
 		}
-		for len(classDepths) > 0 && depth <= classDepths[len(classDepths)-1] && closes > 0 {
-			classDepths = classDepths[:len(classDepths)-1]
+		// Update pending open blocks and close those whose brace depth returned.
+		kept := openBlocks[:0]
+		for _, block := range openBlocks {
+			if !block.seenOpen && depth > block.baseDepth {
+				block.seenOpen = true
+			}
+			if block.seenOpen && depth <= block.baseDepth {
+				result.Symbols[block.symbolIndex].Location.EndLine = lineNumber
+				continue
+			}
+			if !block.seenOpen && lineNumber-result.Symbols[block.symbolIndex].Location.Line > 8 {
+				// Single-expression arrow function or type alias without braces.
+				result.Symbols[block.symbolIndex].Location.EndLine = result.Symbols[block.symbolIndex].Location.Line
+				continue
+			}
+			kept = append(kept, block)
+		}
+		openBlocks = kept
+		for len(classStack) > 0 && depth <= classStack[len(classStack)-1].depth && closes > 0 {
+			classStack = classStack[:len(classStack)-1]
+		}
+	}
+	for _, block := range openBlocks {
+		if block.seenOpen {
+			result.Symbols[block.symbolIndex].Location.EndLine = len(lines)
+		}
+	}
+
+	// Mark symbols that were exported later via `export { name }` or `export default name`.
+	for index := range result.Symbols {
+		if seenExports[result.Symbols[index].Name] && result.Symbols[index].Parent == "" {
+			result.Symbols[index].Exported = true
 		}
 	}
 
 	result.Dependencies = append([]string(nil), result.Imports...)
 	return result, nil
+}
+
+// jsHeaderSignature collects up to 4 lines until `{` or `=>` so multi-line
+// TypeScript function signatures stay readable.
+func jsHeaderSignature(lines []string, start int) string {
+	var parts []string
+	for i := start; i < len(lines) && i < start+4; i++ {
+		t := strings.TrimSpace(lines[i])
+		if cut := strings.Index(t, "{"); cut >= 0 {
+			if before := strings.TrimSpace(t[:cut]); before != "" {
+				parts = append(parts, before)
+			}
+			break
+		}
+		parts = append(parts, t)
+		if strings.Contains(t, "=>") || strings.HasSuffix(t, ";") {
+			break
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // countBraces counts braces outside string literals and line comments.
