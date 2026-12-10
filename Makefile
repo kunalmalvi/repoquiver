@@ -5,7 +5,7 @@ PKG     := ./cmd/repoquiver
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build test race vet check clean install windows macos linux
+.PHONY: all build test race vet check web-test web-build clean install windows macos linux
 
 all: windows macos linux
 
@@ -13,11 +13,11 @@ all: windows macos linux
 build:
 	go build -ldflags="$(LDFLAGS)" -o $(BINARY) $(PKG)
 
-## test: run all tests
+## test: run all Go tests
 test:
 	go test ./...
 
-## race: run all tests with the race detector
+## race: run all Go tests with the race detector
 race:
 	go test -race ./...
 
@@ -25,8 +25,16 @@ race:
 vet:
 	go vet ./...
 
-## check: everything CI runs
+## check: everything Go CI runs
 check: vet test race
+
+## web-test: typecheck and run Node.js engine/parser unit tests
+web-test:
+	npm run lint && npm test
+
+## web-build: build the interactive web workbench bundle
+web-build:
+	npm run build
 
 ## install: install into $GOBIN (or $GOPATH/bin)
 install:

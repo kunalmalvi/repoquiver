@@ -1,5 +1,5 @@
 # Cross-platform release builds for RepoQuiver.
-# Usage: .\build.ps1 [-Version 1.2.0]
+# Usage: .\build.ps1 [-Version 1.3.0]
 
 param(
     [string]$Version = "",

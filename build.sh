@@ -1,6 +1,6 @@
 #!/bin/bash
 # Cross-platform release builds for RepoQuiver.
-# Usage: VERSION=1.2.0 ./build.sh
+# Usage: VERSION=1.3.0 ./build.sh
 
 set -euo pipefail
 

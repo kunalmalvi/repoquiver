@@ -1,5 +1,5 @@
 {
   "name": "RepoQuiver",
-  "description": "Codebase intelligence MCP server and interactive workbench for PageRank repo maps, symbol navigation, impact analysis, and token-budgeted context packing.",
+  "description": "Autonomous, self-managing codebase intelligence MCP server (40 tools, 16 languages) and live workbench for PageRank repo maps, symbol navigation, blast-radius impact analysis, and zero-touch post-edit sync.",
   "requestFramePermissions": []
 }

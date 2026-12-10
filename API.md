@@ -1,476 +1,474 @@
 # API Reference
 
-RepoQuiver exposes 38 MCP tools. This page lists every parameter, its default, and what the tool returns.
+RepoQuiver exposes **40 MCP tools**, **5 live MCP resources**, and **3 autonomous workflow prompts** over MCP JSON-RPC 2.0 (both **stdio** and **Streamable HTTP `POST /mcp`**), plus a REST API powering the live web workbench.
 
-Conventions:
+Paths passed to tools may be relative to the project root or absolute, as long as they stay inside the project directory. Paths outside the project root are rejected.
 
-- **Paths** may be absolute or relative to the project root. A path that resolves outside the project (including through a symlink) is rejected.
-- **Numbers** are clamped to the stated range. Passing `0` means "use the default".
-- **Errors** are returned as normal tool results with `isError: true` and a plain-language message, for example `Invalid file path: path must stay within the project: ../x`. The server does not fail the JSON-RPC call for user errors, and a panic inside a handler becomes an error result.
-- **Freshness**: every tool that reads the index first rescans changed files if the index is older than the refresh interval (default 2 seconds). You do not need to call `index_project` first.
-- **Output size**: responses are capped at about 100,000 characters (diffs at 60,000) with a note saying what was cut.
+**Freshness**: Live filesystem watching (`--watch=true` in Go and always-on in Node) automatically updates the index as files change on disk. As a second safety net, search and graph tools also rescan files whose modification time or size changed whenever the index is older than `--refresh-interval` (default `2s`). You never need to call `index_project` manually after edits.
 
 ## Contents
 
-- [Code search and structure](#code-search-and-structure): `get_repo_map`, `find_symbol`, `find_references`, `analyze_impact`, `review_changes`, `get_task_context`, `search_codebase`, `semantic_search`, `get_related_files`, `get_file_context`, `get_project_graph`, `index_project`
-- [Analysis](#analysis): `analyze_code`, `get_code_summary`, `detect_patterns`
-- [Git](#git): `get_git_info`, `get_commits`, `get_file_history`, `get_git_blame`, `get_code_hotspots`, `search_commits`, `get_contributors`, `get_diff`, `get_changed_files`
-- [Sessions](#sessions): `create_session`, `add_message`, `get_conversation_history`, `get_session`, `list_sessions`
-- [Cross-project history](#cross-project-history): `list_projects`, `search_projects`, `register_project`, `get_project_activity`
+- [Autonomous AI Harness Lifecycle](#autonomous-ai-harness-lifecycle): `get_harness_brief`, `sync_after_edit`
+- [Architecture & Navigation](#architecture--navigation): `get_repo_map`, `find_symbol`, `find_references`, `analyze_impact`, `review_changes`
+- [Search & Context Packing](#search--context-packing): `get_task_context`, `search_codebase`, `get_related_files`, `get_project_graph`, `get_file_context`, `index_project`
+- [Analysis](#analysis): `analyze_code`, `semantic_search`, `get_code_summary`, `detect_patterns`
+- [Git Intelligence](#git-intelligence): `get_git_info`, `get_commits`, `get_file_history`, `get_git_blame`, `get_code_hotspots`, `search_commits`, `get_contributors`, `get_diff`, `get_changed_files`
+- [Sessions & Memory](#sessions--memory): `create_session`, `get_session`, `list_sessions`, `add_message`, `get_conversation_history`
 - [Tokens](#tokens): `estimate_tokens`, `optimize_context`, `get_token_stats`
-- [Monorepos](#monorepos): `detect_monorepo`, `get_project_info`
+- [Monorepo](#monorepo): `detect_monorepo`, `get_project_info`
+- [Cross-Project History](#cross-project-history): `list_projects`, `search_projects`, `register_project`, `get_project_activity`
+- [MCP Resources](#mcp-resources): `repoquiver://brief`, `repoquiver://repo-map`, `repoquiver://audit`, `repoquiver://sync-history`, `repoquiver://git-status`
+- [MCP Prompts](#mcp-prompts): `autonomous-start`, `safe-change-workflow`, `post-edit-sync`
+- [HTTP MCP & Workbench REST API](#http-mcp--workbench-rest-api)
 
 ---
 
-## Code search and structure
+## Autonomous AI Harness Lifecycle
 
-### get_repo_map
+### `get_harness_brief`
 
-Computes PageRank centrality over the local import graph and returns a token-budgeted skeleton of key files and their public symbol signatures.
+Zero-input autonomous startup brief for AI coding harnesses. Returns a live PageRank architecture skeleton, recent autonomous AI session memory, active git branch/worktree state, and repository health summary in one call.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `scope` | string | no | whole project | Directory to restrict the map to |
-| `max_tokens` | number | no | 3000 | Token budget (300 to 30,000) |
-| `max_files` | number | no | 40 | Maximum files to include (1 to 150) |
-| `focus_files` | string | no | | Comma-separated file paths to personalize PageRank centrality toward |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `max_tokens` | number | `2500` | Token budget for the brief (max `12000`) |
 
-### find_symbol
+### `sync_after_edit`
 
-Finds symbol definitions (functions, methods, structs, classes, interfaces, types, enums, traits) across the codebase with signatures, line ranges, doc comments, and optional source bodies.
+Autonomous post-edit lifecycle tool. AI assistants call this automatically immediately after creating, editing, or deleting code files. It incrementally re-indexes touched files, rebuilds the local import graph, checks for newly introduced security/quality findings and circular import cycles, lists affected test files to run, and persists a work summary into autonomous project memory for future sessions.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `query` | string | yes | | Symbol name, partial name, or qualified name (`Store.Save`, `Client::connect`) |
-| `kind` | string | no | | Optional filter (`function`, `method`, `type`, `struct`, `class`, `interface`, `enum`, `trait`, `constant`) |
-| `scope` | string | no | whole project | Directory or file to search within |
-| `language` | string | no | | Language filter (`go`, `ts`, `js`, `py`, `rs`, `java`, `cpp`, ...) |
-| `exported_only` | boolean | no | `false` | Only return exported/public symbols |
-| `include_body` | boolean | no | `false` | Include the full source body of each matched symbol (up to 120 lines) |
-| `limit` | number | no | 20 | Maximum symbols to return (1 to 100) |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `files` | string | auto-detected | Optional comma-separated list of modified, created, or deleted file paths |
+| `summary` | string | — | Short summary of the completed change to save in persistent project memory |
+| `record_memory` | boolean | `true` | Persist the summary and verification outcome into autonomous project memory |
+| `run_checks` | boolean | `true` | Run security/quality regression checks, import-cycle checks, and affected-test discovery |
 
-### find_references
+---
 
-Finds word-boundary occurrences and call sites of a symbol across the indexed codebase, masking out comments and string literals, and tagging each hit with its enclosing caller symbol.
+## Architecture & Navigation
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `symbol` | string | yes | | Symbol name or qualified name (`Save` or `Store.Save`) |
-| `file_path` | string | no | | Optional defining file to prioritize its importers |
-| `scope` | string | no | whole project | Directory to restrict the search to |
-| `include_tests` | boolean | no | `true` | Include references in test files |
-| `limit` | number | no | 60 | Maximum non-test references (1 to 300) |
+### `get_repo_map`
 
-### analyze_impact
+Builds an architectural skeleton of the repository ranked by PageRank centrality over the local import graph, showing the most connected files and their public symbol signatures within a token budget.
 
-Computes the blast radius before editing a file or symbol: direct and transitive dependents, symbol callers, affected test files, historical git co-change coupling, and risk tier (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`).
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `scope` | string | whole project | Optional directory to restrict the map to |
+| `max_tokens` | number | `3000` | Token budget for the map (max `30000`) |
+| `max_files` | number | `40` | Maximum files to include (max `150`) |
+| `focus_files` | string | — | Optional comma-separated file paths to bias PageRank personalization toward |
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | Target file to analyze |
-| `symbol` | string | no | | Optional symbol inside the file to trace exact callers |
-| `depth` | number | no | 3 | Maximum transitive dependent hops (1 to 6) |
+### `find_symbol`
 
-### review_changes
+Finds symbol definitions (functions, methods, structs, classes, interfaces, types, enums, traits, constants) across all 16 indexed languages with signatures, line ranges, doc comments, and optional source bodies.
 
-Performs a one-shot review of uncommitted worktree changes or a commit/branch diff: changed hunks mapped to modified symbols, external callers, downstream dependents, recommended tests to run, and static security/quality findings on modified lines.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `query` | string | required | Symbol name, partial name, or qualified name such as `Store.Save` or `Parser::parse` |
+| `kind` | string | — | Optional filter: `function`, `method`, `type`, `struct`, `class`, `interface`, `enum`, `trait`, `constant` |
+| `scope` | string | whole project | Optional directory or file to search within |
+| `language` | string | — | Optional language filter (e.g. `go`, `ts`, `js`, `py`, `rs`, `java`, `cpp`) |
+| `exported_only` | boolean | `false` | Only return exported/public symbols |
+| `include_body` | boolean | `false` | Include the full source body of matched symbols |
+| `limit` | number | `20` | Maximum symbols to return (max `100`) |
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `from` | string | no | `HEAD` | Base ref |
-| `to` | string | no | `WORKTREE` | Target ref (`WORKTREE` for uncommitted changes, or a commit/branch) |
-| `include_analysis` | boolean | no | `true` | Run static security and warning-level checks on modified lines |
+### `find_references`
 
-### get_task_context
+Finds word-boundary references and call sites of a symbol across the indexed codebase, skipping comments and string literals, and tagging each hit with its enclosing caller symbol.
 
-Finds the code most relevant to a task using BM25 ranked search plus 1-hop import graph expansion, and returns it packed into a token budget.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `symbol` | string | required | Symbol name or qualified name (e.g. `Save` or `Store.Save`) |
+| `file_path` | string | — | Optional defining file path to prioritize files that import it |
+| `scope` | string | whole project | Optional directory to restrict the search to |
+| `include_tests` | boolean | `true` | Include references inside test files (grouped separately) |
+| `limit` | number | `60` | Maximum non-test references to return (max `300`) |
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `task` | string | one of `task` or `file_path` | | What you are trying to do |
-| `file_path` | string | one of `task` or `file_path` | | Anchor file. It is included first, and the files it imports or that import it are boosted |
-| `scope` | string | no | whole project | Directory to restrict candidates to |
-| `exclude_tests` | boolean | no | `false` | Exclude test files from packed context |
-| `max_tokens` | number | no | 8000 | Budget for the returned code (500 to 100,000) |
-| `max_files` | number | no | 12 | Maximum files to include (1 to 50) |
+### `analyze_impact`
 
-How files are packed, in ranked order:
+Computes the blast radius before modifying a file or symbol: direct and transitive dependents, symbol callers, affected test files, git co-change coupling, and an overall risk level (`LOW`, `MEDIUM`, `HIGH`).
 
-1. **full**: the whole file, while it fits in the remaining budget.
-2. **excerpt**: symbol-boundary-aware windows around the matching lines (plus file header/imports when room allows), using at most 40% of the budget per file.
-3. **outline**: signature-rich symbol outlines with line ranges when an excerpt does not fit.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | Target file to analyze |
+| `symbol` | string | — | Optional symbol inside `file_path` to trace exact callers |
+| `depth` | number | `3` | Maximum transitive dependent hops (max `6`) |
 
-Response (abridged):
+### `review_changes`
 
-````
-# Context for: add a max session count
+One-shot change review of uncommitted worktree edits or a git ref range: changed hunks, modified symbols, external callers, affected test files, and optional static security/quality findings.
 
-~2967 of 3000 tokens used: 1 full, 1 excerpts, 0 outlines; 14 more candidates omitted.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `from` | string | `HEAD` (for `WORKTREE`) or parent of `to` | Base git ref |
+| `to` | string | `WORKTREE` | Target ref (`WORKTREE` for uncommitted changes, or a commit/branch) |
+| `include_analysis` | boolean | `true` | Run static security and maintainability checks on changed files |
 
-1. internal/session/session.go (full, ~1840 tokens) - matches max, session
-2. internal/mcp/handlers.go (excerpt, ~1077 tokens) - matches max, session, count
+---
 
-Also relevant (not included): internal/indexer/indexer.go, ...
+## Search & Context Packing
 
-## internal/session/session.go
+### `get_task_context`
 
-```go
-package session
-...
-```
-````
+Primary context packer for any engineering task. Finds relevant files using ranked search plus 1-hop import graph expansion, then packs them into a token budget using full source, symbol-boundary excerpts, and signature outlines.
 
-### search_codebase
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `task` | string | — | Description of the task (e.g. `"add retry logic to the HTTP client"`) |
+| `file_path` | string | — | Anchor file; it and its local imports/importers are prioritized |
+| `scope` | string | whole project | Optional directory to restrict context candidates to |
+| `exclude_tests` | boolean | `false` | Exclude test files from packed context |
+| `max_tokens` | number | `8000` | Token budget for the returned code (max `100000`) |
+| `max_files` | number | `12` | Maximum files to include |
 
-Ranked search over file paths, symbol definitions, and file contents, with optional language/exclude filtering and RE2 regular expression search.
+At least one of `task` or `file_path` is required.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `query` | string | yes | | Words, an identifier, a glob, or a regex (with `regex: true`) |
-| `scope` | string | no | whole project | Directory or file to search within |
-| `language` | string | no | | Language filter (`go`, `ts`, `js`, `py`, `rs`, `java`, `cpp`, ...) |
-| `exclude` | string | no | | Comma-separated path substrings or globs to exclude (`*_test.go,vendor`) |
-| `regex` | boolean | no | `false` | Treat `query` as a Go RE2 regular expression |
-| `limit` | number | no | 10 | Maximum files (1 to 100) |
+### `search_codebase`
 
-Query forms:
+Ranked BM25 search over file paths, symbol definitions, and file contents. Also supports glob patterns (e.g. `internal/**/*_test.go`), language/exclude filters, and regular expressions (`regex=true`).
 
-- **Identifiers and words**: `handleSearch`, `session timeout`, `index_project`. Identifiers also match their parts (`handleIndexProject` matches "index" and "project").
-- **Globs**: `*.test.ts`, `internal/**/*.go`. A query containing `*`, `?`, or `[` and no spaces is treated as a path pattern.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `query` | string | required | Identifier, words, glob pattern, or regular expression (when `regex=true`) |
+| `scope` | string | whole project | Directory or file to search within |
+| `language` | string | — | Optional language filter (e.g. `go`, `ts`, `js`, `py`, `rs`, `java`, `cpp`) |
+| `exclude` | string | — | Optional comma-separated path substrings or globs to exclude (e.g. `*_test.go,vendor`) |
+| `regex` | boolean | `false` | Treat `query` as a regular expression instead of ranked search terms |
+| `limit` | number | `10` | Maximum files to return (max `100`) |
 
-Each result shows the best matching definition (if any) and up to three matching lines in file order. Results scoring below 12% of the best result are dropped.
+### `get_related_files`
 
-```
-Found 3 results for "session persistence":
+Walks the local import graph from a file and returns its dependencies and dependents up to `depth` hops.
 
-1. internal/session/session.go (struct Session, line 25)
-   25: type Session struct {
-   34: type SessionManager struct {
-   44: func NewSessionManager(projectPath string) (*SessionManager, error) {
-```
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | Starting file |
+| `depth` | number | `2` | Import hops to follow (max `8`) |
+| `direction` | string | `both` | `both`, `dependencies`, or `dependents` |
 
-### semantic_search
+### `get_project_graph`
 
-Concept search. The query is matched against built-in concepts (database, API, authentication, testing, configuration, error handling, async, CRUD, validation, logging, cache, message queue). The matching concepts' keywords are added as lower-weight search terms.
+Lists indexed files grouped by directory with language, symbol count, and local import count.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `query` | string | yes | | A concept or a natural-language description |
-| `file_path` | string | no | whole project | Directory or file to search within (`scope` is accepted as an alias) |
-| `limit` | number | no | 10 | Maximum files (1 to 50) |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | number | `100` | Maximum files to list |
+| `scope` | string | whole project | Directory to restrict the overview to |
 
-```
-Semantic search for "how is the cache evicted" (concepts: cache):
+### `get_file_context`
 
-1. ristretto/cache.go (struct Cache, line 46)
-   ...
-```
+Describes one file's structure: imports, exports, local dependencies, files that import it, symbols with signatures, line ranges, doc comments, and recent commits.
 
-### get_related_files
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | File to describe |
+| `context_type` | string | `all` | `all`, `imports`, `exports`, or `dependencies` |
 
-Files connected to a file through resolved local imports.
+### `index_project`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | File to start from |
-| `depth` | number | no | 2 | Import hops to follow (1 to 8) |
-| `direction` | string | no | `both` | `both`, `dependencies` (files it imports), or `dependents` (files that import it) |
+Forces a rescan of the project (or a subdirectory) and reports added, updated, removed, unchanged, and skipped file counts. Rarely needed manually because live auto-watch and query rescans keep the index current automatically.
 
-```
-Files related to internal/session/session.go (depth 2):
-
-Depends on:
-  - internal/datadir/datadir.go (distance 1)
-  - internal/logger/logger.go (distance 1)
-
-Used by:
-  - internal/mcp/handlers.go (distance 1)
-  - cmd/repoquiver/main.go (distance 2)
-```
-
-### get_file_context
-
-Structure of one file.
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | File to describe |
-| `context_type` | string | no | `all` | `all`, `imports`, `exports`, or `dependencies` |
-
-With `all`, the response contains language, line count, size and token estimate, imports, exports, local dependencies, files that use it, symbols with line numbers, and the three most recent commits that touched it (in a Git repository).
-
-### get_project_graph
-
-Overview of indexed files grouped by directory.
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `limit` | number | no | 100 | Maximum files to list (1 to 2000) |
-| `scope` | string | no | whole project | Directory to restrict the overview to |
-
-Each file line shows language, symbol count, local imports, and how many files use it:
-
-```
-- internal/session/session.go [Go] 18 symbols, imports 2 local, used by 2
-```
-
-### index_project
-
-Forces a rescan and reports what changed. Normally unnecessary.
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `path` | string | no | project root | Directory inside the project to rescan. Files outside it are left as they are |
-
-```
-Indexed /home/me/my-app in 16ms
-
-Files in index: 2518
-Added: 0 | Updated: 0 | Removed: 0 | Unchanged: 2518
-Skipped: 3 (binary, minified, or larger than 1024 KiB)
-```
-
-If the on-disk index is locked by another process, the response says the index lasts for this session only.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `path` | string | whole project | Directory inside the project to rescan |
 
 ---
 
 ## Analysis
 
-These tools read the file from disk, so they also work on files that are not indexed (for example, unsupported languages).
+### `analyze_code`
 
-### analyze_code
+Static analysis of one file: purpose and complexity summary, security/quality/maintainability issue detection, cyclomatic complexity, duplicate blocks, and refactoring hints.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | File to analyze (up to 5 MiB) |
-| `include_patterns` | boolean | no | true | Include issue detection and refactoring hints |
-| `include_summary` | boolean | no | true | Include the summary |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | File to analyze |
+| `include_patterns` | boolean | `true` | Include issue detection |
+| `include_summary` | boolean | `true` | Include the purpose & structure summary |
 
-Returns the summary from `get_code_summary`, the findings from `detect_patterns`, and refactoring hints (long parameter lists, unreachable code after `return`, high branch density, explicit `null` checks in languages that have `null`).
+### `semantic_search`
 
-### get_code_summary
+Concept search that expands natural-language topics (such as `authentication`, `database`, `networking`, `caching`, `serialization`, `error handling`, `concurrency`, `testing`) into related code identifiers and ranks matching files.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | File to summarize |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `query` | string | required | Concept or natural-language description |
+| `file_path` | string | whole project | Directory or file to search within |
+| `limit` | number | `10` | Maximum files to return |
 
-Returns language, line count, complexity (simple, moderate, complex), likely purpose, detected concepts (strongest first), features, and up to 40 top-level symbols.
+### `get_code_summary`
 
-### detect_patterns
+Short summary of one file: language, size, purpose, detected concepts, and top-level symbol signatures.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | File to analyze |
-| `category` | string | no | `all` | `all`, `security`, `quality`, `style`, or `maintainability` |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | File to summarize |
 
-Detects: hardcoded secrets, SQL built by string concatenation, TODO/FIXME markers, debug print statements, empty catch blocks, errors assigned but not checked nearby, files opened without a nearby `Close`, functions longer than 100 lines, lines longer than 200 characters, and magic numbers. Findings are heuristics.
+### `detect_patterns`
 
-```
-=== security (1) ===
-  [warning] line 8 HardcodedSecret: var apiKey = "sk-1234567890abcdefghijklmnop"
-```
+Pattern-based static detector for security, quality, style, and maintainability issues, including hardcoded secrets, SQL injection, command injection, insecure TLS, weak crypto, swallowed errors, unclosed resources, deep nesting, long functions, and duplicate blocks.
 
----
-
-## Git
-
-Git tools run `git` in the project directory and need it on `PATH`. Outside a repository they return an error explaining why. Every command has a 30-second timeout, and references or paths that start with `-` are rejected.
-
-### get_git_info
-
-No parameters. Returns the repository root, active branch, remotes, up to 50 branches, and uncommitted changes (`git status --short`).
-
-### get_commits
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `limit` | number | no | 10 | Maximum commits (1 to 200) |
-
-```
-Recent 2 commits:
-
-5d8fa31 | Kiro Agent | 2026-12-02 19:41
-  ci: verify real build and refine semantic search
-```
-
-### get_file_history
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `file_path` | string | yes | | File path |
-| `limit` | number | no | 10 | Maximum commits (1 to 200) |
-
-Follows renames (`git log --follow`).
-
-### search_commits
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `query` | string | yes | | Text to find in commit messages |
-| `limit` | number | no | 10 | Maximum commits (1 to 200) |
-
-Searches all branches, case-insensitively.
-
-### get_contributors
-
-No parameters. Returns commit counts per author name, highest first (up to 100 authors).
-
-### get_diff
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `from` | string | no | parent of `to` | Base commit or ref |
-| `to` | string | no | `HEAD` | Target commit or ref, or `WORKTREE` (also `working`) for uncommitted changes |
-| `file_path` | string | no | | Limit the diff to one file or directory |
-
-| Call | Shows |
-|------|-------|
-| `get_diff()` | The last commit |
-| `get_diff(to: "WORKTREE")` | All uncommitted changes, staged and unstaged, against `HEAD` |
-| `get_diff(from: "main", to: "WORKTREE")` | Everything that differs from `main`, including uncommitted work |
-| `get_diff(from: "HEAD~5", to: "HEAD", file_path: "src/api")` | Recent changes under `src/api` |
-
-Output is capped at 60,000 characters; the note suggests narrowing with `file_path` or a smaller range.
-
-### get_changed_files
-
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `commit_hash` | string | yes | | Full or short hash, or a ref such as `HEAD~1` |
-
-Lists each file as `added`, `modified`, `deleted`, `renamed`, `copied`, or `type_changed`. A merge commit is compared with its first parent, so it lists what the merge brought in.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | File to analyze |
+| `category` | string | `all` | `all`, `security`, `quality`, `style`, or `maintainability` |
 
 ---
 
-## Sessions
+## Git Intelligence
 
-Sessions are stored in `<project>/.repoquiver/sessions/`, one JSON file each, written atomically. A session exists on disk as soon as `create_session` returns, and each message is on disk before `add_message` returns.
+All git tools require `git` on `PATH` and the project directory to be inside a git repository.
 
-### create_session
+### `get_git_info`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `project_id` | string | no | project path | Label stored with the session |
+Returns the repository root, active branch, remotes, branches, and uncommitted working tree changes. Takes no parameters.
 
-```
-Created session: 1796241234-6f1c2a9b0d3e4f5a6b7c8d9e
-Project: /home/me/my-app
-Created at: 2026-12-02T19:30:00Z
-```
+### `get_commits`
 
-### add_message
+Lists recent commits on the current branch with hash, author, timestamp, and subject.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `session_id` | string | yes | | Session ID |
-| `role` | string | yes | | `user` or `assistant` |
-| `content` | string | yes | | Message text, up to 256 KiB |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | number | `10` | Maximum commits to return (max `200`) |
 
-### get_conversation_history
+### `get_file_history`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `session_id` | string | yes | | Session ID |
-| `limit` | number | no | all | Return only the most recent N messages |
+Lists commits that touched a file, following renames (`git log --follow`).
 
-### get_session
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | File path |
+| `limit` | number | `10` | Maximum commits to return |
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `session_id` | string | yes | | Session ID |
+### `get_git_blame`
 
-Returns the project, message count, created and updated times, and the latest message (first 300 characters).
+Returns structured `git blame` output for a file or line range, showing commit hash, author, date, commit summary, and source line.
 
-### list_sessions
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `file_path` | string | required | File path |
+| `start_line` | number | `1` | Optional 1-based start line |
+| `end_line` | number | end of file | Optional 1-based end line (inclusive) |
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `limit` | number | no | 20 | Maximum sessions (1 to 500) |
+### `get_code_hotspots`
 
-Most recently updated first, each with a one-line preview of its last message.
+Identifies maintenance hotspots by combining git churn (commit frequency and lines changed over the lookback window) with file size, symbol count, and cyclomatic complexity.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `days` | number | `90` | Lookback window in days (max `3650`) |
+| `limit` | number | `15` | Maximum hotspot files to return (max `50`) |
+
+### `search_commits`
+
+Finds commits across all branches whose commit message matches `query` (case-insensitive).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `query` | string | required | Text to look for in commit messages |
+| `limit` | number | `10` | Maximum commits to return |
+
+### `get_contributors`
+
+Lists commit counts per author across the repository. Takes no parameters.
+
+### `get_diff`
+
+Returns a unified diff capped at 60,000 characters. With no arguments, returns the diff of the latest commit (`HEAD`). Set `to: "WORKTREE"` to inspect uncommitted staged and unstaged changes against `from` (default `HEAD`).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `from` | string | parent of `to` (or `HEAD` when `to=WORKTREE`) | Base commit or ref |
+| `to` | string | `HEAD` | Target commit/ref, or `WORKTREE` for uncommitted changes |
+| `file_path` | string | whole repo | Limit the diff to one file or directory |
+
+### `get_changed_files`
+
+Lists files added, modified, deleted, or renamed by a commit (merges are compared against their first parent).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `commit_hash` | string | required | Commit hash or ref (e.g. `HEAD`, `HEAD~1`) |
 
 ---
 
-## Cross-project history
+## Sessions & Memory
 
-History is shared by every server process on the machine. It is stored in `repoquiver/projects.json` under the user config directory (override with `HISTORY_DIR`). Writes take a cross-process lock and replace the file atomically. A project is recorded automatically when it is indexed or a session is created.
+Sessions persist under `<project>/.repoquiver/` and survive server restarts. Autonomous `sync_after_edit` memory entries are also recorded here so future AI sessions retain context automatically.
 
-### list_projects
+### `create_session`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `limit` | number | no | 10 | Maximum projects (1 to 100) |
+Starts a new persistent session for this project and returns its ID.
 
-Most recently active first, with path, language, last index time and file count, session count, and the last-work note.
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `project_id` | string | project path | Optional project identifier |
 
-### search_projects
+### `get_session`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `query` | string | yes | | Text to find in names, paths, languages, or notes |
+Returns a session's metadata and latest message.
 
-### register_project
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `session_id` | string | required | Session ID |
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `path` | string | no | project root | Project directory |
-| `language` | string | no | detected | Primary language |
-| `last_work` | string | no | | Note about recent work (up to 500 characters) |
+### `list_sessions`
 
-### get_project_activity
+Lists sessions for the active project, most recently updated first, with a preview of the last message.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `path` | string | no | project root | Project directory |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | number | `20` | Maximum sessions to list |
 
-Returns language, session count, last session and index times, the last-work note, and up to 10 recent sessions.
+### `add_message`
+
+Appends a message (up to 256 KiB) to a session and flushes it to disk before returning.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `session_id` | string | required | Session ID |
+| `role` | string | required | `user` or `assistant` |
+| `content` | string | required | Message text |
+
+### `get_conversation_history`
+
+Reads the messages stored in a session.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `session_id` | string | required | Session ID |
+| `limit` | number | all | Return only the most recent `N` messages |
 
 ---
 
 ## Tokens
 
-Token counts are estimates at about 4 characters per token. Real tokenizers vary by model.
+### `estimate_tokens`
 
-### estimate_tokens
+Estimates the token count of arbitrary text (~4 characters per token).
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `text` | string | yes | | Text to measure |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `text` | string | required | Text to measure |
 
-```
-Estimated tokens: 11 (characters: 41). Estimate uses ~4 characters per token.
-```
+### `optimize_context`
 
-### optimize_context
+Trims decorative comments and extra blank lines from text, then truncates it cleanly to fit a token budget.
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `text` | string | yes | | Text to shrink |
-| `max_tokens` | number | no | 32000 | Budget (1 to 200,000) |
-| `level` | string | no | `medium` | `low` trims trailing spaces and collapses blank lines; `medium` also drops decorative comment lines (`// =====`); `high` also drops ordinary comment lines |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `text` | string | required | Text to optimize |
+| `max_tokens` | number | `32000` | Token budget |
+| `level` | string | `medium` | `low`, `medium`, or `high` (`high` also strips ordinary comments) |
 
-Shebangs and directives such as `//go:build` and `#[derive]` are always kept. If the result is still over budget it is cut, at a line boundary when one is near, and the response says it was truncated.
+### `get_token_stats`
 
-### get_token_stats
-
-No parameters. Returns indexed file count, source size, total token estimate, files per language, the five largest files, the last full scan time, and whether the index is persisted on disk or held in memory.
+Reports total indexed files, source size, estimated tokens by language, largest files, and index persistence status. Takes no parameters.
 
 ---
 
-## Monorepos
+## Monorepo
 
-### detect_monorepo
+### `detect_monorepo`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `path` | string | no | project root | Directory to inspect |
+Detects sub-projects (`go.mod`, `package.json`, `Cargo.toml`, `pyproject.toml`, `pom.xml`, etc.) and workspace tools (`pnpm`, `npm`, `yarn`, `turbo`, `nx`, `lerna`, Cargo/Go workspaces).
 
-Finds directories containing `go.mod`, `package.json`, `Cargo.toml`, `pyproject.toml`, `Pipfile`, `lerna.json`, `nx.json`, `rush.json`, `pnpm-workspace.yaml`, or `workspace.toml`, and reports the workspace tool (pnpm, Lerna, Nx, Rush, Turborepo, npm/yarn workspaces, Go modules, Rust workspace, Python, or Bazel).
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `path` | string | project root | Directory to inspect |
 
-### get_project_info
+### `get_project_info`
 
-| Parameter | Type | Required | Default | Description |
-|-----------|------|----------|---------|-------------|
-| `path` | string | yes | | Sub-project directory |
+Describes one sub-project: type, language, manifest, and configured workspaces.
 
-Returns name, type, language, path, and workspace directories (`packages/*`, `apps/*`, `src/*`, `modules/*`).
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `path` | string | required | Sub-project directory |
+
+---
+
+## Cross-Project History
+
+Stored in `HISTORY_DIR` (shared across projects on the machine).
+
+### `list_projects`
+
+Lists projects RepoQuiver has indexed or held sessions for.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `limit` | number | `10` | Maximum projects to list |
+
+### `search_projects`
+
+Searches project history by name, path, language, or recent-work note.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `query` | string | required | Search text |
+
+### `register_project`
+
+Records the current project in shared history with an optional summary note.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `path` | string | project root | Project directory |
+| `language` | string | auto-detected | Primary language |
+| `last_work` | string | — | Short note about recent work |
+
+### `get_project_activity`
+
+Shows sessions, indexing metadata, and recent-work notes for a project.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `path` | string | project root | Project directory |
+
+---
+
+## MCP Resources
+
+Read via `resources/list` and `resources/read`:
+
+| URI | MIME Type | Runtime | Description |
+|-----|-----------|---------|-------------|
+| `repoquiver://brief` | `text/markdown` | Go stdio & Node HTTP/stdio | Zero-input autonomous startup brief with PageRank skeleton, recent AI memory, git branch state, and health summary |
+| `repoquiver://repo-map` | `text/plain` | Go stdio & Node HTTP/stdio | Token-budgeted architectural skeleton ranked by PageRank centrality |
+| `repoquiver://audit` | `application/json` | Node HTTP/stdio | Live JSON security/quality findings, complexity hotspots, circular import cycles, and unreferenced modules |
+| `repoquiver://sync-history` | `application/json` | Node HTTP/stdio | Recent automatic file-watcher updates and post-edit `sync_after_edit` verification events |
+| `repoquiver://git-status` | `text/plain` | Node HTTP/stdio | Active git branch, remotes, and uncommitted working tree files |
+
+---
+
+## MCP Prompts
+
+Available via `prompts/list` and `prompts/get` in the Node HTTP/stdio MCP runtime:
+
+| Prompt | Arguments | Description |
+|--------|-----------|-------------|
+| `autonomous-start` | `task` (required) | Loads the live repository brief and injects RepoQuiver's autonomous operating protocol for the given task |
+| `safe-change-workflow` | `file_path` (required), `symbol` (optional) | Guides pre-edit `analyze_impact` checks and mandatory post-edit `sync_after_edit` verification |
+| `post-edit-sync` | `summary` (required) | Triggers immediate index/graph refresh, regression/cycle verification, and persistent project memory update |
+
+---
+
+## HTTP MCP & Workbench REST API
+
+When running the Node.js server (`npm run dev` or `npm start`, default port `3000`):
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/mcp` | `POST` | Streamable HTTP MCP JSON-RPC 2.0 endpoint (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, plus JSON-RPC batch requests) |
+| `/api/health` | `GET` | Runtime readiness, active workspace path, engine mode (`native-engine` or `go-mcp`), tool count (`40`), server info (`1.3.0`), auto-watch status, and workspace list |
+| `/api/tools` | `GET` | Full JSON Schema catalog for all 40 MCP tools |
+| `/api/tools/:name` | `POST` | Execute any MCP tool (`{ "arguments": { ... } }`) and return `{ name, text, isError, durationMs }` |
+| `/api/file?path=...` | `GET` | Read a source file inside the active workspace with symbol annotations |
+| `/api/audit` | `GET` | Full repository audit (security/quality findings, complexity hotspots, circular import cycles, unreferenced modules) |
+| `/api/harness` | `GET` | Autonomous harness status, live auto-watch telemetry, sync journal, and generated config/rule/hook bundles (`?transport=stdio-node\|stdio-go\|http`) |
+| `/api/harness/install` | `POST` | Non-destructively merge/install MCP configs, rules, and hooks for `claude`, `cursor`, `windsurf`, `vscode`, or `universal` |
+| `/api/harness/sync` | `POST` | Post-edit sync webhook (used by Claude Code `PostToolUse` hooks or external scripts) |
+| `/api/workspaces` | `GET` | List registered local and cloned workspaces |
+| `/api/workspaces/switch` | `POST` | Switch the active indexed workspace (restricted to the workspace root and cloned repositories) |
+| `/api/workspaces/clone` | `POST` | Shallow-clone a public `https://` Git repository and activate it for live analysis |

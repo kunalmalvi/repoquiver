@@ -66,8 +66,8 @@ func call(t *testing.T, handler server.ToolHandlerFunc, args map[string]interfac
 
 func TestToolSurface(t *testing.T) {
 	names := ToolNames()
-	if len(names) != 38 {
-		t.Fatalf("expected 38 tools, got %d: %v", len(names), names)
+	if len(names) != 40 {
+		t.Fatalf("expected 40 tools, got %d: %v", len(names), names)
 	}
 	seen := make(map[string]bool)
 	for _, name := range names {
@@ -191,6 +191,8 @@ func TestOtherToolsRespond(t *testing.T) {
 		{"estimate_tokens", handleEstimateTokens, map[string]interface{}{"text": "abcdefgh"}, "Estimated tokens: 2"},
 		{"optimize_context", handleOptimizeContext, map[string]interface{}{"text": strings.Repeat("word ", 400), "max_tokens": 10}, "truncated to fit"},
 		{"detect_monorepo", handleDetectMonorepo, nil, "Single project"},
+		{"get_harness_brief", handleGetHarnessBrief, map[string]interface{}{"max_tokens": 1500}, "Autonomous Harness Brief"},
+		{"sync_after_edit", handleSyncAfterEdit, map[string]interface{}{"files": "store/store.go", "summary": "verified save"}, "Post-Edit Auto-Sync"},
 	}
 	for _, check := range checks {
 		text, isErr := call(t, check.handler, check.args)
@@ -271,7 +273,7 @@ func TestStdioProtocol(t *testing.T) {
 	send(map[string]interface{}{"jsonrpc": "2.0", "method": "notifications/initialized"})
 	send(map[string]interface{}{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	tools := receive(2)["result"].(map[string]interface{})["tools"].([]interface{})
-	if len(tools) != 38 {
+	if len(tools) != 40 {
 		t.Fatalf("tools/list returned %d tools", len(tools))
 	}
 	send(map[string]interface{}{"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": map[string]interface{}{

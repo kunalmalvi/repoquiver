@@ -83,7 +83,7 @@ export class RepoQuiverRuntime {
   private startPromise: Promise<boolean> | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
-  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.2.0' };
+  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.3.0' };
   private cachedTools: ToolSchemaDefinition[] = MCP_TOOL_SCHEMAS;
   private engineMode: 'go-mcp' | 'native-engine' = 'native-engine';
 
@@ -175,13 +175,13 @@ export class RepoQuiverRuntime {
       const initRes = (await this.sendRpc('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'repoquiver-workbench', version: '1.2.0' },
+        clientInfo: { name: 'repoquiver-workbench', version: '1.3.0' },
       })) as { serverInfo?: { name?: string; version?: string } };
 
       if (initRes?.serverInfo?.name) {
         this.serverInfo = {
           name: initRes.serverInfo.name,
-          version: initRes.serverInfo.version || '1.2.0',
+          version: initRes.serverInfo.version || '1.3.0',
         };
       }
       this.sendNotification('notifications/initialized', {});

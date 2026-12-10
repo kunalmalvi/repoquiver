@@ -1,141 +1,98 @@
 # Architecture
 
-This document explains how RepoQuiver is built, for contributors and for anyone who wants to know why it behaves the way it does.
+RepoQuiver is built around a dual-runtime design that shares one **40-tool MCP contract** and autonomous lifecycle protocol:
 
-## Overview
+1. **Native Go MCP Stdio Server (`cmd/repoquiver`, `internal/`)** — a single static Go binary with BadgerDB persistence, `go/ast` + multi-language parsing, and `fsnotify` live watching.
+2. **Node.js Autonomous MCP Runtime & Interactive Workbench (`server.ts`, `server/`, `src/`)** — a zero-dependency 16-language TypeScript engine exposing Streamable HTTP (`POST /mcp`), standalone stdio (`node server/mcpStdio.ts`), automatic harness config/hook installation, and a 9-view React workbench. When a compiled Go binary is provided via `REPOQUIVER_BIN`, `RepoQuiverRuntime` can also bridge tool calls directly to the Go subprocess with automatic fallback to the native engine.
 
-The server is a single Go process that speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdin/stdout using [mcp-go](https://github.com/mark3labs/mcp-go). It indexes one project per process. Logs go to stderr because stdout carries the protocol.
-
+```text
+                       AI Harnesses (Claude Code, Cursor, Windsurf, VS Code, Codex, Cline)
+                        |                              |                             |
+             stdio (Go binary)              stdio (Node.js)              Streamable HTTP (POST /mcp)
+                        v                              v                             v
+         +-----------------------------+    +----------------------------------------------------+
+         | cmd/repoquiver (Go 1.23)    |    | server/mcpStdio.ts  |  server.ts (Express + Vite)  |
+         |  - internal/mcp (40 tools,  |    |   └─ server/mcpProtocol.ts (JSON-RPC 2.0:          |
+         |    2 core resources)        |    |        40 tools, 5 resources, 3 prompts)           |
+         |  - internal/watcher         |    |   └─ server/mcpBridge.ts (Hybrid Runtime)          |
+         |    (fsnotify, default ON)   |    |   └─ server/engine.ts (16-lang engine + fs.watch)  |
+         |  - internal/indexer + graph |    |   └─ server/harnessConfig.ts (rules + hooks)       |
+         |  - internal/storage         |    |   └─ src/ (9-view React + Tailwind Workbench)      |
+         |    (BadgerDB per-project)   |    +----------------------------------------------------+
+         +-----------------------------+
 ```
-cmd/repoquiver               flags -> config -> runtime -> stdio server
-        |
-internal/mcp                 tool specs, handlers, runtime singletons
-   |         |         |          |           |            |
-indexer  contextpack  session   project      git     smartsearch, token, monorepo
-   |
-parser -> graph -> storage (BadgerDB, or memory)
-   |
-watcher (optional)
-```
 
-## Startup
+## Startup & Live Auto-Watch
 
-`cmd/repoquiver/main.go`:
+### Go Binary (`cmd/repoquiver/main.go`)
 
-1. Parses flags, then resolves configuration: defaults, then the YAML file (`--config` or `CONFIG_PATH`), then environment variables, then flags. Invalid values stop startup with an error.
-2. `mcp.RegisterTools` calls `mcp.Initialize`, which builds the runtime: the indexer, session manager, cross-project history, and Git analyzer. A missing Git repository disables only the Git tools; an unavailable history directory disables only the history tools.
-3. If `--watch` is set, starts the file watcher. If watching fails (for example, the OS watch limit), the server logs a warning and continues.
-4. `mcp.WarmUp` starts the first scan in the background, so the first query is usually fast.
-5. `server.ServeStdio` handles requests until stdin closes or the process receives SIGINT/SIGTERM. Deferred cleanup then saves the index and releases the database lock.
+1. Loads configuration with precedence: **CLI flags > environment variables > YAML config file > defaults**.
+2. `Watch` defaults to **`true`** (`--watch=false` or `WATCH=false` disables it).
+3. Opens per-project BadgerDB storage at `<project>/.repoquiver/` (falling back to in-memory storage if locked by another process) and loads the cross-project history index from `HISTORY_DIR`.
+4. Registers all **40 MCP tools**, **2 core MCP resources** (`repoquiver://brief`, `repoquiver://repo-map`), and the autonomous `Instructions` string returned during MCP `initialize`.
+5. Starts `internal/watcher` (`fsnotify`) to re-index files automatically as they change on disk, launches background warm-up indexing, and serves JSON-RPC 2.0 over stdin/stdout (logs go exclusively to `stderr`).
 
-`main` calls `os.Exit` only after `run` returns, so deferred cleanup always runs.
+### Node.js Runtime (`server/mcpBridge.ts`, `server/engine.ts`)
 
-## Indexer (`internal/indexer`)
+1. Initializes `NativeRepoQuiverEngine` for the active project root (defaulting to `PROJECT_PATH` or `process.cwd()`).
+2. Builds the 16-language symbol index and local import graph synchronously on first readiness check, then immediately starts `startAutoWatch()` (debounced recursive filesystem watching with polling fallback on platforms where recursive `fs.watch` is unavailable).
+3. Serves:
+   - **Streamable HTTP MCP** at `POST /mcp` (via `server.ts`)
+   - **Standalone stdio MCP** (via `node server/mcpStdio.ts --project <dir>`)
+   - **Interactive Web Workbench & REST APIs** on `http://localhost:3000` (with workspace switching and shallow-clone inspection of public `https://` Git repositories).
 
-The indexer owns an in-memory `graph.Graph` and keeps it consistent with the files on disk.
+## Indexing, Parsing & Import Graph
 
-### Discovery (`discover.go`)
+### Discovery & Filtering
+- Walks the repository while honoring `.gitignore` rules and skipping `.git`, `.repoquiver`, `node_modules`, `vendor`, `dist`, `build`, `target`, `__pycache__`, binary files, minified files (average line length > 400 bytes), and files larger than 1 MiB.
+- Incremental refresh compares file size and modification time so unchanged files are skipped in milliseconds.
 
-- In a Git work tree: `git ls-files -z --cached --others --exclude-standard`, so `.gitignore`, `.git/info/exclude`, and global excludes apply exactly.
-- Otherwise: a directory walk that skips hidden directories and common build or dependency directories.
-- Hidden directories, `node_modules`, `vendor`, and `__pycache__` are always skipped. Only supported extensions are kept, and the list is capped at 50,000 files.
-- File-watcher updates go through `git check-ignore`, so a watched change in an ignored directory is not indexed.
+### 16-Language Symbol & Import Extraction
 
-### Incremental scans (`indexer.go`)
+| Language Family | Go Implementation | Node.js Implementation | Local Import Resolution |
+|-----------------|-------------------|------------------------|-------------------------|
+| Go | `internal/parser/go_parser.go` (`go/ast`) | `server/engine.ts` | Module path from `go.mod` mapped to package directories |
+| TypeScript / JavaScript | `internal/parser/js_parser.go` | `server/engine.ts` | Relative paths, index files, `.ts`/`.tsx`/`.js`/`.jsx` extension swaps, and `tsconfig.json` `paths` / `baseUrl` |
+| Python | `internal/parser/python_parser.go` | `server/engine.ts` | Relative dot imports (`.`, `..`) and top-level module paths |
+| Rust | `internal/parser/rust_parser.go` | `server/engine.ts` | `mod`, `crate::`, `super::`, and `self::` paths |
+| Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL | `internal/parser/generic_parser.go` | `server/engine.ts` | Relative `#include`, `require_relative`, `import`, and same-repo package/path matching |
 
-`scanLocked` builds the next graph from the previous one. For each file:
+### Dependency Graph & PageRank Centrality
+- Directed edges represent local imports (`A -> B` means `A` imports `B`).
+- Iterative PageRank (`damping = 0.85`, with optional personalization toward `focus_files`) ranks files by architectural importance for `get_repo_map`, `get_harness_brief`, and `get_task_context`.
+- Tarjan/DFS cycle detection identifies circular import chains for `runRepositoryAudit` (`repoquiver://audit`, `/api/audit`) and `sync_after_edit`.
 
-1. **Stat fast path.** If size and modification time match the previous scan, and the file was not modified within the last 2 seconds, the previous entry is reused without reading the file. The 2-second window guards against coarse timestamps hiding a second write.
-2. **Read and verify.** Otherwise the file is read, and stat is repeated to make sure it did not change during the read (retrying twice). Binary and minified files, and files over 1 MiB, are skipped.
-3. **Hash reuse.** If the SHA-256 of the content matches the previous entry, the parsed structure is reused and only the metadata is updated.
-4. **Parse.** Otherwise the file is parsed. A parse error keeps the file in the index with its content but no structure, so a file being edited stays searchable.
+## Search, Context Packing & Impact Analysis
 
-Files in the scanned directory that were not seen are removed; files outside it are kept. After the scan, imports are resolved for the whole file set and the new graph replaces the old one under a write lock. Readers never see a half-built graph.
+- **Ranked Search (`search_codebase`)**: BM25-weighted scoring across file paths, extracted symbol names, and line contents, with support for globs, language filters, exclusions, and regular expressions.
+- **Task Context Packing (`get_task_context`)**: Combines search results (or an anchor `file_path`) with 1-hop import graph neighbors, then packs candidates into `max_tokens` using three progressively tighter representations: full file, symbol-boundary excerpts around matches, and signature-only outlines.
+- **Blast-Radius Impact (`analyze_impact`)**: Traverses reverse dependency edges up to `depth` hops, locates word-boundary call sites tagged with enclosing caller symbols, identifies affected test files, and computes git co-change coupling.
+- **Static Analysis & Audit (`analyze_code`, `detect_patterns`, `/api/audit`)**: Detects hardcoded secrets, SQL injection, command injection, insecure TLS, weak cryptography, swallowed errors, unclosed resources, deep nesting, high cyclomatic complexity, long functions, duplicate blocks, circular import cycles, and unreferenced modules.
 
-### Freshness
+## Autonomous AI Harness Integration
 
-`EnsureFresh(maxAge)` rescans only when the last full scan is older than `maxAge` (the refresh interval, default 2 seconds). Every handler that reads the index calls it first. Concurrent callers share one scan through `indexMu`, and the check is repeated after taking the lock.
+To eliminate manual user prompting, RepoQuiver operates across three layers:
 
-### Persistence
+1. **Protocol-Level Instructions & Resources**: `initialize` returns an explicit autonomous lifecycle protocol instructing the AI client to orient via `get_harness_brief` / `repoquiver://brief`, check `analyze_impact` before edits, and call `sync_after_edit` after edits.
+2. **Post-Edit Sync & Persistent Memory (`sync_after_edit`)**: Re-indexes modified files, rebuilds the import graph, checks for newly introduced security issues or circular import cycles, finds affected test files, appends an event to the live sync journal (`repoquiver://sync-history`), and persists a concise memory entry into project sessions.
+3. **Zero-Touch Config & Hook Installer (`server/harnessConfig.ts`)**: Generates and non-destructively merges harness files directly into the workspace (preserving existing user settings via JSON merging and `<!-- REPOQUIVER:AUTO:START/END -->` markdown markers):
+   - **Claude Code**: `.mcp.json`, `.claude/settings.json` (`PostToolUse` hook targeting `Edit|Write|MultiEdit` -> `POST /api/harness/sync`), `CLAUDE.md`
+   - **Cursor**: `.cursor/mcp.json`, `.cursor/rules/repoquiver.mdc` (`alwaysApply: true`)
+   - **Windsurf**: `.windsurf/mcp.json`, `.windsurfrules`
+   - **VS Code / Copilot**: `.vscode/mcp.json`, `.github/copilot-instructions.md`
+   - **Universal / HTTP**: `AGENTS.md`, `.mcp.json` (HTTP `/mcp`)
 
-Changes mark the index dirty. A background loop saves dirty state every 10 seconds; `Index` (the `index_project` tool) and `Close` save immediately. Saving is skipped when nothing changed.
+## MCP Safety & Guardrails
 
-### Import resolution (`resolver.go`)
-
-| Language | Resolution |
-|----------|-----------|
-| Go | Imports under the module path from `go.mod` map to the non-test `.go` files in that directory |
-| JS/TS | Relative imports try the exact path, then known extensions, then `index.*`; `@/` maps to `src/` |
-| Python | Relative imports climb directories by dot count; dotted imports map to `a/b.py` or `a/b/` |
-| Rust | `crate::`, `self::`, `super::`, and `mod` declarations map to `.rs` files and `mod.rs` |
-
-Unresolvable imports (external packages) stay in the file's import list but create no edge.
-
-### Ranking (`search.go`)
-
-`Search(SearchOptions)` scores every file in scope:
-
-1. **Terms.** The query is split into words, with stop words removed. Plain words are lightly stemmed, and identifiers add their camelCase or snake_case parts at half weight. Callers can add extra terms, such as concept keywords from `semantic_search`, at lower weight.
-2. **Per-term evidence.** Each term is scored in the file path (file-name matches score highest), in symbol names (exact, then word-part prefix, then word part, then substring), and in the content (BM25 term frequency with length normalization). Symbol scores are damped in files with thousands of symbols, such as generated bindings.
-3. **Weighting.** Each term is weighted by BM25 inverse document frequency, so rare terms count more.
-4. **Coverage and phrases.** The score is scaled by the fraction of query weight matched. A bonus applies when the query phrase appears in the content or when adjacent query words appear together in an identifier or file name.
-5. **Adjustments.** Test files score 0.8x unless the query mentions tests. Files with a generated-code marker score 0.15x.
-6. **Output.** Results are sorted, and those below 12% of the best score are dropped. Each result gets its best matching definition and up to three matching lines.
-
-Scoring runs in parallel across CPUs. Globs (`*.go`, `src/**/x.ts`) bypass scoring and match paths.
-
-## Context packing (`internal/contextpack`)
-
-`Build` asks the indexer for up to three times `max_files` candidates. If an anchor file is given, the anchor gets the top score, and its direct imports and importers are boosted. Candidates are then packed into the budget in order:
-
-- the whole file if it fits;
-- otherwise excerpts: windows of about 25 lines around the file's best matching lines, merged when they overlap, using at most 40% of the total budget;
-- otherwise an outline of symbols and line numbers.
-
-`Render` produces Markdown: a summary, a ranked list with reasons, and one fenced code block per file.
-
-## Graph and storage
-
-`internal/graph` stores one node per file (path, language, imports, exports, symbols, content, hash, size, mtime) and the resolved dependency edges. All accessors take a read lock and return copies.
-
-`internal/storage` persists the graph in BadgerDB under `<project>/.repoquiver/index`, with small memtables and caches to keep memory low. Each save writes every file as a compressed value under a new generation prefix, then switches a manifest key to that generation in one transaction, then deletes old generations. A crash mid-save leaves the previous generation readable. `storage.Open` returns in-memory storage, plus the error, when Badger cannot be opened; the usual cause is another process holding the lock.
-
-## Sessions and history
-
-`internal/session` keeps sessions in memory and writes each change to `<project>/.repoquiver/sessions/<id>.json` through a temporary file, `fsync`, and rename. IDs are a timestamp plus 96 random bits. Files whose names do not match their IDs, and files that fail to decode, are skipped at load time.
-
-`internal/project` stores cross-project history in `projects.json` in the user config directory. Each update takes a lock file (created with `O_EXCL`; locks older than 15 seconds are treated as abandoned), re-reads the file, applies the change, and replaces the file atomically. Several server processes can therefore update it without losing writes.
-
-## Git (`internal/git`)
-
-All Git access goes through `runGitCommand`: a 30-second timeout, stdin from the null device, and stderr captured for error messages. References are validated (no leading `-`, whitespace, or shell metacharacters) and resolved with `git rev-parse --verify <ref>^{commit}` before use. Paths are passed after `--`. Log output uses ASCII unit and record separators instead of a printable delimiter, so commit subjects containing `|` parse correctly.
-
-## MCP layer (`internal/mcp`)
-
-- `tools.go` declares the 38 tools as data: name, description, parameters, and handler. `RegisterTools` wraps every handler with `safe`, which turns a panic into an error result. `Instructions` is sent to clients at initialization.
-- `handlers.go` validates arguments, confines paths to the project with `resolveProjectPath` (which also follows symlinks), calls the domain packages (`indexer` for BM25/regex search, PageRank repo maps, symbol definitions, references, and blast-radius impact; `contextpack` for graph-expanded token-budgeted context; `git` for diffs, hunks, blame, co-change coupling, and churn hotspots; `smartsearch` for static security/complexity checks), and formats text responses capped at about 100,000 characters.
-- `runtime.go` holds the process-wide runtime behind a read-write lock and provides `freshIndexer()`.
-
-## Concurrency
-
-- Scans, incremental updates, and saves are serialized by `indexMu`. Searches only take the graph's read lock, so they run while a scan builds the next graph.
-- The session manager and the graph guard their maps with read-write locks and return copies.
-- The race detector runs on the whole test suite in CI.
+- **Path confinement**: Every file or directory argument is resolved against the project root; attempts to escape via `..` or external absolute paths are rejected.
+- **Workspace cloning validation**: `/api/workspaces/clone` allows only public `https://` Git URLs (blocking `localhost`, loopback, and non-HTTPS schemes) and isolates clones under the OS temp directory.
+- **Panic & error safety**: Go tool handlers are wrapped with `safe()` to convert panics into structured MCP tool errors; large outputs (such as `get_diff`) are capped cleanly with guidance to narrow scope.
 
 ## Testing
 
-| Package | What the tests cover |
-|---------|----------------------|
-| `indexer` | Ranking, globs, scopes, incremental rescans, deletions, `.gitignore`, binary and large files, persistence across restart, lock fallback, concurrent searches during updates |
-| `contextpack` | Budget limits, anchors, excerpts for large files |
-| `mcp` | Every tool group through its handler, path confinement, panic recovery, output caps, and a JSON-RPC test over pipes |
-| `git` | Real repositories: pipes in messages, short hashes, merges, worktree and path-limited diffs, option-injection rejection |
-| `session`, `project` | Restart persistence, validation, concurrency, corrupt files, cross-process updates, stale locks |
-| `watcher` | Real file events for new directories and deletions |
-| `parser`, `smartsearch`, `token`, `config`, `storage`, `cmd` | Language parsing, issue detection, budgets, config precedence, generations, CLI flags |
-
-## Adding a tool
-
-1. Add a `toolSpec` to `toolSpecs()` in `internal/mcp/tools.go`, with a description that tells an assistant when to use it.
-2. Implement the handler in `internal/mcp/handlers.go`. Use `freshIndexer()` if it reads the index, `resolveProjectPath` for paths, `errorResult` for user errors, and `textResult` for output.
-3. Update the expected count in `TestToolSurface` and in the CI smoke test, and document the tool in `API.md` and the README.
+| Suite | Command | What it verifies |
+|-------|---------|------------------|
+| Go unit & protocol tests | `go test -race ./...` | Parsers, indexer, import graph, PageRank, context packer, BadgerDB storage, sessions, git analyzer, watcher, config precedence, and all 40 tools over live stdio JSON-RPC (`internal/mcp/mcp_test.go`) |
+| Go CLI smoke tests | `cmd/repoquiver/main_test.go` & CI | `--version`, `--list-tools` (40 tools), invalid flags, missing project fast-fail |
+| Node.js engine & harness tests | `npm test` (`server/engine.test.ts`, `src/utils/mcpParsers.test.ts`) | Native 16-language indexing, PageRank map, `find_symbol`, `analyze_impact`, `sync_after_edit`, `get_harness_brief`, non-destructive harness installer, and workbench output parsers |
+| TypeScript & bundle verification | `npm run lint && npm run build` | Zero type errors (`tsc --noEmit`) and clean Vite production build |

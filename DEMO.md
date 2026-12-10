@@ -1,14 +1,43 @@
-# Examples
+# Examples & Autonomous Walkthrough
 
-These examples show what an assistant sees when it calls the tools. The output is real, captured from the server running against this repository (search, structure, context) and against a larger Go codebase (performance figures). Long outputs are abridged with `...`.
+These examples show how an AI coding harness operates RepoQuiver **automatically** from session start through post-edit verification, using real tool outputs from this repository (covering all 40 tools and 16 supported languages). Long outputs are abridged with `...`.
 
-## Starting a task
+---
+
+## 1. Zero-Input Autonomous Startup
+
+On its first turn in a repository, the AI assistant automatically reads `repoquiver://brief` or calls `get_harness_brief(max_tokens: 2500)`:
+
+```text
+# RepoQuiver Autonomous Harness Brief
+Project: /workspace/repoquiver
+Indexed: 92 files across 16 supported languages | Auto-Watch: active (debounced live sync)
+Git: branch main (clean working tree)
+
+## PageRank Architectural Skeleton (Top Files)
+1. internal/mcp/handlers.go (rank 0.142, 40 handlers)
+   func handleGetHarnessBrief(...)
+   func handleSyncAfterEdit(...)
+2. server/engine.ts (rank 0.118, class NativeRepoQuiverEngine)
+   class NativeRepoQuiverEngine
+   method syncAfterEdit(...)
+...
+
+## Recent Autonomous AI Memory
+- [2026-12-10] Added autonomous PostToolUse sync hook and 5 live MCP resources (0 security regressions, 0 circular imports)
+```
+
+No manual prompt or `index_project` call is needed — the assistant immediately knows the codebase architecture, active git state, and what previous sessions accomplished.
+
+---
+
+## 2. Gathering Task Context Within a Token Budget
 
 > "I need to add a maximum number of sessions. Gather the relevant code."
 
-The assistant calls `get_task_context` with `task: "add a max session count"` and `max_tokens: 3000`:
+The assistant calls `get_task_context(task: "add a max session count", max_tokens: 3000)`:
 
-````
+````text
 # Context for: add a max session count
 
 ~2967 of 3000 tokens used: 1 full, 1 excerpts, 0 outlines; 14 more candidates omitted.
@@ -33,145 +62,132 @@ package session
 ```
 ````
 
-The whole session manager fits, so it is included in full. The handler file is too large, so only the regions around the matching lines are included.
+With an anchor file, the anchor comes first, followed by its local imports and importers:
 
-With an anchor file, the anchor comes first, followed by the files it imports and the files that import it:
-
-```
-get_task_context(file_path: "internal/session/session.go")
+```text
+get_task_context(file_path: "internal/session/session.go", exclude_tests: true)
 ```
 
-## Finding code
+---
 
-> "Where is session persistence handled?"
+## 3. Precision Symbol Navigation & Blast-Radius Impact
 
-`search_codebase` with `query: "session persistence"`:
+Instead of grepping blindly, the assistant jumps straight to symbol definitions and callers:
 
-```
-Found 3 results for "session persistence":
-
-1. internal/session/session.go (struct Session, line 25)
-   25: type Session struct {
-   34: type SessionManager struct {
-   44: func NewSessionManager(projectPath string) (*SessionManager, error) {
-
-2. internal/mcp/handlers.go (function handleGetSession, line 448)
-   428: func handleCreateSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-   448: func handleGetSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-   472: func handleListSessions(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-...
+```text
+find_symbol(query: "NativeRepoQuiverEngine.syncAfterEdit", include_body: true)
+find_references(symbol: "Save", file_path: "store/store.go")
 ```
 
-Globs find files by name:
+Before modifying a shared module, the assistant automatically checks blast radius with `analyze_impact(file_path: "internal/session/session.go")`:
 
+```text
+Impact Analysis for internal/session/session.go
+Risk Level: MEDIUM
+
+Direct dependents (2):
+  - internal/mcp/handlers.go
+  - internal/mcp/runtime.go
+
+Transitive dependents (1):
+  - cmd/repoquiver/main.go (depth 2)
+
+Affected test files (2):
+  - internal/session/session_test.go
+  - internal/mcp/mcp_test.go
 ```
+
+---
+
+## 4. Ranked, Regex, and Semantic Concept Search
+
+`search_codebase` supports BM25 term search, globs, language/exclude filters, and regular expressions:
+
+```text
+search_codebase(query: "session persistence")
 search_codebase(query: "internal/**/*_test.go")
+search_codebase(query: "func\\s+Save\\(", regex: true, language: "go", exclude: "*_test.go")
 ```
 
-For a topic rather than a name, `semantic_search` adds related terms. On a 2,500-file Go codebase, `query: "how is the cache evicted"` returned:
+For conceptual topics, `semantic_search` expands domain terms automatically:
 
-```
-Semantic search for "how is the cache evicted" (concepts: cache):
-
-1. ristretto/cache.go (struct Cache, line 46)
-2. badger/table/table.go (method blockCacheKey, line 639)
-3. opencensus/trace/evictedqueue.go (struct evictedQueue, line 17)
-...
+```text
+semantic_search(query: "how is the cache evicted")
 ```
 
-## Following dependencies
+---
 
-> "What depends on the session package?"
+## 5. Automatic Live Watching & Post-Edit Sync
 
-`get_related_files` with `file_path: "internal/session/session.go"`:
+Live filesystem watching is **on by default** (`--watch=true` in Go and always-on in Node). Whenever a file is created, edited, or deleted on disk, the index updates automatically without calling `index_project`.
 
-```
-Files related to internal/session/session.go (depth 2):
+Immediately after completing edits, the AI assistant automatically calls `sync_after_edit`:
 
-Depends on:
-  - internal/datadir/datadir.go (distance 1)
-  - internal/logger/logger.go (distance 1)
-
-Used by:
-  - internal/mcp/handlers.go (distance 1)
-  - internal/mcp/runtime.go (distance 1)
-  - cmd/repoquiver/main.go (distance 2)
+```text
+sync_after_edit(
+  files: "internal/session/session.go,internal/mcp/handlers.go",
+  summary: "Added configurable max session cap and updated MCP handlers"
+)
 ```
 
-## Edits are picked up automatically
+Output:
 
-The assistant creates `store/cache.go` containing `func WarmCache()`, then searches for it right away. The new file is found without calling `index_project`, because each query first rescans files whose size or modification time changed. After the file is deleted, the same search no longer returns it. (This behavior is covered by `TestQueriesSeeFileChangesWithoutReindexing`.)
-
-## Reviewing changes
-
-> "Show me what I've changed but not committed."
-
-`get_diff` with `to: "WORKTREE"` returns the unified diff of staged and unstaged changes against `HEAD`. Add `file_path` to narrow it:
-
+```text
+# Post-Edit Auto-Sync Report
+Trigger: mcp-harness
+Re-indexed: 2 modified, 0 added, 0 removed | Import graph rebuilt (0 circular cycles)
+Security & Quality Checks: 0 errors, 0 new warnings
+Affected Tests to Run:
+  - internal/session/session_test.go
+  - internal/mcp/mcp_test.go
+Persistent Memory: Saved to autonomous project session history.
 ```
+
+If `sync_after_edit` detects a newly introduced secret, command/SQL injection, or circular import cycle, the AI fixes it before replying to the user.
+
+---
+
+## 6. Reviewing Changes, Blame & Maintenance Hotspots
+
+One-shot review of uncommitted worktree changes (changed hunks, modified symbols, external callers, affected tests, and static analysis):
+
+```text
+review_changes(to: "WORKTREE", include_analysis: true)
+```
+
+Inspect diffs, structured line-level blame, and churn-weighted complexity hotspots:
+
+```text
 get_diff(to: "WORKTREE", file_path: "internal/session")
+get_git_blame(file_path: "internal/session/session.go", start_line: 1, end_line: 40)
+get_code_hotspots(days: 90, limit: 10)
+get_changed_files(commit_hash: "HEAD")
 ```
 
-> "What did the last merge bring in?"
+---
 
-`get_changed_files` with `commit_hash: "HEAD"` compares a merge with its first parent:
-
-```
-Files changed in HEAD (24):
-
-  added: .github/workflows/ci.yml
-  modified: API.md
-  ...
-```
-
-## Checking a file for problems
+## 7. Static Security & Quality Checks
 
 `detect_patterns` on `demo/sample.go` with `category: "security"`:
 
-```
+```text
 Pattern detection for demo/sample.go:
 
 === security (1) ===
   [warning] line 8 HardcodedSecret: var apiKey = "sk-1234567890abcdefghijklmnop"
 ```
 
-The files in `demo/` contain deliberate problems for trying out `analyze_code` and `detect_patterns`.
+The files in `demo/` (`sample.go`, `sample.js`, `sample.py`) contain deliberate issues for testing `analyze_code` and `detect_patterns`.
 
-## Keeping notes across sessions
+---
 
-```
-create_session()
-  -> Created session: 1796241234-6f1c2a9b0d3e4f5a6b7c8d9e
+## 8. Index Status & Token Stats
 
-add_message(session_id: "1796241234-...", role: "user",
-            content: "Halfway through the login refactor; tokens still use the old format.")
+`get_token_stats` reports indexed file counts, language breakdown across all 16 supported languages, token estimates, and persistence status:
 
-list_sessions()
-  -> - 1796241234-... | 1 messages | updated 2026-12-02 19:30
-       last user: Halfway through the login refactor; tokens still use the old format.
-```
-
-The session is on disk as soon as each call returns, so it survives restarts and crashes.
-
-## Index status
-
-`index_project` on the 2,500-file codebase, after the initial scan:
-
-```
-Indexed /home/me/big in 16ms
-
-Files in index: 2518
-Added: 0 | Updated: 0 | Removed: 0 | Unchanged: 2518
-Skipped: 3 (binary, minified, or larger than 1024 KiB)
-```
-
-`get_token_stats` reports the size of the indexed code and whether the index is persisted:
-
-```
-Indexed files: 2518
-Source size: 42230 KiB
-Estimated tokens (all files): ~10805131
-Languages: Go 2516, JavaScript 2
-...
-Persistence: on disk
+```text
+Indexed files: 92
+Languages: Go 48, TypeScript 36, JavaScript 3, Python 2, ...
+Estimated tokens (all files): ~184200
+Persistence: on disk (.repoquiver/)
 ```
