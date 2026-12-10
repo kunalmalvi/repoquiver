@@ -1,1 +1,1 @@
-github.com/kunalmalvi/ai-codebase-brain
+github.com/kunalmalvi/repoquiver

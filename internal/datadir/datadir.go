@@ -1,4 +1,4 @@
-// Package datadir owns the per-project data directory (.ai-codebase-brain).
+// Package datadir owns the per-project data directory (.repoquiver).
 package datadir
 
 import (
@@ -7,17 +7,17 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/logger"
 )
 
 // Name is the directory created inside each indexed project.
-const Name = ".ai-codebase-brain"
+const Name = ".repoquiver"
 
 // LegacyNames are directory names used by earlier versions. An existing
 // legacy directory is renamed to Name the first time the server starts.
-var LegacyNames = []string{".ai-coder-context"}
+var LegacyNames = []string{".ai-codebase-brain", ".ai-coder-context"}
 
-const gitignoreContent = "# Created by ai-codebase-brain. Holds the local index and session\n" +
+const gitignoreContent = "# Created by repoquiver. Holds the local index and session\n" +
 	"# history, which include copies of source code and conversation text.\n*\n"
 
 // migrateMu serializes migration within one process. Across processes,

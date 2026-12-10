@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"unicode"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/graph"
 )
 
 const (

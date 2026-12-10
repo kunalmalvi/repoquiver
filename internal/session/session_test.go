@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
+	"github.com/kunalmalvi/repoquiver/internal/datadir"
 )
 
 func TestSessionsPersistAcrossRestart(t *testing.T) {

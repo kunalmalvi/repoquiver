@@ -23,26 +23,30 @@ func TestEnsureCreatesIgnoredDirectory(t *testing.T) {
 }
 
 func TestLegacyDirectoryIsMoved(t *testing.T) {
-	root := t.TempDir()
-	legacy := filepath.Join(root, LegacyNames[0])
-	if err := os.MkdirAll(filepath.Join(legacy, "sessions"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(legacy, "sessions", "s.json"), []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	dir, err := Ensure(root, "sessions")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if dir != filepath.Join(root, Name, "sessions") {
-		t.Fatalf("expected the current name, got %s", dir)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "s.json")); err != nil {
-		t.Fatalf("existing data was not carried over: %v", err)
-	}
-	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
-		t.Fatalf("legacy directory should be gone, stat err = %v", err)
+	for _, legacyName := range LegacyNames {
+		t.Run(legacyName, func(t *testing.T) {
+			root := t.TempDir()
+			legacy := filepath.Join(root, legacyName)
+			if err := os.MkdirAll(filepath.Join(legacy, "sessions"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(legacy, "sessions", "s.json"), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dir, err := Ensure(root, "sessions")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dir != filepath.Join(root, Name, "sessions") {
+				t.Fatalf("expected the current name, got %s", dir)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "s.json")); err != nil {
+				t.Fatalf("existing data was not carried over: %v", err)
+			}
+			if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+				t.Fatalf("legacy directory should be gone, stat err = %v", err)
+			}
+		})
 	}
 }
 

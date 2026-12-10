@@ -1,12 +1,12 @@
 #!/bin/bash
-# Cross-platform release builds for AI Codebase Brain.
+# Cross-platform release builds for RepoQuiver.
 # Usage: VERSION=1.2.0 ./build.sh
 
 set -euo pipefail
 
 VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
 OUTPUT_DIR="dist"
-BINARY="ai-codebase-brain"
+BINARY="repoquiver"
 
 echo "Building $BINARY $VERSION"
 mkdir -p "$OUTPUT_DIR"
@@ -16,7 +16,7 @@ build() {
     local output="$OUTPUT_DIR/$BINARY-$VERSION-$goos-$goarch$ext"
     echo "  $goos/$goarch -> $output"
     CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch \
-        go build -ldflags="-s -w -X main.version=$VERSION" -o "$output" ./cmd/ai-codebase-brain
+        go build -ldflags="-s -w -X main.version=$VERSION" -o "$output" ./cmd/repoquiver
 }
 
 build windows amd64 .exe

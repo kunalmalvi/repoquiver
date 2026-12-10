@@ -1,6 +1,6 @@
 # API Reference
 
-AI Codebase Brain exposes 31 MCP tools. This page lists every parameter, its default, and what the tool returns.
+RepoQuiver exposes 31 MCP tools. This page lists every parameter, its default, and what the tool returns.
 
 Conventions:
 
@@ -123,7 +123,7 @@ Depends on:
 
 Used by:
   - internal/mcp/handlers.go (distance 1)
-  - cmd/ai-codebase-brain/main.go (distance 2)
+  - cmd/repoquiver/main.go (distance 2)
 ```
 
 ### get_file_context
@@ -282,7 +282,7 @@ Lists each file as `added`, `modified`, `deleted`, `renamed`, `copied`, or `type
 
 ## Sessions
 
-Sessions are stored in `<project>/.ai-codebase-brain/sessions/`, one JSON file each, written atomically. A session exists on disk as soon as `create_session` returns, and each message is on disk before `add_message` returns.
+Sessions are stored in `<project>/.repoquiver/sessions/`, one JSON file each, written atomically. A session exists on disk as soon as `create_session` returns, and each message is on disk before `add_message` returns.
 
 ### create_session
 
@@ -331,7 +331,7 @@ Most recently updated first, each with a one-line preview of its last message.
 
 ## Cross-project history
 
-History is shared by every server process on the machine. It is stored in `ai-codebase-brain/projects.json` under the user config directory (override with `HISTORY_DIR`). Writes take a cross-process lock and replace the file atomically. A project is recorded automatically when it is indexed or a session is created.
+History is shared by every server process on the machine. It is stored in `repoquiver/projects.json` under the user config directory (override with `HISTORY_DIR`). Writes take a cross-process lock and replace the file atomically. A project is recorded automatically when it is indexed or a session is created.
 
 ### list_projects
 

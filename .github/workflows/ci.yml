@@ -46,9 +46,9 @@ jobs:
       - name: Smoke-test the binary
         shell: bash
         run: |
-          go build -o brain ./cmd/ai-codebase-brain
-          ./brain --version
-          test "$(./brain --list-tools | wc -l | tr -d ' ')" = "31"
+          go build -o repoquiver ./cmd/repoquiver
+          ./repoquiver --version
+          test "$(./repoquiver --list-tools | wc -l | tr -d ' ')" = "31"
 
   # Checks that the install command in the README works for the pushed commit.
   go-install:
@@ -66,9 +66,9 @@ jobs:
         env:
           # Fetch this module straight from GitHub (the public proxy may not
           # have the commit yet); dependencies still come from the proxy.
-          GONOPROXY: github.com/kunalmalvi/ai-codebase-brain
-          GONOSUMDB: github.com/kunalmalvi/ai-codebase-brain
+          GONOPROXY: github.com/kunalmalvi/repoquiver
+          GONOSUMDB: github.com/kunalmalvi/repoquiver
         run: |
-          go install github.com/kunalmalvi/ai-codebase-brain/cmd/ai-codebase-brain@${{ github.sha }}
-          "$(go env GOPATH)/bin/ai-codebase-brain" --version
-          test "$("$(go env GOPATH)/bin/ai-codebase-brain" --list-tools | wc -l)" = "31"
+          go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@${{ github.sha }}
+          "$(go env GOPATH)/bin/repoquiver" --version
+          test "$("$(go env GOPATH)/bin/repoquiver" --list-tools | wc -l)" = "31"

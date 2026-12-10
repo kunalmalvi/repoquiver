@@ -1,22 +1,22 @@
 # Setup Guide
 
-This guide connects AI Codebase Brain to an AI client and checks that it works. If you have not installed the binary yet, see [Install](README.md#install) in the README.
+This guide connects RepoQuiver to an AI client and checks that it works. If you have not installed the binary yet, see [Install](README.md#install) in the README.
 
 ## 1. Find the binary path
 
 Clients start the server themselves, so they need its absolute path:
 
 ```bash
-which ai-codebase-brain           # macOS / Linux
-where ai-codebase-brain           # Windows
+which repoquiver                  # macOS / Linux
+where repoquiver                  # Windows
 ```
 
-If you used `go install`, the binary is in `$(go env GOPATH)/bin`, usually `~/go/bin/ai-codebase-brain`.
+If you used `go install`, the binary is in `$(go env GOPATH)/bin`, usually `~/go/bin/repoquiver`.
 
 Check it runs:
 
 ```bash
-/path/to/ai-codebase-brain --version
+/path/to/repoquiver --version
 ```
 
 ## 2. Decide how the server finds your project
@@ -31,12 +31,12 @@ For one config shared across projects, use the client's workspace variable when 
 
 ## 3. Add the server to your client
 
-In each example, replace `/path/to/ai-codebase-brain` and `/path/to/project`.
+In each example, replace `/path/to/repoquiver` and `/path/to/project`.
 
 ### Claude Code
 
 ```bash
-claude mcp add --transport stdio codebase-brain -- /path/to/ai-codebase-brain --project /path/to/project
+claude mcp add --transport stdio repoquiver -- /path/to/repoquiver --project /path/to/project
 ```
 
 - `--scope project` stores the entry in `.mcp.json` in the repository, for the whole team.
@@ -53,15 +53,15 @@ Edit `claude_desktop_config.json`, then fully quit and restart Claude Desktop:
 ```json
 {
   "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/ai-codebase-brain",
+    "repoquiver": {
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
 }
 ```
 
-On Windows, escape backslashes in JSON: `"C:\\Users\\me\\go\\bin\\ai-codebase-brain.exe"`.
+On Windows, escape backslashes in JSON: `"C:\\Users\\me\\go\\bin\\repoquiver.exe"`.
 
 ### Cursor
 
@@ -70,8 +70,8 @@ Project config `.cursor/mcp.json`, or global `~/.cursor/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/ai-codebase-brain",
+    "repoquiver": {
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
@@ -87,9 +87,9 @@ Workspace config `.vscode/mcp.json`:
 ```json
 {
   "servers": {
-    "codebase-brain": {
+    "repoquiver": {
       "type": "stdio",
-      "command": "/path/to/ai-codebase-brain",
+      "command": "/path/to/repoquiver",
       "args": ["--project", "${workspaceFolder}"]
     }
   }
@@ -105,8 +105,8 @@ Run **MCP: List Servers** from the Command Palette to start it and view its outp
 ```json
 {
   "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/ai-codebase-brain",
+    "repoquiver": {
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
@@ -120,28 +120,28 @@ In `settings.json`:
 ```json
 {
   "context_servers": {
-    "codebase-brain": {
+    "repoquiver": {
       "source": "custom",
-      "command": "/path/to/ai-codebase-brain",
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
 }
 ```
 
-Older Zed releases use `"command": { "path": "/path/to/ai-codebase-brain", "args": [...] }`.
+Older Zed releases use `"command": { "path": "/path/to/repoquiver", "args": [...] }`.
 
 ### OpenAI Codex CLI
 
 ```bash
-codex mcp add codebase-brain -- /path/to/ai-codebase-brain --project /path/to/project
+codex mcp add repoquiver -- /path/to/repoquiver --project /path/to/project
 ```
 
 Or in `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.codebase-brain]
-command = "/path/to/ai-codebase-brain"
+[mcp_servers.repoquiver]
+command = "/path/to/repoquiver"
 args = ["--project", "/path/to/project"]
 ```
 
@@ -149,7 +149,7 @@ args = ["--project", "/path/to/project"]
 
 Any client that launches stdio MCP servers works. Configure:
 
-- **command**: `/path/to/ai-codebase-brain`
+- **command**: `/path/to/repoquiver`
 - **args**: `["--project", "/path/to/project"]`
 - optional **env**: `{"WATCH": "true"}` or any variable from [Configuration](README.md#configuration)
 
@@ -176,16 +176,16 @@ To test without a client:
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
-  | /path/to/ai-codebase-brain --project /path/to/project
+  | /path/to/repoquiver --project /path/to/project
 ```
 
-You should see one JSON line containing `"serverInfo":{"name":"AI Codebase Brain"`. Startup logs appear on stderr.
+You should see one JSON line containing `"serverInfo":{"name":"RepoQuiver"`. Startup logs appear on stderr.
 
 ## Troubleshooting
 
 | Problem | What to check |
 |---------|---------------|
-| Server never connects | Use the absolute binary path. Run the command from your config in a terminal with `--verbose` to see the error. On macOS, a downloaded binary may need `xattr -d com.apple.quarantine /path/to/ai-codebase-brain`. |
+| Server never connects | Use the absolute binary path. Run the command from your config in a terminal with `--verbose` to see the error. On macOS, a downloaded binary may need `xattr -d com.apple.quarantine /path/to/repoquiver`. |
 | `cannot access PROJECT_PATH` | The project path does not exist or is not a directory. Use an absolute path. |
 | Wrong files in results | The server is indexing a different directory. Set `--project` explicitly. |
 | "no supported source files" | Only Go, JavaScript, TypeScript, Python, and Rust are indexed, and git-ignored files are excluded. |
@@ -194,4 +194,4 @@ You should see one JSON line containing `"serverInfo":{"name":"AI Codebase Brain
 | "not watching some directories" | The OS file-watch limit was reached. Results stay correct because queries rescan. On Linux, raise `fs.inotify.max_user_watches`. |
 | Stale results with `--refresh-interval off` | That setting relies on `--watch`. Turn watching on, or use a positive interval. |
 
-To reset everything for a project, stop the server and delete `<project>/.ai-codebase-brain`. Sessions are stored there too, so back them up first if you need them.
+To reset everything for a project, stop the server and delete `<project>/.repoquiver`. Sessions are stored there too, so back them up first if you need them.

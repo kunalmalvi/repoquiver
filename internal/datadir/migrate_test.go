@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
+	"github.com/kunalmalvi/repoquiver/internal/datadir"
 )
 
 // TestLegacyFolderInUseIsNotMoved simulates an older server that still has

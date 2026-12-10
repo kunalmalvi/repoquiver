@@ -1,14 +1,14 @@
 package mcp
 
 import (
-	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
+	"github.com/kunalmalvi/repoquiver/internal/config"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
 // Instructions is sent to MCP clients during initialization to explain how
 // the tools fit together.
-const Instructions = `AI Codebase Brain indexes the project's Go, JavaScript, TypeScript, Python, and Rust sources and keeps the index current automatically (no need to call index_project before searching).
+const Instructions = `RepoQuiver indexes the project's Go, JavaScript, TypeScript, Python, and Rust sources and keeps the index current automatically (no need to call index_project before searching).
 
 Suggested workflow:
 - Starting a task: call get_task_context with a short task description (and file_path if one file is central). It returns the most relevant code packed into a token budget.

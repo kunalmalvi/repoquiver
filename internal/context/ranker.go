@@ -1,6 +1,6 @@
 package context
 
-import "github.com/kunalmalvi/ai-codebase-brain/internal/graph"
+import "github.com/kunalmalvi/repoquiver/internal/graph"
 
 type Ranker struct {
 	graph *graph.Graph

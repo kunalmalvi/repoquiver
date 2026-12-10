@@ -1,4 +1,4 @@
-module github.com/kunalmalvi/ai-codebase-brain
+module github.com/kunalmalvi/repoquiver
 
 go 1.23
 

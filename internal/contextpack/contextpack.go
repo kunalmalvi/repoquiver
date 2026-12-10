@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
+	"github.com/kunalmalvi/repoquiver/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/indexer"
 )
 
 const (

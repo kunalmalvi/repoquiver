@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
+	"github.com/kunalmalvi/repoquiver/internal/indexer"
+	"github.com/kunalmalvi/repoquiver/internal/storage"
 )
 
 func project(t *testing.T) *indexer.Indexer {

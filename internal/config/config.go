@@ -33,7 +33,7 @@ type Config struct {
 	RefreshInterval    time.Duration `yaml:"-"`
 
 	// HistoryDir stores cross-project history. Empty means the user config
-	// directory (for example ~/.config/ai-codebase-brain on Linux).
+	// directory (for example ~/.config/repoquiver on Linux).
 	HistoryDir string `yaml:"history_dir"`
 }
 

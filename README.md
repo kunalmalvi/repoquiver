@@ -1,8 +1,8 @@
-# AI Codebase Brain
+# RepoQuiver
 
-[![CI](https://github.com/kunalmalvi/ai-codebase-brain/actions/workflows/ci.yml/badge.svg)](https://github.com/kunalmalvi/ai-codebase-brain/actions/workflows/ci.yml)
+[![CI](https://github.com/kunalmalvi/repoquiver/actions/workflows/ci.yml/badge.svg)](https://github.com/kunalmalvi/repoquiver/actions/workflows/ci.yml)
 
-AI Codebase Brain is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives AI coding assistants a searchable, always-current index of your codebase. Claude Code, Cursor, VS Code, Windsurf, Zed, Codex, and any other MCP client can use it to find the right code, follow imports, pack relevant files into a token budget, read Git history, and keep notes across sessions.
+RepoQuiver is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that gives AI coding assistants a searchable, always-current index of your codebase. Claude Code, Cursor, VS Code, Windsurf, Zed, Codex, and any other MCP client can use it to find the right code, follow imports, pack relevant files into a token budget, read Git history, and keep notes across sessions.
 
 It is a single Go binary with no runtime dependencies. It runs locally, talks to your editor over stdin/stdout, and never sends your code anywhere.
 
@@ -41,7 +41,7 @@ You never have to tell it to re-index. Before answering a query it checks the fi
 AI client (Claude Code, Cursor, VS Code, ...)
         |  MCP over stdio (JSON-RPC)
         v
-+---------------------- ai-codebase-brain -----------------------+
++-------------------------- repoquiver --------------------------+
 |  31 tools                                                      |
 |    search / task context / related files / analysis / git ... |
 |                                                                |
@@ -52,8 +52,8 @@ AI client (Claude Code, Cursor, VS Code, ...)
 |    ranking:  BM25-style scoring over paths, symbols, content   |
 |                                                                |
 |  Storage (inside the project, git-ignored)                     |
-|    .ai-codebase-brain/index      persisted graph (BadgerDB)     |
-|    .ai-codebase-brain/sessions   one JSON file per session      |
+|    .repoquiver/index            persisted graph (BadgerDB)     |
+|    .repoquiver/sessions         one JSON file per session      |
 +----------------------------------------------------------------+
 ```
 
@@ -70,7 +70,7 @@ Requires [Go](https://go.dev/dl/) 1.23 or later. Git is optional; it improves fi
 **With `go install`:**
 
 ```bash
-go install github.com/kunalmalvi/ai-codebase-brain/cmd/ai-codebase-brain@latest
+go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 ```
 
 The binary is placed in `$(go env GOPATH)/bin` (usually `~/go/bin`). Make sure that directory is on your `PATH`, or use the full path in your client configuration.
@@ -78,10 +78,10 @@ The binary is placed in `$(go env GOPATH)/bin` (usually `~/go/bin`). Make sure t
 **From source:**
 
 ```bash
-git clone https://github.com/kunalmalvi/ai-codebase-brain.git
-cd ai-codebase-brain
-make build            # or: go build -o ai-codebase-brain ./cmd/ai-codebase-brain
-./ai-codebase-brain --version
+git clone https://github.com/kunalmalvi/repoquiver.git
+cd repoquiver
+make build            # or: go build -o repoquiver ./cmd/repoquiver
+./repoquiver --version
 ```
 
 To build for every platform, run `./build.sh` (macOS/Linux) or `.\build.ps1` (Windows). Binaries are written to `dist/`. See [BUILD.md](BUILD.md).
@@ -89,22 +89,22 @@ To build for every platform, run `./build.sh` (macOS/Linux) or `.\build.ps1` (Wi
 **Check the install:**
 
 ```bash
-ai-codebase-brain --version      # prints the version
-ai-codebase-brain --list-tools   # prints the 31 tool names
+repoquiver --version      # prints the version
+repoquiver --list-tools   # prints the 31 tool names
 ```
 
-Running `ai-codebase-brain` with no flags starts the server and waits for MCP messages on stdin. That is expected; your AI client starts and talks to it.
+Running `repoquiver` with no flags starts the server and waits for MCP messages on stdin. That is expected; your AI client starts and talks to it.
 
 ## Connect your AI client
 
 Every client needs the same two things: the path to the binary and the project to index. Pass the project with `--project` (or the `PROJECT_PATH` environment variable). If you leave it out, the server indexes its working directory, which some clients set to your workspace and others (such as Claude Desktop) do not.
 
-Replace `/path/to/ai-codebase-brain` with the binary's absolute path (`which ai-codebase-brain`, or `where ai-codebase-brain` on Windows) and `/path/to/project` with your repository.
+Replace `/path/to/repoquiver` with the binary's absolute path (`which repoquiver`, or `where repoquiver` on Windows) and `/path/to/project` with your repository.
 
 ### Claude Code
 
 ```bash
-claude mcp add --transport stdio codebase-brain -- /path/to/ai-codebase-brain --project /path/to/project
+claude mcp add --transport stdio repoquiver -- /path/to/repoquiver --project /path/to/project
 ```
 
 Add `--scope project` to store the entry in the repository's `.mcp.json` so your team shares it. Run `/mcp` inside Claude Code to confirm the server is connected.
@@ -116,8 +116,8 @@ Edit `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/
 ```json
 {
   "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/ai-codebase-brain",
+    "repoquiver": {
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
@@ -131,8 +131,8 @@ Create `.cursor/mcp.json` in the project (or `~/.cursor/mcp.json` for all projec
 ```json
 {
   "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/ai-codebase-brain",
+    "repoquiver": {
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
@@ -146,9 +146,9 @@ Create `.vscode/mcp.json` in the workspace. VS Code fills in `${workspaceFolder}
 ```json
 {
   "servers": {
-    "codebase-brain": {
+    "repoquiver": {
       "type": "stdio",
-      "command": "/path/to/ai-codebase-brain",
+      "command": "/path/to/repoquiver",
       "args": ["--project", "${workspaceFolder}"]
     }
   }
@@ -162,8 +162,8 @@ Edit `~/.codeium/windsurf/mcp_config.json`:
 ```json
 {
   "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/ai-codebase-brain",
+    "repoquiver": {
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
@@ -177,9 +177,9 @@ Add to `settings.json` (Zed calls MCP servers "context servers"):
 ```json
 {
   "context_servers": {
-    "codebase-brain": {
+    "repoquiver": {
       "source": "custom",
-      "command": "/path/to/ai-codebase-brain",
+      "command": "/path/to/repoquiver",
       "args": ["--project", "/path/to/project"]
     }
   }
@@ -191,14 +191,14 @@ Older Zed releases nest the command as `"command": { "path": "...", "args": [...
 ### OpenAI Codex CLI
 
 ```bash
-codex mcp add codebase-brain -- /path/to/ai-codebase-brain --project /path/to/project
+codex mcp add repoquiver -- /path/to/repoquiver --project /path/to/project
 ```
 
 Or add it to `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.codebase-brain]
-command = "/path/to/ai-codebase-brain"
+[mcp_servers.repoquiver]
+command = "/path/to/repoquiver"
 args = ["--project", "/path/to/project"]
 ```
 
@@ -338,7 +338,7 @@ workers: 8
 ```
 
 ```bash
-ai-codebase-brain --config /home/me/src/my-app/config.yaml
+repoquiver --config /home/me/src/my-app/config.yaml
 ```
 
 Other flags: `--version`, `--list-tools`, and `--help`.
@@ -349,14 +349,14 @@ Other flags: `--version`, `--list-tools`, and `--help`.
 
 | Location | Contents |
 |----------|----------|
-| `<project>/.ai-codebase-brain/index/` | The persisted index, which includes a copy of each indexed source file |
-| `<project>/.ai-codebase-brain/sessions/` | One JSON file per session, containing the messages you stored |
-| `<project>/.ai-codebase-brain/.gitignore` | Created automatically; ignores the whole directory so it is never committed |
-| User config directory, `ai-codebase-brain/projects.json` | Cross-project history: project paths, languages, session counts, and notes. Linux: `~/.config/ai-codebase-brain`; macOS: `~/Library/Application Support/ai-codebase-brain`; Windows: `%AppData%\ai-codebase-brain` |
+| `<project>/.repoquiver/index/` | The persisted index, which includes a copy of each indexed source file |
+| `<project>/.repoquiver/sessions/` | One JSON file per session, containing the messages you stored |
+| `<project>/.repoquiver/.gitignore` | Created automatically; ignores the whole directory so it is never committed |
+| User config directory, `repoquiver/projects.json` | Cross-project history: project paths, languages, session counts, and notes. Linux: `~/.config/repoquiver`; macOS: `~/Library/Application Support/repoquiver`; Windows: `%AppData%\repoquiver` |
 
-Directories are created with owner-only permissions. Delete `.ai-codebase-brain` at any time; the index is rebuilt on the next start.
+Directories are created with owner-only permissions. Delete `.repoquiver` at any time; the index is rebuilt on the next start.
 
-Versions before 1.2 used a folder named `.ai-coder-context`. On startup, the server renames it to `.ai-codebase-brain`, so the existing index and sessions carry over. If an older server is still running on the same project, the folder is used where it is and renamed on a later start, so the older server keeps working.
+Earlier versions used folders named `.ai-codebase-brain` or `.ai-coder-context`. On startup, the server renames an existing legacy folder to `.repoquiver`, so the existing index and sessions carry over. If an older server is still running on the same project, the folder is used where it is and renamed on a later start, so the older server keeps working.
 
 **Safety measures:**
 
@@ -366,7 +366,7 @@ Versions before 1.2 used a folder named `.ai-coder-context`. On startup, the ser
 - Responses are capped (about 100,000 characters, diffs at 60,000; `get_task_context` is bounded by its token budget) so one call cannot flood the assistant's context.
 - A crash inside one tool is reported as an error for that call; the server keeps running.
 
-The index contains your source code, and sessions contain whatever you store in them. Treat `.ai-codebase-brain` like the repository itself.
+The index contains your source code, and sessions contain whatever you store in them. Treat `.repoquiver` like the repository itself.
 
 ## Language support
 
@@ -418,15 +418,15 @@ To check the server by hand, send it an MCP `initialize` request:
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
-  | ai-codebase-brain --project .
+  | repoquiver --project .
 ```
 
-A JSON response that includes `"serverInfo":{"name":"AI Codebase Brain",...}` means the server works. Logs go to stderr; stdout is reserved for the protocol.
+A JSON response that includes `"serverInfo":{"name":"RepoQuiver",...}` means the server works. Logs go to stderr; stdout is reserved for the protocol.
 
 ## Development
 
 ```bash
-make build    # build ./ai-codebase-brain
+make build    # build ./repoquiver
 make test     # go test ./...
 make race     # tests with the race detector
 make check    # vet + tests + race detector
@@ -439,7 +439,7 @@ To add a tool, append a `toolSpec` in `internal/mcp/tools.go` and implement its 
 ## Project layout
 
 ```
-cmd/ai-codebase-brain/   entry point: flags, config, stdio server
+cmd/repoquiver/          entry point: flags, config, stdio server
 internal/
   mcp/                   tool definitions, handlers, runtime wiring
   indexer/               scanning, freshness, ranking, import resolution

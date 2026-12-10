@@ -57,7 +57,7 @@ func DefaultDir() (string, error) {
 		}
 		base = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "ai-codebase-brain"), nil
+	return filepath.Join(base, "repoquiver"), nil
 }
 
 func NewIndex(storageDir string) (*Index, error) {

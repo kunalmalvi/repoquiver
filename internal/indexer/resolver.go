@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/graph"
 )
 
 // importResolver maps raw import strings to indexed files in the project.

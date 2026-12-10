@@ -3,7 +3,7 @@ package storage
 import (
 	"testing"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/graph"
 )
 
 func TestBadgerReplacesGenerations(t *testing.T) {

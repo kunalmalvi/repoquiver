@@ -95,7 +95,7 @@ Depends on:
 Used by:
   - internal/mcp/handlers.go (distance 1)
   - internal/mcp/runtime.go (distance 1)
-  - cmd/ai-codebase-brain/main.go (distance 2)
+  - cmd/repoquiver/main.go (distance 2)
 ```
 
 ## Edits are picked up automatically

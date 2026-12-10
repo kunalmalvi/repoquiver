@@ -1,8 +1,9 @@
-# Binaries (anchored so the cmd/ai-codebase-brain directory is not ignored)
+# Binaries (anchored so the cmd/repoquiver directory is not ignored)
 *.exe
 *.dll
 *.so
 *.dylib
+/repoquiver
 /ai-codebase-brain
 /codebase-brain
 /ai-coder-context-server
@@ -34,8 +35,9 @@ Thumbs.db
 /dist/
 
 # Local index and sessions created when the server indexes this repository
+.repoquiver/
+# Same data under names used by earlier versions
 .ai-codebase-brain/
-# Same data under the name used before version 1.2
 .ai-coder-context/
 
 # Config with secrets

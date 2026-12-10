@@ -1,4 +1,4 @@
-// Command ai-codebase-brain is a Model Context Protocol server that gives AI
+// Command repoquiver is a Model Context Protocol server that gives AI
 // coding assistants an always-current index of a codebase. It speaks MCP over
 // stdin/stdout; logs go to stderr.
 package main
@@ -11,10 +11,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/mcp"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/watcher"
+	"github.com/kunalmalvi/repoquiver/internal/config"
+	"github.com/kunalmalvi/repoquiver/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/mcp"
+	"github.com/kunalmalvi/repoquiver/internal/watcher"
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -26,7 +26,7 @@ func main() {
 }
 
 func run(args []string) int {
-	flags := flag.NewFlagSet("ai-codebase-brain", flag.ContinueOnError)
+	flags := flag.NewFlagSet("repoquiver", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	projectFlag := flags.String("project", "", "project directory to index (overrides PROJECT_PATH)")
 	configFlag := flags.String("config", "", "YAML config file (overrides CONFIG_PATH)")
@@ -36,8 +36,8 @@ func run(args []string) int {
 	versionFlag := flags.Bool("version", false, "print the version and exit")
 	listToolsFlag := flags.Bool("list-tools", false, "print the tool names and exit")
 	flags.Usage = func() {
-		fmt.Fprintf(os.Stderr, "AI Codebase Brain %s - MCP server for code context\n\n", version)
-		fmt.Fprintf(os.Stderr, "Usage: ai-codebase-brain [flags]\n\nThe server speaks MCP over stdio; configure it as a command in your AI client.\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "RepoQuiver %s - MCP server for code context\n\n", version)
+		fmt.Fprintf(os.Stderr, "Usage: repoquiver [flags]\n\nThe server speaks MCP over stdio; configure it as a command in your AI client.\n\nFlags:\n")
 		flags.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nEnvironment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR\n")
 	}
@@ -48,7 +48,7 @@ func run(args []string) int {
 		return 2
 	}
 	if *versionFlag {
-		fmt.Println("ai-codebase-brain", version)
+		fmt.Println("repoquiver", version)
 		return 0
 	}
 	if *listToolsFlag {
@@ -79,7 +79,7 @@ func run(args []string) int {
 	}
 
 	mcpServer := server.NewMCPServer(
-		"AI Codebase Brain",
+		"RepoQuiver",
 		version,
 		server.WithToolCapabilities(false),
 		server.WithInstructions(mcp.Instructions),
@@ -108,7 +108,7 @@ func run(args []string) int {
 	}
 	mcp.WarmUp()
 
-	logger.Info("AI Codebase Brain %s serving MCP over stdio for %s", version, cfg.ProjectPath)
+	logger.Info("RepoQuiver %s serving MCP over stdio for %s", version, cfg.ProjectPath)
 	if err := server.ServeStdio(mcpServer); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("server stopped: %v", err)
 		return 1

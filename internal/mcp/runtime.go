@@ -8,15 +8,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/git"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/monorepo"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/project"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/session"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/smartsearch"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/token"
+	"github.com/kunalmalvi/repoquiver/internal/config"
+	"github.com/kunalmalvi/repoquiver/internal/git"
+	"github.com/kunalmalvi/repoquiver/internal/indexer"
+	"github.com/kunalmalvi/repoquiver/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/monorepo"
+	"github.com/kunalmalvi/repoquiver/internal/project"
+	"github.com/kunalmalvi/repoquiver/internal/session"
+	"github.com/kunalmalvi/repoquiver/internal/smartsearch"
+	"github.com/kunalmalvi/repoquiver/internal/token"
 )
 
 const maxToolFileBytes = 5 << 20

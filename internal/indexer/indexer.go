@@ -23,11 +23,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/parser"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
+	"github.com/kunalmalvi/repoquiver/internal/config"
+	"github.com/kunalmalvi/repoquiver/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/parser"
+	"github.com/kunalmalvi/repoquiver/internal/storage"
 )
 
 const (

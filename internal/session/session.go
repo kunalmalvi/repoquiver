@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
-	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/datadir"
+	"github.com/kunalmalvi/repoquiver/internal/logger"
 )
 
 type Message struct {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
+	"github.com/kunalmalvi/repoquiver/internal/storage"
 )
 
 func writeFile(t *testing.T, root, rel, content string) {

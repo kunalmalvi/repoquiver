@@ -1,4 +1,4 @@
-# Cross-platform release builds for AI Codebase Brain.
+# Cross-platform release builds for RepoQuiver.
 # Usage: .\build.ps1 [-Version 1.2.0]
 
 param(
@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Binary = "ai-codebase-brain"
+$Binary = "repoquiver"
 
 if (-not $Version) {
     $Version = (git describe --tags --always --dirty 2>$null)
@@ -34,7 +34,7 @@ foreach ($plat in $platforms) {
     Write-Host "  $($plat.GOOS)/$($plat.GOARCH) -> $output" -ForegroundColor Yellow
     $env:GOOS = $plat.GOOS
     $env:GOARCH = $plat.GOARCH
-    & go build -ldflags="-s -w -X main.version=$Version" -o $output ./cmd/ai-codebase-brain
+    & go build -ldflags="-s -w -X main.version=$Version" -o $output ./cmd/repoquiver
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Build failed for $($plat.GOOS)/$($plat.GOARCH)" -ForegroundColor Red
         exit 1
