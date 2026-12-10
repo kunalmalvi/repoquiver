@@ -29,13 +29,16 @@ function riskColorClass(risk: ParsedImpactReport['riskLevel']): string {
 
 export function ImpactReviewView({
   projectFiles,
-  initialFile = 'internal/graph/graph.go',
+  initialFile = '',
   initialSymbol = '',
 }: ImpactReviewViewProps) {
   const [tab, setTab] = useState<ImpactTab>('impact');
 
+  const topFile =
+    [...projectFiles].sort((a, b) => b.usedBy - a.usedBy || b.symbols - a.symbols)[0]?.path ?? '';
+
   // Impact Analysis state
-  const [impactFile, setImpactFile] = useState(initialFile || 'internal/graph/graph.go');
+  const [impactFile, setImpactFile] = useState(initialFile || topFile);
   const [impactSymbol, setImpactSymbol] = useState(initialSymbol);
   const [impactDepth, setImpactDepth] = useState(3);
   const [impactRaw, setImpactRaw] = useState('');
@@ -50,7 +53,7 @@ export function ImpactReviewView({
   const [reviewDuration, setReviewDuration] = useState(0);
 
   // Static Code Analysis state
-  const [analysisFile, setAnalysisFile] = useState(initialFile || 'internal/mcp/handlers.go');
+  const [analysisFile, setAnalysisFile] = useState(initialFile || topFile);
   const [includePatterns, setIncludePatterns] = useState(true);
   const [analysisRaw, setAnalysisRaw] = useState('');
   const [analysisDuration, setAnalysisDuration] = useState(0);
@@ -145,14 +148,15 @@ export function ImpactReviewView({
   }
 
   useEffect(() => {
-    const nextFile = initialFile || 'internal/graph/graph.go';
+    const nextFile = initialFile || topFile;
+    if (!nextFile) return;
     setTab('impact');
     setImpactFile(nextFile);
     setImpactSymbol(initialSymbol);
     setAnalysisFile(nextFile);
     void runImpact(nextFile, initialSymbol);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialFile, initialSymbol]);
+  }, [initialFile, initialSymbol, topFile]);
 
   return (
     <div className="space-y-5">

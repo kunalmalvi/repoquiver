@@ -10,7 +10,7 @@ interface TaskContextViewProps {
 }
 
 export function TaskContextView({ projectFiles }: TaskContextViewProps) {
-  const [task, setTask] = useState('Improve blast-radius impact analysis and PageRank ranking');
+  const [task, setTask] = useState('');
   const [anchorFile, setAnchorFile] = useState('');
   const [scope, setScope] = useState('');
   const [maxTokens, setMaxTokens] = useState(6000);

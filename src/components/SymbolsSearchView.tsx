@@ -8,39 +8,43 @@ import { CopyButton } from './CopyButton';
 type SearchMode = 'symbols' | 'references' | 'code';
 
 interface SymbolsSearchViewProps {
+  workspaceKey: string;
   initialMode?: SearchMode;
   initialReferenceSymbol?: string;
   initialReferenceFile?: string;
   onInspectImpact: (filePath: string, symbol?: string) => void;
+  onOpenFile: (filePath: string) => void;
 }
 
 export function SymbolsSearchView({
+  workspaceKey,
   initialMode = 'symbols',
   initialReferenceSymbol = '',
   initialReferenceFile = '',
   onInspectImpact,
+  onOpenFile,
 }: SymbolsSearchViewProps) {
   const [mode, setMode] = useState<SearchMode>(initialMode);
 
-  // Symbol search state
-  const [symbolQuery, setSymbolQuery] = useState('FindSymbols');
+  // Symbol search state — defaults dynamically without hardcoded project-specific names
+  const [symbolQuery, setSymbolQuery] = useState('');
   const [symbolKind, setSymbolKind] = useState('');
   const [symbolLang, setSymbolLang] = useState('');
-  const [exportedOnly, setExportedOnly] = useState(false);
+  const [exportedOnly, setExportedOnly] = useState(true);
   const [includeBody, setIncludeBody] = useState(false);
   const [symbolResults, setSymbolResults] = useState<ParsedSymbolMatch[]>([]);
   const [symbolRaw, setSymbolRaw] = useState('');
   const [symbolMeta, setSymbolMeta] = useState('');
 
   // References state
-  const [refSymbol, setRefSymbol] = useState(initialReferenceSymbol || 'RankFiles');
+  const [refSymbol, setRefSymbol] = useState(initialReferenceSymbol);
   const [refFile, setRefFile] = useState(initialReferenceFile);
   const [refIncludeTests, setRefIncludeTests] = useState(true);
   const [refOutput, setRefOutput] = useState('');
   const [refMeta, setRefMeta] = useState('');
 
   // Code search state
-  const [codeQuery, setCodeQuery] = useState('PageRank');
+  const [codeQuery, setCodeQuery] = useState('');
   const [codeScope, setCodeScope] = useState('');
   const [codeLang, setCodeLang] = useState('');
   const [codeExclude, setCodeExclude] = useState('');
@@ -156,11 +160,13 @@ export function SymbolsSearchView({
       setRefSymbol(initialReferenceSymbol);
       setRefFile(initialReferenceFile);
       void runFindReferences(initialReferenceSymbol, initialReferenceFile);
-    } else if (!symbolRaw && mode === 'symbols') {
-      void runSymbolSearch('FindSymbols');
+    } else {
+      // Load real exported symbols from the active repository automatically
+      setSymbolQuery('New');
+      void runSymbolSearch('New');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialReferenceSymbol, initialReferenceFile]);
+  }, [workspaceKey, initialReferenceSymbol, initialReferenceFile]);
 
   function handleJumpToReferences(sym: ParsedSymbolMatch) {
     setMode('references');
@@ -497,6 +503,14 @@ export function SymbolsSearchView({
                     </div>
 
                     <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile(sym.filePath)}
+                        className="text-xs font-medium text-slate-700 hover:text-blue-700 whitespace-nowrap"
+                        aria-label={`Open source file ${sym.filePath}`}
+                      >
+                        Source
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleJumpToReferences(sym)}

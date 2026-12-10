@@ -16,11 +16,21 @@ export interface McpToolDefinition {
   };
 }
 
+export interface WorkspaceInfo {
+  id: string;
+  name: string;
+  path: string;
+  source: 'local' | 'cloned';
+  repoUrl?: string;
+}
+
 export interface HealthResponse {
   ok: boolean;
   ready: boolean;
   projectPath: string;
+  engineMode?: 'go-mcp' | 'native-engine';
   toolCount: number;
+  workspaces?: WorkspaceInfo[];
   serverInfo?: {
     name?: string;
     version?: string;
@@ -35,21 +45,43 @@ export interface ToolCallResponse {
   durationMs: number;
 }
 
+export interface SourceSymbol {
+  name: string;
+  qualifiedName: string;
+  kind: string;
+  exported: boolean;
+  line: number;
+  endLine: number;
+  signature: string;
+  doc: string;
+}
+
+export interface SourceFileResponse {
+  path: string;
+  language: string;
+  tokens: number;
+  lineCount: number;
+  content: string;
+  symbols: SourceSymbol[];
+  imports: string[];
+  dependents: string[];
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
   const res = await fetch('/api/health');
+  const data = (await res.json().catch(() => ({}))) as HealthResponse;
   if (!res.ok) {
-    throw new Error(`Health check failed (${res.status})`);
+    throw new Error(data.error || `Health check failed (${res.status})`);
   }
-  return (await res.json()) as HealthResponse;
+  return data;
 }
 
 export async function fetchTools(): Promise<McpToolDefinition[]> {
   const res = await fetch('/api/tools');
+  const data = (await res.json().catch(() => ({}))) as { tools?: McpToolDefinition[]; error?: string };
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error((body as { error?: string }).error || `Failed to load tools (${res.status})`);
+    throw new Error(data.error || `Failed to load tools (${res.status})`);
   }
-  const data = (await res.json()) as { tools: McpToolDefinition[] };
   return data.tools ?? [];
 }
 
@@ -74,4 +106,84 @@ export async function callMcpTool(
     isError: Boolean(data.isError),
     durationMs: typeof data.durationMs === 'number' ? data.durationMs : 0,
   };
+}
+
+export async function fetchSourceFile(filePath: string): Promise<SourceFileResponse> {
+  const res = await fetch(`/api/file?path=${encodeURIComponent(filePath)}`);
+  const data = (await res.json().catch(() => ({}))) as SourceFileResponse & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Could not read ${filePath}`);
+  }
+  return data;
+}
+
+export async function cloneWorkspaceRepo(url: string): Promise<{ active: WorkspaceInfo; workspaces: WorkspaceInfo[] }> {
+  const res = await fetch('/api/workspaces/clone', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    active?: WorkspaceInfo;
+    workspaces?: WorkspaceInfo[];
+    error?: string;
+  };
+  if (!res.ok || !data.active) {
+    throw new Error(data.error || 'Failed to clone repository');
+  }
+  return { active: data.active, workspaces: data.workspaces ?? [] };
+}
+
+export async function switchWorkspaceDir(targetPath: string): Promise<{ active: WorkspaceInfo; workspaces: WorkspaceInfo[] }> {
+  const res = await fetch('/api/workspaces/switch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: targetPath }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    active?: WorkspaceInfo;
+    workspaces?: WorkspaceInfo[];
+    error?: string;
+  };
+  if (!res.ok || !data.active) {
+    throw new Error(data.error || 'Failed to switch workspace');
+  }
+  return { active: data.active, workspaces: data.workspaces ?? [] };
+}
+
+export interface AuditFinding {
+  file: string;
+  line: number;
+  category: string;
+  severity: 'error' | 'warning' | 'info';
+  pattern: string;
+  content: string;
+}
+
+export interface ComplexityHotspot {
+  file: string;
+  name: string;
+  line: number;
+  complexity: number;
+  language: string;
+}
+
+export interface RepositoryAuditReport {
+  scannedFiles: number;
+  durationMs: number;
+  findings: AuditFinding[];
+  countsBySeverity: { error: number; warning: number; info: number };
+  complexityHotspots: ComplexityHotspot[];
+  circularDependencies: string[][];
+  orphanFiles: Array<{ path: string; language: string; lines: number; symbols: number }>;
+  directories: Array<{ directory: string; files: number; symbols: number; tokens: number }>;
+}
+
+export async function fetchRepositoryAudit(): Promise<RepositoryAuditReport> {
+  const res = await fetch('/api/audit');
+  const data = (await res.json().catch(() => ({}))) as RepositoryAuditReport & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Audit failed (${res.status})`);
+  }
+  return data;
 }

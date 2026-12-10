@@ -15,6 +15,7 @@ interface OverviewViewProps {
   loadingOverview: boolean;
   onRefreshRepoMap: (opts: { scope: string; maxTokens: number; maxFiles: number }) => void;
   onInspectImpact: (filePath: string) => void;
+  onOpenFile: (filePath: string) => void;
 }
 
 export function OverviewView({
@@ -28,6 +29,7 @@ export function OverviewView({
   loadingOverview,
   onRefreshRepoMap,
   onInspectImpact,
+  onOpenFile,
 }: OverviewViewProps) {
   const [scope, setScope] = useState('');
   const [maxTokens, setMaxTokens] = useState(3000);
@@ -210,9 +212,14 @@ export function OverviewView({
                   {topConnected.map((file) => (
                     <tr key={file.path} className="transition-colors hover:bg-slate-50">
                       <td className="max-w-[200px] px-4 py-2.5 sm:max-w-none sm:px-5">
-                        <div className="font-mono text-slate-900 truncate" title={file.path}>
+                        <button
+                          type="button"
+                          onClick={() => onOpenFile(file.path)}
+                          className="block max-w-full text-left font-mono text-slate-900 truncate hover:text-blue-700"
+                          title={file.path}
+                        >
                           {file.path}
-                        </div>
+                        </button>
                         <div className="text-[11px] text-slate-500">
                           {file.language} · {file.imports} imports
                         </div>
@@ -305,9 +312,14 @@ export function OverviewView({
                       return (
                         <tr key={item.path} className="transition-colors hover:bg-slate-50">
                           <td className="max-w-[200px] px-4 py-2.5 sm:max-w-none sm:px-5">
-                            <div className="font-mono text-slate-900 truncate" title={item.path}>
+                            <button
+                              type="button"
+                              onClick={() => onOpenFile(item.path)}
+                              className="block max-w-full text-left font-mono text-slate-900 truncate hover:text-blue-700"
+                              title={item.path}
+                            >
                               {item.path}
-                            </div>
+                            </button>
                             <div className="text-[11px] text-slate-500 tabular-nums">
                               {share}% of total codebase tokens
                             </div>
@@ -352,9 +364,14 @@ export function OverviewView({
                   {hotspots.slice(0, 8).map((spot) => (
                     <tr key={spot.path} className="transition-colors hover:bg-slate-50">
                       <td className="max-w-[200px] px-4 py-2.5 sm:max-w-none sm:px-5">
-                        <div className="font-mono text-slate-900 truncate" title={spot.path}>
+                        <button
+                          type="button"
+                          onClick={() => onOpenFile(spot.path)}
+                          className="block max-w-full text-left font-mono text-slate-900 truncate hover:text-blue-700"
+                          title={spot.path}
+                        >
                           {spot.path}
-                        </div>
+                        </button>
                         <div className="text-[11px] text-slate-500 tabular-nums">
                           +{formatNumber(spot.additions)} / -{formatNumber(spot.deletions)} lines · used by {spot.usedBy}
                         </div>

@@ -1,16 +1,27 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Compass,
+  FileCode2,
+  FolderGit2,
   Menu,
+  MessageSquareText,
   Package,
+  Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Wrench,
   X,
   Zap,
 } from 'lucide-react';
-import { callMcpTool, fetchHealth, fetchTools } from './lib/mcpClient';
-import type { HealthResponse, McpToolDefinition } from './lib/mcpClient';
+import {
+  callMcpTool,
+  cloneWorkspaceRepo,
+  fetchHealth,
+  fetchTools,
+  switchWorkspaceDir,
+} from './lib/mcpClient';
+import type { HealthResponse, McpToolDefinition, WorkspaceInfo } from './lib/mcpClient';
 import {
   parseHotspots,
   parseProjectFiles,
@@ -22,12 +33,23 @@ import type {
   ParsedTokenStats,
 } from './utils/mcpParsers';
 import { OverviewView } from './components/OverviewView';
+import { CodeExplorerView } from './components/CodeExplorerView';
 import { SymbolsSearchView } from './components/SymbolsSearchView';
 import { ImpactReviewView } from './components/ImpactReviewView';
+import { AuditHealthView } from './components/AuditHealthView';
 import { TaskContextView } from './components/TaskContextView';
+import { SessionsTokensView } from './components/SessionsTokensView';
 import { ToolCatalogView } from './components/ToolCatalogView';
 
-type SectionId = 'overview' | 'symbols' | 'impact' | 'context' | 'catalog';
+type SectionId =
+  | 'overview'
+  | 'explorer'
+  | 'symbols'
+  | 'impact'
+  | 'audit'
+  | 'context'
+  | 'sessions'
+  | 'catalog';
 
 const NAV_ITEMS: Array<{
   id: SectionId;
@@ -36,9 +58,12 @@ const NAV_ITEMS: Array<{
   icon: typeof Compass;
 }> = [
   { id: 'overview', label: 'Overview & Map', breadcrumb: 'Overview & Repo Map', icon: Compass },
+  { id: 'explorer', label: 'Code Explorer', breadcrumb: 'Code Explorer & Graph', icon: FileCode2 },
   { id: 'symbols', label: 'Symbols & Search', breadcrumb: 'Symbols & Search', icon: Search },
   { id: 'impact', label: 'Impact & Review', breadcrumb: 'Impact & Change Review', icon: Zap },
+  { id: 'audit', label: 'Audit & Health', breadcrumb: 'Repository Audit & Health', icon: ShieldCheck },
   { id: 'context', label: 'Task Context', breadcrumb: 'Task Context Packer', icon: Package },
+  { id: 'sessions', label: 'Sessions & Tokens', breadcrumb: 'Sessions & Context Optimizer', icon: MessageSquareText },
   { id: 'catalog', label: 'Tool Catalog', breadcrumb: 'MCP Tool Catalog', icon: Wrench },
 ];
 
@@ -47,6 +72,7 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [tools, setTools] = useState<McpToolDefinition[]>([]);
   const [stats, setStats] = useState<ParsedTokenStats | null>(null);
   const [projectFiles, setProjectFiles] = useState<ParsedProjectFile[]>([]);
@@ -61,9 +87,19 @@ export default function App() {
   const [reindexMessage, setReindexMessage] = useState('');
   const [fatalError, setFatalError] = useState('');
 
+  // Live Git repository clone dialog state
+  const [cloneModalOpen, setCloneModalOpen] = useState(false);
+  const [cloneUrl, setCloneUrl] = useState('');
+  const [cloning, setCloning] = useState(false);
+  const [cloneError, setCloneError] = useState('');
+
   // Cross-view drill-down targets
+  const [explorerTarget, setExplorerTarget] = useState<{ file: string; line?: number }>({
+    file: '',
+    line: undefined,
+  });
   const [impactTarget, setImpactTarget] = useState<{ file: string; symbol: string }>({
-    file: 'internal/graph/graph.go',
+    file: '',
     symbol: '',
   });
 
@@ -98,11 +134,12 @@ export default function App() {
     try {
       const [healthRes, toolsRes] = await Promise.all([fetchHealth(), fetchTools()]);
       setHealth(healthRes);
+      if (healthRes.workspaces) setWorkspaces(healthRes.workspaces);
       setTools(toolsRes);
 
       const [statsRes, graphRes, hotspotsRes, mapRes] = await Promise.all([
         callMcpTool('get_token_stats', {}),
-        callMcpTool('get_project_graph', { limit: 250 }),
+        callMcpTool('get_project_graph', { limit: 500 }),
         callMcpTool('get_code_hotspots', { days: 90, limit: 15 }),
         callMcpTool('get_repo_map', { max_tokens: 3000, max_files: 30 }),
       ]);
@@ -113,12 +150,23 @@ export default function App() {
       if (!graphRes.isError) {
         const parsedFiles = parseProjectFiles(graphRes.text);
         setProjectFiles(parsedFiles);
-        if (parsedFiles.length > 0 && !parsedFiles.some((f) => f.path === 'internal/graph/graph.go')) {
-          setImpactTarget({ file: parsedFiles[0].path, symbol: '' });
-        }
+        const topFile =
+          [...parsedFiles].sort((a, b) => b.usedBy - a.usedBy || b.symbols - a.symbols)[0]?.path ?? '';
+        setImpactTarget((prev) =>
+          prev.file && parsedFiles.some((f) => f.path === prev.file)
+            ? prev
+            : { file: topFile, symbol: '' }
+        );
+        setExplorerTarget((prev) =>
+          prev.file && parsedFiles.some((f) => f.path === prev.file)
+            ? prev
+            : { file: topFile, line: undefined }
+        );
       }
       if (!hotspotsRes.isError) {
         setHotspots(parseHotspots(hotspotsRes.text));
+      } else {
+        setHotspots([]);
       }
       if (mapRes.isError) {
         setRepoMapError(mapRes.text);
@@ -127,7 +175,7 @@ export default function App() {
       }
     } catch (err) {
       setFatalError(
-        err instanceof Error ? err.message : 'Could not connect to the RepoQuiver MCP backend.'
+        err instanceof Error ? err.message : 'Could not connect to the RepoQuiver engine.'
       );
     } finally {
       setLoadingOverview(false);
@@ -157,16 +205,64 @@ export default function App() {
     }
   }
 
+  async function handleSwitchWorkspace(targetPath: string) {
+    if (!targetPath || targetPath === health?.projectPath) return;
+    setLoadingOverview(true);
+    setFatalError('');
+    try {
+      const res = await switchWorkspaceDir(targetPath);
+      setWorkspaces(res.workspaces);
+      setImpactTarget({ file: '', symbol: '' });
+      setExplorerTarget({ file: '', line: undefined });
+      await loadWorkspaceData();
+    } catch (err) {
+      setFatalError(err instanceof Error ? err.message : 'Failed to switch workspace');
+      setLoadingOverview(false);
+    }
+  }
+
+  async function handleCloneRepo(e: React.FormEvent) {
+    e.preventDefault();
+    if (!cloneUrl.trim()) {
+      setCloneError('Enter a public https:// Git repository URL.');
+      return;
+    }
+    setCloning(true);
+    setCloneError('');
+    try {
+      const res = await cloneWorkspaceRepo(cloneUrl.trim());
+      setWorkspaces(res.workspaces);
+      setCloneUrl('');
+      setCloneModalOpen(false);
+      setImpactTarget({ file: '', symbol: '' });
+      setExplorerTarget({ file: '', line: undefined });
+      await loadWorkspaceData();
+    } catch (err) {
+      setCloneError(err instanceof Error ? err.message : 'Failed to clone repository');
+    } finally {
+      setCloning(false);
+    }
+  }
+
   function handleInspectImpact(filePath: string, symbol = '') {
     setImpactTarget({ file: filePath, symbol });
     setSection('impact');
     setMobileNavOpen(false);
   }
 
+  function handleOpenFile(filePath: string, line?: number) {
+    setExplorerTarget({ file: filePath, line });
+    setSection('explorer');
+    setMobileNavOpen(false);
+  }
+
   const currentNav = NAV_ITEMS.find((item) => item.id === section) ?? NAV_ITEMS[0];
-  const projectLabel = health?.projectPath
-    ? health.projectPath.split('/').filter(Boolean).pop() || health.projectPath
-    : 'Repository';
+  const activeWorkspace = workspaces.find((w) => w.path === health?.projectPath);
+  const projectLabel =
+    activeWorkspace?.name ||
+    (health?.projectPath
+      ? health.projectPath.split('/').filter(Boolean).pop() || health.projectPath
+      : 'Repository');
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
@@ -210,12 +306,52 @@ export default function App() {
           })}
         </nav>
 
-        <div className="border-t border-slate-200 px-5 py-4 text-[11px] text-slate-500">
-          <div className="font-mono text-slate-700 truncate" title={health?.projectPath}>
-            {projectLabel}
+        {/* Active Workspace & Live Git Clone Switcher */}
+        <div className="border-t border-slate-200 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+              Workspace
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setCloneError('');
+                setCloneModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-900"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Clone repo</span>
+            </button>
           </div>
-          <div className="mt-1">
-            {health?.serverInfo?.version ? `MCP ${health.serverInfo.version}` : 'MCP stdio server'}
+
+          {workspaces.length > 1 ? (
+            <>
+              <label htmlFor="workspace-select" className="sr-only">
+                Active repository workspace
+              </label>
+              <select
+                id="workspace-select"
+                value={health?.projectPath ?? ''}
+                onChange={(e) => void handleSwitchWorkspace(e.target.value)}
+                className="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 font-mono text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
+              >
+                {workspaces.map((ws) => (
+                  <option key={ws.path} value={ws.path}>
+                    {ws.name}
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <div className="flex items-center gap-2 font-mono text-xs text-slate-800 truncate" title={health?.projectPath}>
+              <FolderGit2 className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              <span className="truncate">{projectLabel}</span>
+            </div>
+          )}
+
+          <div className="text-[11px] text-slate-500">
+            {health?.serverInfo?.version ? `MCP ${health.serverInfo.version}` : 'MCP Engine'}
             {tools.length > 0 ? ` · ${tools.length} tools` : ''}
           </div>
         </div>
@@ -272,6 +408,86 @@ export default function App() {
                 );
               })}
             </nav>
+            <div className="border-t border-slate-200 p-4">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileNavOpen(false);
+                  setCloneError('');
+                  setCloneModalOpen(true);
+                }}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white text-xs font-medium text-slate-800 hover:bg-slate-50"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Clone Git repository</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clone Live Git Repository Modal */}
+      {cloneModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Clone Git repository"
+        >
+          <div className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900">Analyze a Public Git Repository</h2>
+              <button
+                type="button"
+                onClick={() => setCloneModalOpen(false)}
+                aria-label="Close clone dialog"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Clone any public Git repository over HTTPS to index its real source files, import graph, symbols, and git history live.
+            </p>
+            <form onSubmit={handleCloneRepo} className="mt-4 space-y-3">
+              <div>
+                <label htmlFor="clone-repo-url" className="block text-xs font-medium text-slate-700">
+                  Repository URL (HTTPS)
+                </label>
+                <input
+                  id="clone-repo-url"
+                  type="url"
+                  required
+                  value={cloneUrl}
+                  onChange={(e) => setCloneUrl(e.target.value)}
+                  placeholder="https://github.com/owner/repository"
+                  className="mt-1.5 h-9 w-full rounded-md border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                />
+              </div>
+
+              {cloneError && (
+                <div role="alert" className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {cloneError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCloneModalOpen(false)}
+                  className="h-8 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={cloning}
+                  className="h-8 rounded-md bg-blue-700 px-3.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50"
+                >
+                  {cloning ? 'Cloning & indexing...' : 'Clone & analyze'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -343,11 +559,25 @@ export default function App() {
               loadingOverview={loadingOverview}
               onRefreshRepoMap={(opts) => void loadRepoMap(opts)}
               onInspectImpact={(filePath) => handleInspectImpact(filePath)}
+              onOpenFile={(filePath) => handleOpenFile(filePath)}
+            />
+          )}
+
+          {section === 'explorer' && (
+            <CodeExplorerView
+              projectFiles={projectFiles}
+              initialFile={explorerTarget.file}
+              initialLine={explorerTarget.line}
+              onInspectImpact={(filePath, sym) => handleInspectImpact(filePath, sym)}
             />
           )}
 
           {section === 'symbols' && (
-            <SymbolsSearchView onInspectImpact={(filePath, sym) => handleInspectImpact(filePath, sym)} />
+            <SymbolsSearchView
+              workspaceKey={health?.projectPath ?? 'default'}
+              onInspectImpact={(filePath, sym) => handleInspectImpact(filePath, sym)}
+              onOpenFile={(filePath) => handleOpenFile(filePath)}
+            />
           )}
 
           {section === 'impact' && (
@@ -358,7 +588,16 @@ export default function App() {
             />
           )}
 
+          {section === 'audit' && (
+            <AuditHealthView
+              workspaceKey={health?.projectPath ?? 'default'}
+              onOpenFileAtLine={(filePath, line) => handleOpenFile(filePath, line)}
+            />
+          )}
+
           {section === 'context' && <TaskContextView projectFiles={projectFiles} />}
+
+          {section === 'sessions' && <SessionsTokensView />}
 
           {section === 'catalog' && <ToolCatalogView tools={tools} />}
         </main>
