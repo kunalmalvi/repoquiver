@@ -1,88 +1,87 @@
-# Examples & Autonomous Walkthrough
+# End-to-End Autonomous Walkthrough
 
-These examples show how an AI coding harness operates RepoQuiver **automatically** from session start through post-edit verification, using real tool outputs from this repository (covering all 40 tools and 16 supported languages). Long outputs are abridged with `...`.
+This walkthrough illustrates a complete engineering cycle where an AI coding harness installs, orients, checks impact, edits code, and synchronizes RepoQuiver automatically with zero manual indexing or prompting. Outputs are abridged with `...`.
 
 ---
 
-## 1. Zero-Input Autonomous Startup
+## Stage 1 — Zero-Touch Setup (`init` & `doctor`)
 
-On its first turn in a repository, the AI assistant automatically reads `repoquiver://brief` or calls `get_harness_brief(max_tokens: 2500)`:
+Either the developer or the AI coding agent runs one command in the target repository:
 
-```text
-# RepoQuiver Autonomous Harness Brief
-Project: /workspace/repoquiver
-Indexed: 92 files across 16 supported languages | Auto-Watch: active (debounced live sync)
-Git: branch main (clean working tree)
+```bash
+$ node /path/to/repoquiver/server/cli.ts init --project . --harness auto
+RepoQuiver 1.3.0 initialized for /workspace/acme-api
+  Transport: stdio-node
+  Harnesses: claude, cursor, universal
+  Files configured (6): .mcp.json, .claude/settings.json, CLAUDE.md, .cursor/mcp.json, .cursor/rules/repoquiver.mdc, AGENTS.md
+  Initial index: 148 source files ready (40 MCP tools)
+  Next: open your AI coding harness in this workspace — RepoQuiver operates automatically.
 
-## PageRank Architectural Skeleton (Top Files)
-1. internal/mcp/handlers.go (rank 0.142, 40 handlers)
-   func handleGetHarnessBrief(...)
-   func handleSyncAfterEdit(...)
-2. server/engine.ts (rank 0.118, class NativeRepoQuiverEngine)
-   class NativeRepoQuiverEngine
-   method syncAfterEdit(...)
-...
-
-## Recent Autonomous AI Memory
-- [2026-12-10] Added autonomous PostToolUse sync hook and 5 live MCP resources (0 security regressions, 0 circular imports)
+$ node /path/to/repoquiver/server/cli.ts doctor --project .
+RepoQuiver Doctor (1.3.0)
+  Node.js:            v22.x
+  Git:                git version 2.47.x
+  Project:            /workspace/acme-api
+  Indexed files:      148 (40 MCP tools ready)
+  Detected harnesses: claude, cursor, universal
+  Installed configs:  claude, cursor, universal
 ```
 
-No manual prompt or `index_project` call is needed — the assistant immediately knows the codebase architecture, active git state, and what previous sessions accomplished.
+---
+
+## Stage 2 — Autonomous First-Turn Orientation (`get_harness_brief`)
+
+When a new AI session opens, the harness automatically reads `repoquiver://brief` or calls `get_harness_brief(max_tokens: 2500)`:
+
+```text
+# Autonomous RepoQuiver Brief — repoquiver
+Workspace: /workspace/repoquiver
+Indexed files: 98 | Auto-Watch: active
+Git branch: main (0 uncommitted changes)
+Last recorded work: Added offline PostToolUse sync hook and discovery endpoints
+
+## Top Architectural Modules (PageRank)
+1. internal/mcp/handlers.go — 40 MCP tool handlers
+2. server/engine.ts — class NativeRepoQuiverEngine (16-language parser, PageRank, audit, syncAfterEdit)
+3. server/harnessConfig.ts — detectHarnesses, generateHarnessBundles, installAutoHarnesses
+...
+```
 
 ---
 
-## 2. Gathering Task Context Within a Token Budget
+## Stage 3 — Token-Budgeted Context & Symbol Lookup
 
-> "I need to add a maximum number of sessions. Gather the relevant code."
+Instead of reading dozens of files, the assistant calls `get_task_context` and `find_symbol`:
 
-The assistant calls `get_task_context(task: "add a max session count", max_tokens: 3000)`:
+```text
+get_task_context(task: "add configurable max session limit", max_tokens: 3000)
+```
 
-````text
-# Context for: add a max session count
-
+```text
+# Context for: add configurable max session limit
 ~2967 of 3000 tokens used: 1 full, 1 excerpts, 0 outlines; 14 more candidates omitted.
 
 1. internal/session/session.go (full, ~1840 tokens) - matches max, session
 2. internal/mcp/handlers.go (excerpt, ~1077 tokens) - matches max, session, count
-
-Also relevant (not included): internal/indexer/indexer.go, internal/project/index.go, ...
-
-## internal/session/session.go
-
-```go
-package session
-...
 ```
-
-## internal/mcp/handlers.go
-
-```go
-// ... lines 416-440
-...
-```
-````
-
-With an anchor file, the anchor comes first, followed by its local imports and importers:
 
 ```text
-get_task_context(file_path: "internal/session/session.go", exclude_tests: true)
+find_symbol(query: "SessionManager.CreateSession", include_body: true)
+find_references(symbol: "CreateSession", file_path: "internal/session/session.go")
 ```
 
 ---
 
-## 3. Precision Symbol Navigation & Blast-Radius Impact
+## Stage 4 — Pre-Edit Blast-Radius Check (`analyze_impact`)
 
-Instead of grepping blindly, the assistant jumps straight to symbol definitions and callers:
+Before modifying `internal/session/session.go`, the assistant automatically inspects dependents, callers, and tests:
 
 ```text
-find_symbol(query: "NativeRepoQuiverEngine.syncAfterEdit", include_body: true)
-find_references(symbol: "Save", file_path: "store/store.go")
+analyze_impact(file_path: "internal/session/session.go", symbol: "CreateSession")
 ```
 
-Before modifying a shared module, the assistant automatically checks blast radius with `analyze_impact(file_path: "internal/session/session.go")`:
-
 ```text
-Impact Analysis for internal/session/session.go
+Impact Analysis for internal/session/session.go (symbol: CreateSession)
 Risk Level: MEDIUM
 
 Direct dependents (2):
@@ -99,95 +98,42 @@ Affected test files (2):
 
 ---
 
-## 4. Ranked, Regex, and Semantic Concept Search
+## Stage 5 — Automatic Post-Edit Sync (`sync_after_edit` & `PostToolUse`)
 
-`search_codebase` supports BM25 term search, globs, language/exclude filters, and regular expressions:
-
-```text
-search_codebase(query: "session persistence")
-search_codebase(query: "internal/**/*_test.go")
-search_codebase(query: "func\\s+Save\\(", regex: true, language: "go", exclude: "*_test.go")
-```
-
-For conceptual topics, `semantic_search` expands domain terms automatically:
-
-```text
-semantic_search(query: "how is the cache evicted")
-```
-
----
-
-## 5. Automatic Live Watching & Post-Edit Sync
-
-Live filesystem watching is **on by default** (`--watch=true` in Go and always-on in Node). Whenever a file is created, edited, or deleted on disk, the index updates automatically without calling `index_project`.
-
-Immediately after completing edits, the AI assistant automatically calls `sync_after_edit`:
+As edits hit disk, the live watcher refreshes the index automatically. Immediately after editing, both the AI assistant (`sync_after_edit`) and Claude Code's offline `PostToolUse` hook (`repoquiver sync`) verify the workspace:
 
 ```text
 sync_after_edit(
   files: "internal/session/session.go,internal/mcp/handlers.go",
-  summary: "Added configurable max session cap and updated MCP handlers"
+  summary: "Enforced configurable max session count with eviction"
 )
 ```
 
-Output:
-
 ```text
-# Post-Edit Auto-Sync Report
-Trigger: mcp-harness
-Re-indexed: 2 modified, 0 added, 0 removed | Import graph rebuilt (0 circular cycles)
-Security & Quality Checks: 0 errors, 0 new warnings
-Affected Tests to Run:
-  - internal/session/session_test.go
-  - internal/mcp/mcp_test.go
-Persistent Memory: Saved to autonomous project session history.
-```
+# Post-Edit Auto-Sync Complete (14ms)
+Index updated: 98 files indexed
+Touched files (2): internal/session/session.go, internal/mcp/handlers.go
+Regressions / alerts in touched files: 0
+Circular import cycles: 0
+Impacted dependents: 2 | Affected test files: 2
 
-If `sync_after_edit` detects a newly introduced secret, command/SQL injection, or circular import cycle, the AI fixes it before replying to the user.
+## Recommended Tests to Run
+- internal/mcp/mcp_test.go
+- internal/session/session_test.go
+
+Autonomous memory updated: Enforced configurable max session count with eviction
+```
 
 ---
 
-## 6. Reviewing Changes, Blame & Maintenance Hotspots
+## Stage 6 — Change Review, Blame & Maintenance Hotspots
 
-One-shot review of uncommitted worktree changes (changed hunks, modified symbols, external callers, affected tests, and static analysis):
+Before opening a PR, the assistant runs a one-shot change review and checks churn hotspots:
 
 ```text
 review_changes(to: "WORKTREE", include_analysis: true)
-```
-
-Inspect diffs, structured line-level blame, and churn-weighted complexity hotspots:
-
-```text
-get_diff(to: "WORKTREE", file_path: "internal/session")
 get_git_blame(file_path: "internal/session/session.go", start_line: 1, end_line: 40)
 get_code_hotspots(days: 90, limit: 10)
-get_changed_files(commit_hash: "HEAD")
 ```
 
----
-
-## 7. Static Security & Quality Checks
-
-`detect_patterns` on `demo/sample.go` with `category: "security"`:
-
-```text
-Pattern detection for demo/sample.go:
-
-=== security (1) ===
-  [warning] line 8 HardcodedSecret: var apiKey = "sk-1234567890abcdefghijklmnop"
-```
-
-The files in `demo/` (`sample.go`, `sample.js`, `sample.py`) contain deliberate issues for testing `analyze_code` and `detect_patterns`.
-
----
-
-## 8. Index Status & Token Stats
-
-`get_token_stats` reports indexed file counts, language breakdown across all 16 supported languages, token estimates, and persistence status:
-
-```text
-Indexed files: 92
-Languages: Go 48, TypeScript 36, JavaScript 3, Python 2, ...
-Estimated tokens (all files): ~184200
-Persistence: on disk (.repoquiver/)
-```
+For quick static security testing, `demo/sample.go`, `demo/sample.js`, and `demo/sample.py` contain deliberate security and maintainability issues that trigger `detect_patterns` and `analyze_code`.

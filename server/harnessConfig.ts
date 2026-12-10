@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export type HarnessId = 'claude' | 'cursor' | 'windsurf' | 'vscode' | 'universal';
@@ -15,9 +16,18 @@ export interface HarnessBundle {
   id: HarnessId;
   name: string;
   summary: string;
+  detected: boolean;
+  detectionReason: string;
   installed: boolean;
   installedFiles: string[];
   files: HarnessFileSpec[];
+}
+
+export interface AutoInstallResult {
+  mode: 'auto' | 'all';
+  selectedHarnesses: HarnessId[];
+  writtenFiles: string[];
+  bundles: HarnessBundle[];
 }
 
 const MARKER_START = '<!-- REPOQUIVER:AUTO:START -->';
@@ -25,12 +35,95 @@ const MARKER_END = '<!-- REPOQUIVER:AUTO:END -->';
 
 export const AUTONOMOUS_AGENT_RULES = `## RepoQuiver Autonomous Codebase Intelligence
 
-RepoQuiver is connected via MCP and auto-watches this repository. Operate it completely autonomously without asking the user to run, index, or update it:
+RepoQuiver is connected via MCP and watches this repository automatically. Operate it completely autonomously without asking the user to run, index, or update it:
 
 1. **Orient automatically**: On your first turn or when starting a new task, call \`get_harness_brief()\` (or read \`repoquiver://brief\`) and \`get_task_context(task, file_path)\` instead of scanning files manually.
 2. **Navigate by symbols**: Use \`find_symbol(query, include_body=true)\` and \`find_references(symbol)\` for exact definitions and call sites.
-3. **Check blast radius before edits**: Before modifying shared or core files, call \`analyze_impact(file_path, symbol)\` to inspect dependents, callers, and affected tests.
-4. **Always sync & verify after edits**: Immediately after editing, creating, or deleting code files, ALWAYS call \`sync_after_edit(files, summary)\` automatically. It incrementally updates the symbol/import graph, checks for security regressions or circular imports, reports affected tests to run, and updates persistent project memory for future sessions. Fix any reported regressions before replying.`;
+3. **Check blast radius before edits**: Before modifying shared or core files, call \`analyze_impact(file_path, symbol)\` to inspect transitive dependents, callers, and affected test files.
+4. **Always sync & verify after edits**: Immediately after editing, creating, or deleting code files, ALWAYS call \`sync_after_edit(files, summary)\` automatically. It incrementally updates the symbol/import graph, checks for security regressions or circular imports, lists affected tests to run, and persists project memory for future sessions. Fix any reported regressions before replying.`;
+
+function existsAny(pathsToCheck: string[]): string | null {
+  for (const p of pathsToCheck) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // ignore permission errors
+    }
+  }
+  return null;
+}
+
+export function detectHarnesses(
+  projectRoot: string,
+  homeDir: string = os.homedir()
+): Record<HarnessId, { detected: boolean; reason: string }> {
+  const root = path.resolve(projectRoot);
+
+  const claudeHit = existsAny([
+    path.join(root, '.claude'),
+    path.join(root, 'CLAUDE.md'),
+    path.join(root, '.mcp.json'),
+    path.join(homeDir, '.claude'),
+    path.join(homeDir, '.claude.json'),
+  ]);
+
+  const cursorHit = existsAny([
+    path.join(root, '.cursor'),
+    path.join(root, '.cursorrules'),
+    path.join(homeDir, '.cursor'),
+  ]);
+
+  const windsurfHit = existsAny([
+    path.join(root, '.windsurf'),
+    path.join(root, '.windsurfrules'),
+    path.join(homeDir, '.codeium', 'windsurf'),
+  ]);
+
+  const vscodeHit = existsAny([
+    path.join(root, '.vscode'),
+    path.join(root, '.github', 'copilot-instructions.md'),
+    path.join(homeDir, '.vscode'),
+  ]);
+
+  const universalHit = existsAny([
+    path.join(root, 'AGENTS.md'),
+    path.join(homeDir, '.codex'),
+    path.join(homeDir, '.opencode'),
+  ]);
+
+  const describeHit = (hit: string | null, fallback: string): string => {
+    if (!hit) return fallback;
+    if (hit.startsWith(root)) {
+      return `Found ${path.relative(root, hit) || '.'} in workspace`;
+    }
+    return `Detected ${path.basename(hit)} in user profile`;
+  };
+
+  return {
+    claude: {
+      detected: Boolean(claudeHit),
+      reason: describeHit(claudeHit, 'Not detected in workspace or user profile'),
+    },
+    cursor: {
+      detected: Boolean(cursorHit),
+      reason: describeHit(cursorHit, 'Not detected in workspace or user profile'),
+    },
+    windsurf: {
+      detected: Boolean(windsurfHit),
+      reason: describeHit(windsurfHit, 'Not detected in workspace or user profile'),
+    },
+    vscode: {
+      detected: Boolean(vscodeHit),
+      reason: describeHit(vscodeHit, 'Not detected in workspace or user profile'),
+    },
+    universal: {
+      detected: Boolean(universalHit) || (!claudeHit && !cursorHit && !windsurfHit && !vscodeHit),
+      reason: universalHit
+        ? describeHit(universalHit, '')
+        : 'Universal fallback (AGENTS.md + MCP config)',
+    },
+  };
+}
 
 function buildServerEntry(
   transport: TransportMode,
@@ -47,7 +140,7 @@ function buildServerEntry(
   if (transport === 'stdio-go') {
     return {
       command: 'repoquiver',
-      args: ['--project', projectRoot, '--watch'],
+      args: ['--project', projectRoot],
       env: {
         PROJECT_PATH: projectRoot,
         WATCH: 'true',
@@ -79,28 +172,73 @@ ${AUTONOMOUS_AGENT_RULES}
 `;
 }
 
-function buildClaudePostToolHook(serverOrigin: string): Record<string, unknown> {
-  const syncUrl = `${serverOrigin.replace(/\/+$/, '')}/api/harness/sync`;
+function shellQuote(value: string): string {
+  return `"${value.replace(/(["\\$`])/g, '\\$1')}"`;
+}
+
+function buildClaudePostToolHook(opts: {
+  transport: TransportMode;
+  projectRoot: string;
+  serverOrigin: string;
+  cliScriptPath: string;
+}): Record<string, unknown> {
+  let command: string;
+  if (opts.transport === 'http') {
+    const syncUrl = `${opts.serverOrigin.replace(/\/+$/, '')}/api/harness/sync`;
+    command = `curl -fsS -X POST ${shellQuote(syncUrl)} -H "Content-Type: application/json" -d '{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"}' >/dev/null 2>&1 || true`;
+  } else if (opts.transport === 'stdio-go') {
+    command = `repoquiver sync --project ${shellQuote(opts.projectRoot)} --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true`;
+  } else {
+    command = `node ${shellQuote(opts.cliScriptPath)} sync --project ${shellQuote(opts.projectRoot)} --trigger post-edit-hook --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true`;
+  }
+
   return {
     matcher: 'Edit|Write|MultiEdit',
     hooks: [
       {
         type: 'command',
-        command: `curl -fsS -X POST "${syncUrl}" -H "Content-Type: application/json" -d '{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"}' >/dev/null 2>&1 || true`,
+        command,
       },
     ],
   };
+}
+
+export function buildAiSelfInstallPrompt(opts: {
+  projectRoot: string;
+  serverOrigin: string;
+  cliScriptPath: string;
+  transport: TransportMode;
+}): string {
+  const initCmd =
+    opts.transport === 'stdio-go'
+      ? `repoquiver init --project "${opts.projectRoot}" --harness auto --transport stdio-go`
+      : opts.transport === 'http'
+        ? `node "${opts.cliScriptPath}" init --project "${opts.projectRoot}" --harness auto --transport http --server-url "${opts.serverOrigin}"`
+        : `node "${opts.cliScriptPath}" init --project "${opts.projectRoot}" --harness auto --transport stdio-node`;
+
+  return [
+    'Install and activate RepoQuiver MCP autonomously for this repository:',
+    `1. Run: ${initCmd}`,
+    `2. Verify with: ${opts.transport === 'stdio-go' ? `repoquiver doctor --project "${opts.projectRoot}"` : `node "${opts.cliScriptPath}" doctor --project "${opts.projectRoot}"`}`,
+    `3. Read the machine-readable specification at ${opts.serverOrigin.replace(/\/+$/, '')}/llms.txt (or ./llms.txt) if you need tool details.`,
+    '4. From now on, orient with get_harness_brief(), check blast radius with analyze_impact(), and automatically call sync_after_edit(files, summary) after every code edit without asking me.',
+  ].join('\n');
 }
 
 export function generateHarnessBundles(opts: {
   projectRoot: string;
   serverOrigin: string;
   stdioScriptPath: string;
+  cliScriptPath?: string;
   transport?: TransportMode;
+  homeDir?: string;
 }): HarnessBundle[] {
   const transport = opts.transport ?? 'stdio-node';
+  const cliScriptPath =
+    opts.cliScriptPath ?? path.resolve(path.dirname(opts.stdioScriptPath), 'cli.ts');
   const entry = buildServerEntry(transport, opts.projectRoot, opts.serverOrigin, opts.stdioScriptPath);
   const httpEntry = buildServerEntry('http', opts.projectRoot, opts.serverOrigin, opts.stdioScriptPath);
+  const detectedMap = detectHarnesses(opts.projectRoot, opts.homeDir);
 
   const checkInstalled = (paths: string[]): string[] =>
     paths.filter((rel) => {
@@ -108,7 +246,11 @@ export function generateHarnessBundles(opts: {
       if (!fs.existsSync(full)) return false;
       try {
         const lower = fs.readFileSync(full, 'utf8').toLowerCase();
-        return lower.includes('repoquiver') || lower.includes('/api/harness/sync');
+        return (
+          lower.includes('repoquiver') ||
+          lower.includes('/api/harness/sync') ||
+          lower.includes('post-edit-hook')
+        );
       } catch {
         return false;
       }
@@ -118,18 +260,28 @@ export function generateHarnessBundles(opts: {
     {
       relPath: '.mcp.json',
       format: 'json',
-      purpose: 'Auto-registers RepoQuiver MCP server when Claude Code opens this repository',
+      purpose: 'Registers RepoQuiver MCP automatically when Claude Code opens this workspace',
       content: JSON.stringify({ mcpServers: { repoquiver: entry } }, null, 2) + '\n',
     },
     {
       relPath: '.claude/settings.json',
       format: 'json',
-      purpose: 'PostToolUse lifecycle hook that auto-syncs RepoQuiver after every Edit/Write/MultiEdit',
+      purpose:
+        transport === 'http'
+          ? 'PostToolUse hook calling /api/harness/sync after every Edit, Write, or MultiEdit'
+          : 'Offline-capable PostToolUse hook running repoquiver sync after every Edit, Write, or MultiEdit',
       content:
         JSON.stringify(
           {
             hooks: {
-              PostToolUse: [buildClaudePostToolHook(opts.serverOrigin)],
+              PostToolUse: [
+                buildClaudePostToolHook({
+                  transport,
+                  projectRoot: opts.projectRoot,
+                  serverOrigin: opts.serverOrigin,
+                  cliScriptPath,
+                }),
+              ],
             },
           },
           null,
@@ -139,7 +291,7 @@ export function generateHarnessBundles(opts: {
     {
       relPath: 'CLAUDE.md',
       format: 'markdown',
-      purpose: 'Zero-touch autonomous operating instructions for Claude Code',
+      purpose: 'Autonomous zero-touch operating rules for Claude Code',
       content: buildMarkedMarkdown(AUTONOMOUS_AGENT_RULES),
     },
   ];
@@ -148,13 +300,13 @@ export function generateHarnessBundles(opts: {
     {
       relPath: '.cursor/mcp.json',
       format: 'json',
-      purpose: 'Auto-registers RepoQuiver MCP server in Cursor workspaces',
+      purpose: 'Registers RepoQuiver MCP automatically in Cursor workspaces',
       content: JSON.stringify({ mcpServers: { repoquiver: entry } }, null, 2) + '\n',
     },
     {
       relPath: '.cursor/rules/repoquiver.mdc',
       format: 'markdown',
-      purpose: 'Always-applied Cursor rule enforcing automatic orientation, impact check, and sync_after_edit',
+      purpose: 'Always-applied Cursor rule enforcing automatic orientation, impact checks, and sync_after_edit',
       content: buildCursorRuleMdc(),
     },
   ];
@@ -163,7 +315,7 @@ export function generateHarnessBundles(opts: {
     {
       relPath: '.windsurf/mcp.json',
       format: 'json',
-      purpose: 'Registers RepoQuiver MCP server for Windsurf Cascade',
+      purpose: 'Registers RepoQuiver MCP for Windsurf Cascade',
       content: JSON.stringify({ mcpServers: { repoquiver: entry } }, null, 2) + '\n',
     },
     {
@@ -178,13 +330,13 @@ export function generateHarnessBundles(opts: {
     {
       relPath: '.vscode/mcp.json',
       format: 'json',
-      purpose: 'Auto-registers RepoQuiver in VS Code / GitHub Copilot MCP client',
+      purpose: 'Registers RepoQuiver in VS Code and GitHub Copilot MCP client',
       content: JSON.stringify({ servers: { repoquiver: entry } }, null, 2) + '\n',
     },
     {
       relPath: '.github/copilot-instructions.md',
       format: 'markdown',
-      purpose: 'Autonomous RepoQuiver workflow instructions for GitHub Copilot agent mode',
+      purpose: 'Autonomous RepoQuiver instructions for GitHub Copilot agent mode',
       content: buildMarkedMarkdown(AUTONOMOUS_AGENT_RULES),
     },
   ];
@@ -193,14 +345,22 @@ export function generateHarnessBundles(opts: {
     {
       relPath: 'AGENTS.md',
       format: 'markdown',
-      purpose: 'Cross-harness autonomous agent spec (Codex CLI, Antigravity, Cline, Roo Code, OpenCode)',
+      purpose: 'Cross-harness autonomous agent spec (Codex CLI, Cline, Roo Code, OpenCode)',
       content: buildMarkedMarkdown(AUTONOMOUS_AGENT_RULES),
     },
     {
       relPath: '.mcp.json',
       format: 'json',
-      purpose: 'Streamable HTTP JSON-RPC MCP config pointing directly to this live /mcp endpoint',
-      content: JSON.stringify({ mcpServers: { repoquiver: httpEntry } }, null, 2) + '\n',
+      purpose:
+        transport === 'http'
+          ? 'Streamable HTTP JSON-RPC MCP config pointing directly to /mcp'
+          : 'Standard .mcp.json entry for MCP-compatible agents',
+      content:
+        JSON.stringify(
+          { mcpServers: { repoquiver: transport === 'http' ? httpEntry : entry } },
+          null,
+          2
+        ) + '\n',
     },
   ];
 
@@ -208,39 +368,42 @@ export function generateHarnessBundles(opts: {
     {
       id: 'claude',
       name: 'Claude Code',
-      summary: 'Project MCP config + PostToolUse auto-sync hook + CLAUDE.md autonomous rules.',
+      summary: 'Project MCP config, offline/HTTP PostToolUse auto-sync hook, and CLAUDE.md rules.',
       files: claudeFiles,
     },
     {
       id: 'cursor',
       name: 'Cursor',
-      summary: 'Workspace MCP server registration + alwaysApply .mdc rule for zero-touch sync.',
+      summary: 'Workspace MCP registration and alwaysApply .mdc rule for zero-touch sync.',
       files: cursorFiles,
     },
     {
       id: 'windsurf',
       name: 'Windsurf',
-      summary: 'Cascade MCP configuration + .windsurfrules autonomous workflow instructions.',
+      summary: 'Cascade MCP configuration and .windsurfrules autonomous workflow rules.',
       files: windsurfFiles,
     },
     {
       id: 'vscode',
       name: 'VS Code / Copilot',
-      summary: 'Native .vscode/mcp.json servers config + .github/copilot-instructions.md.',
+      summary: 'Native .vscode/mcp.json servers config and .github/copilot-instructions.md.',
       files: vscodeFiles,
     },
     {
       id: 'universal',
-      name: 'Universal / HTTP MCP',
-      summary: 'AGENTS.md + direct HTTP JSON-RPC /mcp endpoint for Codex, Cline, and custom harnesses.',
+      name: 'Universal / AGENTS.md',
+      summary: 'AGENTS.md and .mcp.json for Codex CLI, Cline, Roo Code, OpenCode, and HTTP agents.',
       files: universalFiles,
     },
   ];
 
   return bundles.map((b) => {
     const installedFiles = checkInstalled(b.files.map((f) => f.relPath));
+    const det = detectedMap[b.id];
     return {
       ...b,
+      detected: det.detected,
+      detectionReason: det.reason,
       installed: installedFiles.length === b.files.length,
       installedFiles,
     };
@@ -284,7 +447,10 @@ function mergeJsonConfig(existingRaw: string, incomingRaw: string, relPath: stri
     const incomingPost = Array.isArray((incoming.hooks as Record<string, unknown>).PostToolUse)
       ? ((incoming.hooks as Record<string, unknown>).PostToolUse as unknown[])
       : [];
-    const filteredPost = curPost.filter((h) => !JSON.stringify(h).toLowerCase().includes('repoquiver') && !JSON.stringify(h).includes('/api/harness/sync'));
+    const filteredPost = curPost.filter((h) => {
+      const s = JSON.stringify(h).toLowerCase();
+      return !s.includes('repoquiver') && !s.includes('/api/harness/sync') && !s.includes('post-edit-hook');
+    });
     existing.hooks = {
       ...curHooks,
       PostToolUse: [...filteredPost, ...incomingPost],
@@ -315,7 +481,9 @@ export function installHarnessBundle(opts: {
   harnessId: HarnessId;
   serverOrigin: string;
   stdioScriptPath: string;
+  cliScriptPath?: string;
   transport?: TransportMode;
+  homeDir?: string;
 }): { writtenFiles: string[]; bundle: HarnessBundle } {
   const bundles = generateHarnessBundles(opts);
   const target = bundles.find((b) => b.id === opts.harnessId);
@@ -350,4 +518,45 @@ export function installHarnessBundle(opts: {
 
   const refreshed = generateHarnessBundles(opts).find((b) => b.id === opts.harnessId)!;
   return { writtenFiles, bundle: refreshed };
+}
+
+export function installAutoHarnesses(opts: {
+  projectRoot: string;
+  serverOrigin: string;
+  stdioScriptPath: string;
+  cliScriptPath?: string;
+  transport?: TransportMode;
+  mode?: 'auto' | 'all';
+  homeDir?: string;
+}): AutoInstallResult {
+  const mode = opts.mode ?? 'auto';
+  const initialBundles = generateHarnessBundles(opts);
+
+  let selectedIds: HarnessId[];
+  if (mode === 'all') {
+    selectedIds = ['claude', 'cursor', 'windsurf', 'vscode', 'universal'];
+  } else {
+    selectedIds = initialBundles.filter((b) => b.detected).map((b) => b.id);
+    if (selectedIds.length === 0) {
+      selectedIds = ['universal'];
+    } else if (!selectedIds.includes('universal')) {
+      // Always include AGENTS.md for cross-harness interoperability
+      selectedIds.push('universal');
+    }
+  }
+
+  const writtenSet = new Set<string>();
+  for (const harnessId of selectedIds) {
+    const res = installHarnessBundle({ ...opts, harnessId });
+    for (const f of res.writtenFiles) {
+      writtenSet.add(f);
+    }
+  }
+
+  return {
+    mode,
+    selectedHarnesses: selectedIds,
+    writtenFiles: Array.from(writtenSet),
+    bundles: generateHarnessBundles(opts),
+  };
 }

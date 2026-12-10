@@ -191,7 +191,7 @@ func TestOtherToolsRespond(t *testing.T) {
 		{"estimate_tokens", handleEstimateTokens, map[string]interface{}{"text": "abcdefgh"}, "Estimated tokens: 2"},
 		{"optimize_context", handleOptimizeContext, map[string]interface{}{"text": strings.Repeat("word ", 400), "max_tokens": 10}, "truncated to fit"},
 		{"detect_monorepo", handleDetectMonorepo, nil, "Single project"},
-		{"get_harness_brief", handleGetHarnessBrief, map[string]interface{}{"max_tokens": 1500}, "Autonomous Harness Brief"},
+		{"get_harness_brief", handleGetHarnessBrief, map[string]interface{}{"max_tokens": 1500}, "Autonomous RepoQuiver Brief"},
 		{"sync_after_edit", handleSyncAfterEdit, map[string]interface{}{"files": "store/store.go", "summary": "verified save"}, "Post-Edit Auto-Sync"},
 	}
 	for _, check := range checks {

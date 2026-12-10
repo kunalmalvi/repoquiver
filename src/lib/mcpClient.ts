@@ -202,6 +202,8 @@ export interface HarnessBundle {
   id: HarnessId;
   name: string;
   summary: string;
+  detected: boolean;
+  detectionReason: string;
   installed: boolean;
   installedFiles: string[];
   files: HarnessFileSpec[];
@@ -228,7 +230,11 @@ export interface SyncEventRecord {
 export interface HarnessStatusResponse {
   projectPath: string;
   mcpEndpoint: string;
+  discoveryUrl: string;
+  llmsTxtUrl: string;
   stdioCommand: string;
+  initCommand: string;
+  aiInstallPrompt: string;
   autoWatch: { active: boolean; watchedDirs: number; lastScanAt: string | null };
   syncEvents: SyncEventRecord[];
   bundles: HarnessBundle[];
@@ -261,6 +267,33 @@ export async function installHarnessConfig(
     throw new Error(data.error || 'Failed to install harness configuration');
   }
   return { writtenFiles: data.writtenFiles ?? [], bundle: data.bundle };
+}
+
+export async function installAutoHarnessConfigs(
+  mode: 'auto' | 'all',
+  transport: TransportMode
+): Promise<{ mode: 'auto' | 'all'; selectedHarnesses: HarnessId[]; writtenFiles: string[]; bundles: HarnessBundle[] }> {
+  const res = await fetch('/api/harness/install-auto', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode, transport }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    mode?: 'auto' | 'all';
+    selectedHarnesses?: HarnessId[];
+    writtenFiles?: string[];
+    bundles?: HarnessBundle[];
+    error?: string;
+  };
+  if (!res.ok || !Array.isArray(data.bundles)) {
+    throw new Error(data.error || 'Failed to auto-install harness configurations');
+  }
+  return {
+    mode: data.mode ?? mode,
+    selectedHarnesses: data.selectedHarnesses ?? [],
+    writtenFiles: data.writtenFiles ?? [],
+    bundles: data.bundles,
+  };
 }
 
 export async function triggerHarnessSync(opts: {

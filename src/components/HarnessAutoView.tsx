@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Download, Play, RefreshCw, Terminal } from 'lucide-react';
+import { Check, Download, Play, RefreshCw, Terminal, Wand2 } from 'lucide-react';
 import {
   callLiveMcpRpc,
   fetchHarnessStatus,
+  installAutoHarnessConfigs,
   installHarnessConfig,
   triggerHarnessSync,
 } from '../lib/mcpClient';
@@ -27,6 +28,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
 
   const [selectedHarness, setSelectedHarness] = useState<HarnessId>('claude');
   const [installing, setInstalling] = useState(false);
+  const [autoInstalling, setAutoInstalling] = useState<'auto' | 'all' | null>(null);
   const [installNotice, setInstallNotice] = useState('');
 
   const [rpcLoading, setRpcLoading] = useState(false);
@@ -57,12 +59,29 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
     setError('');
     try {
       const res = await installHarnessConfig(selectedHarness, transport);
-      setInstallNotice(`Installed into workspace: ${res.writtenFiles.join(', ')}`);
+      setInstallNotice(`Configured ${res.bundle.name}: ${res.writtenFiles.join(', ')}`);
       await loadStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to install harness configuration');
     } finally {
       setInstalling(false);
+    }
+  }
+
+  async function handleAutoInstall(mode: 'auto' | 'all') {
+    setAutoInstalling(mode);
+    setInstallNotice('');
+    setError('');
+    try {
+      const res = await installAutoHarnessConfigs(mode, transport);
+      setInstallNotice(
+        `Configured ${res.selectedHarnesses.join(', ')} (${res.writtenFiles.length} files): ${res.writtenFiles.join(', ')}`
+      );
+      await loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to auto-install harness configurations');
+    } finally {
+      setAutoInstalling(null);
     }
   }
 
@@ -75,7 +94,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
         const res = await callLiveMcpRpc('initialize', {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'ai-harness-check', version: '1.0.0' },
+          clientInfo: { name: 'ai-harness-check', version: '1.3.0' },
         });
         setRpcOutput(JSON.stringify(res, null, 2));
       } else if (kind === 'brief') {
@@ -104,6 +123,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
   const bundles = status?.bundles ?? [];
   const activeBundle = bundles.find((b) => b.id === selectedHarness) ?? bundles[0] ?? null;
   const installedCount = bundles.filter((b) => b.installed).length;
+  const detectedCount = bundles.filter((b) => b.detected).length;
 
   return (
     <div className="space-y-6">
@@ -120,7 +140,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
             </p>
             <p className="mt-1 text-xs text-slate-500">
               {status?.autoWatch.active
-                ? 'Live filesystem auto-sync enabled'
+                ? 'Live filesystem auto-sync active'
                 : 'On-demand incremental refresh'}
             </p>
           </div>
@@ -150,8 +170,8 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
             <p className="mt-1.5 text-2xl font-semibold tracking-tight text-slate-900 tabular-nums">
               {loading && !status ? '—' : `${installedCount} / ${bundles.length || 5}`}
             </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Configs, rules & post-edit hooks
+            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+              {detectedCount} detected on this machine
             </p>
           </div>
         </div>
@@ -163,42 +183,138 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
         </div>
       )}
 
-      {/* Zero-Touch AI Harness Integration */}
+      {/* Automatic AI Self-Installation & CLI Bootstrap */}
       <section
-        aria-label="Zero-touch AI harness setup"
+        aria-label="Automatic AI harness bootstrap"
         className="rounded-lg border border-slate-200 bg-white"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4">
-          <div className="min-w-0">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 px-5 py-4">
+          <div className="min-w-0 max-w-2xl">
             <h2 className="text-sm font-semibold text-slate-900">
-              Zero-Touch AI Harness Integration
+              Automatic AI Harness Bootstrap
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Install MCP server registration, always-on agent rules, and PostToolUse hooks so your AI harness manages RepoQuiver and runs post-edit updates automatically.
+              Auto-detect installed editors and install MCP configs, agent rules, and offline-capable post-edit hooks in one step—or hand the self-install prompt directly to your AI agent.
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <label htmlFor="harness-transport" className="text-xs text-slate-500">
-              Transport
-            </label>
-            <select
-              id="harness-transport"
-              value={transport}
-              onChange={(e) => {
-                setInstallNotice('');
-                setTransport(e.target.value as TransportMode);
-              }}
-              className="h-8 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 mr-1">
+              <label htmlFor="harness-transport" className="text-xs text-slate-500">
+                Transport
+              </label>
+              <select
+                id="harness-transport"
+                value={transport}
+                onChange={(e) => {
+                  setInstallNotice('');
+                  setTransport(e.target.value as TransportMode);
+                }}
+                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
+              >
+                <option value="stdio-node">Node Stdio (zero deps)</option>
+                <option value="stdio-go">Go Binary Stdio</option>
+                <option value="http">HTTP MCP (/mcp)</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleAutoInstall('auto')}
+              disabled={autoInstalling !== null || installing}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-blue-700 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
             >
-              <option value="stdio-node">Node Stdio (zero deps)</option>
-              <option value="stdio-go">Go Binary Stdio</option>
-              <option value="http">HTTP MCP (/mcp)</option>
-            </select>
+              <Wand2 className="h-3.5 w-3.5" />
+              <span>{autoInstalling === 'auto' ? 'Installing...' : 'Auto-Detect & Install'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleAutoInstall('all')}
+              disabled={autoInstalling !== null || installing}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5 text-slate-500" />
+              <span>{autoInstalling === 'all' ? 'Installing...' : 'Install All 5'}</span>
+            </button>
           </div>
         </div>
 
-        {/* Harness Tabs */}
+        <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+          {/* One-command CLI + Discovery URLs */}
+          <div className="p-5 space-y-3.5 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900">One-Command CLI Setup</p>
+                <p className="text-xs text-slate-500">
+                  Run in any repository or let your AI agent execute it directly.
+                </p>
+              </div>
+              <CopyButton text={status?.initCommand ?? ''} label="Copy command" />
+            </div>
+            <pre className="overflow-x-auto rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-800">
+              {status?.initCommand ?? 'node server/cli.ts init --harness auto'}
+            </pre>
+
+            <div className="pt-2 space-y-2 border-t border-slate-100 text-xs">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="shrink-0 font-medium text-slate-600">Agent Self-Install Spec</span>
+                  <span className="shrink-0 text-slate-300" aria-hidden="true">·</span>
+                  <a
+                    href={status?.llmsTxtUrl ?? '/llms.txt'}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={status?.llmsTxtUrl ?? '/llms.txt'}
+                    className="min-w-0 truncate font-mono text-blue-700 hover:underline"
+                  >
+                    {status?.llmsTxtUrl ?? '/llms.txt'}
+                  </a>
+                </div>
+                <CopyButton text={status?.llmsTxtUrl ?? ''} label="Copy" />
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="shrink-0 font-medium text-slate-600">MCP Discovery Manifest</span>
+                  <span className="shrink-0 text-slate-300" aria-hidden="true">·</span>
+                  <a
+                    href={status?.discoveryUrl ?? '/.well-known/mcp.json'}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={status?.discoveryUrl ?? '/.well-known/mcp.json'}
+                    className="min-w-0 truncate font-mono text-blue-700 hover:underline"
+                  >
+                    {status?.discoveryUrl ?? '/.well-known/mcp.json'}
+                  </a>
+                </div>
+                <CopyButton text={status?.discoveryUrl ?? ''} label="Copy" />
+              </div>
+            </div>
+          </div>
+
+          {/* Copyable AI Agent Self-Install Prompt */}
+          <div className="p-5 space-y-3 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900">AI Agent Self-Install Prompt</p>
+                <p className="text-xs text-slate-500">
+                  Paste into Claude Code, Cursor, Windsurf, Copilot, or Codex so the agent installs and activates RepoQuiver itself.
+                </p>
+              </div>
+              <CopyButton text={status?.aiInstallPrompt ?? ''} label="Copy prompt" />
+            </div>
+            <pre className="max-h-40 overflow-auto rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
+              {status?.aiInstallPrompt ?? 'Loading self-install prompt...'}
+            </pre>
+          </div>
+        </div>
+      </section>
+
+      {/* Per-Harness Configuration Inspector */}
+      <section
+        aria-label="Per-harness configuration files"
+        className="rounded-lg border border-slate-200 bg-white"
+      >
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/60 px-5 py-3">
           <div
             role="tablist"
@@ -238,29 +354,33 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
           <button
             type="button"
             onClick={() => void handleInstall()}
-            disabled={installing || !activeBundle}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md bg-blue-700 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+            disabled={installing || autoInstalling !== null || !activeBundle}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
           >
-            <Download className="h-3.5 w-3.5" />
+            <Download className="h-3.5 w-3.5 text-slate-500" />
             <span>
               {installing
                 ? 'Installing...'
                 : activeBundle?.installed
-                  ? 'Update workspace files'
-                  : 'Install into workspace'}
+                  ? `Update ${activeBundle.name} files`
+                  : `Install ${activeBundle?.name ?? 'harness'}`}
             </span>
           </button>
         </div>
 
         {activeBundle && (
           <div className="p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-slate-600">{activeBundle.summary}</p>
-              {activeBundle.installed && (
-                <span className="text-xs font-medium text-emerald-700">
-                  Configured in active workspace
-                </span>
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="text-slate-600">{activeBundle.summary}</p>
+              <div className="flex items-center gap-2 text-slate-500">
+                <span>{activeBundle.detectionReason}</span>
+                {activeBundle.installed && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-emerald-700">Configured in workspace</span>
+                  </>
+                )}
+              </div>
             </div>
 
             {installNotice && (
@@ -279,7 +399,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 return (
                   <div
                     key={file.relPath}
-                    className={`flex flex-col rounded-lg border border-slate-200 bg-slate-50/50 min-w-0 ${
+                    className={`flex flex-col rounded-lg border border-slate-200 bg-slate-50/40 min-w-0 ${
                       spanFull ? 'lg:col-span-2' : ''
                     }`}
                   >
@@ -288,7 +408,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                         <p className="font-mono text-xs font-semibold text-slate-900 truncate">
                           {file.relPath}
                         </p>
-                        <p className="text-[11px] text-slate-500 truncate">{file.purpose}</p>
+                        <p className="text-xs text-slate-500 truncate">{file.purpose}</p>
                       </div>
                       <CopyButton text={file.content} label="Copy" />
                     </div>
@@ -316,32 +436,28 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
         >
           <div className="border-b border-slate-200 px-5 py-3.5">
             <h2 className="text-sm font-semibold text-slate-900">
-              Live MCP Protocol Endpoint
+              Live MCP Protocol Verification
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Test the exact JSON-RPC 2.0 handshake, autonomous brief resource, and post-edit sync used by connected AI harnesses.
+              Exercise the JSON-RPC 2.0 handshake, autonomous brief resource, and post-edit sync directly against the active runtime.
             </p>
           </div>
 
           <div className="p-5 space-y-4">
-            <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3">
+            <div className="space-y-2.5 rounded-md border border-slate-200 bg-slate-50 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Streamable HTTP MCP
-                  </span>
+                  <span className="text-xs font-medium text-slate-500">Streamable HTTP MCP</span>
                   <p className="font-mono text-xs text-slate-800 truncate">
                     {status?.mcpEndpoint ?? '/mcp'}
                   </p>
                 </div>
                 <CopyButton text={status?.mcpEndpoint ?? ''} label="Copy URL" />
               </div>
-              <div className="border-t border-slate-200 pt-2 flex items-center justify-between gap-2">
+              <div className="border-t border-slate-200 pt-2.5 flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Local Stdio Command
-                  </span>
-                  <p className="font-mono text-[11px] text-slate-700 truncate">
+                  <span className="text-xs font-medium text-slate-500">Local Stdio Server</span>
+                  <p className="font-mono text-xs text-slate-700 truncate">
                     {status?.stdioCommand ?? 'node server/mcpStdio.ts'}
                   </p>
                 </div>
@@ -354,7 +470,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 type="button"
                 onClick={() => void handleRpcProbe('initialize')}
                 disabled={rpcLoading}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
               >
                 <Terminal className="h-3.5 w-3.5 text-slate-500" />
                 <span>Test initialize</span>
@@ -363,7 +479,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 type="button"
                 onClick={() => void handleRpcProbe('brief')}
                 disabled={rpcLoading}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
               >
                 <Play className="h-3.5 w-3.5 text-slate-500" />
                 <span>Read repoquiver://brief</span>
@@ -372,7 +488,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 type="button"
                 onClick={() => void handleRpcProbe('sync')}
                 disabled={rpcLoading}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${rpcLoading ? 'animate-spin' : ''}`} />
                 <span>Run sync_after_edit</span>
@@ -388,7 +504,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
             {rpcOutput && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] font-medium text-slate-500">
+                  <span className="font-mono text-xs font-medium text-slate-500">
                     {rpcLabel}
                   </span>
                   <CopyButton text={rpcOutput} label="Copy response" />
@@ -419,7 +535,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
               type="button"
               onClick={() => void loadStatus()}
               disabled={loading}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
               <span>Refresh</span>
@@ -429,21 +545,21 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
           <div className="max-h-[420px] flex-1 overflow-y-auto divide-y divide-slate-100">
             {!status || status.syncEvents.length === 0 ? (
               <div className="px-5 py-12 text-center text-xs text-slate-500">
-                No automatic sync events recorded for this workspace yet. Edit any source file on disk or click <span className="font-mono text-slate-700">Run sync_after_edit</span> to verify the full post-edit pipeline.
+                No automatic sync events recorded for this workspace yet. Edit any source file on disk or select <span className="font-mono text-slate-700">Run sync_after_edit</span> to verify the post-edit pipeline.
               </div>
             ) : (
               status.syncEvents.map((ev) => (
                 <div key={ev.id} className="px-5 py-3.5 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono text-[11px] font-semibold text-slate-900">
+                    <span className="font-mono text-xs font-semibold text-slate-900">
                       {ev.trigger}
                     </span>
-                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                    <span className="font-mono text-xs text-slate-400 tabular-nums">
                       {ev.timestamp.slice(0, 19).replace('T', ' ')} · {ev.durationMs}ms
                     </span>
                   </div>
                   <p className="text-xs text-slate-700">{ev.summary}</p>
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 tabular-nums">
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums">
                     <span>
                       +{ev.added} / ~{ev.updated} / -{ev.removed} files
                     </span>

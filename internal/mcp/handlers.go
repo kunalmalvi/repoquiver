@@ -1973,6 +1973,24 @@ func handleSyncAfterEdit(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	return textResult(out.String()), nil
 }
 
+// RunSyncAfterEdit invokes the post-edit sync pipeline directly from CLI hooks.
+func RunSyncAfterEdit(ctx context.Context, req mcp.CallToolRequest) (string, error) {
+	res, err := handleSyncAfterEdit(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(mcp.TextContent); ok {
+			out.WriteString(tc.Text)
+		}
+	}
+	if res.IsError {
+		return "", fmt.Errorf("%s", strings.TrimSpace(out.String()))
+	}
+	return out.String(), nil
+}
+
 func buildHarnessBriefText(maxTokens int) (string, error) {
 	index, err := freshIndexer()
 	if err != nil {

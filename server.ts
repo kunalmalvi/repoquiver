@@ -1,15 +1,22 @@
 import express from 'express';
 import type { Request, Response } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { RepoQuiverRuntime } from './server/mcpBridge.ts';
 import { handleMcpJsonRpc } from './server/mcpProtocol.ts';
 import type { McpJsonRpcRequest } from './server/mcpProtocol.ts';
-import { generateHarnessBundles, installHarnessBundle } from './server/harnessConfig.ts';
+import {
+  buildAiSelfInstallPrompt,
+  generateHarnessBundles,
+  installAutoHarnesses,
+  installHarnessBundle,
+} from './server/harnessConfig.ts';
 import type { HarnessId, TransportMode } from './server/harnessConfig.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const PROJECT_PATH = process.env.PROJECT_PATH || process.cwd();
 const STDIO_SCRIPT_PATH = path.resolve(process.cwd(), 'server', 'mcpStdio.ts');
+const CLI_SCRIPT_PATH = path.resolve(process.cwd(), 'server', 'cli.ts');
 
 const runtime = new RepoQuiverRuntime(PROJECT_PATH);
 
@@ -107,6 +114,78 @@ async function createServer() {
     }
   });
 
+  // Machine-readable AI agent self-install & MCP discovery endpoints
+  app.get('/llms.txt', async (req: Request, res: Response) => {
+    const origin = resolveServerOrigin(req);
+    const localLlmsPath = path.resolve(process.cwd(), 'llms.txt');
+    let content = '';
+    if (fs.existsSync(localLlmsPath)) {
+      content = fs.readFileSync(localLlmsPath, 'utf8');
+    } else {
+      content = `# RepoQuiver\n\nAutonomous codebase intelligence MCP server.\n`;
+    }
+    const liveBlock = `\n## Live Server Connection\n- Streamable HTTP MCP: ${origin}/mcp\n- Discovery Manifest: ${origin}/.well-known/mcp.json\n- Auto-Install CLI: node "${CLI_SCRIPT_PATH}" init --project "${runtime.getActiveRoot()}" --harness auto\n`;
+    res.type('text/plain; charset=utf-8').send(`${content.trimEnd()}\n${liveBlock}`);
+  });
+
+  app.get('/.well-known/mcp.json', async (req: Request, res: Response) => {
+    await runtime.ensureReady();
+    const origin = resolveServerOrigin(req);
+    const status = runtime.getStatus();
+    res.json({
+      schemaVersion: '2024-11-05',
+      name: status.serverInfo.name,
+      version: status.serverInfo.version,
+      description:
+        'Autonomous, self-managing codebase intelligence MCP server (40 tools, 5 resources, 3 prompts, 16 languages).',
+      transports: {
+        http: {
+          type: 'http',
+          url: `${origin}/mcp`,
+        },
+        stdioNode: {
+          command: 'node',
+          args: [STDIO_SCRIPT_PATH, '--project', runtime.getActiveRoot()],
+        },
+        stdioGo: {
+          command: 'repoquiver',
+          args: ['--project', runtime.getActiveRoot()],
+        },
+      },
+      autoInstall: {
+        cliNode: `node "${CLI_SCRIPT_PATH}" init --project "${runtime.getActiveRoot()}" --harness auto`,
+        cliGo: `repoquiver init --project "${runtime.getActiveRoot()}" --harness auto`,
+        llmsTxt: `${origin}/llms.txt`,
+      },
+      capabilities: {
+        tools: status.toolCount,
+        resources: [
+          'repoquiver://brief',
+          'repoquiver://repo-map',
+          'repoquiver://audit',
+          'repoquiver://sync-history',
+          'repoquiver://git-status',
+        ],
+        prompts: ['autonomous-start', 'safe-change-workflow', 'post-edit-sync'],
+      },
+    });
+  });
+
+  app.get('/mcp', async (req: Request, res: Response) => {
+    await runtime.ensureReady();
+    const origin = resolveServerOrigin(req);
+    const status = runtime.getStatus();
+    res.json({
+      protocol: 'MCP JSON-RPC 2.0 (Streamable HTTP)',
+      endpoint: `${origin}/mcp`,
+      method: 'POST',
+      serverInfo: status.serverInfo,
+      toolCount: status.toolCount,
+      discovery: `${origin}/.well-known/mcp.json`,
+      llmsTxt: `${origin}/llms.txt`,
+    });
+  });
+
   // Live Streamable HTTP MCP JSON-RPC 2.0 endpoint for autonomous AI harnesses
   app.post('/mcp', async (req: Request, res: Response) => {
     const body = req.body;
@@ -158,16 +237,34 @@ async function createServer() {
       const transport: TransportMode =
         rawTransport === 'http' || rawTransport === 'stdio-go' ? rawTransport : 'stdio-node';
       const origin = resolveServerOrigin(req);
+      const activeRoot = runtime.getActiveRoot();
       const bundles = generateHarnessBundles({
-        projectRoot: runtime.getActiveRoot(),
+        projectRoot: activeRoot,
         serverOrigin: origin,
         stdioScriptPath: STDIO_SCRIPT_PATH,
+        cliScriptPath: CLI_SCRIPT_PATH,
         transport,
       });
+      const initCommand =
+        transport === 'stdio-go'
+          ? `repoquiver init --project "${activeRoot}" --harness auto --transport stdio-go`
+          : transport === 'http'
+            ? `node "${CLI_SCRIPT_PATH}" init --project "${activeRoot}" --harness auto --transport http --server-url "${origin}"`
+            : `node "${CLI_SCRIPT_PATH}" init --project "${activeRoot}" --harness auto --transport stdio-node`;
+
       res.json({
-        projectPath: runtime.getActiveRoot(),
+        projectPath: activeRoot,
         mcpEndpoint: `${origin}/mcp`,
-        stdioCommand: `node ${STDIO_SCRIPT_PATH} --project ${runtime.getActiveRoot()}`,
+        discoveryUrl: `${origin}/.well-known/mcp.json`,
+        llmsTxtUrl: `${origin}/llms.txt`,
+        stdioCommand: `node ${STDIO_SCRIPT_PATH} --project ${activeRoot}`,
+        initCommand,
+        aiInstallPrompt: buildAiSelfInstallPrompt({
+          projectRoot: activeRoot,
+          serverOrigin: origin,
+          cliScriptPath: CLI_SCRIPT_PATH,
+          transport,
+        }),
         autoWatch: runtime.getAutoWatchStatus(),
         syncEvents: runtime.getSyncEvents(25),
         bundles,
@@ -198,12 +295,39 @@ async function createServer() {
         harnessId: body.harnessId as HarnessId,
         serverOrigin: resolveServerOrigin(req),
         stdioScriptPath: STDIO_SCRIPT_PATH,
+        cliScriptPath: CLI_SCRIPT_PATH,
         transport,
       });
       res.json(result);
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to install harness configuration',
+      });
+    }
+  });
+
+  app.post('/api/harness/install-auto', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      mode?: string;
+      transport?: string;
+    };
+    const mode: 'auto' | 'all' = body.mode === 'all' ? 'all' : 'auto';
+    const transport: TransportMode =
+      body.transport === 'http' || body.transport === 'stdio-go' ? body.transport : 'stdio-node';
+    try {
+      await runtime.ensureReady();
+      const result = installAutoHarnesses({
+        projectRoot: runtime.getActiveRoot(),
+        serverOrigin: resolveServerOrigin(req),
+        stdioScriptPath: STDIO_SCRIPT_PATH,
+        cliScriptPath: CLI_SCRIPT_PATH,
+        transport,
+        mode,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to auto-install harness configurations',
       });
     }
   });

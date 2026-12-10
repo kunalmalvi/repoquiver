@@ -1,20 +1,25 @@
-// Command repoquiver is a Model Context Protocol server that gives AI
-// coding assistants an always-current index of a codebase. It speaks MCP over
-// stdin/stdout; logs go to stderr.
+// Command repoquiver is an autonomous Model Context Protocol server that gives
+// AI coding assistants an always-current index of a codebase. It speaks MCP over
+// stdin/stdout; logs go to stderr. It also provides zero-touch CLI subcommands
+// (init, sync, doctor) for automatic AI harness setup and post-edit hooks.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/kunalmalvi/repoquiver/internal/config"
+	"github.com/kunalmalvi/repoquiver/internal/harness"
 	"github.com/kunalmalvi/repoquiver/internal/logger"
 	"github.com/kunalmalvi/repoquiver/internal/mcp"
 	"github.com/kunalmalvi/repoquiver/internal/watcher"
+	mcpapi "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
@@ -26,6 +31,19 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "init":
+			return runInit(args[1:])
+		case "sync":
+			return runSync(args[1:])
+		case "doctor":
+			return runDoctor(args[1:])
+		case "serve":
+			args = args[1:]
+		}
+	}
+
 	flags := flag.NewFlagSet("repoquiver", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	projectFlag := flags.String("project", "", "project directory to index (overrides PROJECT_PATH)")
@@ -36,8 +54,8 @@ func run(args []string) int {
 	versionFlag := flags.Bool("version", false, "print the version and exit")
 	listToolsFlag := flags.Bool("list-tools", false, "print the tool names and exit")
 	flags.Usage = func() {
-		fmt.Fprintf(os.Stderr, "RepoQuiver %s - MCP server for code context\n\n", version)
-		fmt.Fprintf(os.Stderr, "Usage: repoquiver [flags]\n\nThe server speaks MCP over stdio; configure it as a command in your AI client.\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "RepoQuiver %s - Autonomous MCP server for code context\n\n", version)
+		fmt.Fprintf(os.Stderr, "Usage:\n  repoquiver [flags]                   Start MCP stdio server\n  repoquiver init [flags]              Auto-detect and configure AI harnesses\n  repoquiver sync [flags]              Run offline post-edit index & regression sync\n  repoquiver doctor [flags]            Verify runtime, index, and harness setup\n\nFlags:\n")
 		flags.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nEnvironment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR\n")
 	}
@@ -116,6 +134,159 @@ func run(args []string) int {
 	}
 	logger.Info("shutting down")
 	return 0
+}
+
+func runInit(args []string) int {
+	flags := flag.NewFlagSet("repoquiver init", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	projectFlag := flags.String("project", ".", "target repository directory")
+	harnessFlag := flags.String("harness", "auto", "auto, all, claude, cursor, windsurf, vscode, or universal")
+	transportFlag := flags.String("transport", "stdio-go", "stdio-go or http")
+	serverURLFlag := flags.String("server-url", "http://localhost:3000", "base URL for HTTP transport")
+	jsonFlag := flags.Bool("json", false, "output JSON")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	exePath := "repoquiver"
+	if resolved, err := os.Executable(); err == nil && resolved != "" {
+		exePath = resolved
+	}
+	res, err := harness.Install(harness.Options{
+		ProjectRoot: *projectFlag,
+		Harness:     *harnessFlag,
+		Transport:   *transportFlag,
+		ServerURL:   *serverURLFlag,
+		BinaryPath:  exePath,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init failed: %v\n", err)
+		return 1
+	}
+
+	if *jsonFlag {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("RepoQuiver %s initialized for %s\n", version, res.ProjectRoot)
+	fmt.Printf("  Transport: %s\n", res.Transport)
+	fmt.Printf("  Harnesses: %s\n", strings.Join(res.SelectedHarnesses, ", "))
+	fmt.Printf("  Files (%d): %s\n", len(res.WrittenFiles), strings.Join(res.WrittenFiles, ", "))
+	return 0
+}
+
+func runSync(args []string) int {
+	flags := flag.NewFlagSet("repoquiver sync", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	projectFlag := flags.String("project", ".", "target repository directory")
+	filesFlag := flags.String("files", "", "comma-separated modified file paths")
+	summaryFlag := flags.String("summary", "PostToolUse auto-sync", "summary for persistent project memory")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfg := config.Default()
+	cfg.ProjectPath = *projectFlag
+	cfg.Watch = false
+	if err := cfg.Normalize(); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid project: %v\n", err)
+		return 1
+	}
+	if err := mcp.Initialize(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "sync init failed: %v\n", err)
+		return 1
+	}
+	defer func() { _ = mcp.Close() }()
+
+	var req mcpapi.CallToolRequest
+	req.Params.Arguments = map[string]interface{}{
+		"files":         *filesFlag,
+		"summary":       *summaryFlag,
+		"record_memory": true,
+		"run_checks":    true,
+	}
+	out, err := mcp.RunSyncAfterEdit(context.Background(), req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sync failed: %v\n", err)
+		return 1
+	}
+	fmt.Println(out)
+	return 0
+}
+
+func runDoctor(args []string) int {
+	flags := flag.NewFlagSet("repoquiver doctor", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	projectFlag := flags.String("project", ".", "target repository directory")
+	jsonFlag := flags.Bool("json", false, "output JSON")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cfg := config.Default()
+	cfg.ProjectPath = *projectFlag
+	cfg.Watch = false
+	if err := cfg.Normalize(); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid project: %v\n", err)
+		return 1
+	}
+	if err := mcp.Initialize(cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "doctor failed: %v\n", err)
+		return 1
+	}
+	defer func() { _ = mcp.Close() }()
+
+	if _, err := mcp.Indexer().Index(""); err != nil {
+		fmt.Fprintf(os.Stderr, "index check failed: %v\n", err)
+		return 1
+	}
+	indexedFiles := mcp.Indexer().NodeCount()
+	gitVer := "unavailable"
+	if out, err := exec.Command("git", "--version").Output(); err == nil {
+		gitVer = strings.TrimSpace(string(out))
+	}
+	detected := harness.Detect(cfg.ProjectPath, "")
+	installed := harness.Installed(cfg.ProjectPath)
+
+	report := map[string]any{
+		"ok":                 true,
+		"version":            version,
+		"projectRoot":        cfg.ProjectPath,
+		"git":                gitVer,
+		"indexedFiles":       indexedFiles,
+		"toolCount":          len(mcp.ToolNames()),
+		"detectedHarnesses":  detected,
+		"installedHarnesses": installed,
+	}
+	if *jsonFlag {
+		b, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	fmt.Printf("RepoQuiver Doctor (%s)\n", version)
+	fmt.Printf("  Project:            %s\n", cfg.ProjectPath)
+	fmt.Printf("  Git:                %s\n", gitVer)
+	fmt.Printf("  Indexed files:      %d (%d MCP tools ready)\n", indexedFiles, len(mcp.ToolNames()))
+	fmt.Printf("  Detected harnesses: %s\n", joinOrNone(detected))
+	fmt.Printf("  Installed configs:  %s\n", joinOrNone(installed))
+	return 0
+}
+
+func joinOrNone(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
 }
 
 func loadConfig(flagPath string) (*config.Config, error) {

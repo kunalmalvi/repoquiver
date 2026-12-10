@@ -1,12 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NativeRepoQuiverEngine } from './engine.ts';
 import { RepoQuiverRuntime, validateGitRepoUrl } from './mcpBridge.ts';
 import { handleMcpJsonRpc } from './mcpProtocol.ts';
-import { installHarnessBundle } from './harnessConfig.ts';
+import {
+  buildAiSelfInstallPrompt,
+  detectHarnesses,
+  generateHarnessBundles,
+  installAutoHarnesses,
+  installHarnessBundle,
+} from './harnessConfig.ts';
 
 test('NativeRepoQuiverEngine indexes real files, resolves imports, finds symbols, references, and blast-radius impact', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-engine-test-'));
@@ -266,6 +273,117 @@ test('installHarnessBundle merges configs non-destructively while preserving exi
     const claudeMd = fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8');
     assert.match(claudeMd, /Existing Project Notes/);
     assert.match(claudeMd, /sync_after_edit/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('detectHarnesses and installAutoHarnesses wire detected harnesses with offline-capable hooks', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-auto-test-'));
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-home-test-'));
+  try {
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, '.cursor'), { recursive: true });
+
+    const detected = detectHarnesses(tmpDir, fakeHome);
+    assert.equal(detected.claude.detected, true);
+    assert.equal(detected.cursor.detected, true);
+    assert.equal(detected.windsurf.detected, false);
+
+    // Verify stdio-node uses offline CLI hook, not curl localhost:3000
+    const stdioBundles = generateHarnessBundles({
+      projectRoot: tmpDir,
+      serverOrigin: 'http://localhost:3000',
+      stdioScriptPath: '/opt/rq/server/mcpStdio.ts',
+      cliScriptPath: '/opt/rq/server/cli.ts',
+      transport: 'stdio-node',
+      homeDir: fakeHome,
+    });
+    const claudeSettings = stdioBundles
+      .find((b) => b.id === 'claude')!
+      .files.find((f) => f.relPath === '.claude/settings.json')!.content;
+    assert.match(claudeSettings, /cli\.ts.*sync/);
+    assert.doesNotMatch(claudeSettings, /curl/);
+
+    // Verify HTTP transport uses webhook curl hook
+    const httpBundles = generateHarnessBundles({
+      projectRoot: tmpDir,
+      serverOrigin: 'http://localhost:3000',
+      stdioScriptPath: '/opt/rq/server/mcpStdio.ts',
+      cliScriptPath: '/opt/rq/server/cli.ts',
+      transport: 'http',
+      homeDir: fakeHome,
+    });
+    const httpSettings = httpBundles
+      .find((b) => b.id === 'claude')!
+      .files.find((f) => f.relPath === '.claude/settings.json')!.content;
+    assert.match(httpSettings, /\/api\/harness\/sync/);
+
+    const autoRes = installAutoHarnesses({
+      projectRoot: tmpDir,
+      serverOrigin: 'http://localhost:3000',
+      stdioScriptPath: '/opt/rq/server/mcpStdio.ts',
+      cliScriptPath: '/opt/rq/server/cli.ts',
+      transport: 'stdio-node',
+      mode: 'auto',
+      homeDir: fakeHome,
+    });
+    assert.ok(autoRes.selectedHarnesses.includes('claude'));
+    assert.ok(autoRes.selectedHarnesses.includes('cursor'));
+    assert.ok(autoRes.selectedHarnesses.includes('universal'));
+    assert.ok(fs.existsSync(path.join(tmpDir, 'AGENTS.md')));
+    assert.ok(fs.existsSync(path.join(tmpDir, '.cursor/rules/repoquiver.mdc')));
+
+    const prompt = buildAiSelfInstallPrompt({
+      projectRoot: tmpDir,
+      serverOrigin: 'http://localhost:3000',
+      cliScriptPath: '/opt/rq/server/cli.ts',
+      transport: 'stdio-node',
+    });
+    assert.match(prompt, /init --project/);
+    assert.match(prompt, /sync_after_edit/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('server/cli.ts executes init, doctor, and sync end-to-end', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-cli-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'app.ts'), 'export function greet(name: string) { return `Hi ${name}`; }\n', 'utf8');
+    const cliPath = path.resolve(process.cwd(), 'server', 'cli.ts');
+
+    const initOut = execFileSync(
+      process.execPath,
+      [cliPath, 'init', '--project', tmpDir, '--harness', 'universal', '--json'],
+      { encoding: 'utf8', timeout: 15_000 }
+    );
+    const initJson = JSON.parse(initOut) as { ok: boolean; writtenFiles: string[]; indexedFiles: number; toolCount: number };
+    assert.equal(initJson.ok, true);
+    assert.equal(initJson.toolCount, 40);
+    assert.equal(initJson.indexedFiles, 1);
+    assert.ok(initJson.writtenFiles.includes('AGENTS.md'));
+
+    const doctorOut = execFileSync(
+      process.execPath,
+      [cliPath, 'doctor', '--project', tmpDir, '--json'],
+      { encoding: 'utf8', timeout: 15_000 }
+    );
+    const doctorJson = JSON.parse(doctorOut) as { ok: boolean; installedHarnesses: string[]; toolCount: number };
+    assert.equal(doctorJson.ok, true);
+    assert.equal(doctorJson.toolCount, 40);
+    assert.ok(doctorJson.installedHarnesses.includes('universal'));
+
+    const syncOut = execFileSync(
+      process.execPath,
+      [cliPath, 'sync', '--project', tmpDir, '--summary', 'CLI post-edit sync test', '--json'],
+      { encoding: 'utf8', timeout: 15_000 }
+    );
+    const syncJson = JSON.parse(syncOut) as { ok: boolean; event: { trigger: string; memoryRecorded: boolean } };
+    assert.equal(syncJson.ok, true);
+    assert.equal(syncJson.event.trigger, 'post-edit-hook');
+    assert.equal(syncJson.event.memoryRecorded, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

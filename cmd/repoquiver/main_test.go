@@ -19,3 +19,17 @@ func TestInvalidProjectFailsFast(t *testing.T) {
 		t.Fatalf("a missing project must exit with 1, got %d", code)
 	}
 }
+
+func TestInitSyncAndDoctorSubcommands(t *testing.T) {
+	t.Setenv("HISTORY_DIR", t.TempDir())
+	root := t.TempDir()
+	if code := run([]string{"init", "--project", root, "--harness", "universal", "--json"}); code != 0 {
+		t.Fatalf("init returned %d, want 0", code)
+	}
+	if code := run([]string{"doctor", "--project", root, "--json"}); code != 0 {
+		t.Fatalf("doctor returned %d, want 0", code)
+	}
+	if code := run([]string{"sync", "--project", root, "--summary", "cli test"}); code != 0 {
+		t.Fatalf("sync returned %d, want 0", code)
+	}
+}

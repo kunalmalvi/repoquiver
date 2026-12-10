@@ -1,95 +1,86 @@
-# Setup Guide
+# Setup & AI Harness Integration Guide
 
-RepoQuiver is designed to run **autonomously** with your AI coding harness — once connected, live filesystem watching and post-edit sync keep the index, import graph, security checks, and session memory updated with zero manual intervention.
-
-Choose whichever connection method fits your workflow best:
-
-1. **One-Click AI Harness Setup (Recommended)** — run the local workbench (`npm run dev`), open `http://localhost:3000` -> **AI Harness**, select your transport (`Node.js stdio`, `Go stdio`, or `HTTP /mcp`), and click **Install** to non-destructively configure MCP servers, always-on agent rules, and post-edit hooks.
-2. **Go Binary (`stdio`)** — single native executable with BadgerDB persistence (`go install` or `make build`).
-3. **Node.js Standalone (`stdio`)** — zero-dependency MCP stdio server (`node server/mcpStdio.ts`), no Go required.
-4. **Streamable HTTP (`POST /mcp`)** — connect any HTTP-capable MCP client to `http://localhost:3000/mcp`.
+RepoQuiver is built for **zero-touch autonomous operation**: once initialized in a repository, your AI coding harness registers the MCP server, loads always-on operating rules, watches disk edits in real time, and executes post-edit sync hooks automatically without manual user prompting.
 
 ---
 
-## 1. Install a Runtime
+## 1. Automated One-Command Installation (Recommended)
 
-### Option A: Node.js Runtime & Live Workbench (Node.js 22+)
+### Option A: Cross-Platform Installer Script
 
-```bash
-git clone https://github.com/kunalmalvi/repoquiver.git
-cd repoquiver
-npm install
-npm run dev
-```
-
-This starts:
-- Interactive Web Workbench at `http://localhost:3000`
-- Streamable HTTP MCP endpoint at `http://localhost:3000/mcp`
-- Post-edit webhook at `POST http://localhost:3000/api/harness/sync`
-
-You can also run the standalone Node.js stdio server directly without starting the web server:
+Automatically detects Go 1.23+ or Node.js 22+, installs RepoQuiver, configures every detected AI harness in your workspace, and runs `doctor` verification:
 
 ```bash
-node /absolute/path/to/repoquiver/server/mcpStdio.ts --project /absolute/path/to/your/project
+# macOS / Linux
+./install.sh --project /path/to/your/repo --harness auto
+
+# Windows PowerShell
+.\install.ps1 -Project "C:\path\to\your\repo" -Harness auto
 ```
 
-### Option B: Go Binary (Go 1.23+)
+### Option B: Unified CLI (`init` + `doctor`)
+
+Use either the Go binary or the zero-dependency Node.js CLI directly:
 
 ```bash
-go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
+# Go binary (after: go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest)
+repoquiver init --project /path/to/your/repo --harness auto
+repoquiver doctor --project /path/to/your/repo
+
+# Node.js 22+ (no Go toolchain required)
+node /path/to/repoquiver/server/cli.ts init --project /path/to/your/repo --harness auto
+node /path/to/repoquiver/server/cli.ts doctor --project /path/to/your/repo
 ```
 
-Confirm it is on `PATH`:
+**Supported `--harness` values:** `auto` (default — detects installed harnesses on the host & workspace plus `AGENTS.md`), `all` (configures all 5 harnesses), `claude`, `cursor`, `windsurf`, `vscode`, `universal`.
 
-```bash
-repoquiver --version
-repoquiver --list-tools | wc -l   # should print 40
-```
+**Supported `--transport` values:** `stdio-node` (default in Node CLI), `stdio-go` (default in Go CLI), `http` (requires `--server-url`, default `http://localhost:3000`).
 
-Or build from source:
+### Option C: Live Web Workbench One-Click Bootstrap
 
-```bash
-git clone https://github.com/kunalmalvi/repoquiver.git
-cd repoquiver
-make build
-```
+Start the workbench (`npm run dev`), open `http://localhost:3000`, navigate to **AI Harness**, select your transport, and click **Auto-Detect & Install** (or **Install All 5**).
 
-> Both the Go binary and the Node.js runtime enable **live filesystem watching by default** (`--watch=true`). You do not need to pass `--watch` unless you want to explicitly disable it with `--watch=false`.
+### Option D: AI Coding Agent Self-Installation
+
+Point any AI coding agent with terminal/file tools to [`llms.txt`](llms.txt) (or `http://localhost:3000/llms.txt` when the server is running):
+
+> Read `llms.txt`, run `init --project . --harness auto --json` and `doctor --project . --json`, then operate RepoQuiver autonomously (`get_harness_brief`, `analyze_impact`, `sync_after_edit`) on every task.
 
 ---
 
-## 2. Configure Your AI Coding Harness
+## 2. How Non-Destructive Merging Works
 
-Use **absolute paths** in client configs because many editors start MCP servers with a different working directory.
+Running `repoquiver init` or clicking **Install** in the workbench never overwrites your existing setup:
+
+- **JSON configs** (`.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`): merges only the `repoquiver` server entry and deduplicates only RepoQuiver's `PostToolUse` hook, preserving all other MCP servers and hooks.
+- **Markdown rules** (`CLAUDE.md`, `.windsurfrules`, `.github/copilot-instructions.md`, `AGENTS.md`): updates only the section bounded by `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`, leaving all custom team notes intact.
+
+---
+
+## 3. Manual Per-Harness Configuration Reference
+
+If your organization manages dotfiles manually, use these exact configurations (always prefer absolute paths).
 
 ### Claude Code
 
-**CLI registration (quickest):**
-
-```bash
-# Using Go binary
-claude mcp add repoquiver -- repoquiver --project /absolute/path/to/your/project
-
-# Or using Node.js stdio (no Go required)
-claude mcp add repoquiver -- node /absolute/path/to/repoquiver/server/mcpStdio.ts --project /absolute/path/to/your/project
-```
-
-**Or project-level zero-touch setup** (auto-generated by the workbench's **AI Harness** view):
-
-1. `.mcp.json` in your repository root:
+1. `.mcp.json` (stdio with Go binary — or swap `command`/`args` for Node stdio or HTTP):
 
 ```json
 {
   "mcpServers": {
     "repoquiver": {
       "command": "repoquiver",
-      "args": ["--project", "/absolute/path/to/your/project"]
+      "args": ["--project", "/absolute/path/to/your/repo"],
+      "env": {
+        "PROJECT_PATH": "/absolute/path/to/your/repo",
+        "WATCH": "true"
+      }
     }
   }
 }
 ```
 
-2. `.claude/settings.json` (`PostToolUse` hook so edits auto-sync immediately when the workbench server is running):
+2. `.claude/settings.json` — **offline-capable** `PostToolUse` hook (no web server required):
 
 ```json
 {
@@ -100,7 +91,7 @@ claude mcp add repoquiver -- node /absolute/path/to/repoquiver/server/mcpStdio.t
         "hooks": [
           {
             "type": "command",
-            "command": "curl -fsS -X POST \"http://localhost:3000/api/harness/sync\" -H \"Content-Type: application/json\" -d '{\"trigger\":\"post-edit-hook\",\"summary\":\"RepoQuiver PostToolUse auto-sync\"}' >/dev/null 2>&1 || true"
+            "command": "repoquiver sync --project \"/absolute/path/to/your/repo\" --summary \"PostToolUse auto-sync\" >/dev/null 2>&1 || true"
           }
         ]
       }
@@ -109,45 +100,51 @@ claude mcp add repoquiver -- node /absolute/path/to/repoquiver/server/mcpStdio.t
 }
 ```
 
-3. `CLAUDE.md` — includes autonomous instructions to call `get_harness_brief()`, `analyze_impact()`, and `sync_after_edit(files, summary)` automatically.
+*(For Node.js stdio, replace `repoquiver sync ...` with `node "/path/to/repoquiver/server/cli.ts" sync --project "/absolute/path/to/your/repo" --trigger post-edit-hook`. For HTTP transport, `init --transport http` wires `POST http://localhost:3000/api/harness/sync`.)*
+
+3. Alternatively, register via the Claude CLI:
+
+```bash
+claude mcp add repoquiver -- repoquiver --project /absolute/path/to/your/repo
+```
 
 ### Cursor
 
-1. `.cursor/mcp.json` in your repository (or global `~/.cursor/mcp.json`):
+`.cursor/mcp.json` (paired with `.cursor/rules/repoquiver.mdc` containing `alwaysApply: true`):
 
 ```json
 {
   "mcpServers": {
     "repoquiver": {
       "command": "node",
-      "args": ["/absolute/path/to/repoquiver/server/mcpStdio.ts", "--project", "/absolute/path/to/your/project"]
+      "args": ["/absolute/path/to/repoquiver/server/mcpStdio.ts", "--project", "/absolute/path/to/your/repo"],
+      "env": {
+        "PROJECT_PATH": "/absolute/path/to/your/repo",
+        "WATCH": "true"
+      }
     }
   }
 }
 ```
 
-2. `.cursor/rules/repoquiver.mdc` (with `alwaysApply: true`) — automatically installed via the workbench **AI Harness** view so Cursor Composer/Agent uses RepoQuiver and calls `sync_after_edit` after every edit without user prompting.
-
 ### Windsurf
 
-1. `.windsurf/mcp.json` (or `~/.codeium/windsurf/mcp_config.json`):
+`.windsurf/mcp.json` (paired with `.windsurfrules`):
 
 ```json
 {
   "mcpServers": {
     "repoquiver": {
       "command": "repoquiver",
-      "args": ["--project", "/absolute/path/to/your/project"]
+      "args": ["--project", "/absolute/path/to/your/repo"]
     }
   }
 }
 ```
 
-2. `.windsurfrules` — installed automatically by the **AI Harness** view for autonomous orientation and post-edit sync.
-
 ### VS Code / GitHub Copilot
 
-VS Code uses `"servers"` (not `"mcpServers"`) in `.vscode/mcp.json`:
+VS Code requires `"servers"` in `.vscode/mcp.json` (paired with `.github/copilot-instructions.md`):
 
 ```json
 {
@@ -160,29 +157,24 @@ VS Code uses `"servers"` (not `"mcpServers"`) in `.vscode/mcp.json`:
 }
 ```
 
-Pair with `.github/copilot-instructions.md` (installed via **AI Harness**) for automatic workflow enforcement.
-
 ### Claude Desktop
 
-Add to your Claude Desktop config file:
-- **macOS**: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- **Windows**: `%APPDATA%\Claude\claude_desktop_config.json`
-- **Linux**: `~/.config/Claude/claude_desktop_config.json`
+Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows), or `~/.config/Claude/claude_desktop_config.json` (Linux):
 
 ```json
 {
   "mcpServers": {
     "repoquiver": {
       "command": "/absolute/path/to/repoquiver",
-      "args": ["--project", "/absolute/path/to/your/project"]
+      "args": ["--project", "/absolute/path/to/your/repo"]
     }
   }
 }
 ```
 
-### Universal / Streamable HTTP MCP (Codex CLI, Cline, Roo Code, OpenCode, custom agents)
+### Streamable HTTP MCP (Codex CLI, Cline, Roo Code, OpenCode, Custom Agents)
 
-With the workbench server running (`npm run dev` or `npm start`), point any Streamable HTTP MCP client at:
+With the workbench server running (`npm run dev` or `NODE_ENV=production npm start`):
 
 ```json
 {
@@ -195,65 +187,46 @@ With the workbench server running (`npm run dev` or `npm start`), point any Stre
 }
 ```
 
-Pair with `AGENTS.md` in your repository root so cross-harness coding agents follow the autonomous lifecycle automatically.
-
-### Multiple Projects
-
-Register one entry per repository under distinct names (for example `repoquiver-api` and `repoquiver-web`), each with its own `--project` path. Cross-project history is shared automatically in `HISTORY_DIR`.
+Agents can inspect capabilities dynamically at `GET http://localhost:3000/.well-known/mcp.json` and `GET http://localhost:3000/llms.txt`.
 
 ---
 
-## 3. Configuration Options
+## 4. Verification & Diagnostics
 
-| Flag (Go) | Environment | Default | Notes |
-|-----------|-------------|---------|-------|
-| `--project` | `PROJECT_PATH` | `.` | Project directory to index |
-| `--watch` | `WATCH` | `true` | Live filesystem watching (pass `--watch=false` or `WATCH=false` to disable) |
-| `--refresh-interval` | `REFRESH_INTERVAL` | `2s` | Max staleness before on-demand query rescans (`0` = always, `off` = never) |
-| `--config` | `CONFIG_PATH` | — | Optional YAML config file |
-| `--verbose` | `VERBOSE` | `false` | Debug logging to `stderr` |
-| — | `WORKERS` | CPU count | Parser workers (1–64, Go binary) |
-| — | `HISTORY_DIR` | OS config dir | Shared cross-project history path |
-| — | `PORT` | `3000` | Port for the web workbench and HTTP `/mcp` server |
-| — | `REPOQUIVER_BIN` | — | Optional path to a compiled Go binary for hybrid bridge mode |
-
----
-
-## 4. Verify the Connection
-
-### Verify Streamable HTTP MCP
+Run the built-in health check:
 
 ```bash
-curl -s http://localhost:3000/mcp \
+# Node.js
+node server/cli.ts doctor --project /path/to/your/repo
+
+# Go binary
+repoquiver doctor --project /path/to/your/repo
+```
+
+Or test the live MCP handshake directly:
+
+```bash
+# Streamable HTTP
+curl -fsS http://localhost:3000/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}'
+
+# Stdio (Go or Node)
+printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
+  | node server/mcpStdio.ts --project /path/to/your/repo
 ```
 
-You should see `"serverInfo":{"name":"RepoQuiver","version":"1.3.0"}` and the autonomous `instructions` block.
-
-### Verify Go or Node.js Stdio MCP
-
-```bash
-# Go binary
-printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
-  | repoquiver --project .
-
-# Node.js stdio
-printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
-  | node server/mcpStdio.ts --project .
-```
-
-In your AI assistant, simply ask a normal engineering question (e.g. *"Give me an architectural overview of this repository"* or *"What breaks if I change `Save`?"*) — the assistant should automatically invoke `get_harness_brief`, `get_repo_map`, `analyze_impact`, and `sync_after_edit` after edits without you naming any tools.
+Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.3.0"}` and **40** registered tools.
 
 ---
 
 ## 5. Troubleshooting
 
-| Problem | Cause & Fix |
-|---------|-------------|
-| Client fails to launch `repoquiver` | Use the full path to the binary (e.g. `$(go env GOPATH)/bin/repoquiver`) or switch to the Node.js stdio server (`node /abs/path/server/mcpStdio.ts`). |
-| `0` files indexed | RepoQuiver indexes **16 languages**: Go, TypeScript, JavaScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, and SQL. Check that `--project` points to the right folder and that source files are not excluded by `.gitignore` or larger than 1 MiB. |
-| Git tools report an error | Ensure `git` is installed on `PATH` and `--project` is inside a git repository. |
-| Running two Go instances against the same repo | BadgerDB locks `<project>/.repoquiver/`; the second instance automatically falls back to an in-memory index and stays functional. |
-| High OS file-watcher limits on huge monorepos | Pass `--watch=false` (or `WATCH=false`). On-demand mtime/size query rescans (`--refresh-interval 2s`) still keep searches current automatically. |
-| Need debug logs | Run with `--verbose` (`VERBOSE=true`); logs go to `stderr` so they never interfere with MCP stdio frames on `stdout`. |
+| Symptom | Cause & Resolution |
+|---------|--------------------|
+| Client cannot spawn `repoquiver` | Provide the full binary path (`$(go env GOPATH)/bin/repoquiver`) or use `--transport stdio-node` with Node.js 22+. |
+| `0` files indexed | RepoQuiver indexes **16 languages** (Go, TypeScript, JavaScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL). Verify `--project` points to the repository root and files are not excluded by `.gitignore` or larger than 1 MiB. |
+| Git tools return an error | Confirm `git` is on `PATH` and the target directory is inside a Git repository (`doctor` reports Git status). |
+| Two Go processes open the same repo | BadgerDB locks `<project>/.repoquiver/`; the second process automatically falls back to an in-memory index and stays operational. |
+| OS file-watch limit reached on massive monorepos | Pass `--watch=false` or `WATCH=false`. On-demand mtime/size rescans (`--refresh-interval 2s`) continue keeping queries fresh automatically. |
+| Need protocol/indexer debug output | Run with `--verbose` (`VERBOSE=true`). All diagnostic logs go to `stderr` so `stdout` JSON-RPC frames remain uncorrupted. |
