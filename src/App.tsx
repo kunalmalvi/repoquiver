@@ -6,6 +6,7 @@ import {
   Menu,
   MessageSquareText,
   Package,
+  Plug,
   Plus,
   RefreshCw,
   Search,
@@ -39,10 +40,12 @@ import { ImpactReviewView } from './components/ImpactReviewView';
 import { AuditHealthView } from './components/AuditHealthView';
 import { TaskContextView } from './components/TaskContextView';
 import { SessionsTokensView } from './components/SessionsTokensView';
+import { HarnessAutoView } from './components/HarnessAutoView';
 import { ToolCatalogView } from './components/ToolCatalogView';
 
 type SectionId =
   | 'overview'
+  | 'harness'
   | 'explorer'
   | 'symbols'
   | 'impact'
@@ -58,6 +61,7 @@ const NAV_ITEMS: Array<{
   icon: typeof Compass;
 }> = [
   { id: 'overview', label: 'Overview & Map', breadcrumb: 'Overview & Repo Map', icon: Compass },
+  { id: 'harness', label: 'AI Harness', breadcrumb: 'Autonomous AI Harness & Auto-Sync', icon: Plug },
   { id: 'explorer', label: 'Code Explorer', breadcrumb: 'Code Explorer & Graph', icon: FileCode2 },
   { id: 'symbols', label: 'Symbols & Search', breadcrumb: 'Symbols & Search', icon: Search },
   { id: 'impact', label: 'Impact & Review', breadcrumb: 'Impact & Change Review', icon: Zap },
@@ -267,7 +271,7 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-60 lg:flex-col lg:border-r lg:border-slate-200 lg:bg-white lg:shrink-0">
+      <aside className="hidden lg:sticky lg:top-0 lg:h-screen lg:flex lg:w-60 lg:flex-col lg:border-r lg:border-slate-200 lg:bg-white lg:shrink-0">
         <div className="flex h-14 items-center border-b border-slate-200 px-5">
           <span className="text-base font-bold tracking-tight text-slate-900">RepoQuiver</span>
         </div>
@@ -560,6 +564,13 @@ export default function App() {
               onRefreshRepoMap={(opts) => void loadRepoMap(opts)}
               onInspectImpact={(filePath) => handleInspectImpact(filePath)}
               onOpenFile={(filePath) => handleOpenFile(filePath)}
+            />
+          )}
+
+          {section === 'harness' && (
+            <HarnessAutoView
+              workspaceKey={health?.projectPath ?? 'default'}
+              toolCount={tools.length}
             />
           )}
 

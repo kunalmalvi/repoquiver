@@ -56,7 +56,7 @@ func Default() *Config {
 	return &Config{
 		ProjectPath:     ".",
 		Port:            8080,
-		Watch:           false,
+		Watch:           true,
 		Verbose:         false,
 		Workers:         4,
 		RefreshInterval: DefaultRefreshInterval,

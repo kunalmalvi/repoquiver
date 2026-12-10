@@ -19,7 +19,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "1.2.0"
+var version = "1.3.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -30,7 +30,7 @@ func run(args []string) int {
 	flags.SetOutput(os.Stderr)
 	projectFlag := flags.String("project", "", "project directory to index (overrides PROJECT_PATH)")
 	configFlag := flags.String("config", "", "YAML config file (overrides CONFIG_PATH)")
-	watchFlag := flags.Bool("watch", false, "watch files for changes (same as WATCH=true)")
+	watchFlag := flags.Bool("watch", true, "watch files for changes automatically (default true, pass --watch=false to disable)")
 	verboseFlag := flags.Bool("verbose", false, "debug logging to stderr (same as VERBOSE=true)")
 	refreshFlag := flags.String("refresh-interval", "", "max index staleness before a query rescans, e.g. 2s, 0, off")
 	versionFlag := flags.Bool("version", false, "print the version and exit")
@@ -81,7 +81,8 @@ func run(args []string) int {
 	mcpServer := server.NewMCPServer(
 		"RepoQuiver",
 		version,
-		server.WithToolCapabilities(false),
+		server.WithToolCapabilities(true),
+		server.WithResourceCapabilities(false, true),
 		server.WithInstructions(mcp.Instructions),
 	)
 	if err := mcp.RegisterTools(mcpServer, cfg); err != nil {

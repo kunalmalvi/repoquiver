@@ -187,3 +187,123 @@ export async function fetchRepositoryAudit(): Promise<RepositoryAuditReport> {
   }
   return data;
 }
+
+export type HarnessId = 'claude' | 'cursor' | 'windsurf' | 'vscode' | 'universal';
+export type TransportMode = 'stdio-node' | 'stdio-go' | 'http';
+
+export interface HarnessFileSpec {
+  relPath: string;
+  format: 'json' | 'markdown';
+  purpose: string;
+  content: string;
+}
+
+export interface HarnessBundle {
+  id: HarnessId;
+  name: string;
+  summary: string;
+  installed: boolean;
+  installedFiles: string[];
+  files: HarnessFileSpec[];
+}
+
+export interface SyncEventRecord {
+  id: string;
+  projectPath: string;
+  timestamp: string;
+  trigger: 'auto-watch' | 'mcp-harness' | 'post-edit-hook' | 'manual';
+  filesChanged: string[];
+  added: number;
+  updated: number;
+  removed: number;
+  symbolsIndexed: number;
+  issuesFound: number;
+  cyclesFound: number;
+  affectedTests: number;
+  summary: string;
+  memoryRecorded: boolean;
+  durationMs: number;
+}
+
+export interface HarnessStatusResponse {
+  projectPath: string;
+  mcpEndpoint: string;
+  stdioCommand: string;
+  autoWatch: { active: boolean; watchedDirs: number; lastScanAt: string | null };
+  syncEvents: SyncEventRecord[];
+  bundles: HarnessBundle[];
+}
+
+export async function fetchHarnessStatus(transport: TransportMode = 'stdio-node'): Promise<HarnessStatusResponse> {
+  const res = await fetch(`/api/harness?transport=${encodeURIComponent(transport)}`);
+  const data = (await res.json().catch(() => ({}))) as HarnessStatusResponse & { error?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to load harness status (${res.status})`);
+  }
+  return data;
+}
+
+export async function installHarnessConfig(
+  harnessId: HarnessId,
+  transport: TransportMode
+): Promise<{ writtenFiles: string[]; bundle: HarnessBundle }> {
+  const res = await fetch('/api/harness/install', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ harnessId, transport }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    writtenFiles?: string[];
+    bundle?: HarnessBundle;
+    error?: string;
+  };
+  if (!res.ok || !data.bundle) {
+    throw new Error(data.error || 'Failed to install harness configuration');
+  }
+  return { writtenFiles: data.writtenFiles ?? [], bundle: data.bundle };
+}
+
+export async function triggerHarnessSync(opts: {
+  summary?: string;
+  trigger?: 'post-edit-hook' | 'mcp-harness' | 'manual';
+} = {}): Promise<{ event: SyncEventRecord; report: string }> {
+  const res = await fetch('/api/harness/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(opts),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    event?: SyncEventRecord;
+    report?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.event) {
+    throw new Error(data.error || 'Post-edit sync failed');
+  }
+  return { event: data.event, report: data.report ?? '' };
+}
+
+export async function callLiveMcpRpc(
+  method: string,
+  params: Record<string, unknown> = {}
+): Promise<unknown> {
+  const res = await fetch('/mcp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: Date.now(),
+      method,
+      params,
+    }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    result?: unknown;
+    error?: { message?: string };
+  };
+  if (!res.ok || data.error) {
+    throw new Error(data.error?.message || `MCP RPC ${method} failed (${res.status})`);
+  }
+  return data.result;
+}
+

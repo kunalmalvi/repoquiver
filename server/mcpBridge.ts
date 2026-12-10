@@ -109,6 +109,9 @@ export class RepoQuiverRuntime {
 
   async ensureReady(): Promise<void> {
     this.nativeEngine.ensureIndexed();
+    if (!this.nativeEngine.getAutoWatchStatus().active) {
+      this.nativeEngine.startAutoWatch();
+    }
     const goBin = findAvailableGoBinary();
     if (!goBin) {
       this.engineMode = 'native-engine';
@@ -130,7 +133,7 @@ export class RepoQuiverRuntime {
   private async tryStartGoBinary(binPath: string, rootDir: string): Promise<boolean> {
     this.stopGoProcess();
     try {
-      const child = spawn(binPath, ['--project', rootDir, '--refresh-interval', '3s'], {
+      const child = spawn(binPath, ['--project', rootDir, '--watch', '--refresh-interval', '2s'], {
         cwd: rootDir,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -274,6 +277,30 @@ export class RepoQuiverRuntime {
     return this.nativeEngine.runRepositoryAudit();
   }
 
+  getAutoWatchStatus() {
+    return this.nativeEngine.getAutoWatchStatus();
+  }
+
+  getSyncEvents(limit = 25) {
+    return this.nativeEngine.getSyncEvents(limit);
+  }
+
+  async syncAfterEdit(opts: {
+    files?: string[];
+    summary?: string;
+    recordMemory?: boolean;
+    runChecks?: boolean;
+    trigger?: 'auto-watch' | 'mcp-harness' | 'post-edit-hook' | 'manual';
+  } = {}) {
+    await this.ensureReady();
+    return this.nativeEngine.syncAfterEdit(opts);
+  }
+
+  async getHarnessBrief(maxTokens = 2500) {
+    await this.ensureReady();
+    return this.nativeEngine.getHarnessBrief(maxTokens);
+  }
+
   async switchWorkspace(targetPath: string): Promise<WorkspaceEntry> {
     const resolved = path.resolve(targetPath);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
@@ -287,9 +314,11 @@ export class RepoQuiverRuntime {
       throw new Error('Workspace path must be within the current project or cloned repositories.');
     }
 
+    this.nativeEngine.stopAutoWatch();
     this.activeRoot = resolved;
     this.nativeEngine = new NativeRepoQuiverEngine(resolved);
     this.nativeEngine.ensureIndexed(true);
+    this.nativeEngine.startAutoWatch();
     this.stopGoProcess();
     await this.ensureReady();
 
@@ -352,11 +381,13 @@ export class RepoQuiverRuntime {
       engineMode: this.engineMode,
       toolCount: this.cachedTools.length,
       serverInfo: this.serverInfo,
+      autoWatch: this.nativeEngine.getAutoWatchStatus(),
       workspaces: this.listWorkspaces(),
     };
   }
 
   shutdown(): void {
+    this.nativeEngine.stopAutoWatch();
     this.stopGoProcess();
   }
 }

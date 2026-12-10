@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NativeRepoQuiverEngine } from './engine.ts';
-import { validateGitRepoUrl } from './mcpBridge.ts';
+import { RepoQuiverRuntime, validateGitRepoUrl } from './mcpBridge.ts';
+import { handleMcpJsonRpc } from './mcpProtocol.ts';
+import { installHarnessBundle } from './harnessConfig.ts';
 
 test('NativeRepoQuiverEngine indexes real files, resolves imports, finds symbols, references, and blast-radius impact', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-engine-test-'));
@@ -139,6 +141,131 @@ export function bFn(n: number) { return n > 0 ? aFn(n - 1) : (tlsFlag ? 1 : 0); 
     assert.ok(audit.findings.some((f) => f.pattern === 'InsecureTLS' && f.file === 'b.ts'));
     assert.ok(audit.complexityHotspots.some((c) => c.name === 'aFn' && c.complexity >= 4));
     assert.ok(audit.orphanFiles.some((o) => o.path === 'orphan.ts'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sync_after_edit re-indexes modified files, detects regressions, finds affected tests, and updates persistent memory', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-sync-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'auth.ts'), 'export function verifyToken(t: string) { return t.length > 0; }\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'auth.test.ts'), 'import { verifyToken } from "./auth";\nconsole.log(verifyToken("x"));\n', 'utf8');
+
+    const engine = new NativeRepoQuiverEngine(tmpDir);
+    engine.ensureIndexed(true);
+
+    // Simulate AI editing auth.ts with a new symbol + an insecure secret regression
+    fs.writeFileSync(
+      path.join(tmpDir, 'auth.ts'),
+      'const apiKey = "sk-1234567890abcdefghijklmnop";\nexport function verifyToken(t: string) { return t.length > 0; }\nexport function refreshToken() { return apiKey; }\n',
+      'utf8'
+    );
+
+    const res = await engine.syncAfterEdit({
+      summary: 'Added refreshToken helper',
+      trigger: 'mcp-harness',
+    });
+
+    assert.equal(res.event.updated, 1);
+    assert.ok(res.event.filesChanged.includes('auth.ts'));
+    assert.ok(res.event.issuesFound >= 1);
+    assert.ok(res.event.affectedTests >= 1);
+    assert.equal(res.event.memoryRecorded, true);
+    assert.match(res.report, /HardcodedSecret/);
+    assert.match(res.report, /auth\.test\.ts/);
+    assert.match(res.report, /Autonomous memory updated/);
+
+    // Verify new symbol is immediately queryable
+    const sym = await engine.callTool('find_symbol', { query: 'refreshToken' });
+    assert.match(sym.text, /refreshToken/);
+
+    // Verify sync journal persisted
+    const events = engine.getSyncEvents(5);
+    assert.ok(events.length >= 1);
+    assert.equal(events[0].summary, 'Added refreshToken helper');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('handleMcpJsonRpc handles initialize, resources/read, prompts/list, and tools/call autonomously', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-rpc-test-'));
+  const runtime = new RepoQuiverRuntime(tmpDir);
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'index.ts'), 'export function hello() { return "world"; }\n', 'utf8');
+
+    const init = await handleMcpJsonRpc(runtime, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2024-11-05' },
+    });
+    assert.ok(init && init.result);
+    const initResult = init.result as { instructions: string; capabilities: { resources: unknown; prompts: unknown } };
+    assert.match(initResult.instructions, /sync_after_edit/);
+    assert.ok(initResult.capabilities.resources);
+    assert.ok(initResult.capabilities.prompts);
+
+    const resources = await handleMcpJsonRpc(runtime, { jsonrpc: '2.0', id: 2, method: 'resources/list' });
+    const resList = (resources?.result as { resources: Array<{ uri: string }> }).resources;
+    assert.ok(resList.some((r) => r.uri === 'repoquiver://brief'));
+
+    const brief = await handleMcpJsonRpc(runtime, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'resources/read',
+      params: { uri: 'repoquiver://brief' },
+    });
+    const briefText = (brief?.result as { contents: Array<{ text: string }> }).contents[0].text;
+    assert.match(briefText, /Autonomous RepoQuiver Brief/);
+
+    const toolsRes = await handleMcpJsonRpc(runtime, { jsonrpc: '2.0', id: 4, method: 'tools/list' });
+    const tools = (toolsRes?.result as { tools: Array<{ name: string }> }).tools;
+    assert.ok(tools.some((t) => t.name === 'sync_after_edit'));
+    assert.ok(tools.some((t) => t.name === 'get_harness_brief'));
+  } finally {
+    runtime.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('installHarnessBundle merges configs non-destructively while preserving existing user files', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-harness-test-'));
+  try {
+    // Pre-existing user .mcp.json and CLAUDE.md
+    fs.writeFileSync(
+      path.join(tmpDir, '.mcp.json'),
+      JSON.stringify({ mcpServers: { existingTool: { command: 'echo' } } }, null, 2),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(tmpDir, 'CLAUDE.md'), '# Existing Project Notes\nKeep this intact.\n', 'utf8');
+
+    const res = installHarnessBundle({
+      projectRoot: tmpDir,
+      harnessId: 'claude',
+      serverOrigin: 'http://localhost:3000',
+      stdioScriptPath: '/opt/repoquiver/server/mcpStdio.ts',
+      transport: 'stdio-node',
+    });
+
+    assert.equal(res.bundle.installed, true);
+    assert.deepEqual(res.writtenFiles, ['.mcp.json', '.claude/settings.json', 'CLAUDE.md']);
+
+    const mcpJson = JSON.parse(fs.readFileSync(path.join(tmpDir, '.mcp.json'), 'utf8')) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.ok(mcpJson.mcpServers.existingTool, 'existing MCP server preserved');
+    assert.ok(mcpJson.mcpServers.repoquiver, 'repoquiver MCP server added');
+
+    const settingsJson = JSON.parse(fs.readFileSync(path.join(tmpDir, '.claude/settings.json'), 'utf8')) as {
+      hooks: { PostToolUse: Array<{ matcher: string }> };
+    };
+    assert.equal(settingsJson.hooks.PostToolUse[0].matcher, 'Edit|Write|MultiEdit');
+
+    const claudeMd = fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8');
+    assert.match(claudeMd, /Existing Project Notes/);
+    assert.match(claudeMd, /sync_after_edit/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

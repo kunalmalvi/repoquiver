@@ -112,9 +112,28 @@ interface ProjectRecord {
   lastWork?: string;
 }
 
+export interface SyncEvent {
+  id: string;
+  projectPath: string;
+  timestamp: string;
+  trigger: 'auto-watch' | 'mcp-harness' | 'post-edit-hook' | 'manual';
+  filesChanged: string[];
+  added: number;
+  updated: number;
+  removed: number;
+  symbolsIndexed: number;
+  issuesFound: number;
+  cyclesFound: number;
+  affectedTests: number;
+  summary: string;
+  memoryRecorded: boolean;
+  durationMs: number;
+}
+
 interface StateStore {
   sessions: Record<string, SessionRecord>;
   projects: Record<string, ProjectRecord>;
+  syncEvents: SyncEvent[];
 }
 
 function toPosix(p: string): string {
@@ -546,6 +565,10 @@ export class NativeRepoQuiverEngine {
   private lastScanAt = 0;
   private goModuleName = '';
   private stateFilePath: string;
+  private watchers = new Map<string, fs.FSWatcher>();
+  private watchDebounce: NodeJS.Timeout | null = null;
+  private watchActive = false;
+  private pendingWatchPaths = new Set<string>();
 
   constructor(rootDir: string) {
     this.root = path.resolve(rootDir);
@@ -558,6 +581,124 @@ export class NativeRepoQuiverEngine {
     return this.root;
   }
 
+  getAutoWatchStatus(): { active: boolean; watchedDirs: number; lastScanAt: string | null } {
+    return {
+      active: this.watchActive,
+      watchedDirs: this.watchers.size,
+      lastScanAt: this.lastScanAt > 0 ? new Date(this.lastScanAt).toISOString() : null,
+    };
+  }
+
+  startAutoWatch(): { active: boolean; watchedDirs: number } {
+    this.stopAutoWatch();
+    const attachDir = (dir: string) => {
+      if (this.watchers.has(dir) || this.watchers.size >= 250) return;
+      try {
+        const w = fs.watch(dir, { persistent: false }, (_eventType, filename) => {
+          if (typeof filename === 'string') {
+            if (filename.startsWith('.') && filename !== '.github') return;
+            const full = path.join(dir, filename);
+            const rel = toPosix(path.relative(this.root, full));
+            if (rel.split('/').some((seg) => SKIP_DIRS.has(seg))) return;
+            try {
+              if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+                attachDir(full);
+              }
+            } catch {
+              // Ignore transient fs race
+            }
+            const ext = path.extname(filename).toLowerCase();
+            if (!EXT_TO_LANG[ext] && ext !== '') return;
+            this.pendingWatchPaths.add(rel);
+          }
+          this.scheduleWatchSync();
+        });
+        w.on('error', () => {
+          w.close();
+          this.watchers.delete(dir);
+        });
+        this.watchers.set(dir, w);
+      } catch {
+        // Ignore directories that cannot be watched
+      }
+    };
+
+    const walkDirs = (dir: string) => {
+      attachDir(dir);
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (entry.name.startsWith('.') && entry.name !== '.github') continue;
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walkDirs(path.join(dir, entry.name));
+      }
+    };
+
+    walkDirs(this.root);
+    this.watchActive = this.watchers.size > 0;
+    return { active: this.watchActive, watchedDirs: this.watchers.size };
+  }
+
+  stopAutoWatch(): void {
+    if (this.watchDebounce) {
+      clearTimeout(this.watchDebounce);
+      this.watchDebounce = null;
+    }
+    for (const watcher of this.watchers.values()) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+    this.watchers.clear();
+    this.pendingWatchPaths.clear();
+    this.watchActive = false;
+  }
+
+  private scheduleWatchSync(): void {
+    if (this.watchDebounce) clearTimeout(this.watchDebounce);
+    this.watchDebounce = setTimeout(() => {
+      this.watchDebounce = null;
+      const hinted = Array.from(this.pendingWatchPaths);
+      this.pendingWatchPaths.clear();
+      const scan = this.ensureIndexed(true);
+      if (scan.added > 0 || scan.updated > 0 || scan.removed > 0) {
+        const touched = scan.changedPaths.length > 0 ? scan.changedPaths : hinted;
+        let issueCount = 0;
+        for (const rel of touched) {
+          const f = this.files.get(rel);
+          if (f && !isTestFile(rel)) {
+            issueCount += scanPatterns(f.content).filter((p) => p.severity !== 'info').length;
+          }
+        }
+        const totalSymbols = Array.from(this.files.values()).reduce((sum, f) => sum + f.symbols.length, 0);
+        this.appendSyncEvent({
+          id: `sync_${crypto.randomBytes(4).toString('hex')}`,
+          projectPath: this.root,
+          timestamp: new Date().toISOString(),
+          trigger: 'auto-watch',
+          filesChanged: touched.slice(0, 25),
+          added: scan.added,
+          updated: scan.updated,
+          removed: scan.removed,
+          symbolsIndexed: totalSymbols,
+          issuesFound: issueCount,
+          cyclesFound: 0,
+          affectedTests: 0,
+          summary: `Auto-indexed ${scan.added} added, ${scan.updated} modified, ${scan.removed} removed file(s) on disk`,
+          memoryRecorded: false,
+          durationMs: scan.durationMs,
+        });
+      }
+    }, 300);
+  }
+
   private loadState(): StateStore {
     try {
       if (fs.existsSync(this.stateFilePath)) {
@@ -565,12 +706,28 @@ export class NativeRepoQuiverEngine {
         return {
           sessions: parsed.sessions ?? {},
           projects: parsed.projects ?? {},
+          syncEvents: Array.isArray(parsed.syncEvents) ? parsed.syncEvents : [],
         };
       }
     } catch {
       // Recover with empty store
     }
-    return { sessions: {}, projects: {} };
+    return { sessions: {}, projects: {}, syncEvents: [] };
+  }
+
+  private appendSyncEvent(event: SyncEvent): void {
+    try {
+      const store = this.loadState();
+      store.syncEvents = [event, ...store.syncEvents].slice(0, 80);
+      this.saveState(store);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  getSyncEvents(limit = 25): SyncEvent[] {
+    const store = this.loadState();
+    return store.syncEvents.filter((e) => e.projectPath === this.root).slice(0, limit);
   }
 
   private saveState(store: StateStore): void {
@@ -621,15 +778,23 @@ export class NativeRepoQuiverEngine {
     return { abs: candidate, rel: rel === '' ? '.' : toPosix(rel) };
   }
 
-  ensureIndexed(force = false): { added: number; updated: number; removed: number; unchanged: number; durationMs: number } {
+  ensureIndexed(force = false): {
+    added: number;
+    updated: number;
+    removed: number;
+    unchanged: number;
+    changedPaths: string[];
+    durationMs: number;
+  } {
     const now = Date.now();
     if (!force && this.lastScanAt > 0 && now - this.lastScanAt < 4000 && this.files.size > 0) {
-      return { added: 0, updated: 0, removed: 0, unchanged: this.files.size, durationMs: 0 };
+      return { added: 0, updated: 0, removed: 0, unchanged: this.files.size, changedPaths: [], durationMs: 0 };
     }
     const started = Date.now();
     this.detectGoModule();
 
     const discovered = new Set<string>();
+    const changedPaths: string[] = [];
     let added = 0;
     let updated = 0;
     let unchanged = 0;
@@ -697,6 +862,7 @@ export class NativeRepoQuiverEngine {
           exports: parsed.exports,
           resolvedImports: [],
         });
+        changedPaths.push(relPath);
         if (existing) updated++;
         else added++;
       }
@@ -708,6 +874,7 @@ export class NativeRepoQuiverEngine {
     for (const key of Array.from(this.files.keys())) {
       if (!discovered.has(key)) {
         this.files.delete(key);
+        changedPaths.push(key);
         removed++;
       }
     }
@@ -715,7 +882,7 @@ export class NativeRepoQuiverEngine {
     this.rebuildDependencyGraph();
     this.lastScanAt = Date.now();
     this.recordProjectStats();
-    return { added, updated, removed, unchanged, durationMs: Date.now() - started };
+    return { added, updated, removed, unchanged, changedPaths, durationMs: Date.now() - started };
   }
 
   private detectGoModule(): void {
@@ -2228,6 +2395,38 @@ export class NativeRepoQuiverEngine {
           };
         }
 
+        case 'sync_after_edit': {
+          const rawFiles = str('files');
+          const fileList = rawFiles
+            ? rawFiles
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
+          const summary = str('summary');
+          const recordMemory = bool('record_memory', true);
+          const runChecks = bool('run_checks', true);
+          const rawTrigger = str('trigger', 'mcp-harness');
+          const trigger: SyncEvent['trigger'] =
+            rawTrigger === 'post-edit-hook' || rawTrigger === 'manual' || rawTrigger === 'auto-watch'
+              ? rawTrigger
+              : 'mcp-harness';
+          const result = await this.syncAfterEdit({
+            files: fileList,
+            summary,
+            recordMemory,
+            runChecks,
+            trigger,
+          });
+          return { isError: false, text: result.report };
+        }
+
+        case 'get_harness_brief': {
+          const maxTokens = num('max_tokens', 2500, 500, 12000);
+          const brief = await this.getHarnessBrief(maxTokens);
+          return { isError: false, text: brief };
+        }
+
         default:
           return { isError: true, text: `Unknown MCP tool: ${name}` };
       }
@@ -2237,5 +2436,254 @@ export class NativeRepoQuiverEngine {
         text: err instanceof Error ? err.message : `Error executing ${name}`,
       };
     }
+  }
+
+  async syncAfterEdit(opts: {
+    files?: string[];
+    summary?: string;
+    recordMemory?: boolean;
+    runChecks?: boolean;
+    trigger?: SyncEvent['trigger'];
+  } = {}): Promise<{ event: SyncEvent; report: string }> {
+    const started = Date.now();
+    const scan = this.ensureIndexed(true);
+
+    const touchedSet = new Set<string>(scan.changedPaths);
+    for (const rawPath of opts.files ?? []) {
+      try {
+        const { rel } = this.resolveSafePath(rawPath, false);
+        if (rel && rel !== '.') touchedSet.add(rel);
+      } catch {
+        const normalized = toPosix(rawPath).replace(/^\.?\//, '');
+        if (normalized) touchedSet.add(normalized);
+      }
+    }
+
+    // If no files explicitly passed or changed since last scan, check uncommitted git status
+    if (touchedSet.size === 0 && fs.existsSync(path.join(this.root, '.git'))) {
+      try {
+        const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
+          cwd: this.root,
+          timeout: 5000,
+        });
+        for (const line of stdout.split('\n')) {
+          const filePart = line.slice(3).trim();
+          if (filePart && !filePart.includes(' -> ')) {
+            touchedSet.add(toPosix(filePart));
+          } else if (filePart.includes(' -> ')) {
+            touchedSet.add(toPosix(filePart.split(' -> ').pop()!.trim()));
+          }
+        }
+      } catch {
+        // Non-git or unavailable
+      }
+    }
+
+    const touchedFiles = Array.from(touchedSet).sort();
+    const totalSymbols = Array.from(this.files.values()).reduce((sum, f) => sum + f.symbols.length, 0);
+
+    // Run targeted checks on touched files
+    const findings: Array<{ file: string; line: number; severity: string; category: string; pattern: string; content: string }> = [];
+    const affectedDependents = new Set<string>();
+    const affectedTests = new Set<string>();
+    let cyclesInTouched: string[][] = [];
+
+    if (opts.runChecks !== false) {
+      for (const rel of touchedFiles) {
+        const indexed = this.files.get(rel);
+        if (indexed && !isTestFile(rel)) {
+          for (const f of scanPatterns(indexed.content)) {
+            if (f.severity === 'error' || f.severity === 'warning') {
+              findings.push({
+                file: rel,
+                line: f.line,
+                severity: f.severity,
+                category: f.category,
+                pattern: f.pattern,
+                content: f.content,
+              });
+            }
+          }
+        }
+        // 2-hop dependents & test discovery
+        const queue: Array<{ p: string; d: number }> = [{ p: rel, d: 0 }];
+        const visited = new Set<string>([rel]);
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          if (cur.d >= 2) continue;
+          for (const dep of this.dependents.get(cur.p) ?? []) {
+            if (visited.has(dep)) continue;
+            visited.add(dep);
+            if (isTestFile(dep)) affectedTests.add(dep);
+            else affectedDependents.add(dep);
+            queue.push({ p: dep, d: cur.d + 1 });
+          }
+        }
+        // Co-located test file check
+        const baseNoExt = rel.replace(/\.[^.]+$/, '');
+        for (const candidate of this.files.keys()) {
+          if (isTestFile(candidate) && candidate.startsWith(baseNoExt)) {
+            affectedTests.add(candidate);
+          }
+        }
+      }
+
+      if (touchedFiles.length > 0) {
+        const audit = this.runRepositoryAudit();
+        cyclesInTouched = audit.circularDependencies.filter((cycle) =>
+          cycle.some((node) => touchedSet.has(node))
+        );
+      }
+    }
+
+    // Automatically record into persistent autonomous harness memory & project activity
+    const recordMemory = opts.recordMemory !== false;
+    const summaryText =
+      opts.summary?.trim() ||
+      (touchedFiles.length > 0
+        ? `Updated ${touchedFiles.slice(0, 5).join(', ')}${touchedFiles.length > 5 ? ` (+${touchedFiles.length - 5} more)` : ''}`
+        : `Verified index (${this.files.size} files, ${totalSymbols} symbols up to date)`);
+
+    let autoSessionId = '';
+    if (recordMemory) {
+      const store = this.loadState();
+      const hash = crypto.createHash('sha1').update(this.root).digest('hex').slice(0, 8);
+      autoSessionId = `auto_${hash}`;
+      const now = new Date().toISOString();
+      if (!store.sessions[autoSessionId]) {
+        store.sessions[autoSessionId] = {
+          id: autoSessionId,
+          projectId: this.root,
+          createdAt: now,
+          updatedAt: now,
+          messages: [],
+        };
+      }
+      const note = `[sync_after_edit] ${summaryText} | files=${touchedFiles.length} (+${scan.added}/~${scan.updated}/-${scan.removed}) | issues=${findings.length} | cycles=${cyclesInTouched.length} | affected_tests=${affectedTests.size}`;
+      store.sessions[autoSessionId].messages.push({ role: 'assistant', content: note, time: now });
+      if (store.sessions[autoSessionId].messages.length > 100) {
+        store.sessions[autoSessionId].messages = store.sessions[autoSessionId].messages.slice(-100);
+      }
+      store.sessions[autoSessionId].updatedAt = now;
+
+      const existingProj = store.projects[this.root];
+      store.projects[this.root] = {
+        name: existingProj?.name ?? path.basename(this.root),
+        path: this.root,
+        language: existingProj?.language ?? 'Unknown',
+        lastIndexed: now,
+        indexedFiles: this.files.size,
+        sessionCount: Object.values(store.sessions).filter((s) => s.projectId === this.root).length,
+        lastSession: now,
+        lastWork: summaryText.slice(0, 200),
+      };
+      this.saveState(store);
+    }
+
+    const event: SyncEvent = {
+      id: `sync_${crypto.randomBytes(4).toString('hex')}`,
+      projectPath: this.root,
+      timestamp: new Date().toISOString(),
+      trigger: opts.trigger ?? 'mcp-harness',
+      filesChanged: touchedFiles.slice(0, 25),
+      added: scan.added,
+      updated: scan.updated,
+      removed: scan.removed,
+      symbolsIndexed: totalSymbols,
+      issuesFound: findings.length,
+      cyclesFound: cyclesInTouched.length,
+      affectedTests: affectedTests.size,
+      summary: summaryText,
+      memoryRecorded: recordMemory,
+      durationMs: Date.now() - started,
+    };
+    this.appendSyncEvent(event);
+
+    const lines: string[] = [
+      `# Post-Edit Auto-Sync Complete (${event.durationMs}ms)`,
+      `Index updated: ${this.files.size} files, ${totalSymbols} symbols (+${scan.added} added, ~${scan.updated} updated, -${scan.removed} removed)`,
+      `Touched files (${touchedFiles.length}): ${touchedFiles.length > 0 ? touchedFiles.slice(0, 15).join(', ') : 'none detected'}`,
+      `Regressions / alerts in touched files: ${findings.length}`,
+      `Circular import cycles involving touched files: ${cyclesInTouched.length}`,
+      `Impacted dependents: ${affectedDependents.size} | Affected test files: ${affectedTests.size}`,
+    ];
+
+    if (findings.length > 0) {
+      lines.push('\n## Issues to Fix Immediately');
+      for (const f of findings.slice(0, 15)) {
+        lines.push(`- [${f.severity}/${f.category}] ${f.file}:${f.line} ${f.pattern}: ${f.content}`);
+      }
+    }
+    if (cyclesInTouched.length > 0) {
+      lines.push('\n## Circular Import Cycles Introduced');
+      for (const cycle of cyclesInTouched.slice(0, 5)) {
+        lines.push(`- ${cycle.join(' -> ')} -> ${cycle[0]}`);
+      }
+    }
+    if (affectedTests.size > 0) {
+      lines.push('\n## Recommended Tests to Run');
+      for (const t of Array.from(affectedTests).sort().slice(0, 10)) {
+        lines.push(`- ${t}`);
+      }
+    }
+    if (recordMemory && autoSessionId) {
+      lines.push(`\nAutonomous memory updated: session ${autoSessionId} (${summaryText})`);
+    }
+
+    return { event, report: lines.join('\n') };
+  }
+
+  async getHarnessBrief(maxTokens = 2500): Promise<string> {
+    this.ensureIndexed();
+    const audit = this.runRepositoryAudit();
+    const store = this.loadState();
+    const proj = store.projects[this.root];
+    const recentSyncs = this.getSyncEvents(5);
+    const totalSymbols = Array.from(this.files.values()).reduce((sum, f) => sum + f.symbols.length, 0);
+    const totalTokens = Array.from(this.files.values()).reduce((sum, f) => sum + f.tokens, 0);
+
+    const lines: string[] = [
+      `# Autonomous RepoQuiver Brief — ${path.basename(this.root)}`,
+      `Workspace: ${this.root}`,
+      `Index: ${this.files.size} files | ${totalSymbols} symbols | ~${totalTokens} tokens | Auto-Watch: ${this.watchActive ? 'active' : 'on-demand'}`,
+      `Health: ${audit.countsBySeverity.error} errors, ${audit.countsBySeverity.warning} warnings | ${audit.circularDependencies.length} circular cycles | ${audit.orphanFiles.length} unreferenced modules`,
+    ];
+
+    if (proj?.lastWork) {
+      lines.push(`Last recorded work: ${proj.lastWork}`);
+    }
+
+    if (fs.existsSync(path.join(this.root, '.git'))) {
+      try {
+        const [{ stdout: branch }, { stdout: status }] = await Promise.all([
+          execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: this.root, timeout: 4000 }),
+          execFileAsync('git', ['status', '--short'], { cwd: this.root, timeout: 4000 }),
+        ]);
+        const dirtyCount = status.split('\n').filter(Boolean).length;
+        lines.push(`Git branch: ${branch.trim()} (${dirtyCount} uncommitted change${dirtyCount === 1 ? '' : 's'})`);
+      } catch {
+        // Ignore git failure
+      }
+    }
+
+    if (recentSyncs.length > 0) {
+      lines.push('\n## Recent Autonomous Updates');
+      for (const ev of recentSyncs) {
+        lines.push(`- [${ev.timestamp.slice(0, 16)}] (${ev.trigger}) ${ev.summary}`);
+      }
+    }
+
+    const mapBudget = Math.max(600, maxTokens - estimateTokens(lines.join('\n')) - 150);
+    const mapRes = await this.callTool('get_repo_map', { max_tokens: mapBudget, max_files: 20 });
+    if (!mapRes.isError) {
+      lines.push('\n## Top Architectural Modules');
+      lines.push(mapRes.text);
+    }
+
+    lines.push(
+      '\n## Autonomous Operating Rule',
+      'Always call sync_after_edit(files, summary) automatically after editing files so RepoQuiver updates the symbol graph, checks regressions, and persists project memory without user input.'
+    );
+    return lines.join('\n');
   }
 }

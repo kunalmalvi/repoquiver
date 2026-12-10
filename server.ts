@@ -2,11 +2,22 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import path from 'node:path';
 import { RepoQuiverRuntime } from './server/mcpBridge.ts';
+import { handleMcpJsonRpc } from './server/mcpProtocol.ts';
+import type { McpJsonRpcRequest } from './server/mcpProtocol.ts';
+import { generateHarnessBundles, installHarnessBundle } from './server/harnessConfig.ts';
+import type { HarnessId, TransportMode } from './server/harnessConfig.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const PROJECT_PATH = process.env.PROJECT_PATH || process.cwd();
+const STDIO_SCRIPT_PATH = path.resolve(process.cwd(), 'server', 'mcpStdio.ts');
 
 const runtime = new RepoQuiverRuntime(PROJECT_PATH);
+
+function resolveServerOrigin(req: Request): string {
+  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
+  const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
+  return `${proto}://${host}`;
+}
 
 async function createServer() {
   const app = express();
@@ -92,6 +103,139 @@ async function createServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Repository audit failed',
+      });
+    }
+  });
+
+  // Live Streamable HTTP MCP JSON-RPC 2.0 endpoint for autonomous AI harnesses
+  app.post('/mcp', async (req: Request, res: Response) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid JSON-RPC request body' },
+      });
+      return;
+    }
+
+    if (Array.isArray(body)) {
+      const results = await Promise.all(
+        body.map((item) => handleMcpJsonRpc(runtime, item as McpJsonRpcRequest))
+      );
+      const nonNull = results.filter((r) => r !== null);
+      if (nonNull.length === 0) {
+        res.status(202).end();
+        return;
+      }
+      res.json(nonNull);
+      return;
+    }
+
+    const rpcReq = body as McpJsonRpcRequest;
+    if (typeof rpcReq.method !== 'string' || !rpcReq.method.trim()) {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        id: rpcReq.id ?? null,
+        error: { code: -32600, message: 'Missing JSON-RPC method' },
+      });
+      return;
+    }
+
+    const rpcRes = await handleMcpJsonRpc(runtime, rpcReq);
+    if (rpcRes === null) {
+      res.status(202).end();
+      return;
+    }
+    res.json(rpcRes);
+  });
+
+  // Autonomous Harness Status, Generated Configs/Hooks & Sync Journal
+  app.get('/api/harness', async (req: Request, res: Response) => {
+    try {
+      await runtime.ensureReady();
+      const rawTransport = typeof req.query.transport === 'string' ? req.query.transport : 'stdio-node';
+      const transport: TransportMode =
+        rawTransport === 'http' || rawTransport === 'stdio-go' ? rawTransport : 'stdio-node';
+      const origin = resolveServerOrigin(req);
+      const bundles = generateHarnessBundles({
+        projectRoot: runtime.getActiveRoot(),
+        serverOrigin: origin,
+        stdioScriptPath: STDIO_SCRIPT_PATH,
+        transport,
+      });
+      res.json({
+        projectPath: runtime.getActiveRoot(),
+        mcpEndpoint: `${origin}/mcp`,
+        stdioCommand: `node ${STDIO_SCRIPT_PATH} --project ${runtime.getActiveRoot()}`,
+        autoWatch: runtime.getAutoWatchStatus(),
+        syncEvents: runtime.getSyncEvents(25),
+        bundles,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load harness status',
+      });
+    }
+  });
+
+  app.post('/api/harness/install', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      harnessId?: string;
+      transport?: string;
+    };
+    const validIds: HarnessId[] = ['claude', 'cursor', 'windsurf', 'vscode', 'universal'];
+    if (!body.harnessId || !validIds.includes(body.harnessId as HarnessId)) {
+      res.status(400).json({ error: 'Valid harnessId (claude, cursor, windsurf, vscode, universal) is required.' });
+      return;
+    }
+    const transport: TransportMode =
+      body.transport === 'http' || body.transport === 'stdio-go' ? body.transport : 'stdio-node';
+    try {
+      await runtime.ensureReady();
+      const result = installHarnessBundle({
+        projectRoot: runtime.getActiveRoot(),
+        harnessId: body.harnessId as HarnessId,
+        serverOrigin: resolveServerOrigin(req),
+        stdioScriptPath: STDIO_SCRIPT_PATH,
+        transport,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to install harness configuration',
+      });
+    }
+  });
+
+  app.post('/api/harness/sync', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      files?: string[] | string;
+      summary?: string;
+      trigger?: 'auto-watch' | 'mcp-harness' | 'post-edit-hook' | 'manual';
+      recordMemory?: boolean;
+      runChecks?: boolean;
+    };
+    const files = Array.isArray(body.files)
+      ? body.files.filter((f): f is string => typeof f === 'string')
+      : typeof body.files === 'string'
+        ? body.files
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    try {
+      const result = await runtime.syncAfterEdit({
+        files,
+        summary: typeof body.summary === 'string' ? body.summary : undefined,
+        trigger: body.trigger ?? 'post-edit-hook',
+        recordMemory: body.recordMemory !== false,
+        runChecks: body.runChecks !== false,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Post-edit sync failed',
       });
     }
   });

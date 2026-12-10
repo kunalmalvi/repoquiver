@@ -481,4 +481,29 @@ export const MCP_TOOL_SCHEMAS: ToolSchemaDefinition[] = [
       },
     },
   },
+  {
+    name: 'sync_after_edit',
+    description:
+      'Autonomous post-edit lifecycle tool. Call automatically after modifying files to incrementally re-index changes, rebuild the import graph, check security/quality regressions and circular imports, identify affected tests, and persist project memory without user intervention.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        files: prop('string', 'Optional comma-separated list of modified/created/deleted file paths (auto-detected if omitted)'),
+        summary: prop('string', 'Short summary of the change completed by the AI assistant for persistent memory'),
+        record_memory: prop('boolean', 'Persist summary and verification outcome into autonomous project memory (default true)'),
+        run_checks: prop('boolean', 'Run security, cycle, and affected-test checks on touched files (default true)'),
+      },
+    },
+  },
+  {
+    name: 'get_harness_brief',
+    description:
+      'Zero-input autonomous startup brief for AI coding harnesses: returns live architecture skeleton, recent AI session memory, git status, and repository health summary in one call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        max_tokens: prop('number', 'Token budget for the brief (default 2500, max 12000)'),
+      },
+    },
+  },
 ];

@@ -7,18 +7,21 @@ import (
 )
 
 // Instructions is sent to MCP clients during initialization to explain how
-// the tools fit together.
-const Instructions = `RepoQuiver indexes the project's Go, JavaScript, TypeScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, and SQL sources with full symbol signatures, line ranges, and local import graphs. The index stays current automatically (no need to call index_project before searching).
+// the AI harness should operate RepoQuiver completely autonomously.
+const Instructions = `RepoQuiver is a self-managing, auto-watching codebase intelligence MCP server covering Go, JavaScript, TypeScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, and SQL. Operate it completely autonomously — never ask the user to manually index, refresh, or manage RepoQuiver.
 
-Suggested workflow:
-- Orienting in a repo: call get_repo_map for a PageRank-ranked, token-budgeted architectural skeleton with key signatures.
-- Starting a task: call get_task_context with a short task description (and file_path if one file is central). It uses graph expansion and symbol-boundary excerpts to pack the highest-signal code into a token budget.
-- Navigating symbols: use find_symbol (supports Type.Method, kind/language filters, and include_body=true) to jump to definitions, and find_references to locate callers and usages across the repo.
-- Searching code: search_codebase supports BM25 ranked search, globs (*.test.ts), language/exclude filters, and regex=true; semantic_search expands concepts like "authentication" or "caching".
-- Before changing code: call analyze_impact to see direct/transitive dependents, symbol callers, affected tests, git co-change coupling, and risk level.
-- Reviewing changes: call review_changes (defaults to uncommitted WORKTREE) for a one-shot change review covering modified symbols, callers, affected tests, and static analysis findings.
-- History & hotspots: get_git_blame explains line-level ownership, get_code_hotspots surfaces high-churn complex files, and get_diff / get_file_history / search_commits trace why code changed.
-- Continuity: create_session/add_message/get_conversation_history persist notes across restarts.
+Autonomous Lifecycle Protocol (always follow automatically):
+1. SESSION START / ORIENTATION:
+   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent AI session memory, active git state, and health summary in one call.
+   - For any specific task, call get_task_context(task, file_path) before reading raw files manually.
+2. NAVIGATION & SAFE EDITING:
+   - Use find_symbol (supports Type.Method, kind/language filters, and include_body=true) and find_references to locate definitions and callers.
+   - Use search_codebase (BM25, globs, regex=true) and semantic_search for concept lookup.
+   - Before modifying shared/core files, call analyze_impact(file_path, symbol) to check transitive dependents, callers, and affected tests.
+3. MANDATORY POST-EDIT AUTO-UPDATE:
+   - Live filesystem watching automatically keeps the index current as files change on disk.
+   - Immediately after finishing any code edit, refactor, or feature, ALWAYS call sync_after_edit(files, summary) automatically (without asking the user). It re-indexes touched files, rebuilds the import graph, checks for security/quality regressions, lists affected tests to run, and updates persistent project memory for future AI sessions.
+   - Fix any regressions reported by sync_after_edit before replying to the user.
 
 Paths may be absolute or relative to the project root and must stay inside the project.`
 
@@ -27,7 +30,7 @@ type toolSpec struct {
 	handler server.ToolHandlerFunc
 }
 
-// RegisterTools initializes the runtime (if needed) and adds every tool.
+// RegisterTools initializes the runtime (if needed) and adds every tool and autonomous resource.
 func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	if err := Initialize(cfg); err != nil {
 		return err
@@ -35,6 +38,20 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	for _, spec := range toolSpecs() {
 		s.AddTool(spec.tool, safe(spec.tool.Name, spec.handler))
 	}
+	s.AddResource(
+		mcp.NewResource("repoquiver://brief", "Autonomous Project Brief",
+			mcp.WithResourceDescription("Zero-input autonomous startup brief with PageRank skeleton, recent AI memory, and git status."),
+			mcp.WithMIMEType("text/markdown"),
+		),
+		handleResourceBrief,
+	)
+	s.AddResource(
+		mcp.NewResource("repoquiver://repo-map", "PageRank Repository Map",
+			mcp.WithResourceDescription("Token-budgeted architectural skeleton ranked by local import graph centrality."),
+			mcp.WithMIMEType("text/plain"),
+		),
+		handleResourceRepoMap,
+	)
 	return nil
 }
 
@@ -248,5 +265,18 @@ func toolSpecs() []toolSpec {
 		{tool("get_project_activity", "Sessions, indexing, and recent-work notes for a project.",
 			str("path", "Project directory (default: project root)", false),
 		), handleGetProjectActivity},
+
+		// Autonomous AI harness lifecycle
+		{tool("sync_after_edit",
+			"Autonomous post-edit lifecycle tool. Call automatically after modifying files to incrementally re-index changes, rebuild the import graph, check security/quality regressions, identify affected tests, and persist project memory without user intervention.",
+			str("files", "Optional comma-separated list of modified/created/deleted file paths (auto-detected if omitted)", false),
+			str("summary", "Short summary of the change completed by the AI assistant for persistent memory", false),
+			boolean("record_memory", "Persist summary and verification outcome into autonomous project memory (default true)"),
+			boolean("run_checks", "Run security and affected-test checks on touched files (default true)"),
+		), handleSyncAfterEdit},
+		{tool("get_harness_brief",
+			"Zero-input autonomous startup brief for AI coding harnesses: returns live architecture skeleton, recent AI session memory, git status, and index health in one call.",
+			num("max_tokens", "Token budget for the brief (default 2500, max 12000)"),
+		), handleGetHarnessBrief},
 	}
 }

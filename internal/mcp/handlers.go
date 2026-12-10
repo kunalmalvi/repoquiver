@@ -1821,6 +1821,234 @@ func handleGetProjectActivity(_ context.Context, req mcp.CallToolRequest) (*mcp.
 	return textResult(out.String()), nil
 }
 
+// ---- Autonomous AI harness lifecycle ----
+
+func handleSyncAfterEdit(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	started := time.Now()
+	index := getIndexer()
+	if index == nil {
+		return errorResult("indexer not initialized"), nil
+	}
+	if err := index.EnsureFresh(0); err != nil {
+		return errorResult("failed to rescan index after edit: %v", err), nil
+	}
+	recordIndex(index)
+
+	args := req.Params.Arguments
+	rawFiles := getStringArg(args, "files", "")
+	summary := getStringArg(args, "summary", "")
+	recordMemory := getBoolArg(args, "record_memory", true)
+	runChecks := getBoolArg(args, "run_checks", true)
+
+	touchedSet := make(map[string]bool)
+	if rawFiles != "" {
+		for _, part := range strings.Split(rawFiles, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if _, rel, err := resolveProjectPath(part, false); err == nil {
+				touchedSet[rel] = true
+			}
+		}
+	}
+	if len(touchedSet) == 0 {
+		if analyzer := getGitAnalyzer(); analyzer != nil {
+			if status, err := analyzer.GetStatus(); err == nil {
+				for _, f := range status.Modified {
+					touchedSet[f] = true
+				}
+				for _, f := range status.Added {
+					touchedSet[f] = true
+				}
+				for _, f := range status.Untracked {
+					touchedSet[f] = true
+				}
+			}
+		}
+	}
+
+	touched := make([]string, 0, len(touchedSet))
+	for f := range touchedSet {
+		touched = append(touched, f)
+	}
+	sort.Strings(touched)
+
+	_, _, detector, _ := getSmartSearch()
+	findings := make([]string, 0)
+	affectedTests := make(map[string]bool)
+	externalDependents := make(map[string]bool)
+
+	if runChecks {
+		for _, rel := range touched {
+			absPath, _, content, err := readProjectFile(rel)
+			if err == nil {
+				for _, m := range detector.AnalyzeFile(content) {
+					if m.Category == "security" || m.Severity == "warning" {
+						findings = append(findings, fmt.Sprintf("[%s/%s] %s:%d %s: %s",
+							m.Severity, m.Category, rel, m.Line, m.Pattern, truncate(m.Content, 120)))
+					}
+				}
+				if impact, ok := index.AnalyzeImpact(indexer.ImpactOptions{FilePath: absPath, Depth: 2}); ok {
+					for _, dep := range impact.DirectDependents {
+						externalDependents[dep] = true
+					}
+					for _, testFile := range impact.AffectedTests {
+						affectedTests[testFile] = true
+					}
+				}
+			}
+		}
+	}
+
+	if summary == "" {
+		if len(touched) > 0 {
+			limit := len(touched)
+			if limit > 5 {
+				limit = 5
+			}
+			summary = "Updated " + strings.Join(touched[:limit], ", ")
+		} else {
+			summary = fmt.Sprintf("Verified index (%d files up to date)", index.NodeCount())
+		}
+	}
+
+	if recordMemory {
+		if projects := getProjectIndex(); projects != nil {
+			_ = projects.RegisterProject(index.Root(), detectLanguage(index.Root()), summary)
+		}
+		if sessions := getSessions(); sessions != nil {
+			all := sessions.ListSessions()
+			var targetSession *session.Session
+			for _, s := range all {
+				if s.ProjectID == index.Root() {
+					targetSession = s
+					break
+				}
+			}
+			if targetSession == nil {
+				targetSession, _ = sessions.CreateSession(index.Root())
+			}
+			if targetSession != nil {
+				note := fmt.Sprintf("[sync_after_edit] %s | touched=%d | issues=%d | affected_tests=%d",
+					summary, len(touched), len(findings), len(affectedTests))
+				_ = sessions.AddMessage(targetSession.ID, "assistant", note)
+			}
+		}
+	}
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "# Post-Edit Auto-Sync Complete (%s)\n", time.Since(started).Round(time.Millisecond))
+	fmt.Fprintf(&out, "Index updated: %d files indexed\n", index.NodeCount())
+	fmt.Fprintf(&out, "Touched files (%d): %s\n", len(touched), strings.Join(touched, ", "))
+	fmt.Fprintf(&out, "Regressions / alerts in touched files: %d\n", len(findings))
+	fmt.Fprintf(&out, "Impacted dependents: %d | Affected test files: %d\n", len(externalDependents), len(affectedTests))
+
+	if len(findings) > 0 {
+		out.WriteString("\n## Issues to Fix Immediately\n")
+		for idx, f := range findings {
+			if idx >= 15 {
+				break
+			}
+			fmt.Fprintf(&out, "- %s\n", f)
+		}
+	}
+	if len(affectedTests) > 0 {
+		tests := make([]string, 0, len(affectedTests))
+		for t := range affectedTests {
+			tests = append(tests, t)
+		}
+		sort.Strings(tests)
+		out.WriteString("\n## Recommended Tests to Run\n")
+		for idx, t := range tests {
+			if idx >= 10 {
+				break
+			}
+			fmt.Fprintf(&out, "- %s\n", t)
+		}
+	}
+	if recordMemory {
+		fmt.Fprintf(&out, "\nAutonomous memory updated: %s\n", summary)
+	}
+	return textResult(out.String()), nil
+}
+
+func buildHarnessBriefText(maxTokens int) (string, error) {
+	index, err := freshIndexer()
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "# Autonomous RepoQuiver Brief — %s\n", path.Base(index.Root()))
+	fmt.Fprintf(&out, "Workspace: %s\n", index.Root())
+	fmt.Fprintf(&out, "Indexed files: %d | Auto-Watch: %v\n", index.NodeCount(), CurrentConfig().Watch)
+
+	if projects := getProjectIndex(); projects != nil {
+		if item, ok := projects.GetProject(index.Root()); ok && item.LastWork != "" {
+			fmt.Fprintf(&out, "Last recorded work: %s\n", item.LastWork)
+		}
+	}
+	if analyzer := getGitAnalyzer(); analyzer != nil {
+		if status, err := analyzer.GetStatus(); err == nil {
+			dirty := len(status.Modified) + len(status.Added) + len(status.Deleted) + len(status.Untracked)
+			fmt.Fprintf(&out, "Git branch: %s (%d uncommitted changes)\n", status.Branch, dirty)
+		}
+	}
+
+	mapBudget := maxTokens - 300
+	if mapBudget < 600 {
+		mapBudget = 600
+	}
+	repoMap := index.BuildRepoMap(indexer.RepoMapOptions{
+		MaxTokens: mapBudget,
+		MaxFiles:  20,
+	})
+	if repoMap.TotalFiles > 0 {
+		out.WriteString("\n## Top Architectural Modules\n")
+		out.WriteString(repoMap.Rendered)
+	}
+	out.WriteString("\n## Autonomous Operating Rule\nAlways call sync_after_edit(files, summary) automatically after editing files so RepoQuiver updates the symbol graph, checks regressions, and persists project memory without user input.\n")
+	return out.String(), nil
+}
+
+func handleGetHarnessBrief(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	maxTokens := boundedInt(getIntArg(req.Params.Arguments, "max_tokens", 2500), 2500, 500, 12000)
+	text, err := buildHarnessBriefText(maxTokens)
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	return textResult(text), nil
+}
+
+func handleResourceBrief(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	text, err := buildHarnessBriefText(2800)
+	if err != nil {
+		return nil, err
+	}
+	return []mcp.ResourceContents{
+		mcp.TextResourceContents{
+			URI:      req.Params.URI,
+			MIMEType: "text/markdown",
+			Text:     text,
+		},
+	}, nil
+}
+
+func handleResourceRepoMap(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	index, err := freshIndexer()
+	if err != nil {
+		return nil, err
+	}
+	result := index.BuildRepoMap(indexer.RepoMapOptions{MaxTokens: 3500, MaxFiles: 40})
+	return []mcp.ResourceContents{
+		mcp.TextResourceContents{
+			URI:      req.Params.URI,
+			MIMEType: "text/plain",
+			Text:     result.Rendered,
+		},
+	}, nil
+}
+
 // ---- helpers ----
 
 func indexedFile(absolutePath string) (graph.FileSnapshot, bool) {
