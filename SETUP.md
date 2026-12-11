@@ -8,7 +8,7 @@ RepoQuiver is built for **zero-touch autonomous operation**: once initialized in
 
 ### Option A: Cross-Platform Installer Script
 
-Automatically detects Go 1.23+ or Node.js 22+, installs RepoQuiver, configures every detected AI harness in your workspace, and runs `doctor` verification:
+Automatically builds/installs the authoritative Go `repoquiver` binary, configures every detected AI harness in your workspace, and runs `doctor` verification:
 
 ```bash
 # macOS / Linux
@@ -18,33 +18,32 @@ Automatically detects Go 1.23+ or Node.js 22+, installs RepoQuiver, configures e
 .\install.ps1 -Project "C:\path\to\your\repo" -Harness auto
 ```
 
-### Option B: Unified CLI (`init`, `doctor`, `uninstall`)
+### Option B: Authoritative Go CLI (`init`, `doctor`, `uninstall`)
 
-Use the **authoritative Go binary** directly (or the Node.js 22+ fallback CLI if Go is not installed):
+Install and run the **authoritative Go binary** directly (Node.js is not required):
 
 ```bash
-# Go binary (recommended — authoritative core)
+# Install the Go binary
 go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
+
+# Preview changes without writing to disk
 repoquiver init --project /path/to/your/repo --harness auto --dry-run
+
+# Configure detected harnesses and verify
 repoquiver init --project /path/to/your/repo --harness auto
 repoquiver doctor --project /path/to/your/repo
 
 # Cleanly remove RepoQuiver entries anytime without touching other user settings
 repoquiver uninstall --project /path/to/your/repo --harness all
-
-# Node.js 22+ fallback (no Go toolchain required)
-node /path/to/repoquiver/server/cli.ts init --project /path/to/your/repo --harness auto
-node /path/to/repoquiver/server/cli.ts doctor --project /path/to/your/repo
-node /path/to/repoquiver/server/cli.ts uninstall --project /path/to/your/repo --harness all
 ```
 
 **Supported `--harness` values:** `auto` (default — detects installed harnesses on the host & workspace plus `AGENTS.md`), `all` (configures all 5 harnesses), `claude`, `cursor`, `windsurf`, `vscode`, `universal`.
 
-**Supported `--transport` values:** `stdio-go` (recommended, default in Go CLI), `stdio-node` (fallback in Node CLI), `http` (requires `--server-url`, default `http://localhost:3000`).
+**Supported `--transport` values:** `stdio-go` (recommended default — spawns the native `repoquiver` binary over stdio), `http` (requires `--server-url`, default `http://localhost:3000`, proxied to the Go binary).
 
 ### Option C: Optional Web Workbench One-Click Bootstrap
 
-Start the workbench (`npm run dev`), open `http://localhost:3000`, navigate to **AI Harness**, select your transport, and click **Auto-Detect & Install** (or **Install All 5**).
+With the Go `repoquiver` binary installed on `PATH` (or `REPOQUIVER_BIN` set), start the optional workbench (`bun run dev`), open `http://localhost:3000`, navigate to **AI Harness**, select your transport, and click **Auto-Detect & Install** (or **Install All 5**).
 
 ### Option D: AI Coding Agent Self-Installation
 
@@ -72,7 +71,7 @@ If your organization manages dotfiles manually, use these exact configurations (
 
 ### Claude Code
 
-1. `.mcp.json` (stdio with Go binary — or swap `command`/`args` for Node stdio or HTTP):
+1. `.mcp.json` (stdio with the native Go binary — or swap for HTTP transport if running the optional workbench proxy):
 
 ```json
 {
@@ -109,7 +108,7 @@ If your organization manages dotfiles manually, use these exact configurations (
 }
 ```
 
-*(For Node.js stdio, replace `repoquiver sync ...` with `node "/path/to/repoquiver/server/cli.ts" sync --project "/absolute/path/to/your/repo" --trigger post-edit-hook`. For HTTP transport, `init --transport http` wires `POST http://localhost:3000/api/harness/sync`.)*
+*(For HTTP transport, `init --transport http` wires `POST http://localhost:3000/api/harness/sync`, which forwards directly to the Go binary.)*
 
 3. Alternatively, register via the Claude CLI:
 
@@ -125,8 +124,8 @@ claude mcp add repoquiver -- repoquiver --project /absolute/path/to/your/repo
 {
   "mcpServers": {
     "repoquiver": {
-      "command": "node",
-      "args": ["/absolute/path/to/repoquiver/server/mcpStdio.ts", "--project", "/absolute/path/to/your/repo"],
+      "command": "repoquiver",
+      "args": ["--project", "/absolute/path/to/your/repo"],
       "env": {
         "PROJECT_PATH": "/absolute/path/to/your/repo",
         "WATCH": "true"
@@ -159,8 +158,8 @@ VS Code requires `"servers"` in `.vscode/mcp.json` (paired with `.github/copilot
 {
   "servers": {
     "repoquiver": {
-      "command": "node",
-      "args": ["/absolute/path/to/repoquiver/server/mcpStdio.ts", "--project", "${workspaceFolder}"]
+      "command": "repoquiver",
+      "args": ["--project", "${workspaceFolder}"]
     }
   }
 }
@@ -183,7 +182,7 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), 
 
 ### Streamable HTTP MCP (Codex CLI, Cline, Roo Code, OpenCode, Custom Agents)
 
-With the workbench server running (`npm run dev` or `NODE_ENV=production npm start`):
+With the optional workbench HTTP proxy running (`bun run dev` or `NODE_ENV=production bun run start`) and the Go `repoquiver` binary available:
 
 ```json
 {
@@ -205,24 +204,21 @@ Agents can inspect capabilities dynamically at `GET http://localhost:3000/.well-
 Run the built-in health check:
 
 ```bash
-# Node.js
-node server/cli.ts doctor --project /path/to/your/repo
-
-# Go binary
+# Go binary health & harness check
 repoquiver doctor --project /path/to/your/repo
 ```
 
 Or test the live MCP handshake directly:
 
 ```bash
-# Streamable HTTP
+# Streamable HTTP (proxied to the Go binary)
 curl -fsS http://localhost:3000/mcp \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}'
 
-# Stdio (Go or Node)
+# Stdio (native Go binary)
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
-  | node server/mcpStdio.ts --project /path/to/your/repo
+  | repoquiver --project /path/to/your/repo
 ```
 
 Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.4.0"}` and **40** registered tools, **5** live resources, and **3** workflow prompts.
@@ -233,7 +229,7 @@ Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.4.0"}` and **40
 
 | Symptom | Cause & Resolution |
 |---------|--------------------|
-| Client cannot spawn `repoquiver` | Provide the full binary path (`$(go env GOPATH)/bin/repoquiver`) or use `--transport stdio-node` with Node.js 22+. |
+| Client cannot spawn `repoquiver` | Build or install the Go binary (`go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest`) and provide the full binary path (`$(go env GOPATH)/bin/repoquiver`) or set `REPOQUIVER_BIN`. |
 | `0` files indexed | RepoQuiver indexes **16 languages** (Go, TypeScript, JavaScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL). Verify `--project` points to the repository root and files are not excluded by `.gitignore` or larger than 1 MiB. |
 | Git tools return an error | Confirm `git` is on `PATH` and the target directory is inside a Git repository (`doctor` reports Git status). |
 | Two Go processes open the same repo | BadgerDB locks `<project>/.repoquiver/`; the second process automatically falls back to an in-memory index and stays operational. |

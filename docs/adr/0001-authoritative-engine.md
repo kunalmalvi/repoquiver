@@ -1,47 +1,34 @@
 # ADR 0001: Go Core as the Single Authoritative Codebase Intelligence Engine
 
-- **Status:** Accepted
+- **Status:** Accepted & Enforced
 - **Date:** 2026-12-11
 - **Decision Makers:** RepoQuiver Engineering
-- **Supersedes:** Dual-engine Go + TypeScript parity model
+- **Supersedes:** Dual-engine Go + TypeScript fallback model
 
 ## Context
 
 RepoQuiver previously maintained two parallel codebase intelligence implementations:
 
-1. **Native Go engine** (`cmd/repoquiver`, `internal/*`) with `go/ast` parsing for Go, BadgerDB persistent storage, `fsnotify` filesystem watching, PageRank repo map, BM25 search, git analysis, session storage, and MCP stdio transport.
-2. **Node.js / TypeScript implementation** (`server/engine.ts`, `server/mcpProtocol.ts`, `server/cli.ts`) originally built to power the local React visual workbench (`src/`) and HTTP MCP transport (`/mcp`).
+1. **Native Go engine** (`cmd/repoquiver`, `internal/*`) with `go/ast` parsing for Go, BadgerDB persistent storage, `fsnotify` filesystem watching, PageRank repo map, BM25 search, git analysis, session storage, harness CLI, and MCP stdio transport.
+2. **Duplicate TypeScript engine** (`server/engine.ts`, `server/mcpProtocol.ts`, `server/mcpStdio.ts`, `server/cli.ts`, `server/toolSchemas.ts`, `server/harnessConfig.ts`) originally built to power the optional React visual workbench (`src/`).
 
-Although both exposed a 40-tool contract, they drifted in subtle ways:
-- Go registered 40 tools, 2 resources, and 0 prompts; Node registered 40 tools, 5 resources, and 3 prompts.
-- Storage backends differed (BadgerDB in Go vs JSON files in Node).
-- Dependency cycle auditing and sync-event journaling existed only in Node.
-- Maintaining two independent parsers, search scorers, and security filters doubled maintenance cost and risked conflicting answers between CLI/stdio and web views.
+Even after earlier parity efforts, keeping a silent TypeScript fallback created structural architectural hazards:
+- Conflicting symbols, dependency edges, search scores, and audit findings whenever the Go binary was absent vs present.
+- Dual maintenance burden across 40 tools, 16 language parsers, and security policies.
+- Mixed package managers (`bun.lock` committed while CI ran unpinned `npm install`).
 
-## Alternatives Considered
+## Decision
 
-### Option A: Keep both engines as equal peers
-- **Pros:** Zero runtime dependency on Go for npm-only setups.
-- **Cons:** Permanent parity drift across 40+ tools, parsers, graph algorithms, and security policies; inconsistent answers between stdio and web workbench.
-- **Verdict:** Rejected.
+**Eliminate the duplicate TypeScript intelligence engine completely.**
 
-### Option B: Delete the React workbench and Node layer completely
-- **Pros:** Minimum code surface.
-- **Cons:** Removes the optional visual dependency graph inspector, context packer preview, audit dashboard, and browser-based demo/debugging experience.
-- **Verdict:** Rejected.
-
-### Option C: Go-First Authoritative Engine + Optional Thin Local Workbench (Chosen)
-- **Pros:**
-  - Single native Go binary (`repoquiver`) with zero runtime dependency on Node.js, npm, or a browser.
-  - Full MCP parity (40 tools, 5 live resources, 3 workflow prompts) implemented authoritatively in Go.
-  - Embedded BadgerDB storage, `fsnotify` watcher, native `go/ast` parsing, low startup latency, and cross-platform single-binary distribution.
-  - Optional React workbench (`server/mcpBridge.ts` + `src/`) automatically discovers and delegates to the authoritative Go `repoquiver` binary whenever available (`REPOQUIVER_BIN`, system `PATH`, or compiled binary), while clearly labeling its built-in TypeScript fallback as a preview/fallback mode for Go-less environments.
-- **Cons:** Requires maintaining a thin HTTP-to-stdio bridge (`server/mcpBridge.ts`) and keeping fallback preview security policies aligned with Go.
-- **Verdict:** Accepted.
+1. **Removed duplicate TS modules**: Deleted `server/engine.ts`, `server/mcpProtocol.ts`, `server/mcpStdio.ts`, `server/cli.ts`, `server/toolSchemas.ts`, and `server/harnessConfig.ts`.
+2. **Strict Go-Only Bridge (`server/mcpBridge.ts` + `server.ts`)**: The optional local workbench connects exclusively to the compiled Go `repoquiver` binary over stdio JSON-RPC 2.0 (`GoMcpBridge`) and invokes Go CLI subcommands (`doctor`, `init`, `uninstall`, `sync`).
+3. **Explicit Availability Error (Zero Silent Fallback)**: If the Go binary is unavailable, `/api/health` and all intelligence/MCP routes return HTTP `503 Service Unavailable` (`GO_ENGINE_UNAVAILABLE`) with searched binary paths and install instructions, and the React UI renders `GoEngineUnavailableState`.
+4. **Zero Node.js Requirement for Core Product**: The Go binary (`cmd/repoquiver`) operates completely standalone without Node.js, Bun, npm, or a browser.
+5. **Standardized Optional Frontend Tooling**: Standardized on Bun (`bun.lock` + `bun install --frozen-lockfile` in CI).
 
 ## Consequences
 
-1. **Authoritative Implementation:** All production indexing, MCP tools, MCP resources, MCP prompts, path confinement, secret redaction, harness installation/uninstallation, and CLI workflows live in Go (`cmd/repoquiver` and `internal/*`).
-2. **Optional Workbench:** The React + Express workbench is strictly optional. The Go binary functions completely independently without Node.js.
-3. **Transparent Runtime Mode:** When the workbench runs, `/api/health` and the UI explicitly report whether it is backed by the `go-mcp` authoritative engine or the `ts-fallback` local preview engine.
-4. **Future Dependency Roadmap:** Upgrading Go toolchain (1.24+) and `mcp-go` (v1.0.0+) and adding tree-sitter/LSP parser adapters will happen exclusively in the Go core.
+- **Guaranteed Consistency**: Every MCP tool, resource, prompt, audit finding, and harness config originates from one authoritative Go engine.
+- **Explicit Diagnostics**: Users running the optional workbench without the Go binary receive immediate, actionable build/install guidance instead of misleading fallback data.
+- **Focused Roadmap**: Future upgrades (Go 1.24+, `mcp-go v1.x`, Tree-sitter AST adapters, tokenizer adapters) land once in Go with zero cross-language duplication.

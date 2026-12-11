@@ -22,7 +22,7 @@ interface HarnessAutoViewProps {
 }
 
 export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProps) {
-  const [transport, setTransport] = useState<TransportMode>('stdio-node');
+  const [transport, setTransport] = useState<TransportMode>('stdio-go');
   const [status, setStatus] = useState<HarnessStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -247,9 +247,8 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 }}
                 className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
               >
-                <option value="stdio-node">Node Stdio (zero deps)</option>
-                <option value="stdio-go">Go Binary Stdio</option>
-                <option value="http">HTTP MCP (/mcp)</option>
+                <option value="stdio-go">Go Binary Stdio (Authoritative)</option>
+                <option value="http">Go-Backed HTTP Proxy (/mcp)</option>
               </select>
             </div>
 

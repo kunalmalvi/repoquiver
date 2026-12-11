@@ -20,4 +20,4 @@ RepoQuiver is a single-binary, local-first codebase intelligence MCP server writ
 
 ## Optional Thin Client
 
-When the optional web workbench (`server.ts`) launches, `server/mcpBridge.ts` automatically probes `REPOQUIVER_BIN`, `./bin/repoquiver`, and system `PATH` for the compiled Go binary. When found, tool calls, resource reads, and prompt renderings delegate directly to the Go engine over stdio JSON-RPC. Only when no Go binary is present does the server fall back to the local TypeScript preview engine (`server/engine.ts`).
+When the optional web workbench (`server.ts`) launches, `server/mcpBridge.ts` probes `REPOQUIVER_BIN`, `./bin/repoquiver`, `./repoquiver`, `$GOPATH/bin`, `~/go/bin`, and system `PATH` for the compiled Go binary. Every intelligence call, tool invocation, resource read, prompt rendering, and harness operation delegates strictly to the Go engine over stdio JSON-RPC 2.0. If no Go binary is present, the workbench returns HTTP `503` with structured diagnostics and renders a connection screen — it never falls back to a duplicate TypeScript engine.

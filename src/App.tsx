@@ -43,6 +43,7 @@ import { SessionsTokensView } from './components/SessionsTokensView';
 import { HarnessAutoView } from './components/HarnessAutoView';
 import { ToolCatalogView } from './components/ToolCatalogView';
 import { CommandPalette } from './components/CommandPalette';
+import { GoEngineUnavailableState } from './components/GoEngineUnavailableState';
 
 type SectionId =
   | 'overview'
@@ -138,9 +139,21 @@ export default function App() {
     setLoadingOverview(true);
     setFatalError('');
     try {
-      const [healthRes, toolsRes] = await Promise.all([fetchHealth(), fetchTools()]);
+      const healthRes = await fetchHealth();
       setHealth(healthRes);
       if (healthRes.workspaces) setWorkspaces(healthRes.workspaces);
+
+      if (!healthRes.ready || healthRes.engineMode !== 'go-mcp') {
+        setTools([]);
+        setStats(null);
+        setProjectFiles([]);
+        setHotspots([]);
+        setRepoMap('');
+        setFatalError(healthRes.error || 'Authoritative Go engine is unavailable.');
+        return;
+      }
+
+      const toolsRes = await fetchTools();
       setTools(toolsRes);
 
       const [statsRes, graphRes, hotspotsRes, mapRes] = await Promise.all([
@@ -392,10 +405,12 @@ export default function App() {
               {health?.resourceCount ? ` · ${health.resourceCount} res` : ''}
             </div>
             <div
-              className="truncate text-[10px] text-slate-400"
+              className={`truncate text-[10px] ${
+                health?.engineMode === 'go-mcp' ? 'text-teal-700' : 'text-amber-700'
+              }`}
               title={health?.engineModeLabel || 'MCP runtime mode'}
             >
-              {health?.engineMode === 'go-mcp' ? 'Go Authoritative Core' : 'TS Fallback Preview'}
+              {health?.engineMode === 'go-mcp' ? 'Go Authoritative Core' : 'Go Engine Disconnected'}
             </div>
           </div>
         </div>
@@ -570,7 +585,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => void handleReindex()}
-              disabled={reindexing}
+              disabled={reindexing || !health?.ready}
               className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 hover:text-slate-950 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 text-slate-500 ${reindexing ? 'animate-spin' : ''}`} />
@@ -580,23 +595,32 @@ export default function App() {
         </header>
 
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
-          {fatalError && (
-            <div
-              role="alert"
-              className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
-            >
-              <span>{fatalError}</span>
-              <button
-                type="button"
-                onClick={() => void loadWorkspaceData()}
-                className="rounded border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-800 hover:bg-red-50"
-              >
-                Retry connection
-              </button>
-            </div>
-          )}
+          {!loadingOverview && (!health?.ready || health?.engineMode !== 'go-mcp') ? (
+            <GoEngineUnavailableState
+              health={health}
+              errorMessage={fatalError}
+              retrying={loadingOverview}
+              onRetry={() => void loadWorkspaceData()}
+            />
+          ) : (
+            <>
+              {fatalError && (
+                <div
+                  role="alert"
+                  className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800"
+                >
+                  <span>{fatalError}</span>
+                  <button
+                    type="button"
+                    onClick={() => void loadWorkspaceData()}
+                    className="rounded border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-800 hover:bg-red-50"
+                  >
+                    Retry connection
+                  </button>
+                </div>
+              )}
 
-          {section === 'overview' && (
+              {section === 'overview' && (
             <OverviewView
               stats={stats}
               toolCount={tools.length}
@@ -655,7 +679,9 @@ export default function App() {
 
           {section === 'sessions' && <SessionsTokensView />}
 
-          {section === 'catalog' && <ToolCatalogView tools={tools} />}
+              {section === 'catalog' && <ToolCatalogView tools={tools} />}
+            </>
+          )}
         </main>
       </div>
 

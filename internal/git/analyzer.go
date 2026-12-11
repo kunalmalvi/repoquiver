@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -13,8 +15,9 @@ import (
 )
 
 const (
-	gitTimeout   = 30 * time.Second
-	commitFormat = "%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"
+	gitTimeout        = 30 * time.Second
+	maxGitOutputBytes = 16 << 20
+	commitFormat      = "%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"
 )
 
 type Commit struct {
@@ -876,16 +879,32 @@ func runGitCommandRaw(dir string, args ...string) (string, error) {
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	output, err := cmd.Output()
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	output, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxGitOutputBytes+1))
+	if len(output) > maxGitOutputBytes {
+		_, _ = io.Copy(io.Discard, stdoutPipe)
+		output = output[:maxGitOutputBytes]
+	}
+	waitErr := cmd.Wait()
 	if ctx.Err() == context.DeadlineExceeded {
 		return "", fmt.Errorf("git command timed out after %s", gitTimeout)
 	}
-	if err != nil {
+	if readErr != nil {
+		return "", readErr
+	}
+	if waitErr != nil {
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
-			return "", err
+			return "", waitErr
 		}
 		return "", fmt.Errorf("git command failed: %s", message)
 	}

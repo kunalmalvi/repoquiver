@@ -13,7 +13,10 @@ import (
 	"github.com/kunalmalvi/repoquiver/internal/logger"
 )
 
-const debounceInterval = 300 * time.Millisecond
+const (
+	debounceInterval = 300 * time.Millisecond
+	maxPendingEvents = 4096
+)
 
 type FileWatcher struct {
 	indexer *indexer.Indexer
@@ -120,7 +123,7 @@ func (w *FileWatcher) run() {
 			if event.Op&fsnotify.Chmod != 0 && event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
 				continue
 			}
-			if w.isIgnored(event.Name) {
+			if w.isIgnored(event.Name) || isEditorTempFile(event.Name) {
 				continue
 			}
 			if event.Has(fsnotify.Create) {
@@ -129,7 +132,7 @@ func (w *FileWatcher) run() {
 						logger.Warn("failed to watch new directory %s: %v", event.Name, err)
 					}
 					_ = filepath.WalkDir(event.Name, func(filePath string, entry fs.DirEntry, err error) error {
-						if err == nil && entry != nil && entry.Type().IsRegular() && isIndexable(filePath) {
+						if err == nil && entry != nil && entry.Type().IsRegular() && isIndexable(filePath) && !isEditorTempFile(filePath) {
 							pending[filePath] = fsnotify.Create
 						}
 						return nil
@@ -137,6 +140,13 @@ func (w *FileWatcher) run() {
 				}
 			}
 			pending[event.Name] = event.Op
+			if len(pending) >= maxPendingEvents {
+				if timer != nil {
+					timer.Stop()
+				}
+				flush()
+				continue
+			}
 			if timer == nil {
 				timer = time.NewTimer(debounceInterval)
 			} else {
@@ -155,7 +165,12 @@ func (w *FileWatcher) run() {
 			if !ok {
 				return
 			}
-			logger.Warn("file watcher error: %v", err)
+			logger.Warn("file watcher error (scheduling recovery reconciliation): %v", err)
+			go func() {
+				if recErr := w.indexer.EnsureFresh(0); recErr != nil {
+					logger.Warn("watcher recovery scan failed: %v", recErr)
+				}
+			}()
 		}
 	}
 }
@@ -249,12 +264,39 @@ func shouldIgnore(root, filePath string) bool {
 			return true
 		}
 	}
+	if indexer.IsSecretFile(filepath.ToSlash(rel)) {
+		return true
+	}
+	return false
+}
+
+func isEditorTempFile(filePath string) bool {
+	base := filepath.Base(filePath)
+	if base == "" {
+		return false
+	}
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, "~") ||
+		strings.HasSuffix(lower, ".swp") ||
+		strings.HasSuffix(lower, ".swo") ||
+		strings.HasSuffix(lower, ".swn") ||
+		strings.HasSuffix(lower, ".tmp") ||
+		strings.HasSuffix(lower, ".bak") ||
+		strings.HasPrefix(base, ".#") ||
+		(strings.HasPrefix(base, "#") && strings.HasSuffix(base, "#")) {
+		return true
+	}
 	return false
 }
 
 func isIndexable(filePath string) bool {
 	switch strings.ToLower(filepath.Ext(filePath)) {
-	case ".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".rs":
+	case ".go",
+		".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
+		".py", ".rs", ".java",
+		".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".hh",
+		".cs", ".rb", ".php", ".kt", ".kts", ".swift",
+		".proto", ".graphql", ".gql", ".sql":
 		return true
 	default:
 		return false

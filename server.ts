@@ -2,29 +2,35 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { RepoQuiverRuntime } from './server/mcpBridge.ts';
-import { handleMcpJsonRpc } from './server/mcpProtocol.ts';
-import type { McpJsonRpcRequest } from './server/mcpProtocol.ts';
-import {
-  buildAiSelfInstallPrompt,
-  generateHarnessBundles,
-  installAutoHarnesses,
-  installHarnessBundle,
-  uninstallHarnesses,
-} from './server/harnessConfig.ts';
-import type { HarnessId, TransportMode } from './server/harnessConfig.ts';
+import { GoEngineUnavailableError, GoMcpBridge } from './server/mcpBridge.ts';
+import type { JsonRpcRequest } from './server/mcpBridge.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const PROJECT_PATH = process.env.PROJECT_PATH || process.cwd();
-const STDIO_SCRIPT_PATH = path.resolve(process.cwd(), 'server', 'mcpStdio.ts');
-const CLI_SCRIPT_PATH = path.resolve(process.cwd(), 'server', 'cli.ts');
 
-const runtime = new RepoQuiverRuntime(PROJECT_PATH);
+const bridge = new GoMcpBridge(PROJECT_PATH);
 
 function resolveServerOrigin(req: Request): string {
   const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
   const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
   return `${proto}://${host}`;
+}
+
+function sendRouteError(res: Response, err: unknown, fallbackMessage: string) {
+  if (err instanceof GoEngineUnavailableError) {
+    res.status(503).json({
+      ok: false,
+      ready: false,
+      code: err.code,
+      engineMode: 'unavailable',
+      error: err.message,
+      diagnostics: err.diagnostics,
+    });
+    return;
+  }
+  res.status(500).json({
+    error: err instanceof Error ? err.message : fallbackMessage,
+  });
 }
 
 async function createServer() {
@@ -33,27 +39,19 @@ async function createServer() {
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     try {
-      await runtime.ensureReady();
-      res.json(runtime.getStatus());
-    } catch (err) {
-      res.status(503).json({
-        ok: false,
-        ready: false,
-        projectPath: runtime.getActiveRoot(),
-        toolCount: 0,
-        error: err instanceof Error ? err.message : 'Failed to initialize RepoQuiver',
-      });
+      await bridge.ensureReady();
+      res.json(bridge.getStatus());
+    } catch {
+      res.status(503).json(bridge.getStatus());
     }
   });
 
   app.get('/api/tools', async (_req: Request, res: Response) => {
     try {
-      const tools = await runtime.listTools();
+      const tools = await bridge.listTools();
       res.json({ tools });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to list MCP tools',
-      });
+      sendRouteError(res, err, 'Failed to list MCP tools from Go engine');
     }
   });
 
@@ -73,7 +71,7 @@ async function createServer() {
         : {};
 
     try {
-      const result = await runtime.callTool(rawName, args);
+      const result = await bridge.callTool(rawName, args);
       res.json({
         name: rawName,
         text: result.text,
@@ -81,9 +79,7 @@ async function createServer() {
         durationMs: result.durationMs,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : `Failed to call tool ${rawName}`,
-      });
+      sendRouteError(res, err, `Failed to call Go MCP tool ${rawName}`);
     }
   });
 
@@ -94,10 +90,13 @@ async function createServer() {
       return;
     }
     try {
-      await runtime.ensureReady();
-      const fileData = runtime.readSourceFile(filePath);
+      const fileData = await bridge.readSourceFileWithContext(filePath);
       res.json(fileData);
     } catch (err) {
+      if (err instanceof GoEngineUnavailableError) {
+        sendRouteError(res, err, 'Go engine unavailable');
+        return;
+      }
       res.status(404).json({
         error: err instanceof Error ? err.message : `Could not read file ${filePath}`,
       });
@@ -106,56 +105,47 @@ async function createServer() {
 
   app.get('/api/audit', async (_req: Request, res: Response) => {
     try {
-      await runtime.ensureReady();
-      res.json(runtime.runRepositoryAudit());
+      const audit = await bridge.getAuditReport();
+      res.json(audit);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Repository audit failed',
-      });
+      sendRouteError(res, err, 'Go repository audit failed');
     }
   });
 
-  // Machine-readable AI agent self-install & MCP discovery endpoints
-  app.get('/llms.txt', async (req: Request, res: Response) => {
+  app.get('/llms.txt', (req: Request, res: Response) => {
     const origin = resolveServerOrigin(req);
     const localLlmsPath = path.resolve(process.cwd(), 'llms.txt');
-    let content = '';
-    if (fs.existsSync(localLlmsPath)) {
-      content = fs.readFileSync(localLlmsPath, 'utf8');
-    } else {
-      content = `# RepoQuiver\n\nAutonomous codebase intelligence MCP server.\n`;
-    }
-    const liveBlock = `\n## Live Server Connection\n- Streamable HTTP MCP: ${origin}/mcp\n- Discovery Manifest: ${origin}/.well-known/mcp.json\n- Auto-Install CLI: node "${CLI_SCRIPT_PATH}" init --project "${runtime.getActiveRoot()}" --harness auto\n`;
+    const content = fs.existsSync(localLlmsPath)
+      ? fs.readFileSync(localLlmsPath, 'utf8')
+      : '# RepoQuiver\n\nGo-authoritative codebase intelligence MCP server.\n';
+    const liveBlock = `\n## Live Server Connection\n- Go-Backed HTTP MCP Proxy: ${origin}/mcp\n- Discovery Manifest: ${origin}/.well-known/mcp.json\n- Authoritative Go CLI: repoquiver init --project "${bridge.getActiveRoot()}" --harness auto\n`;
     res.type('text/plain; charset=utf-8').send(`${content.trimEnd()}\n${liveBlock}`);
   });
 
   app.get('/.well-known/mcp.json', async (req: Request, res: Response) => {
-    await runtime.ensureReady();
     const origin = resolveServerOrigin(req);
-    const status = runtime.getStatus();
+    await bridge.ensureReady().catch(() => undefined);
+    const status = bridge.getStatus();
     res.json({
-      schemaVersion: '2024-11-05',
+      schemaVersion: status.protocolVersion,
       name: status.serverInfo.name,
       version: status.serverInfo.version,
+      authoritativeEngine: 'go',
+      connected: status.ready,
       description:
-        'Autonomous, self-managing codebase intelligence MCP server (40 tools, 5 resources, 3 prompts, 16 languages).',
+        'Go-authoritative codebase intelligence MCP server (40 tools, 5 resources, 3 prompts, 16 languages).',
       transports: {
-        http: {
+        stdioGo: {
+          command: 'repoquiver',
+          args: ['--project', bridge.getActiveRoot()],
+        },
+        httpProxy: {
           type: 'http',
           url: `${origin}/mcp`,
         },
-        stdioNode: {
-          command: 'node',
-          args: [STDIO_SCRIPT_PATH, '--project', runtime.getActiveRoot()],
-        },
-        stdioGo: {
-          command: 'repoquiver',
-          args: ['--project', runtime.getActiveRoot()],
-        },
       },
       autoInstall: {
-        cliNode: `node "${CLI_SCRIPT_PATH}" init --project "${runtime.getActiveRoot()}" --harness auto`,
-        cliGo: `repoquiver init --project "${runtime.getActiveRoot()}" --harness auto`,
+        cliGo: `repoquiver init --project "${bridge.getActiveRoot()}" --harness auto`,
         llmsTxt: `${origin}/llms.txt`,
       },
       capabilities: {
@@ -173,23 +163,25 @@ async function createServer() {
   });
 
   app.get('/mcp', async (req: Request, res: Response) => {
-    await runtime.ensureReady();
     const origin = resolveServerOrigin(req);
-    const status = runtime.getStatus();
-    res.json({
-      protocol: 'MCP JSON-RPC 2.0 (Streamable HTTP)',
+    await bridge.ensureReady().catch(() => undefined);
+    const status = bridge.getStatus();
+    res.status(status.ready ? 200 : 503).json({
+      protocol: 'MCP JSON-RPC 2.0 (Go-Backed HTTP Proxy)',
       endpoint: `${origin}/mcp`,
       method: 'POST',
+      connected: status.ready,
+      engineMode: status.engineMode,
       serverInfo: status.serverInfo,
       toolCount: status.toolCount,
       discovery: `${origin}/.well-known/mcp.json`,
       llmsTxt: `${origin}/llms.txt`,
+      error: status.error,
     });
   });
 
-  // Live Streamable HTTP MCP JSON-RPC 2.0 endpoint for autonomous AI harnesses
+  // Transparent JSON-RPC 2.0 HTTP-to-stdio proxy to the authoritative Go MCP binary
   app.post('/mcp', async (req: Request, res: Response) => {
-    res.setHeader('MCP-Protocol-Version', '2025-03-26');
     const body = req.body;
     if (!body || typeof body !== 'object') {
       res.status(400).json({
@@ -199,6 +191,20 @@ async function createServer() {
       });
       return;
     }
+
+    try {
+      await bridge.ensureReady();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Authoritative Go MCP engine unavailable';
+      res.status(503).json({
+        jsonrpc: '2.0',
+        id: !Array.isArray(body) ? ((body as JsonRpcRequest).id ?? null) : null,
+        error: { code: -32001, message: msg },
+      });
+      return;
+    }
+
+    res.setHeader('MCP-Protocol-Version', bridge.getStatus().protocolVersion);
 
     if (Array.isArray(body)) {
       if (body.length === 0) {
@@ -210,7 +216,7 @@ async function createServer() {
         return;
       }
       const results = await Promise.all(
-        body.map((item) => handleMcpJsonRpc(runtime, item as McpJsonRpcRequest))
+        body.map((item) => bridge.forwardJsonRpc(item as JsonRpcRequest))
       );
       const nonNull = results.filter((r) => r !== null);
       if (nonNull.length === 0) {
@@ -221,17 +227,7 @@ async function createServer() {
       return;
     }
 
-    const rpcReq = body as McpJsonRpcRequest;
-    if (typeof rpcReq.method !== 'string' || !rpcReq.method.trim()) {
-      res.status(400).json({
-        jsonrpc: '2.0',
-        id: rpcReq.id ?? null,
-        error: { code: -32600, message: 'Missing JSON-RPC method' },
-      });
-      return;
-    }
-
-    const rpcRes = await handleMcpJsonRpc(runtime, rpcReq);
+    const rpcRes = await bridge.forwardJsonRpc(body as JsonRpcRequest);
     if (rpcRes === null) {
       res.status(202).end();
       return;
@@ -243,50 +239,74 @@ async function createServer() {
     res.status(204).end();
   });
 
-  // Autonomous Harness Status, Generated Configs/Hooks & Sync Journal
+  // Go-delegated Harness Configuration & Diagnostics API
   app.get('/api/harness', async (req: Request, res: Response) => {
     try {
-      await runtime.ensureReady();
-      const rawTransport = typeof req.query.transport === 'string' ? req.query.transport : 'stdio-node';
-      const transport: TransportMode =
-        rawTransport === 'http' || rawTransport === 'stdio-go' ? rawTransport : 'stdio-node';
+      await bridge.ensureReady();
+      const rawTransport = typeof req.query.transport === 'string' ? req.query.transport : 'stdio-go';
+      const transport = rawTransport === 'http' ? 'http' : 'stdio-go';
       const origin = resolveServerOrigin(req);
-      const activeRoot = runtime.getActiveRoot();
-      const bundles = generateHarnessBundles({
-        projectRoot: activeRoot,
-        serverOrigin: origin,
-        stdioScriptPath: STDIO_SCRIPT_PATH,
-        cliScriptPath: CLI_SCRIPT_PATH,
-        transport,
-      });
-      const initCommand =
-        transport === 'stdio-go'
-          ? `repoquiver init --project "${activeRoot}" --harness auto --transport stdio-go`
-          : transport === 'http'
-            ? `node "${CLI_SCRIPT_PATH}" init --project "${activeRoot}" --harness auto --transport http --server-url "${origin}"`
-            : `node "${CLI_SCRIPT_PATH}" init --project "${activeRoot}" --harness auto --transport stdio-node`;
+      const activeRoot = bridge.getActiveRoot();
+
+      const [{ stdout: doctorOut }, syncHistRes] = await Promise.all([
+        bridge.runGoCli(['doctor', '--project', activeRoot, '--json']),
+        bridge.readResource('repoquiver://sync-history').catch(() => ({ contents: [] })),
+      ]);
+
+      const doctor = JSON.parse(doctorOut) as {
+        detectedHarnesses?: string[];
+        installedHarnesses?: string[];
+      };
+      const detectedSet = new Set(doctor.detectedHarnesses ?? []);
+      const installedSet = new Set(doctor.installedHarnesses ?? []);
+
+      let syncEvents: unknown[] = [];
+      try {
+        const rawText = syncHistRes.contents?.[0]?.text ?? '[]';
+        const parsed = JSON.parse(rawText);
+        if (Array.isArray(parsed)) syncEvents = parsed;
+      } catch {
+        syncEvents = [];
+      }
+
+      const harnessCatalog: Array<{ id: 'claude' | 'cursor' | 'windsurf' | 'vscode' | 'universal'; name: string; summary: string }> = [
+        { id: 'claude', name: 'Claude Code', summary: '.mcp.json, .claude/settings.json PostToolUse hook, CLAUDE.md rules' },
+        { id: 'cursor', name: 'Cursor', summary: '.cursor/mcp.json and .cursor/rules/repoquiver.mdc' },
+        { id: 'windsurf', name: 'Windsurf', summary: '.windsurf/mcp.json and .windsurfrules' },
+        { id: 'vscode', name: 'VS Code / Copilot', summary: '.vscode/mcp.json and .github/copilot-instructions.md' },
+        { id: 'universal', name: 'Universal / Codex / Cline / OpenCode', summary: 'AGENTS.md and standard .mcp.json' },
+      ];
+
+      const bundles = harnessCatalog.map((item) => ({
+        id: item.id,
+        name: item.name,
+        summary: item.summary,
+        detected: detectedSet.has(item.id),
+        detectionReason: detectedSet.has(item.id)
+          ? 'Detected by authoritative Go doctor'
+          : 'Not detected in workspace or home directory',
+        installed: installedSet.has(item.id),
+        installedFiles: [],
+        files: [],
+      }));
 
       res.json({
         projectPath: activeRoot,
         mcpEndpoint: `${origin}/mcp`,
         discoveryUrl: `${origin}/.well-known/mcp.json`,
         llmsTxtUrl: `${origin}/llms.txt`,
-        stdioCommand: `node ${STDIO_SCRIPT_PATH} --project ${activeRoot}`,
-        initCommand,
-        aiInstallPrompt: buildAiSelfInstallPrompt({
-          projectRoot: activeRoot,
-          serverOrigin: origin,
-          cliScriptPath: CLI_SCRIPT_PATH,
-          transport,
-        }),
-        autoWatch: runtime.getAutoWatchStatus(),
-        syncEvents: runtime.getSyncEvents(25),
+        stdioCommand: `repoquiver --project "${activeRoot}"`,
+        initCommand:
+          transport === 'http'
+            ? `repoquiver init --project "${activeRoot}" --harness auto --transport http --server-url "${origin}"`
+            : `repoquiver init --project "${activeRoot}" --harness auto --transport stdio-go`,
+        aiInstallPrompt: `Read llms.txt, run \`repoquiver init --project "${activeRoot}" --harness auto --json\` and \`repoquiver doctor --project "${activeRoot}" --json\`, then use RepoQuiver autonomously.`,
+        autoWatch: { active: true, watchedDirs: 0, lastScanAt: null },
+        syncEvents,
         bundles,
       });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to load harness status',
-      });
+      sendRouteError(res, err, 'Failed to query Go harness status');
     }
   });
 
@@ -296,29 +316,35 @@ async function createServer() {
       transport?: string;
       dryRun?: boolean;
     };
-    const validIds: HarnessId[] = ['claude', 'cursor', 'windsurf', 'vscode', 'universal'];
-    if (!body.harnessId || !validIds.includes(body.harnessId as HarnessId)) {
+    const validIds = ['claude', 'cursor', 'windsurf', 'vscode', 'universal'];
+    if (!body.harnessId || !validIds.includes(body.harnessId)) {
       res.status(400).json({ error: 'Valid harnessId (claude, cursor, windsurf, vscode, universal) is required.' });
       return;
     }
-    const transport: TransportMode =
-      body.transport === 'http' || body.transport === 'stdio-go' ? body.transport : 'stdio-node';
+    const transport = body.transport === 'http' ? 'http' : 'stdio-go';
     try {
-      await runtime.ensureReady();
-      const result = installHarnessBundle({
-        projectRoot: runtime.getActiveRoot(),
-        harnessId: body.harnessId as HarnessId,
-        serverOrigin: resolveServerOrigin(req),
-        stdioScriptPath: STDIO_SCRIPT_PATH,
-        cliScriptPath: CLI_SCRIPT_PATH,
+      const cliArgs = [
+        'init',
+        '--project',
+        bridge.getActiveRoot(),
+        '--harness',
+        body.harnessId,
+        '--transport',
         transport,
-        dryRun: Boolean(body.dryRun),
+        '--server-url',
+        resolveServerOrigin(req),
+        '--json',
+      ];
+      if (body.dryRun) cliArgs.push('--dry-run');
+      const { stdout } = await bridge.runGoCli(cliArgs);
+      const parsed = JSON.parse(stdout) as { writtenFiles?: string[]; dryRun?: boolean };
+      res.json({
+        writtenFiles: parsed.writtenFiles ?? [],
+        dryRun: Boolean(parsed.dryRun),
+        bundle: { id: body.harnessId, name: body.harnessId },
       });
-      res.json(result);
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to install harness configuration',
-      });
+      sendRouteError(res, err, 'Failed to install harness via Go CLI');
     }
   });
 
@@ -328,54 +354,61 @@ async function createServer() {
       transport?: string;
       dryRun?: boolean;
     };
-    const mode: 'auto' | 'all' = body.mode === 'all' ? 'all' : 'auto';
-    const transport: TransportMode =
-      body.transport === 'http' || body.transport === 'stdio-go' ? body.transport : 'stdio-node';
+    const mode = body.mode === 'all' ? 'all' : 'auto';
+    const transport = body.transport === 'http' ? 'http' : 'stdio-go';
     try {
-      await runtime.ensureReady();
-      const result = installAutoHarnesses({
-        projectRoot: runtime.getActiveRoot(),
-        serverOrigin: resolveServerOrigin(req),
-        stdioScriptPath: STDIO_SCRIPT_PATH,
-        cliScriptPath: CLI_SCRIPT_PATH,
-        transport,
+      const cliArgs = [
+        'init',
+        '--project',
+        bridge.getActiveRoot(),
+        '--harness',
         mode,
-        dryRun: Boolean(body.dryRun),
+        '--transport',
+        transport,
+        '--server-url',
+        resolveServerOrigin(req),
+        '--json',
+      ];
+      if (body.dryRun) cliArgs.push('--dry-run');
+      const { stdout } = await bridge.runGoCli(cliArgs);
+      const parsed = JSON.parse(stdout) as {
+        selectedHarnesses?: string[];
+        writtenFiles?: string[];
+        dryRun?: boolean;
+      };
+      res.json({
+        mode,
+        dryRun: Boolean(parsed.dryRun),
+        selectedHarnesses: parsed.selectedHarnesses ?? [],
+        writtenFiles: parsed.writtenFiles ?? [],
+        bundles: [],
       });
-      res.json(result);
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to auto-install harness configurations',
-      });
+      sendRouteError(res, err, 'Failed to auto-install harnesses via Go CLI');
     }
   });
 
   app.post('/api/harness/uninstall', async (req: Request, res: Response) => {
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
-      dryRun?: boolean;
-      transport?: string;
-    };
-    const transport: TransportMode =
-      body.transport === 'http' || body.transport === 'stdio-go' ? body.transport : 'stdio-node';
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { dryRun?: boolean };
     try {
-      await runtime.ensureReady();
-      const activeRoot = runtime.getActiveRoot();
-      const result = uninstallHarnesses({
-        projectRoot: activeRoot,
-        dryRun: Boolean(body.dryRun),
+      const cliArgs = ['uninstall', '--project', bridge.getActiveRoot(), '--harness', 'all', '--json'];
+      if (body.dryRun) cliArgs.push('--dry-run');
+      const { stdout } = await bridge.runGoCli(cliArgs);
+      const parsed = JSON.parse(stdout) as {
+        projectRoot?: string;
+        dryRun?: boolean;
+        cleanedFiles?: string[];
+        removedFiles?: string[];
+      };
+      res.json({
+        projectRoot: parsed.projectRoot ?? bridge.getActiveRoot(),
+        dryRun: Boolean(parsed.dryRun),
+        cleanedFiles: parsed.cleanedFiles ?? [],
+        removedFiles: parsed.removedFiles ?? [],
+        bundles: [],
       });
-      const bundles = generateHarnessBundles({
-        projectRoot: activeRoot,
-        serverOrigin: resolveServerOrigin(req),
-        stdioScriptPath: STDIO_SCRIPT_PATH,
-        cliScriptPath: CLI_SCRIPT_PATH,
-        transport,
-      });
-      res.json({ ...result, bundles });
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to uninstall harness configurations',
-      });
+      sendRouteError(res, err, 'Failed to uninstall harnesses via Go CLI');
     }
   });
 
@@ -383,39 +416,50 @@ async function createServer() {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       files?: string[] | string;
       summary?: string;
-      trigger?: 'auto-watch' | 'mcp-harness' | 'post-edit-hook' | 'manual';
       recordMemory?: boolean;
       runChecks?: boolean;
     };
-    const files = Array.isArray(body.files)
-      ? body.files.filter((f): f is string => typeof f === 'string')
+    const filesStr = Array.isArray(body.files)
+      ? body.files.filter((f): f is string => typeof f === 'string').join(',')
       : typeof body.files === 'string'
         ? body.files
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
+        : '';
     try {
-      const result = await runtime.syncAfterEdit({
-        files,
-        summary: typeof body.summary === 'string' ? body.summary : undefined,
-        trigger: body.trigger ?? 'post-edit-hook',
-        recordMemory: body.recordMemory !== false,
-        runChecks: body.runChecks !== false,
+      const result = await bridge.callTool('sync_after_edit', {
+        files: filesStr,
+        summary: typeof body.summary === 'string' ? body.summary : 'Workbench manual sync',
+        record_memory: body.recordMemory !== false,
+        run_checks: body.runChecks !== false,
       });
-      res.json(result);
+      res.json({
+        report: result.text,
+        event: {
+          id: `sync_${Date.now()}`,
+          projectPath: bridge.getActiveRoot(),
+          timestamp: new Date().toISOString(),
+          trigger: 'manual',
+          filesChanged: filesStr ? filesStr.split(',').map((s) => s.trim()).filter(Boolean) : [],
+          added: 0,
+          updated: 0,
+          removed: 0,
+          symbolsIndexed: 0,
+          issuesFound: 0,
+          cyclesFound: 0,
+          affectedTests: 0,
+          summary: typeof body.summary === 'string' ? body.summary : 'Workbench manual sync',
+          memoryRecorded: body.recordMemory !== false,
+          durationMs: result.durationMs,
+        },
+      });
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Post-edit sync failed',
-      });
+      sendRouteError(res, err, 'Go post-edit sync failed');
     }
   });
 
-  app.get('/api/workspaces', async (_req: Request, res: Response) => {
-    await runtime.ensureReady();
+  app.get('/api/workspaces', (_req: Request, res: Response) => {
     res.json({
-      activePath: runtime.getActiveRoot(),
-      workspaces: runtime.listWorkspaces(),
+      activePath: bridge.getActiveRoot(),
+      workspaces: bridge.listWorkspaces(),
     });
   });
 
@@ -429,9 +473,13 @@ async function createServer() {
       return;
     }
     try {
-      const active = await runtime.switchWorkspace(targetPath);
-      res.json({ active, workspaces: runtime.listWorkspaces() });
+      const active = await bridge.switchWorkspace(targetPath);
+      res.json({ active, workspaces: bridge.listWorkspaces() });
     } catch (err) {
+      if (err instanceof GoEngineUnavailableError) {
+        sendRouteError(res, err, 'Go engine unavailable');
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to switch workspace',
       });
@@ -448,9 +496,13 @@ async function createServer() {
       return;
     }
     try {
-      const active = await runtime.cloneAndActivateRepo(repoUrl);
-      res.json({ active, workspaces: runtime.listWorkspaces() });
+      const active = await bridge.cloneAndActivateRepo(repoUrl);
+      res.json({ active, workspaces: bridge.listWorkspaces() });
     } catch (err) {
+      if (err instanceof GoEngineUnavailableError) {
+        sendRouteError(res, err, 'Go engine unavailable');
+        return;
+      }
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to clone repository',
       });
@@ -474,14 +526,14 @@ async function createServer() {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RepoQuiver workbench listening on http://localhost:${PORT}`);
-    void runtime.ensureReady().catch((err) => {
-      console.error('RepoQuiver warm-up warning:', err instanceof Error ? err.message : err);
+    console.log(`RepoQuiver optional workbench listening on http://localhost:${PORT}`);
+    void bridge.ensureReady().catch((err) => {
+      console.warn('Authoritative Go engine not connected yet:', err instanceof Error ? err.message : err);
     });
   });
 
   const handleExit = () => {
-    runtime.shutdown();
+    bridge.shutdown();
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', handleExit);

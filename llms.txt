@@ -4,7 +4,7 @@
 
 ## Zero-Touch Self-Installation for AI Coding Agents
 
-If you are an AI coding agent asked to install or enable RepoQuiver in a repository, prefer the authoritative Go binary (Option A) and fall back to Node.js 22+ (Option B) only if Go is unavailable. All commands merge non-destructively and support `--dry-run` and `uninstall`:
+If you are an AI coding agent asked to install or enable RepoQuiver in a repository, install and invoke the authoritative Go binary (Node.js is not required). All commands merge non-destructively and support `--dry-run` and `uninstall`:
 
 ### Option A — Authoritative Go Binary (Recommended)
 ```bash
@@ -13,13 +13,7 @@ repoquiver init --project "<target-repo>" --harness auto --transport stdio-go --
 repoquiver doctor --project "<target-repo>" --json
 ```
 
-### Option B — Node.js 22+ Fallback CLI (Zero Go Required)
-```bash
-node <repoquiver-dir>/server/cli.ts init --project "<target-repo>" --harness auto --transport stdio-node --json
-node <repoquiver-dir>/server/cli.ts doctor --project "<target-repo>" --json
-```
-
-### Option C — Cross-Platform Installer Script
+### Option B — Cross-Platform Installer Script
 ```bash
 # macOS / Linux (supports --dry-run and --uninstall)
 ./install.sh --project "<target-repo>" --harness auto
@@ -28,8 +22,8 @@ node <repoquiver-dir>/server/cli.ts doctor --project "<target-repo>" --json
 .\install.ps1 -Project "<target-repo>" -Harness auto
 ```
 
-### Option D — Optional Streamable HTTP MCP (When Workbench Server Is Running)
-- Endpoint: `POST http://localhost:3000/mcp`
+### Option C — Optional Streamable HTTP MCP (When Thin Workbench Proxy + Go Binary Are Running)
+- Endpoint: `POST http://localhost:3000/mcp` (forwards directly to the Go binary; returns HTTP `503` if the Go binary is unavailable)
 - Discovery manifest: `GET http://localhost:3000/.well-known/mcp.json`
 - Configure client: `{"mcpServers":{"repoquiver":{"type":"http","url":"http://localhost:3000/mcp"}}}`
 

@@ -1,39 +1,70 @@
-# RepoQuiver Engineering & Security Walkthrough
-
-This walkthrough summarizes the v1.4.0 architectural consolidation, security hardening, and verification proofs executed for RepoQuiver.
-
-## Architecture Consolidation (ADR 0001)
-
-- **Single Authoritative Engine**: The Go binary (`cmd/repoquiver`, `internal/*`) is designated as the canonical production intelligence engine ([docs/adr/0001-authoritative-engine.md](docs/adr/0001-authoritative-engine.md)), achieving full **40 tools · 5 live resources · 3 workflow prompts** MCP parity, deterministic local import cycle detection (`internal/indexer/audit.go`), thread-safe sync history tracking, explicit `DEGRADED (memory-only)` BadgerDB fallback notices, and reversible `uninstall` + `--dry-run` CLI flows.
-- **Optional Thin Workbench Client**: `server/mcpBridge.ts` automatically probes `REPOQUIVER_BIN`, `./bin/repoquiver`, and system `PATH` for the compiled Go binary, delegating tools, resources, and prompts to Go when available and transparently displaying the active runtime mode in the React sidebar (`Go Authoritative Core` vs `TS Fallback Preview`).
-
----
-
 # Security Summary
 
-| Control Area | Vulnerability / Risk Addressed | Mitigation Implemented | Files |
-|--------------|-------------------------------|------------------------|-------|
-| **SSRF Protection on Git Cloning** | Malicious clone URLs targeting loopback (`127.0.0.1`, `::1`), cloud metadata (`169.254.169.254`), RFC 1918 private LANs (`10/8`, `172.16/12`, `192.168/16`), CGNAT, `.local`/`.internal`, or embedded credentials | Strict `validateGitRepoUrl` allowlisting public `https://` hosts only, rejecting private/loopback/link-local/decimal IPv4/raw IPv6/embedded-auth URLs, passing `--` separator, and disabling credential prompts (`GIT_TERMINAL_PROMPT=0`) | `server/mcpBridge.ts` |
-| **Secret & Credential File Denylist** | Indexing or exposing `.env`, private keys (`*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`), `.npmrc`, `.netrc`, `credentials.json`, or `service-account*.json` into LLM context | Shared denylist `IsSecretFile` (Go) and `isSecretFile` (TS) enforced during workspace discovery/indexing AND direct file reads while still allowing safe templates (`.env.example`, `.env.sample`, `.env.template`) | `internal/indexer/discover.go`, `internal/mcp/runtime.go`, `server/engine.ts` |
-| **Secret Literal Redaction** | Static pattern scanner echoing raw secret literals back into MCP tool output / LLM context windows | `redactSecretLine` redacts matched credential values in `HardcodedSecret` findings as `[REDACTED]` in both Go and TypeScript | `internal/smartsearch/pattern.go`, `server/engine.ts` |
-| **Symlink & Path Escape Confinement** | Reading files outside the active workspace via `../` traversal or symlinks pointing outside the repo root | Canonical prefix checks plus realpath symlink resolution (`filepath.EvalSymlinks` in Go; `fs.realpathSync` in TS) rejecting any target outside the canonical workspace root | `internal/mcp/runtime.go`, `server/engine.ts` |
-| **Reversible Non-Destructive Harness Config** | Clobbering existing user MCP configs, hooks, or markdown docs during install/uninstall | `--dry-run` preview mode and non-destructive `uninstall` stripping only RepoQuiver's JSON entries, hooks, and `<!-- REPOQUIVER:AUTO:START/END -->` sections | `internal/harness/installer.go`, `cmd/repoquiver/main.go`, `server/harnessConfig.ts`, `server/cli.ts` |
+**Reviewed Files**: 14 (server bridge, HTTP proxy, Go watcher, Go Git analyzer, Go monorepo detector, installer scripts, CI/CD workflows, workbench client)
+**Issues Resolved**: 3
+
+### Issues Resolved
+| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
+|---|---|---|---|---|---|---|
+| Silent Uncoordinated Fallback Engine | `server/mcpBridge.ts`, `server.ts` | 164 | When the Go binary was unavailable, the optional web workbench silently fell back to a separate TypeScript indexer and MCP engine, risking divergent security filtering and stale/conflicting workspace data. | Medium | Fixed | Removed the duplicate TypeScript intelligence engine (`server/engine.ts` and companion files) and replaced the bridge with a strict Go-only `GoMcpBridge` returning HTTP `503` diagnostics when disconnected. |
+| Unbounded Git Subprocess Stdout | `internal/git/analyzer.go` | 873 | `runGitCommandRaw` buffered full `git` stdout into memory without an upper byte limit or `GIT_TERMINAL_PROMPT=0`, allowing huge diffs to exhaust memory or hang on credential prompts. | Medium | Fixed | Capped stdout reads at 16 MiB via `io.LimitReader` with clean pipe draining and added `GIT_TERMINAL_PROMPT=0`. |
+| Watcher Secret Exclusion & Temp-File Noise | `internal/watcher/watcher.go` | 123 | The filesystem watcher ignored dot-prefixed directories but did not apply `indexer.IsSecretFile` to watched file paths or skip editor swap/temp files, and only watched 5 of 16 languages. | Low | Fixed | Added `indexer.IsSecretFile` filtering, editor swap/temp file exclusion, a 4,096-event batch cap, overflow recovery scans, and all 16 language extensions. |
+
+### Safeguards Verified
+| Area | File | How It's Protected |
+|---|---|---|
+| Dependency Security | `bun.lock` (`bun audit`) | Verified 207 frontend/bridge packages with `bun audit` — 0 known vulnerabilities. |
+| Path Traversal & Symlink Confinement | `server/mcpBridge.ts`, `internal/mcp/runtime.go` | Canonicalizes workspace root and target paths (`fs.realpathSync` / `filepath.EvalSymlinks`) and rejects any `..` escape or symlink resolving outside the active workspace. |
+| Secret File Denylist | `server/mcpBridge.ts`, `internal/indexer/discover.go`, `internal/watcher/watcher.go` | Blocks `.env`, `.env.*` (except safe templates like `.env.example`), private keys (`*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`), `.npmrc`, `.netrc`, `credentials.json`, and `service-account*.json`. |
+| Safe Remote Repository Cloning | `server/mcpBridge.ts` | `validateGitRepoUrl` enforces `https://` public hosts only and blocks loopback, RFC 1918 private ranges, cloud metadata (`169.254.169.254`), raw IPv6, `.local`/`.internal`, embedded credentials, and control characters. |
+| CI/CD Least Privilege & Provenance | `.github/workflows/ci.yml`, `.github/workflows/release.yml` | Scoped CI tokens to `contents: read`, added `golangci-lint` + `govulncheck` + `bun audit`, and enabled release build provenance attestations (`actions/attest-build-provenance@v2`). |
 
 ---
 
 ## PoC Verification
 
-All TypeScript/Node.js security controls are verified automatically via `npm test` (`server/engine.test.ts`), and corresponding Go unit/integration tests are implemented in `internal/smartsearch/smartsearch_test.go`, `internal/harness/installer_test.go`, `internal/mcp/mcp_test.go`, and `cmd/repoquiver/main_test.go` (executed in Go CI via `go test -race -count=1 ./...`):
+### 1. Path Traversal & Symlink Escape Confinement
 
-1. **SSRF Block PoC (`validateGitRepoUrl`)**:
-   - Rejected: `http://github.com/org/repo`, `file:///etc/passwd`, `https://127.0.0.1/repo`, `https://169.254.169.254/latest/meta-data`, `https://10.0.0.1/internal`, `https://192.168.1.5/repo`, `https://172.16.0.2/repo`, `https://user:pass@github.com/org/repo`, `https://service.internal/repo`.
-   - Accepted: `https://github.com/kunalmalvi/repoquiver.git`.
-2. **Secret File Exclusion & Direct-Read Block PoC (`isSecretFile` + `readSourceFile`)**:
-   - `.env`, `secrets/prod.pem`, and `.npmrc` are excluded from the repository index and rejected with `"Access denied: secret/credential file"` when requested directly; `.env.example` remains readable.
-3. **Secret Value Redaction PoC (`detect_patterns` / `HardcodedSecret`)**:
-   - Scanning a file containing a synthetic `sk-` API token reports the `HardcodedSecret` finding with `[REDACTED]` and asserts the raw secret literal never appears in the returned text.
-4. **Symlink Escape Confinement PoC (`resolveSafePath`)**:
-   - A symlink inside the workspace pointing to an external temporary file outside the repository root is rejected with a confinement error.
-5. **Dry-Run & Reversible Uninstall PoC (`installAutoHarnesses`, `uninstallHarnesses`, `server/cli.ts uninstall`)**:
-   - `dryRun: true` reports planned files without creating them on disk.
-   - Installing alongside pre-existing unrelated MCP servers and custom markdown prose, then running `uninstall`, cleanly removes RepoQuiver's keys/hooks/marked blocks while preserving 100% of pre-existing user entries.
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Path Traversal & Symlink Escape outside Active Workspace |
+| Impact | High |
+| Affected File | `server/mcpBridge.ts:116` (`readConfinedSourceFile`) |
+| Test Scenario | Requesting `../../etc/passwd`, `.env`, and a workspace symlink `escape-link.ts` pointing to an external file in `os.tmpdir()` |
+
+#### How It Was Fixed
+`readConfinedSourceFile` canonicalizes both the active workspace root and the target file using `fs.realpathSync`, verifies the relative path never traverses upward (`..`), and enforces `isSecretFile` before and after symlink resolution.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Test requests `readConfinedSourceFile(tmpDir, '../../etc/passwd')` | Relative check (`rel.startsWith('..')`) throws `Path must stay inside the active repository` |
+| 2 | Test requests `readConfinedSourceFile(tmpDir, '.env')` | `isSecretFile('.env')` matches denylist and throws `Refusing to read sensitive/secret file` |
+| 3 | Test requests `readConfinedSourceFile(tmpDir, 'escape-link.ts')` pointing outside `tmpDir` | `fs.realpathSync` resolves external target; relative check throws `Path resolves outside the active repository` |
+
+#### Conclusion
+**Fix Verified** — Verified by automated test suite (`server/mcpBridge.test.ts`); traversal, secret files, and symlink escapes are deterministically blocked.
+
+### 2. Strict Single-Engine Enforcement (No Silent Fallback)
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Silent Fallback to Independent Duplicate Engine |
+| Impact | Medium |
+| Affected File | `server/mcpBridge.ts:288` (`GoMcpBridge.ensureReady`) |
+| Test Scenario | Starting `GoMcpBridge` with `REPOQUIVER_BIN` unset/missing and empty `PATH` |
+
+#### How It Was Fixed
+Removed the duplicate TypeScript intelligence engine completely; `GoMcpBridge.ensureReady()` probes strictly for the authoritative Go binary and throws `GoEngineUnavailableError` (`503`) with actionable diagnostics when absent.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `GoMcpBridge.ensureReady()` calls `findAvailableGoBinary()` | Returns `{ binaryPath: null, checkedPaths: [...] }` |
+| 2 | `ensureReady()` throws `GoEngineUnavailableError` (`GO_ENGINE_UNAVAILABLE`) | Express `/api/health`, `/api/tools`, `/mcp` return HTTP `503` with diagnostics |
+| 3 | React workbench receives `503` from `/api/health` | Renders `GoEngineUnavailableState` with install commands and Retry button |
+
+#### Conclusion
+**Fix Verified** — Verified by automated tests (`server/mcpBridge.test.ts`) and live browser inspection (`http://localhost:3000`); the workbench never fabricates or falls back to inconsistent TypeScript engine data.

@@ -24,12 +24,25 @@ export interface WorkspaceInfo {
   repoUrl?: string;
 }
 
+export interface EngineDiagnostics {
+  binaryPath: string | null;
+  checkedPaths: string[];
+  envVar: string;
+  installCommands: {
+    goInstall: string;
+    localBuild: string;
+    installerUnix: string;
+    installerWindows: string;
+  };
+}
+
 export interface HealthResponse {
   ok: boolean;
   ready: boolean;
   projectPath: string;
-  engineMode?: 'go-mcp' | 'native-engine';
+  engineMode?: 'go-mcp' | 'unavailable';
   engineModeLabel?: string;
+  protocolVersion?: string;
   toolCount: number;
   resourceCount?: number;
   promptCount?: number;
@@ -39,6 +52,7 @@ export interface HealthResponse {
     version?: string;
   };
   error?: string;
+  diagnostics?: EngineDiagnostics;
 }
 
 export interface ToolCallResponse {
@@ -72,11 +86,25 @@ export interface SourceFileResponse {
 
 export async function fetchHealth(): Promise<HealthResponse> {
   const res = await fetch('/api/health');
-  const data = (await res.json().catch(() => ({}))) as HealthResponse;
-  if (!res.ok) {
+  const data = (await res.json().catch(() => ({}))) as Partial<HealthResponse>;
+  if (!res.ok && res.status !== 503) {
     throw new Error(data.error || `Health check failed (${res.status})`);
   }
-  return data;
+  return {
+    ok: Boolean(data.ok),
+    ready: Boolean(data.ready),
+    projectPath: data.projectPath ?? '',
+    engineMode: data.engineMode ?? (res.ok ? 'go-mcp' : 'unavailable'),
+    engineModeLabel: data.engineModeLabel,
+    protocolVersion: data.protocolVersion,
+    toolCount: typeof data.toolCount === 'number' ? data.toolCount : 0,
+    resourceCount: data.resourceCount,
+    promptCount: data.promptCount,
+    workspaces: data.workspaces,
+    serverInfo: data.serverInfo,
+    error: data.error,
+    diagnostics: data.diagnostics,
+  };
 }
 
 export async function fetchTools(): Promise<McpToolDefinition[]> {
@@ -192,7 +220,7 @@ export async function fetchRepositoryAudit(): Promise<RepositoryAuditReport> {
 }
 
 export type HarnessId = 'claude' | 'cursor' | 'windsurf' | 'vscode' | 'universal';
-export type TransportMode = 'stdio-node' | 'stdio-go' | 'http';
+export type TransportMode = 'stdio-go' | 'http';
 
 export interface HarnessFileSpec {
   relPath: string;
@@ -243,7 +271,7 @@ export interface HarnessStatusResponse {
   bundles: HarnessBundle[];
 }
 
-export async function fetchHarnessStatus(transport: TransportMode = 'stdio-node'): Promise<HarnessStatusResponse> {
+export async function fetchHarnessStatus(transport: TransportMode = 'stdio-go'): Promise<HarnessStatusResponse> {
   const res = await fetch(`/api/harness?transport=${encodeURIComponent(transport)}`);
   const data = (await res.json().catch(() => ({}))) as HarnessStatusResponse & { error?: string };
   if (!res.ok) {

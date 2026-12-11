@@ -11,7 +11,7 @@ Every file path accepted from an MCP client, CLI flag, or optional workbench API
 
 ## 2. Secret & Credential File Denylist
 
-Both the recursive indexer (`internal/indexer/discover.go`, `server/engine.ts`) and direct file-read helpers (`readProjectFile`, `readSourceFile`) reject paths matching any of these sensitive patterns (case-insensitive):
+Both the Go recursive indexer/watcher (`internal/indexer/discover.go`, `internal/watcher/watcher.go`) and direct file-read helpers (`internal/mcp/runtime.go`, `readConfinedSourceFile` in `server/mcpBridge.ts`) reject paths matching any of these sensitive patterns (case-insensitive):
 
 - Environment files: `.env`, `.env.*` (except safe templates `.env.example`, `.env.sample`, `.env.template`)
 - Private keys & certificates: `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa`, `id_rsa.*`, `id_ed25519`, `id_ed25519.*`, `id_ecdsa`, `id_dsa`

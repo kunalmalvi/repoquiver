@@ -3,14 +3,11 @@
   "private": true,
   "version": "1.4.0",
   "type": "module",
-  "bin": {
-    "repoquiver": "./server/cli.ts"
-  },
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/mcpParsers.test.ts server/engine.test.ts",
+    "test": "tsx --test src/utils/mcpParsers.test.ts server/mcpBridge.test.ts",
     "start": "node server.ts"
   },
   "dependencies": {

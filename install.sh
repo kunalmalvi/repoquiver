@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RepoQuiver Cross-Platform Installer (macOS / Linux)
-# Installs the authoritative Go binary (if Go 1.23+ is available, otherwise falls back to Node.js 22+)
-# and non-destructively configures (or cleanly uninstalls) AI coding harness integrations.
+# Installs the authoritative Go binary (Go 1.23+ required) and non-destructively
+# configures (or cleanly uninstalls) AI coding harness integrations.
 #
 # Usage:
 #   ./install.sh [--project /path/to/repo] [--harness auto|all|claude|cursor|windsurf|vscode|universal] [--dry-run] [--uninstall]
@@ -60,41 +60,33 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "  Mode:             dry-run (no files will be modified)"
 fi
 
-if command -v go >/dev/null 2>&1; then
-  echo "  Runtime:          Go authoritative core ($(go version | awk '{print $3}'))"
+if ! command -v go >/dev/null 2>&1; then
+  echo "Error: Go 1.23+ was not found on PATH." >&2
+  echo "Install Go from https://go.dev/dl or download a prebuilt repoquiver release binary, then re-run." >&2
+  exit 1
+fi
+
+echo "  Runtime:          Go authoritative core ($(go version | awk '{print $3}'))"
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  (cd "${REPO_ROOT}" && go install ./cmd/repoquiver)
+fi
+
+BIN_PATH="$(go env GOPATH)/bin/repoquiver"
+if [[ ! -x "${BIN_PATH}" ]] && command -v repoquiver >/dev/null 2>&1; then
+  BIN_PATH="$(command -v repoquiver)"
+fi
+if [[ ! -x "${BIN_PATH}" ]] && [[ "${DRY_RUN}" -eq 1 ]]; then
+  TMP_BIN="$(mktemp -t repoquiver-dryrun.XXXXXX)"
+  trap 'rm -f "${TMP_BIN}"' EXIT
+  (cd "${REPO_ROOT}" && go build -o "${TMP_BIN}" ./cmd/repoquiver)
+  BIN_PATH="${TMP_BIN}"
+fi
+
+if [[ "${ACTION}" == "uninstall" ]]; then
+  "${BIN_PATH}" uninstall --project "${PROJECT_DIR}" --harness "${HARNESS}" "${EXTRA_FLAGS[@]}"
+else
+  "${BIN_PATH}" init --project "${PROJECT_DIR}" --harness "${HARNESS}" --transport stdio-go "${EXTRA_FLAGS[@]}"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
-    (cd "${REPO_ROOT}" && go install ./cmd/repoquiver)
-  fi
-  BIN_PATH="$(go env GOPATH)/bin/repoquiver"
-  if [[ ! -x "${BIN_PATH}" ]] && command -v repoquiver >/dev/null 2>&1; then
-    BIN_PATH="$(command -v repoquiver)"
-  fi
-  if [[ -x "${BIN_PATH}" ]]; then
-    if [[ "${ACTION}" == "uninstall" ]]; then
-      "${BIN_PATH}" uninstall --project "${PROJECT_DIR}" --harness "${HARNESS}" "${EXTRA_FLAGS[@]}"
-    else
-      "${BIN_PATH}" init --project "${PROJECT_DIR}" --harness "${HARNESS}" --transport stdio-go "${EXTRA_FLAGS[@]}"
-      if [[ "${DRY_RUN}" -eq 0 ]]; then
-        "${BIN_PATH}" doctor --project "${PROJECT_DIR}"
-      fi
-    fi
-    exit 0
+    "${BIN_PATH}" doctor --project "${PROJECT_DIR}"
   fi
 fi
-
-if command -v node >/dev/null 2>&1; then
-  echo "  Runtime:          Node.js fallback CLI ($(node -v))"
-  if [[ "${ACTION}" == "uninstall" ]]; then
-    node "${REPO_ROOT}/server/cli.ts" uninstall --project "${PROJECT_DIR}" --harness "${HARNESS}" "${EXTRA_FLAGS[@]}"
-  else
-    node "${REPO_ROOT}/server/cli.ts" init --project "${PROJECT_DIR}" --harness "${HARNESS}" --transport stdio-node "${EXTRA_FLAGS[@]}"
-    if [[ "${DRY_RUN}" -eq 0 ]]; then
-      node "${REPO_ROOT}/server/cli.ts" doctor --project "${PROJECT_DIR}"
-    fi
-  fi
-  exit 0
-fi
-
-echo "Error: Neither Go 1.23+ nor Node.js 22+ was found on PATH." >&2
-echo "Install Go 1.23+ (https://go.dev/dl) for the authoritative native binary, or Node.js 22+ (https://nodejs.org), and re-run." >&2
-exit 1

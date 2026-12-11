@@ -1,44 +1,38 @@
 # Build, Release & Deployment Guide
 
-This guide covers building, testing, and packaging both RepoQuiver runtimes:
-- **Node.js 22+ CLI, MCP Runtime & Web Workbench** (`server.ts`, `server/`, `src/`)
-- **Go 1.23+ Native Static MCP Binary** (`cmd/repoquiver/`, `internal/`)
+This guide covers building, testing, and packaging RepoQuiver:
+- **Go 1.23+ Authoritative MCP Server & CLI** (`cmd/repoquiver/`, `internal/`) — zero Node.js dependency
+- **Optional Thin React/TypeScript Workbench** (`server.ts`, `server/mcpBridge.ts`, `src/`) — standardized on Bun (`bun.lock`) and backed strictly by the Go binary
 
 ---
 
-## 1. Node.js Runtime, CLI & Interactive Workbench
+## 1. Optional Thin Web Workbench (Bun + Vite)
 
 ### Prerequisites
 
-- **Node.js 22+** (`node -v`) — native TypeScript execution for `server/cli.ts`, `server/mcpStdio.ts`, and `npm start`
-- **npm 10+** (`npm -v`)
+- **Compiled Go `repoquiver` binary** on `PATH` or via `REPOQUIVER_BIN` (required for live intelligence; the workbench refuses silent fallback and displays connection diagnostics if absent)
+- **Bun 1.4+** (`bun -v`) — canonical lockfile `bun.lock`
 
 ### Install, Verify, and Build
 
 ```bash
 git clone https://github.com/kunalmalvi/repoquiver.git
 cd repoquiver
-npm install
+bun install --frozen-lockfile
 
-npm run lint    # TypeScript typecheck (tsc --noEmit)
-npm test        # Node unit & CLI integration tests
-npm run build   # Production Vite bundle -> dist/
+bun run lint    # TypeScript typecheck (tsc --noEmit)
+bun run test    # Bridge, security & parser unit tests
+bun run build   # Production Vite bundle -> dist/
 ```
 
 ### Run Modes
 
 ```bash
-# Development server (Express + Vite + POST /mcp + /llms.txt + /.well-known/mcp.json on port 3000)
-npm run dev
+# Development server (Express + Vite + Go-backed POST /mcp + /llms.txt + /.well-known/mcp.json on port 3000)
+bun run dev
 
-# Production server (serves built dist/ + HTTP MCP on PORT, default 3000)
-NODE_ENV=production npm start
-
-# Unified CLI (init, doctor, sync, serve)
-node server/cli.ts init --project /path/to/repo --harness auto
-node server/cli.ts doctor --project /path/to/repo
-node server/cli.ts sync --project /path/to/repo --summary "Refactored router"
-node server/cli.ts serve --project /path/to/repo
+# Production server (serves built dist/ + Go-backed HTTP MCP on PORT, default 3000)
+NODE_ENV=production bun run start
 ```
 
 ---
@@ -142,7 +136,7 @@ docker run --rm -i \
 ## 4. Continuous Integration & Automated Releases
 
 - **CI (`.github/workflows/ci.yml`)**:
-  1. **Go Authoritative Core (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: `go mod verify`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...`, `go test -race -count=1 ./...` (Linux), plus binary smoke tests verifying `--version`, **40** tools, `doctor --json`, and `init --dry-run --json`.
-  2. **Optional Workbench (`ubuntu-latest`, Node.js 22)**: `npm install --no-audit --no-fund`, `npm run lint`, `npm test`, `npm run build`.
+  1. **Go Authoritative Core (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: `gofmt` check, `go mod verify`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...`, `go test -race -count=1 ./...` (Linux), `golangci-lint`, `govulncheck`, plus binary smoke tests verifying `--version`, **40** tools, `doctor --json`, and `init --dry-run --json`.
+  2. **Optional Thin Workbench (`ubuntu-latest`, Bun `1.4.5`)**: `bun install --frozen-lockfile`, `bun audit`, `bun run lint`, `bun run test`, `bun run build`.
   3. **`go install` Verification (on push)**: Installs the pushed commit via `go install` and verifies `--version` and **40** tools.
-- **Releases (`.github/workflows/release.yml`)**: Pushing a `v*` tag compiles all 6 static Go binaries (`linux/darwin/windows` × `amd64/arm64`), generates `checksums.txt`, and publishes a GitHub Release. See [docs/releases/release-process.md](docs/releases/release-process.md).
+- **Releases (`.github/workflows/release.yml`)**: Pushing a `v*` tag compiles all 6 static Go binaries (`linux/darwin/windows` × `amd64/arm64`), generates `checksums.txt`, attaches build provenance attestations, and publishes a GitHub Release. See [docs/releases/release-process.md](docs/releases/release-process.md).
