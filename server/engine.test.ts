@@ -477,3 +477,82 @@ test('server/cli.ts executes init, doctor, and sync end-to-end', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('steady-state rescans preserve indexVersion, cache repository audits, and invalidate on file edits', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-cache-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'hub.ts'), 'export function core() { return 1; }\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'leaf1.ts'), 'import { core } from "./hub";\nexport const a = core();\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'leaf2.ts'), 'import { core } from "./hub";\nexport const b = core();\n', 'utf8');
+
+    const engine = new NativeRepoQuiverEngine(tmpDir);
+    const firstScan = engine.ensureIndexed(true);
+    assert.equal(firstScan.added, 3);
+    const v1 = engine.getIndexVersion();
+    assert.equal(v1, 1);
+
+    // Forced rescan with zero file changes must NOT bump indexVersion
+    const secondScan = engine.ensureIndexed(true);
+    assert.equal(secondScan.added, 0);
+    assert.equal(secondScan.updated, 0);
+    assert.equal(secondScan.removed, 0);
+    assert.equal(engine.getIndexVersion(), v1);
+
+    // First and second audit should report identical clean state
+    const audit1 = engine.runRepositoryAudit();
+    const audit2 = engine.runRepositoryAudit();
+    assert.equal(audit1.scannedFiles, 3);
+    assert.equal(audit2.scannedFiles, 3);
+    assert.equal(audit2.findings.length, audit1.findings.length);
+
+    // Modify one file on disk -> version bumps and audit cache invalidates immediately
+    const newMtime = new Date(Date.now() + 2000);
+    fs.writeFileSync(
+      path.join(tmpDir, 'leaf2.ts'),
+      'import { core } from "./hub";\nconst tls = { InsecureSkipVerify: true };\nexport const b = tls ? core() : 0;\n',
+      'utf8'
+    );
+    fs.utimesSync(path.join(tmpDir, 'leaf2.ts'), newMtime, newMtime);
+
+    const thirdScan = engine.ensureIndexed(true);
+    assert.equal(thirdScan.updated, 1);
+    assert.equal(engine.getIndexVersion(), v1 + 1);
+
+    const audit3 = engine.runRepositoryAudit();
+    assert.ok(audit3.findings.some((f) => f.file === 'leaf2.ts' && f.pattern === 'InsecureTLS'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Float64Array PageRank ranks imported hub files above leaf files and supports focus_files', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-pr-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'hub.ts'), 'export function sharedCore() { return 42; }\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'svcA.ts'), 'import { sharedCore } from "./hub";\nexport function runA() { return sharedCore(); }\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'svcB.ts'), 'import { sharedCore } from "./hub";\nexport function runB() { return sharedCore(); }\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'isolated.ts'), 'export function lonely() { return 0; }\n', 'utf8');
+
+    const engine = new NativeRepoQuiverEngine(tmpDir);
+    const defaultMap = await engine.callTool('get_repo_map', { max_tokens: 4000, max_files: 10 });
+    assert.equal(defaultMap.isError, false);
+    const hubPos = defaultMap.text.indexOf('hub.ts');
+    const isolatedPos = defaultMap.text.indexOf('isolated.ts');
+    assert.ok(hubPos > 0 && isolatedPos > 0, 'Both hub.ts and isolated.ts should appear in repo map');
+    assert.ok(hubPos < isolatedPos, 'Hub file with dependents should rank higher than isolated file');
+
+    // Focus personalization should boost isolated.ts to the top
+    const focusedMap = await engine.callTool('get_repo_map', {
+      max_tokens: 4000,
+      max_files: 10,
+      focus_files: ['isolated.ts'],
+    });
+    assert.equal(focusedMap.isError, false);
+    const focusedIsolatedPos = focusedMap.text.indexOf('isolated.ts');
+    const focusedSvcAPos = focusedMap.text.indexOf('svcA.ts');
+    assert.ok(focusedIsolatedPos < focusedSvcAPos, 'Focused file should rank above unfocused leaf');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

@@ -254,35 +254,45 @@ export async function fetchHarnessStatus(transport: TransportMode = 'stdio-node'
 
 export async function installHarnessConfig(
   harnessId: HarnessId,
-  transport: TransportMode
-): Promise<{ writtenFiles: string[]; bundle: HarnessBundle }> {
+  transport: TransportMode,
+  dryRun = false
+): Promise<{ writtenFiles: string[]; bundle: HarnessBundle; dryRun: boolean }> {
   const res = await fetch('/api/harness/install', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ harnessId, transport }),
+    body: JSON.stringify({ harnessId, transport, dryRun }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     writtenFiles?: string[];
     bundle?: HarnessBundle;
+    dryRun?: boolean;
     error?: string;
   };
   if (!res.ok || !data.bundle) {
     throw new Error(data.error || 'Failed to install harness configuration');
   }
-  return { writtenFiles: data.writtenFiles ?? [], bundle: data.bundle };
+  return { writtenFiles: data.writtenFiles ?? [], bundle: data.bundle, dryRun: Boolean(data.dryRun) };
 }
 
 export async function installAutoHarnessConfigs(
   mode: 'auto' | 'all',
-  transport: TransportMode
-): Promise<{ mode: 'auto' | 'all'; selectedHarnesses: HarnessId[]; writtenFiles: string[]; bundles: HarnessBundle[] }> {
+  transport: TransportMode,
+  dryRun = false
+): Promise<{
+  mode: 'auto' | 'all';
+  dryRun: boolean;
+  selectedHarnesses: HarnessId[];
+  writtenFiles: string[];
+  bundles: HarnessBundle[];
+}> {
   const res = await fetch('/api/harness/install-auto', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode, transport }),
+    body: JSON.stringify({ mode, transport, dryRun }),
   });
   const data = (await res.json().catch(() => ({}))) as {
     mode?: 'auto' | 'all';
+    dryRun?: boolean;
     selectedHarnesses?: HarnessId[];
     writtenFiles?: string[];
     bundles?: HarnessBundle[];
@@ -293,8 +303,44 @@ export async function installAutoHarnessConfigs(
   }
   return {
     mode: data.mode ?? mode,
+    dryRun: Boolean(data.dryRun),
     selectedHarnesses: data.selectedHarnesses ?? [],
     writtenFiles: data.writtenFiles ?? [],
+    bundles: data.bundles,
+  };
+}
+
+export async function uninstallHarnessConfigs(
+  transport: TransportMode,
+  dryRun = false
+): Promise<{
+  projectRoot: string;
+  dryRun: boolean;
+  cleanedFiles: string[];
+  removedFiles: string[];
+  bundles: HarnessBundle[];
+}> {
+  const res = await fetch('/api/harness/uninstall', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ transport, dryRun }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    projectRoot?: string;
+    dryRun?: boolean;
+    cleanedFiles?: string[];
+    removedFiles?: string[];
+    bundles?: HarnessBundle[];
+    error?: string;
+  };
+  if (!res.ok || !Array.isArray(data.bundles)) {
+    throw new Error(data.error || 'Failed to uninstall harness configurations');
+  }
+  return {
+    projectRoot: data.projectRoot ?? '',
+    dryRun: Boolean(data.dryRun),
+    cleanedFiles: data.cleanedFiles ?? [],
+    removedFiles: data.removedFiles ?? [],
     bundles: data.bundles,
   };
 }

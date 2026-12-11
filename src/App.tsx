@@ -42,6 +42,7 @@ import { TaskContextView } from './components/TaskContextView';
 import { SessionsTokensView } from './components/SessionsTokensView';
 import { HarnessAutoView } from './components/HarnessAutoView';
 import { ToolCatalogView } from './components/ToolCatalogView';
+import { CommandPalette } from './components/CommandPalette';
 
 type SectionId =
   | 'overview'
@@ -96,6 +97,7 @@ export default function App() {
   const [cloneUrl, setCloneUrl] = useState('');
   const [cloning, setCloning] = useState(false);
   const [cloneError, setCloneError] = useState('');
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   // Cross-view drill-down targets
   const [explorerTarget, setExplorerTarget] = useState<{ file: string; line?: number }>({
@@ -190,6 +192,17 @@ export default function App() {
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   async function handleReindex() {
     setReindexing(true);
     setReindexMessage('');
@@ -277,6 +290,21 @@ export default function App() {
           <span className="text-base font-bold tracking-tight text-slate-900">
             Repo<span className="text-teal-700">Quiver</span>
           </span>
+        </div>
+
+        <div className="px-3 pt-3">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            aria-label="Open quick jump palette"
+            className="flex h-8 w-full items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-500 transition-colors hover:border-slate-300 hover:bg-slate-100 hover:text-slate-800"
+          >
+            <span className="flex items-center gap-2 truncate">
+              <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              <span className="truncate">Quick jump...</span>
+            </span>
+            <kbd className="font-mono text-[10px] text-slate-400">⌘K</kbd>
+          </button>
         </div>
 
         <nav aria-label="Primary navigation" className="flex-1 space-y-1 p-3">
@@ -630,6 +658,20 @@ export default function App() {
           {section === 'catalog' && <ToolCatalogView tools={tools} />}
         </main>
       </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        navItems={NAV_ITEMS.map(({ id, label, breadcrumb }) => ({ id, label, breadcrumb }))}
+        projectFiles={projectFiles}
+        tools={tools}
+        onSelectSection={(id) => {
+          setSection(id as SectionId);
+          setMobileNavOpen(false);
+        }}
+        onSelectFile={(filePath) => handleOpenFile(filePath)}
+        onInspectImpact={(filePath) => handleInspectImpact(filePath)}
+      />
     </div>
   );
 }

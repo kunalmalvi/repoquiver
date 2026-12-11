@@ -10,6 +10,7 @@ import {
   generateHarnessBundles,
   installAutoHarnesses,
   installHarnessBundle,
+  uninstallHarnesses,
 } from './server/harnessConfig.ts';
 import type { HarnessId, TransportMode } from './server/harnessConfig.ts';
 
@@ -280,6 +281,7 @@ async function createServer() {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       harnessId?: string;
       transport?: string;
+      dryRun?: boolean;
     };
     const validIds: HarnessId[] = ['claude', 'cursor', 'windsurf', 'vscode', 'universal'];
     if (!body.harnessId || !validIds.includes(body.harnessId as HarnessId)) {
@@ -297,6 +299,7 @@ async function createServer() {
         stdioScriptPath: STDIO_SCRIPT_PATH,
         cliScriptPath: CLI_SCRIPT_PATH,
         transport,
+        dryRun: Boolean(body.dryRun),
       });
       res.json(result);
     } catch (err) {
@@ -310,6 +313,7 @@ async function createServer() {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       mode?: string;
       transport?: string;
+      dryRun?: boolean;
     };
     const mode: 'auto' | 'all' = body.mode === 'all' ? 'all' : 'auto';
     const transport: TransportMode =
@@ -323,11 +327,41 @@ async function createServer() {
         cliScriptPath: CLI_SCRIPT_PATH,
         transport,
         mode,
+        dryRun: Boolean(body.dryRun),
       });
       res.json(result);
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to auto-install harness configurations',
+      });
+    }
+  });
+
+  app.post('/api/harness/uninstall', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      dryRun?: boolean;
+      transport?: string;
+    };
+    const transport: TransportMode =
+      body.transport === 'http' || body.transport === 'stdio-go' ? body.transport : 'stdio-node';
+    try {
+      await runtime.ensureReady();
+      const activeRoot = runtime.getActiveRoot();
+      const result = uninstallHarnesses({
+        projectRoot: activeRoot,
+        dryRun: Boolean(body.dryRun),
+      });
+      const bundles = generateHarnessBundles({
+        projectRoot: activeRoot,
+        serverOrigin: resolveServerOrigin(req),
+        stdioScriptPath: STDIO_SCRIPT_PATH,
+        cliScriptPath: CLI_SCRIPT_PATH,
+        transport,
+      });
+      res.json({ ...result, bundles });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to uninstall harness configurations',
       });
     }
   });

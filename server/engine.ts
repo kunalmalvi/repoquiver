@@ -77,6 +77,44 @@ export interface IndexedSymbol {
   doc: string;
 }
 
+export interface FilePatternFinding {
+  category: string;
+  severity: 'error' | 'warning' | 'info';
+  pattern: string;
+  line: number;
+  content: string;
+}
+
+export interface FileComplexityEntry {
+  name: string;
+  line: number;
+  complexity: number;
+}
+
+export interface RepositoryAuditResult {
+  scannedFiles: number;
+  durationMs: number;
+  findings: Array<{
+    file: string;
+    line: number;
+    category: string;
+    severity: 'error' | 'warning' | 'info';
+    pattern: string;
+    content: string;
+  }>;
+  countsBySeverity: { error: number; warning: number; info: number };
+  complexityHotspots: Array<{
+    file: string;
+    name: string;
+    line: number;
+    complexity: number;
+    language: string;
+  }>;
+  circularDependencies: string[][];
+  orphanFiles: Array<{ path: string; language: string; lines: number; symbols: number }>;
+  directories: Array<{ directory: string; files: number; symbols: number; tokens: number }>;
+}
+
 export interface IndexedFile {
   relPath: string;
   absPath: string;
@@ -91,6 +129,8 @@ export interface IndexedFile {
   rawImports: string[];
   exports: string[];
   resolvedImports: string[];
+  cachedFindings?: FilePatternFinding[];
+  cachedComplexity?: FileComplexityEntry[];
 }
 
 interface SessionRecord {
@@ -611,12 +651,17 @@ export class NativeRepoQuiverEngine {
   private files = new Map<string, IndexedFile>();
   private dependents = new Map<string, Set<string>>();
   private lastScanAt = 0;
+  private indexVersion = 0;
+  private graphBuilt = false;
   private goModuleName = '';
+  private goModMtimeMs = -1;
   private stateFilePath: string;
   private watchers = new Map<string, fs.FSWatcher>();
   private watchDebounce: NodeJS.Timeout | null = null;
   private watchActive = false;
   private pendingWatchPaths = new Set<string>();
+  private defaultPageRankCache: { version: number; ranks: Map<string, number> } | null = null;
+  private auditCache: { version: number; report: RepositoryAuditResult } | null = null;
 
   constructor(rootDir: string) {
     this.root = path.resolve(rootDir);
@@ -627,6 +672,10 @@ export class NativeRepoQuiverEngine {
 
   getRoot(): string {
     return this.root;
+  }
+
+  getIndexVersion(): number {
+    return this.indexVersion;
   }
 
   getAutoWatchStatus(): { active: boolean; watchedDirs: number; lastScanAt: string | null } {
@@ -849,7 +898,7 @@ export class NativeRepoQuiverEngine {
       return { added: 0, updated: 0, removed: 0, unchanged: this.files.size, changedPaths: [], durationMs: 0 };
     }
     const started = Date.now();
-    this.detectGoModule();
+    const goModChanged = this.detectGoModule();
 
     const discovered = new Set<string>();
     const changedPaths: string[] = [];
@@ -938,23 +987,41 @@ export class NativeRepoQuiverEngine {
       }
     }
 
-    this.rebuildDependencyGraph();
+    const mutated = added > 0 || updated > 0 || removed > 0 || goModChanged || !this.graphBuilt;
+    if (mutated) {
+      this.rebuildDependencyGraph();
+      this.graphBuilt = true;
+      this.indexVersion += 1;
+      this.defaultPageRankCache = null;
+      this.auditCache = null;
+      this.recordProjectStats();
+    }
     this.lastScanAt = Date.now();
-    this.recordProjectStats();
     return { added, updated, removed, unchanged, changedPaths, durationMs: Date.now() - started };
   }
 
-  private detectGoModule(): void {
+  private detectGoModule(): boolean {
     const goModPath = path.join(this.root, 'go.mod');
-    this.goModuleName = '';
     try {
-      if (fs.existsSync(goModPath)) {
-        const text = fs.readFileSync(goModPath, 'utf8');
-        const m = text.match(/^module\s+(\S+)/m);
-        if (m) this.goModuleName = m[1].trim();
+      if (!fs.existsSync(goModPath)) {
+        const changed = this.goModuleName !== '' || this.goModMtimeMs !== -1;
+        this.goModuleName = '';
+        this.goModMtimeMs = -1;
+        return changed;
       }
+      const stat = fs.statSync(goModPath);
+      if (stat.mtimeMs === this.goModMtimeMs) {
+        return false;
+      }
+      this.goModMtimeMs = stat.mtimeMs;
+      const text = fs.readFileSync(goModPath, 'utf8');
+      const m = text.match(/^module\s+(\S+)/m);
+      const nextMod = m ? m[1].trim() : '';
+      const changed = nextMod !== this.goModuleName;
+      this.goModuleName = nextMod;
+      return changed;
     } catch {
-      // Ignore
+      return false;
     }
   }
 
@@ -1018,36 +1085,98 @@ export class NativeRepoQuiverEngine {
   }
 
   private computePageRank(focusFiles: string[] = []): Map<string, number> {
+    if (
+      focusFiles.length === 0 &&
+      this.defaultPageRankCache &&
+      this.defaultPageRankCache.version === this.indexVersion
+    ) {
+      return this.defaultPageRankCache.ranks;
+    }
+
     const nodes = Array.from(this.files.keys());
     const n = nodes.length;
-    const ranks = new Map<string, number>();
-    if (n === 0) return ranks;
+    const result = new Map<string, number>();
+    if (n === 0) return result;
 
-    const focusSet = new Set(focusFiles);
-    for (const node of nodes) {
-      ranks.set(node, 1 / n);
+    const indexByPath = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+      indexByPath.set(nodes[i], i);
     }
 
-    const damping = 0.85;
-    for (let iter = 0; iter < 25; iter++) {
-      const next = new Map<string, number>();
-      const base = (1 - damping) / n;
-      for (const node of nodes) {
-        next.set(node, base + (focusSet.has(node) ? 0.15 : 0));
-      }
-      for (const node of nodes) {
-        const file = this.files.get(node);
-        const outs = file?.resolvedImports ?? [];
-        const currentRank = ranks.get(node) ?? 0;
-        if (outs.length === 0) continue;
-        const share = (damping * currentRank) / outs.length;
-        for (const dep of outs) {
-          next.set(dep, (next.get(dep) ?? 0) + share);
+    const outgoing: number[][] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const resolved = this.files.get(nodes[i])?.resolvedImports ?? [];
+      const targets: number[] = [];
+      for (const dep of resolved) {
+        const idx = indexByPath.get(dep);
+        if (idx !== undefined && idx !== i) {
+          targets.push(idx);
         }
       }
-      for (const [k, v] of next) ranks.set(k, v);
+      outgoing[i] = targets;
     }
-    return ranks;
+
+    const personalization = new Float64Array(n);
+    const validFocus: number[] = [];
+    for (const fp of focusFiles) {
+      const idx = indexByPath.get(fp);
+      if (idx !== undefined) validFocus.push(idx);
+    }
+    if (validFocus.length > 0) {
+      const baseShare = 0.3 / n;
+      const focusShare = 0.7 / validFocus.length;
+      personalization.fill(baseShare);
+      for (const idx of validFocus) {
+        personalization[idx] += focusShare;
+      }
+    } else {
+      personalization.fill(1 / n);
+    }
+
+    let ranks = new Float64Array(personalization);
+    let next = new Float64Array(n);
+    const damping = 0.85;
+    const tolerance = 1e-6;
+
+    for (let iter = 0; iter < 25; iter++) {
+      let dangling = 0;
+      for (let i = 0; i < n; i++) {
+        next[i] = (1 - damping) * personalization[i];
+      }
+      for (let i = 0; i < n; i++) {
+        const targets = outgoing[i];
+        if (targets.length === 0) {
+          dangling += ranks[i];
+          continue;
+        }
+        const share = (damping * ranks[i]) / targets.length;
+        for (let j = 0; j < targets.length; j++) {
+          next[targets[j]] += share;
+        }
+      }
+      if (dangling > 0) {
+        const dFactor = damping * dangling;
+        for (let i = 0; i < n; i++) {
+          next[i] += dFactor * personalization[i];
+        }
+      }
+      let diff = 0;
+      for (let i = 0; i < n; i++) {
+        diff += Math.abs(next[i] - ranks[i]);
+      }
+      const swap = ranks;
+      ranks = next;
+      next = swap;
+      if (diff < tolerance) break;
+    }
+
+    for (let i = 0; i < n; i++) {
+      result.set(nodes[i], ranks[i]);
+    }
+    if (focusFiles.length === 0) {
+      this.defaultPageRankCache = { version: this.indexVersion, ranks: result };
+    }
+    return result;
   }
 
   readSourceFile(relPath: string): {
@@ -1088,49 +1217,21 @@ export class NativeRepoQuiverEngine {
     };
   }
 
-  runRepositoryAudit(): {
-    scannedFiles: number;
-    durationMs: number;
-    findings: Array<{
-      file: string;
-      line: number;
-      category: string;
-      severity: 'error' | 'warning' | 'info';
-      pattern: string;
-      content: string;
-    }>;
-    countsBySeverity: { error: number; warning: number; info: number };
-    complexityHotspots: Array<{
-      file: string;
-      name: string;
-      line: number;
-      complexity: number;
-      language: string;
-    }>;
-    circularDependencies: string[][];
-    orphanFiles: Array<{ path: string; language: string; lines: number; symbols: number }>;
-    directories: Array<{ directory: string; files: number; symbols: number; tokens: number }>;
-  } {
+  runRepositoryAudit(): RepositoryAuditResult {
     const started = Date.now();
     this.ensureIndexed();
 
-    const findings: Array<{
-      file: string;
-      line: number;
-      category: string;
-      severity: 'error' | 'warning' | 'info';
-      pattern: string;
-      content: string;
-    }> = [];
+    if (this.auditCache && this.auditCache.version === this.indexVersion) {
+      return {
+        ...this.auditCache.report,
+        durationMs: Date.now() - started,
+      };
+    }
+
+    const findings: RepositoryAuditResult['findings'] = [];
     const countsBySeverity = { error: 0, warning: 0, info: 0 };
-    const complexityHotspots: Array<{
-      file: string;
-      name: string;
-      line: number;
-      complexity: number;
-      language: string;
-    }> = [];
-    const orphanFiles: Array<{ path: string; language: string; lines: number; symbols: number }> = [];
+    const complexityHotspots: RepositoryAuditResult['complexityHotspots'] = [];
+    const orphanFiles: RepositoryAuditResult['orphanFiles'] = [];
     const dirMap = new Map<string, { files: number; symbols: number; tokens: number }>();
 
     const entryPointRe = /(?:^|\/)(?:main|index|server|app|vite\.config|eslint\.config)\.[a-z]+$/i;
@@ -1146,7 +1247,7 @@ export class NativeRepoQuiverEngine {
       const testFile = isTestFile(file.relPath);
 
       if (!testFile) {
-        const fileFindings = scanPatterns(file.content);
+        const fileFindings = (file.cachedFindings ??= scanPatterns(file.content));
         for (const f of fileFindings) {
           countsBySeverity[f.severity] += 1;
           findings.push({
@@ -1159,7 +1260,7 @@ export class NativeRepoQuiverEngine {
           });
         }
 
-        const cxList = computeCyclomaticComplexity(file.content);
+        const cxList = (file.cachedComplexity ??= computeCyclomaticComplexity(file.content));
         for (const cx of cxList) {
           if (cx.complexity >= 4) {
             complexityHotspots.push({
@@ -1249,7 +1350,7 @@ export class NativeRepoQuiverEngine {
       .map(([directory, info]) => ({ directory, ...info }))
       .sort((a, b) => b.tokens - a.tokens || a.directory.localeCompare(b.directory));
 
-    return {
+    const report: RepositoryAuditResult = {
       scannedFiles: this.files.size,
       durationMs: Date.now() - started,
       findings: findings.slice(0, 150),
@@ -1259,6 +1360,8 @@ export class NativeRepoQuiverEngine {
       orphanFiles: orphanFiles.slice(0, 30),
       directories,
     };
+    this.auditCache = { version: this.indexVersion, report };
+    return report;
   }
 
   private async runGit(args: string[]): Promise<string> {

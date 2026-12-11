@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, Download, Play, RefreshCw, Terminal, Wand2 } from 'lucide-react';
+import { Check, Download, Eye, Play, RefreshCw, Terminal, Trash2, Wand2 } from 'lucide-react';
 import {
   callLiveMcpRpc,
   fetchHarnessStatus,
   installAutoHarnessConfigs,
   installHarnessConfig,
   triggerHarnessSync,
+  uninstallHarnessConfigs,
 } from '../lib/mcpClient';
 import type {
   HarnessId,
@@ -28,8 +29,9 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
 
   const [selectedHarness, setSelectedHarness] = useState<HarnessId>('claude');
   const [installing, setInstalling] = useState(false);
-  const [autoInstalling, setAutoInstalling] = useState<'auto' | 'all' | null>(null);
+  const [autoInstalling, setAutoInstalling] = useState<'auto' | 'all' | 'dry-run' | 'uninstall' | null>(null);
   const [installNotice, setInstallNotice] = useState('');
+  const [uninstallConfirm, setUninstallConfirm] = useState(false);
 
   const [rpcLoading, setRpcLoading] = useState(false);
   const [rpcLabel, setRpcLabel] = useState('');
@@ -68,18 +70,51 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
     }
   }
 
-  async function handleAutoInstall(mode: 'auto' | 'all') {
-    setAutoInstalling(mode);
+  async function handleAutoInstall(mode: 'auto' | 'all', dryRun = false) {
+    setAutoInstalling(dryRun ? 'dry-run' : mode);
+    setInstallNotice('');
+    setUninstallConfirm(false);
+    setError('');
+    try {
+      const res = await installAutoHarnessConfigs(mode, transport, dryRun);
+      const prefix = res.dryRun ? '[Dry-run preview — no files modified] Would configure' : 'Configured';
+      setInstallNotice(
+        `${prefix} ${res.selectedHarnesses.join(', ')} (${res.writtenFiles.length} files): ${res.writtenFiles.join(', ')}`
+      );
+      if (!dryRun) {
+        await loadStatus();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to auto-install harness configurations');
+    } finally {
+      setAutoInstalling(null);
+    }
+  }
+
+  async function handleUninstall(dryRun = false) {
+    setAutoInstalling('uninstall');
     setInstallNotice('');
     setError('');
     try {
-      const res = await installAutoHarnessConfigs(mode, transport);
-      setInstallNotice(
-        `Configured ${res.selectedHarnesses.join(', ')} (${res.writtenFiles.length} files): ${res.writtenFiles.join(', ')}`
-      );
-      await loadStatus();
+      const res = await uninstallHarnessConfigs(transport, dryRun);
+      const total = res.cleanedFiles.length + res.removedFiles.length;
+      if (dryRun) {
+        setInstallNotice(
+          total === 0
+            ? '[Dry-run uninstall] No RepoQuiver harness files found in this workspace.'
+            : `[Dry-run uninstall — no files modified] Would clean ${res.cleanedFiles.length} file(s) and remove ${res.removedFiles.length} file(s): ${[...res.cleanedFiles, ...res.removedFiles].join(', ')}`
+        );
+      } else {
+        setUninstallConfirm(false);
+        setInstallNotice(
+          total === 0
+            ? 'No RepoQuiver harness files needed removal.'
+            : `Removed RepoQuiver integration (cleaned ${res.cleanedFiles.length}, removed ${res.removedFiles.length}): ${[...res.cleanedFiles, ...res.removedFiles].join(', ')}`
+        );
+        await loadStatus();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to auto-install harness configurations');
+      setError(err instanceof Error ? err.message : 'Failed to uninstall harness configurations');
     } finally {
       setAutoInstalling(null);
     }
@@ -220,7 +255,17 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
 
             <button
               type="button"
-              onClick={() => void handleAutoInstall('auto')}
+              onClick={() => void handleAutoInstall('auto', true)}
+              disabled={autoInstalling !== null || installing}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <Eye className="h-3.5 w-3.5 text-slate-500" />
+              <span>{autoInstalling === 'dry-run' ? 'Previewing...' : 'Dry-Run Preview'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleAutoInstall('auto', false)}
               disabled={autoInstalling !== null || installing}
               className="inline-flex h-9 items-center gap-1.5 rounded-md bg-blue-700 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
             >
@@ -230,15 +275,69 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
 
             <button
               type="button"
-              onClick={() => void handleAutoInstall('all')}
+              onClick={() => void handleAutoInstall('all', false)}
               disabled={autoInstalling !== null || installing}
               className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5 text-slate-500" />
               <span>{autoInstalling === 'all' ? 'Installing...' : 'Install All 5'}</span>
             </button>
+
+            {installedCount > 0 && !uninstallConfirm && (
+              <button
+                type="button"
+                onClick={() => setUninstallConfirm(true)}
+                disabled={autoInstalling !== null || installing}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-red-700 transition-colors hover:border-red-200 hover:bg-red-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Uninstall</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {uninstallConfirm && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-red-200 bg-red-50/70 px-5 py-3 text-xs">
+            <span className="text-red-800">
+              Remove only RepoQuiver MCP entries, hooks, and managed rule blocks from this workspace while preserving your other settings?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleUninstall(true)}
+                disabled={autoInstalling !== null}
+                className="h-7 rounded border border-red-200 bg-white px-2.5 text-xs font-medium text-red-800 hover:bg-red-50"
+              >
+                Preview removal
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleUninstall(false)}
+                disabled={autoInstalling !== null}
+                className="h-7 rounded bg-red-700 px-2.5 text-xs font-medium text-white hover:bg-red-800"
+              >
+                {autoInstalling === 'uninstall' ? 'Removing...' : 'Confirm uninstall'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setUninstallConfirm(false)}
+                className="h-7 rounded border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {installNotice && (
+          <div
+            role="status"
+            className="border-b border-emerald-200 bg-emerald-50 px-5 py-2.5 text-xs text-emerald-800 font-mono"
+          >
+            {installNotice}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 divide-y divide-slate-200 lg:grid-cols-2 lg:divide-x lg:divide-y-0">
           {/* One-command CLI + Discovery URLs */}
@@ -382,15 +481,6 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 )}
               </div>
             </div>
-
-            {installNotice && (
-              <div
-                role="status"
-                className="rounded-md border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800 font-mono"
-              >
-                {installNotice}
-              </div>
-            )}
 
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               {activeBundle.files.map((file, idx) => {

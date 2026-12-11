@@ -106,6 +106,8 @@ type Indexer struct {
 	graphMu     sync.RWMutex
 	graph       *graph.Graph
 	searchCache *searchCache
+	rankCache   *repoRankCache
+	cycleCache  *importCycleCache
 
 	// indexMu serializes scans, incremental updates, and persistence.
 	indexMu sync.Mutex
@@ -467,6 +469,8 @@ func (i *Indexer) installLocked(files []graph.FileSnapshot) {
 	i.graphMu.Lock()
 	i.graph = next
 	i.searchCache = nil
+	i.rankCache = nil
+	i.cycleCache = nil
 	i.graphMu.Unlock()
 	i.stateMu.Lock()
 	i.dirty = true

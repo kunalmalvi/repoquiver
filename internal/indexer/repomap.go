@@ -38,6 +38,11 @@ type RepoMapResult struct {
 	Rendered   string
 }
 
+type repoRankCache struct {
+	graph  *graph.Graph
+	scored []RepoMapEntry
+}
+
 // BuildRepoMap computes PageRank centrality over the local import graph and
 // renders a compact, token-budgeted skeleton of the repository's key files and
 // public signatures.
@@ -64,78 +69,105 @@ func (i *Indexer) BuildRepoMap(opts RepoMapOptions) RepoMapResult {
 		}
 	}
 
-	allFiles := i.snapshotFiles()
-	files := make([]graph.FileSnapshot, 0, len(allFiles))
-	fileSet := make(map[string]int, len(allFiles))
-	for _, f := range allFiles {
-		if !inScope(f.Path, scope) {
-			continue
+	g := i.currentGraph()
+	var scored []RepoMapEntry
+	if scope == "" && len(opts.FocusFiles) == 0 {
+		i.graphMu.RLock()
+		if i.rankCache != nil && i.rankCache.graph == g {
+			scored = i.rankCache.scored
 		}
-		fileSet[f.Path] = len(files)
-		files = append(files, f)
+		i.graphMu.RUnlock()
 	}
-	result := RepoMapResult{TotalFiles: len(files), Budget: budget}
-	if len(files) == 0 {
+
+	if scored == nil {
+		allFiles := g.Snapshot().Files
+		files := make([]graph.FileSnapshot, 0, len(allFiles))
+		fileSet := make(map[string]int, len(allFiles))
+		for _, f := range allFiles {
+			if !inScope(f.Path, scope) {
+				continue
+			}
+			fileSet[f.Path] = len(files)
+			files = append(files, f)
+		}
+		if len(files) == 0 {
+			return RepoMapResult{TotalFiles: 0, Budget: budget}
+		}
+
+		// Build personalization vector if focus files were provided.
+		focusSet := make(map[string]bool)
+		for _, fp := range opts.FocusFiles {
+			if rel, err := i.ResolvePath(fp); err == nil {
+				if _, ok := fileSet[rel]; ok {
+					focusSet[rel] = true
+				}
+			}
+		}
+
+		ranks, depCounts := computeFilePageRank(files, fileSet, focusSet)
+
+		scored = make([]RepoMapEntry, 0, len(files))
+		for idx, f := range files {
+			rank := ranks[idx]
+			// Slight down-rank for test files and generated files in architectural map.
+			if isTestPath(f.Path) {
+				rank *= 0.35
+			}
+			if IsGenerated(f.Content) {
+				rank *= 0.1
+			}
+			// Boost files that actually define exported APIs.
+			exportedCount := 0
+			for _, s := range f.Symbols {
+				if s.Exported {
+					exportedCount++
+				}
+			}
+			rank *= 1.0 + math.Min(float64(exportedCount)*0.04, 0.6)
+
+			syms := selectMapSymbols(f.Symbols, 14)
+			omitted := 0
+			if len(f.Symbols) > len(syms) {
+				omitted = len(f.Symbols) - len(syms)
+			}
+			scored = append(scored, RepoMapEntry{
+				Path:         f.Path,
+				Language:     f.Language,
+				Rank:         rank,
+				Dependents:   depCounts[f.Path],
+				Dependencies: len(f.Resolved),
+				Symbols:      syms,
+				OmittedSyms:  omitted,
+			})
+		}
+
+		sort.Slice(scored, func(a, b int) bool {
+			if scored[a].Rank != scored[b].Rank {
+				return scored[a].Rank > scored[b].Rank
+			}
+			return scored[a].Path < scored[b].Path
+		})
+
+		if scope == "" && len(focusSet) == 0 {
+			i.graphMu.Lock()
+			if i.graph == g {
+				i.rankCache = &repoRankCache{graph: g, scored: scored}
+			}
+			i.graphMu.Unlock()
+		}
+	}
+
+	result := RepoMapResult{TotalFiles: len(scored), Budget: budget}
+	if len(scored) == 0 {
 		return result
 	}
-
-	// Build personalization vector if focus files were provided.
-	focusSet := make(map[string]bool)
-	for _, fp := range opts.FocusFiles {
-		if rel, err := i.ResolvePath(fp); err == nil {
-			if _, ok := fileSet[rel]; ok {
-				focusSet[rel] = true
-			}
-		}
-	}
-
-	ranks, depCounts := computeFilePageRank(files, fileSet, focusSet)
-
-	scored := make([]RepoMapEntry, 0, len(files))
-	for idx, f := range files {
-		rank := ranks[idx]
-		// Slight down-rank for test files and generated files in architectural map.
-		if isTestPath(f.Path) {
-			rank *= 0.35
-		}
-		if IsGenerated(f.Content) {
-			rank *= 0.1
-		}
-		// Boost files that actually define exported APIs.
-		exportedCount := 0
-		for _, s := range f.Symbols {
-			if s.Exported {
-				exportedCount++
-			}
-		}
-		rank *= 1.0 + math.Min(float64(exportedCount)*0.04, 0.6)
-
-		scored = append(scored, RepoMapEntry{
-			Path:         f.Path,
-			Language:     f.Language,
-			Rank:         rank,
-			Dependents:   depCounts[f.Path],
-			Dependencies: len(f.Resolved),
-			Symbols:      selectMapSymbols(f.Symbols, 14),
-		})
-		if len(f.Symbols) > len(scored[len(scored)-1].Symbols) {
-			scored[len(scored)-1].OmittedSyms = len(f.Symbols) - len(scored[len(scored)-1].Symbols)
-		}
-	}
-
-	sort.Slice(scored, func(a, b int) bool {
-		if scored[a].Rank != scored[b].Rank {
-			return scored[a].Rank > scored[b].Rank
-		}
-		return scored[a].Path < scored[b].Path
-	})
 
 	var out strings.Builder
 	scopeLabel := "project"
 	if scope != "" {
 		scopeLabel = scope
 	}
-	header := fmt.Sprintf("# Repository Map (%s — %d indexed files, ranked by architectural centrality)\n\n", scopeLabel, len(files))
+	header := fmt.Sprintf("# Repository Map (%s — %d indexed files, ranked by architectural centrality)\n\n", scopeLabel, len(scored))
 	out.WriteString(header)
 	used := EstimateTokens(header)
 
@@ -176,6 +208,7 @@ func computeFilePageRank(files []graph.FileSnapshot, fileSet map[string]int, foc
 	n := len(files)
 	const damping = 0.85
 	const iterations = 20
+	const tolerance = 1e-6
 
 	outgoing := make([][]int, n)
 	depCounts := make(map[string]int, n)
@@ -229,7 +262,14 @@ func computeFilePageRank(files []graph.FileSnapshot, fileSet map[string]int, foc
 				next[idx] += damping * dangling * personalization[idx]
 			}
 		}
-		copy(ranks, next)
+		diff := 0.0
+		for idx := range next {
+			diff += math.Abs(next[idx] - ranks[idx])
+		}
+		ranks, next = next, ranks
+		if diff < tolerance {
+			break
+		}
 	}
 	return ranks, depCounts
 }
