@@ -1,12 +1,12 @@
 module github.com/kunalmalvi/repoquiver
 
-go 1.23
+go 1.26.0
 
 require (
 	github.com/dgraph-io/badger/v4 v4.2.0
 	github.com/fsnotify/fsnotify v1.7.0
 	github.com/mark3labs/mcp-go v0.25.0
-	golang.org/x/sys v0.15.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 )
 
