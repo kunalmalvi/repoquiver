@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NativeRepoQuiverEngine, isSecretFile } from './engine.ts';
 import { RepoQuiverRuntime, validateGitRepoUrl } from './mcpBridge.ts';
 import { handleMcpJsonRpc } from './mcpProtocol.ts';
+import { MCP_TOOL_SCHEMAS } from './toolSchemas.ts';
 import {
   buildAiSelfInstallPrompt,
   detectHarnesses,
@@ -555,4 +556,328 @@ test('Float64Array PageRank ranks imported hub files above leaf files and suppor
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('all 40 MCP tools execute real logic on a live git monorepo with zero mocks', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-40tools-test-'));
+  const git = (args: string[]) =>
+    execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+  try {
+    // Initialize a real git monorepo
+    git(['init']);
+    git(['config', 'user.email', 'dev@repoquiver.local']);
+    git(['config', 'user.name', 'RepoQuiver Test']);
+
+    fs.mkdirSync(path.join(tmpDir, 'packages', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'packages', 'app'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'demo-mono', private: true, workspaces: ['packages/*'] }, null, 2),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'core', 'package.json'),
+      JSON.stringify({ name: '@demo/core', version: '1.0.0' }, null, 2),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'app', 'package.json'),
+      JSON.stringify({ name: '@demo/app', version: '1.0.0' }, null, 2),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'core', 'auth.ts'),
+      [
+        '// Validate bearer token for authentication requests',
+        'export function verifyToken(token: string): boolean {',
+        '  if (!token) return false;',
+        '  return token.startsWith("rq_");',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'core', 'auth.test.ts'),
+      [
+        'import { verifyToken } from "./auth";',
+        'export function testVerify() {',
+        '  return verifyToken("rq_123");',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'app', 'server.ts'),
+      [
+        'import { verifyToken } from "../core/auth";',
+        'export function handleRequest(header: string): number {',
+        '  return verifyToken(header) ? 200 : 401;',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+
+    git(['add', '.']);
+    git(['commit', '-m', 'Initial auth monorepo']);
+
+    const engine = new NativeRepoQuiverEngine(tmpDir);
+
+    // 1. Verify single-commit get_diff fallback works (no HEAD~1 yet)
+    const singleCommitDiff = await engine.callTool('get_diff', {});
+    assert.equal(singleCommitDiff.isError, false);
+    assert.match(singleCommitDiff.text, /verifyToken/);
+
+    // 2. Make a second commit so git history, blame, and commit range diffs are rich
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'core', 'auth.ts'),
+      [
+        '// Validate bearer token for authentication requests',
+        'export function verifyToken(token: string): boolean {',
+        '  if (!token || token.length < 4) return false;',
+        '  return token.startsWith("rq_");',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    git(['add', '.']);
+    git(['commit', '-m', 'Enforce minimum token length']);
+    const headHash = git(['rev-parse', 'HEAD']);
+
+    // 3. Create a real uncommitted worktree edit for review_changes & WORKTREE diff
+    const futureTime = new Date(Date.now() + 2000);
+    fs.writeFileSync(
+      path.join(tmpDir, 'packages', 'core', 'auth.ts'),
+      [
+        '// Validate bearer token for authentication requests',
+        'export function verifyToken(token: string): boolean {',
+        '  if (!token || token.trim().length < 4) return false;',
+        '  return token.startsWith("rq_");',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.utimesSync(path.join(tmpDir, 'packages', 'core', 'auth.ts'), futureTime, futureTime);
+
+    // Track every tool we execute to guarantee 100% of MCP_TOOL_SCHEMAS (40/40) are covered
+    const executed = new Set<string>();
+    const run = async (name: string, args: Record<string, unknown> = {}) => {
+      executed.add(name);
+      const res = await engine.callTool(name, args);
+      assert.equal(res.isError, false, `Tool ${name} returned error: ${res.text}`);
+      assert.ok(res.text.trim().length > 0, `Tool ${name} returned empty text`);
+      return res.text;
+    };
+
+    // Session tools first so we have a real session_id
+    const createSess = await run('create_session', { project_id: tmpDir });
+    const sessMatch = createSess.match(/Created session:\s*([A-Za-z0-9_-]+)/);
+    assert.ok(sessMatch, `Expected session_id in: ${createSess}`);
+    const sessionId = sessMatch[1];
+
+    // Invalid role must be rejected by add_message
+    const badRole = await engine.callTool('add_message', {
+      session_id: sessionId,
+      role: 'system',
+      content: 'not allowed',
+    });
+    assert.equal(badRole.isError, true);
+
+    await run('add_message', { session_id: sessionId, role: 'user', content: 'Audit verifyToken' });
+    await run('add_message', { session_id: sessionId, role: 'assistant', content: 'Verified callers and tests.' });
+    assert.match(await run('get_session', { session_id: sessionId }), /Verified callers/);
+    assert.match(await run('list_sessions', { limit: 10 }), new RegExp(sessionId));
+    assert.match(await run('get_conversation_history', { session_id: sessionId, limit: 5 }), /Audit verifyToken/);
+
+    // Core intelligence & graph tools
+    assert.match(await run('get_repo_map', { max_tokens: 3000, max_files: 20 }), /packages\/core\/auth\.ts/);
+    assert.match(await run('find_symbol', { query: 'verifyToken', include_body: true }), /verifyToken/);
+    assert.match(
+      await run('find_references', { symbol: 'verifyToken', file_path: 'packages/core/auth.ts' }),
+      /packages\/app\/server\.ts/
+    );
+    assert.match(
+      await run('analyze_impact', { file_path: 'packages/core/auth.ts', symbol: 'verifyToken' }),
+      /packages\/core\/auth\.test\.ts/
+    );
+    const reviewText = await run('review_changes', { to: 'WORKTREE', include_analysis: true });
+    assert.match(reviewText, /verifyToken/);
+    assert.match(reviewText, /packages\/core\/auth\.test\.ts/);
+
+    assert.match(await run('search_codebase', { query: 'verifyToken' }), /packages\/core\/auth\.ts/);
+    assert.match(await run('get_task_context', { task: 'refactor verifyToken authentication' }), /verifyToken/);
+    assert.match(await run('get_related_files', { file_path: 'packages/core/auth.ts' }), /packages\/app\/server\.ts/);
+    assert.match(await run('get_project_graph', { limit: 50 }), /packages\/core\/auth\.ts/);
+    assert.match(await run('index_project', { path: 'packages/core' }), /Indexed/);
+    const fileCtx = await run('get_file_context', { file_path: 'packages/core/auth.ts', context_type: 'all' });
+    assert.match(fileCtx, /Recent commits:/);
+    assert.match(fileCtx, /Enforce minimum token length/);
+
+    // Token & optimization tools
+    assert.match(await run('estimate_tokens', { text: 'hello world from repoquiver' }), /Estimated tokens:/);
+    const rawCode = '/* banner */\n// comment line\n\n\nexport const x = 1;\n';
+    const optHigh = await run('optimize_context', { text: rawCode, max_tokens: 500, level: 'high' });
+    assert.ok(!optHigh.includes('comment line'), 'High optimization should strip single-line comments');
+    assert.ok(optHigh.includes('export const x = 1;'));
+    assert.match(await run('get_token_stats', {}), /Estimated tokens \(all files\):/);
+
+    // Monorepo & project info tools
+    const monoText = await run('detect_monorepo', {});
+    assert.match(monoText, /Monorepo detected:\s+yes/);
+    assert.match(monoText, /npm\/yarn workspaces/);
+    assert.match(monoText, /packages\/core/);
+    assert.match(await run('get_project_info', { path: 'packages/core' }), /@demo\/core/);
+
+    // Static analysis & semantic tools
+    assert.match(await run('analyze_code', { file_path: 'packages/core/auth.ts' }), /verifyToken/);
+    assert.match(await run('semantic_search', { query: 'authentication' }), /packages\/core\/auth\.ts/);
+    const summaryText = await run('get_code_summary', { file_path: 'packages/core/auth.ts' });
+    assert.match(summaryText, /Detected concepts:.*authentication/);
+    await run('detect_patterns', { file_path: 'packages/core/auth.ts', category: 'all' });
+
+    // Git intelligence tools (including short-file git blame!)
+    assert.match(await run('get_git_info', {}), /Active branch:/);
+    assert.match(await run('get_commits', { limit: 5 }), /Enforce minimum token length/);
+    assert.match(await run('get_file_history', { file_path: 'packages/core/auth.ts' }), /Initial auth monorepo/);
+    const blameText = await run('get_git_blame', { file_path: 'packages/core/auth.ts' });
+    assert.match(blameText, /RepoQuiver Test/);
+    assert.match(blameText, /verifyToken/);
+    assert.match(await run('get_code_hotspots', { days: 90, limit: 10 }), /packages\/core\/auth\.ts/);
+    assert.match(await run('search_commits', { query: 'token length' }), /Enforce minimum token length/);
+    assert.match(await run('get_contributors', {}), /RepoQuiver Test/);
+    assert.match(await run('get_diff', { to: 'WORKTREE' }), /trim\(\)\.length/);
+    assert.match(await run('get_changed_files', { commit_hash: headHash }), /packages\/core\/auth\.ts/);
+
+    // Project registry & autonomous harness tools
+    await run('register_project', { path: tmpDir, last_work: 'All 40 tools verified' });
+    assert.match(await run('list_projects', { limit: 10 }), /All 40 tools verified/);
+    assert.match(await run('search_projects', { query: '40 tools' }), /All 40 tools verified/);
+    assert.match(await run('get_project_activity', { path: tmpDir }), /All 40 tools verified/);
+    assert.match(
+      await run('sync_after_edit', { files: 'packages/core/auth.ts', summary: 'Updated verifyToken trim check' }),
+      /Post-Edit Auto-Sync Complete/
+    );
+    assert.match(await run('get_harness_brief', { max_tokens: 2500 }), /Autonomous RepoQuiver Brief/);
+
+    // Assert every single tool in MCP_TOOL_SCHEMAS was executed
+    const schemaNames = MCP_TOOL_SCHEMAS.map((t) => t.name);
+    assert.equal(schemaNames.length, 40);
+    for (const name of schemaNames) {
+      assert.ok(executed.has(name), `Tool ${name} was not exercised in the 40-tool test`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('real stdio MCP server (server/mcpStdio.ts) handles piped JSON-RPC 2.0 session cleanly without dropping responses', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-stdio-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'app.ts'), 'export function greet(name: string) { return `hi ${name}`; }\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, '.env'), 'API_SECRET=do-not-expose\n', 'utf8');
+
+    const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs');
+    const stdioScript = path.resolve(process.cwd(), 'server/mcpStdio.ts');
+
+    const inputLines = [
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-03-26', clientInfo: { name: 'test-harness', version: '1.0' } },
+      }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'logging/setLevel', params: { level: 'info' } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/templates/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'resources/read', params: { uri: 'repoquiver://file/app.ts' } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'resources/read', params: { uri: 'repoquiver://file/.env' } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'resources/read', params: { uri: 'repoquiver://nonexistent' } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'prompts/get', params: { name: 'safe-change-workflow', arguments: { file_path: 'app.ts' } } }),
+      JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'find_symbol', arguments: { query: 'greet' } } }),
+      JSON.stringify([
+        { jsonrpc: '2.0', id: 11, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/progress' },
+      ]),
+    ].join('\n') + '\n';
+
+    const proc = spawnSync(process.execPath, [tsxCli, stdioScript, '--project', tmpDir], {
+      input: inputLines,
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+
+    assert.equal(proc.status, 0, `stdio MCP exited with ${proc.status}. stderr:\n${proc.stderr}`);
+
+    // Every single line on stdout MUST be valid JSON-RPC (no stray logs on stdout!)
+    const stdoutLines = proc.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    assert.equal(stdoutLines.length, 11, `Expected 11 JSON-RPC responses, got ${stdoutLines.length}:\n${proc.stdout}`);
+
+    const responses = new Map<number, Record<string, unknown>>();
+    for (const line of stdoutLines) {
+      const parsed = JSON.parse(line) as Record<string, unknown> | Array<Record<string, unknown>>;
+      if (Array.isArray(parsed)) {
+        assert.equal(parsed.length, 1, 'Batch with 1 request + 1 notification must return 1 response');
+        responses.set(Number(parsed[0].id), parsed[0]);
+      } else {
+        responses.set(Number(parsed.id), parsed);
+      }
+    }
+
+    // 1: initialize
+    const initResult = responses.get(1)?.result as { protocolVersion: string; serverInfo: { name: string } };
+    assert.equal(initResult.protocolVersion, '2025-03-26');
+    assert.equal(initResult.serverInfo.name, 'RepoQuiver');
+
+    // 2 & 3: ping & logging/setLevel
+    assert.deepEqual(responses.get(2)?.result, {});
+    assert.deepEqual(responses.get(3)?.result, {});
+
+    // 4: tools/list
+    const toolsList = responses.get(4)?.result as { tools: Array<{ name: string }> };
+    assert.equal(toolsList.tools.length, 40);
+
+    // 5: resources/templates/list
+    const templates = responses.get(5)?.result as { resourceTemplates: Array<{ uriTemplate: string }> };
+    assert.ok(templates.resourceTemplates.some((t) => t.uriTemplate === 'repoquiver://file/{path}'));
+
+    // 6: resources/read repoquiver://file/app.ts
+    const fileRes = responses.get(6)?.result as { contents: Array<{ text: string }> };
+    assert.match(fileRes.contents[0].text, /export function greet/);
+
+    // 7: resources/read repoquiver://file/.env -> denied!
+    const envErr = responses.get(7)?.error as { code: number; message: string };
+    assert.equal(envErr.code, -32603);
+    assert.match(envErr.message, /secret|refusing/i);
+
+    // 8: unknown resource URI -> -32002
+    const unknownResErr = responses.get(8)?.error as { code: number };
+    assert.equal(unknownResErr.code, -32002);
+
+    // 9: prompts/get safe-change-workflow
+    const promptRes = responses.get(9)?.result as { messages: Array<{ content: { text: string } }> };
+    assert.match(promptRes.messages[0].content.text, /app\.ts/);
+
+    // 10: tools/call find_symbol
+    const toolRes = responses.get(10)?.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(toolRes.isError, false);
+    assert.match(toolRes.content[0].text, /greet/);
+
+    // 11: batch ping
+    assert.deepEqual(responses.get(11)?.result, {});
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 

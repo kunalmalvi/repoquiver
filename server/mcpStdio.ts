@@ -16,6 +16,10 @@ function resolveProjectArg(argv: string[]): string {
   return process.env.PROJECT_PATH || process.cwd();
 }
 
+function writeJsonLine(payload: unknown): void {
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
+}
+
 async function main() {
   const projectDir = resolveProjectArg(process.argv.slice(2));
   const runtime = new RepoQuiverRuntime(projectDir);
@@ -30,37 +34,75 @@ async function main() {
     crlfDelay: Infinity,
   });
 
+  const inFlight = new Set<Promise<void>>();
+  let closing = false;
+
+  const finalizeExit = () => {
+    if (closing) return;
+    closing = true;
+    void Promise.allSettled(Array.from(inFlight)).then(() => {
+      runtime.shutdown();
+      process.exit(0);
+    });
+  };
+
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let parsed: McpJsonRpcRequest;
+
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed) as McpJsonRpcRequest;
+      parsed = JSON.parse(trimmed);
     } catch {
-      process.stdout.write(
-        `${JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: 'Parse error: invalid JSON' },
-        })}\n`
-      );
+      writeJsonLine({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error: invalid JSON' },
+      });
       return;
     }
 
-    void handleMcpJsonRpc(runtime, parsed).then((response) => {
-      if (response) {
-        process.stdout.write(`${JSON.stringify(response)}\n`);
+    const task = (async () => {
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) {
+          writeJsonLine({
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid Request: empty batch' },
+          });
+          return;
+        }
+        const results = await Promise.all(
+          parsed.map((item) => handleMcpJsonRpc(runtime, item as McpJsonRpcRequest))
+        );
+        const nonNull = results.filter((r) => r !== null);
+        if (nonNull.length > 0) {
+          writeJsonLine(nonNull);
+        }
+        return;
       }
+
+      const response = await handleMcpJsonRpc(runtime, parsed as McpJsonRpcRequest);
+      if (response) {
+        writeJsonLine(response);
+      }
+    })();
+
+    inFlight.add(task);
+    void task.finally(() => {
+      inFlight.delete(task);
     });
   });
 
-  const cleanup = () => {
+  rl.on('close', finalizeExit);
+  process.on('SIGINT', () => {
     runtime.shutdown();
     process.exit(0);
-  };
-  rl.on('close', cleanup);
-  process.on('SIGINT', cleanup);
-  process.on('SIGTERM', cleanup);
+  });
+  process.on('SIGTERM', () => {
+    runtime.shutdown();
+    process.exit(0);
+  });
 }
 
 void main().catch((err) => {

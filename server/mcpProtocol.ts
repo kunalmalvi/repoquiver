@@ -1,5 +1,8 @@
 import type { RepoQuiverRuntime } from './mcpBridge.ts';
 
+export const SUPPORTED_MCP_VERSIONS = ['2025-03-26', '2024-11-05'] as const;
+export const DEFAULT_MCP_VERSION = '2025-03-26';
+
 export const AUTONOMOUS_MCP_INSTRUCTIONS = `RepoQuiver is a local-first codebase intelligence MCP server (Go authoritative core with optional local TypeScript fallback). Where supported by the host, operate RepoQuiver automatically without asking the user to manually index or refresh.
 
 Recommended Agent Workflow:
@@ -63,6 +66,16 @@ const MCP_RESOURCES = [
   },
 ];
 
+const MCP_RESOURCE_TEMPLATES = [
+  {
+    uriTemplate: 'repoquiver://file/{path}',
+    name: 'Project Source File',
+    description:
+      'Read any non-sensitive source file inside the active repository by project-relative path (sensitive secret files and paths outside the repository are denied).',
+    mimeType: 'text/plain',
+  },
+];
+
 const MCP_PROMPTS = [
   {
     name: 'autonomous-start',
@@ -70,8 +83,8 @@ const MCP_PROMPTS = [
     arguments: [
       {
         name: 'task',
-        description: 'Task or goal you are about to work on',
-        required: true,
+        description: 'Optional task or goal you are about to work on',
+        required: false,
       },
     ],
   },
@@ -96,45 +109,87 @@ const MCP_PROMPTS = [
     description: 'Verify edits, update the symbol graph and persistent project memory via sync_after_edit.',
     arguments: [
       {
+        name: 'files',
+        description: 'Optional comma-separated modified file paths',
+        required: false,
+      },
+      {
         name: 'summary',
         description: 'Short summary of completed edits',
-        required: true,
+        required: false,
       },
     ],
   },
 ];
 
+function negotiateProtocolVersion(requested: unknown): string {
+  if (typeof requested === 'string') {
+    const trimmed = requested.trim();
+    if ((SUPPORTED_MCP_VERSIONS as readonly string[]).includes(trimmed)) {
+      return trimmed;
+    }
+  }
+  return DEFAULT_MCP_VERSION;
+}
+
 export async function handleMcpJsonRpc(
   runtime: RepoQuiverRuntime,
   req: McpJsonRpcRequest
 ): Promise<McpJsonRpcResponse | null> {
-  const id = req.id ?? null;
-  const method = req.method;
-  const params = req.params ?? {};
+  if (!req || typeof req !== 'object') {
+    return {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid Request: expected JSON object' },
+    };
+  }
 
-  // JSON-RPC notifications (no id) do not return a response payload
-  if (method.startsWith('notifications/')) {
+  const hasId = Object.prototype.hasOwnProperty.call(req, 'id') && req.id !== undefined;
+  const id = hasId ? (req.id as string | number | null) : null;
+  const method = typeof req.method === 'string' ? req.method.trim() : '';
+
+  if (req.jsonrpc !== undefined && req.jsonrpc !== '2.0') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' },
+    };
+  }
+
+  if (!method) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32600, message: 'Invalid Request: missing method' },
+    };
+  }
+
+  // Per JSON-RPC 2.0 & MCP spec, notifications (no id, or notifications/*) MUST NOT return a response.
+  if (!hasId || method.startsWith('notifications/')) {
     return null;
   }
+
+  const params =
+    req.params && typeof req.params === 'object' && !Array.isArray(req.params)
+      ? req.params
+      : {};
 
   try {
     await runtime.ensureReady();
 
     switch (method) {
       case 'initialize': {
-        const requestedVersion =
-          typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
-            ? params.protocolVersion.trim()
-            : '2024-11-05';
+        const protocolVersion = negotiateProtocolVersion(params.protocolVersion);
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            protocolVersion: requestedVersion,
+            protocolVersion,
             capabilities: {
               tools: { listChanged: true },
               resources: { subscribe: false, listChanged: true },
               prompts: { listChanged: true },
+              logging: {},
             },
             serverInfo: {
               name: 'RepoQuiver',
@@ -146,6 +201,9 @@ export async function handleMcpJsonRpc(
       }
 
       case 'ping':
+        return { jsonrpc: '2.0', id, result: {} };
+
+      case 'logging/setLevel':
         return { jsonrpc: '2.0', id, result: {} };
 
       case 'tools/list': {
@@ -187,6 +245,13 @@ export async function handleMcpJsonRpc(
           jsonrpc: '2.0',
           id,
           result: { resources: MCP_RESOURCES },
+        };
+
+      case 'resources/templates/list':
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: { resourceTemplates: MCP_RESOURCE_TEMPLATES },
         };
 
       case 'resources/read': {
@@ -250,10 +315,28 @@ export async function handleMcpJsonRpc(
             result: { contents: [{ uri, mimeType: 'text/plain', text: res.text }] },
           };
         }
+        if (uri.startsWith('repoquiver://file/')) {
+          const relPath = decodeURIComponent(uri.slice('repoquiver://file/'.length));
+          if (!relPath) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'File path is required in repoquiver://file/{path}' },
+            };
+          }
+          const fileData = runtime.readSourceFile(relPath);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              contents: [{ uri, mimeType: 'text/plain', text: fileData.content }],
+            },
+          };
+        }
         return {
           jsonrpc: '2.0',
           id,
-          error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+          error: { code: -32002, message: `Resource not found: ${uri}` },
         };
       }
 
@@ -285,7 +368,9 @@ export async function handleMcpJsonRpc(
         }
 
         if (name === 'autonomous-start') {
-          const task = typeof promptArgs.task === 'string' ? promptArgs.task : 'inspect repository';
+          const task = typeof promptArgs.task === 'string' && promptArgs.task.trim()
+            ? promptArgs.task.trim()
+            : 'inspect repository';
           const brief = await runtime.getHarnessBrief(2200);
           return {
             jsonrpc: '2.0',
@@ -306,8 +391,15 @@ export async function handleMcpJsonRpc(
         }
 
         if (name === 'safe-change-workflow') {
-          const filePath = typeof promptArgs.file_path === 'string' ? promptArgs.file_path : '';
-          const symbol = typeof promptArgs.symbol === 'string' ? promptArgs.symbol : '';
+          const filePath = typeof promptArgs.file_path === 'string' ? promptArgs.file_path.trim() : '';
+          if (!filePath) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              error: { code: -32602, message: 'Missing required prompt argument "file_path"' },
+            };
+          }
+          const symbol = typeof promptArgs.symbol === 'string' ? promptArgs.symbol.trim() : '';
           return {
             jsonrpc: '2.0',
             id,
@@ -318,7 +410,7 @@ export async function handleMcpJsonRpc(
                   role: 'user',
                   content: {
                     type: 'text',
-                    text: `Before editing ${filePath || 'target file'}${symbol ? ` (${symbol})` : ''}, call analyze_impact to check callers, dependents, and affected tests. After completing edits, call sync_after_edit(files, summary) to update the index, run heuristic security/cycle checks, and persist project memory.`,
+                    text: `Before editing ${filePath}${symbol ? ` (${symbol})` : ''}, call analyze_impact to check callers, dependents, and affected tests. After completing edits, call sync_after_edit(files, summary) to update the index, run heuristic security/cycle checks, and persist project memory.`,
                   },
                 },
               ],
@@ -327,7 +419,10 @@ export async function handleMcpJsonRpc(
         }
 
         if (name === 'post-edit-sync') {
-          const summary = typeof promptArgs.summary === 'string' ? promptArgs.summary : 'Completed edits';
+          const files = typeof promptArgs.files === 'string' ? promptArgs.files.trim() : '';
+          const summary = typeof promptArgs.summary === 'string' && promptArgs.summary.trim()
+            ? promptArgs.summary.trim()
+            : 'Completed edits';
           return {
             jsonrpc: '2.0',
             id,
@@ -338,7 +433,7 @@ export async function handleMcpJsonRpc(
                   role: 'user',
                   content: {
                     type: 'text',
-                    text: `Call sync_after_edit with summary "${summary}" to refresh the symbol graph, run heuristic security and local import-cycle checks, identify affected tests, and save project memory.`,
+                    text: `Call sync_after_edit with ${files ? `files="${files}" and ` : ''}summary="${summary}" to refresh the symbol graph, run heuristic security and local import-cycle checks, identify affected tests, and save project memory.`,
                   },
                 },
               ],

@@ -189,6 +189,7 @@ async function createServer() {
 
   // Live Streamable HTTP MCP JSON-RPC 2.0 endpoint for autonomous AI harnesses
   app.post('/mcp', async (req: Request, res: Response) => {
+    res.setHeader('MCP-Protocol-Version', '2025-03-26');
     const body = req.body;
     if (!body || typeof body !== 'object') {
       res.status(400).json({
@@ -200,6 +201,14 @@ async function createServer() {
     }
 
     if (Array.isArray(body)) {
+      if (body.length === 0) {
+        res.status(400).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: 'Invalid Request: empty JSON-RPC batch' },
+        });
+        return;
+      }
       const results = await Promise.all(
         body.map((item) => handleMcpJsonRpc(runtime, item as McpJsonRpcRequest))
       );
@@ -228,6 +237,10 @@ async function createServer() {
       return;
     }
     res.json(rpcRes);
+  });
+
+  app.delete('/mcp', (_req: Request, res: Response) => {
+    res.status(204).end();
   });
 
   // Autonomous Harness Status, Generated Configs/Hooks & Sync Journal

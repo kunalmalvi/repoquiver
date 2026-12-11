@@ -1594,6 +1594,19 @@ export class NativeRepoQuiverEngine {
           const symbol = str('symbol');
           if (!symbol) return { isError: true, text: 'symbol is required' };
           const scope = str('scope');
+          const definingPathRaw = str('file_path');
+          let definingRel = '';
+          const importerPriority = new Set<string>();
+          if (definingPathRaw) {
+            try {
+              definingRel = this.resolveSafePath(definingPathRaw, false).rel;
+              for (const dep of this.dependents.get(definingRel) ?? []) {
+                importerPriority.add(dep);
+              }
+            } catch {
+              definingRel = toPosix(definingPathRaw).replace(/^\.?\//, '');
+            }
+          }
           const includeTests = bool('include_tests', true);
           const limit = num('limit', 60, 1, 300);
           const baseName = symbol.includes('.') ? symbol.split('.').pop()! : symbol;
@@ -1604,7 +1617,13 @@ export class NativeRepoQuiverEngine {
           const testRefs: string[] = [];
           const touchedFiles = new Set<string>();
 
-          for (const file of this.files.values()) {
+          const orderedFiles = Array.from(this.files.values()).sort((a, b) => {
+            const rank = (rel: string) =>
+              rel === definingRel ? 0 : importerPriority.has(rel) ? 1 : 2;
+            return rank(a.relPath) - rank(b.relPath) || a.relPath.localeCompare(b.relPath);
+          });
+
+          for (const file of orderedFiles) {
             if (scope && file.relPath !== scope && !file.relPath.startsWith(`${scope}/`)) continue;
             const testFile = isTestFile(file.relPath);
             if (testFile && !includeTests) continue;
@@ -2027,17 +2046,52 @@ export class NativeRepoQuiverEngine {
               out.push(`  - ${s.qualifiedName} (${s.kind})${exp} (${range}): ${s.signature}`);
             }
           }
+          if (ctxType === 'all' && (await this.isGitRepo())) {
+            try {
+              const logOut = await this.runGit([
+                'log',
+                '--follow',
+                '-n',
+                '5',
+                '--pretty=format:%h %ad %an — %s',
+                '--date=short',
+                '--',
+                rel,
+              ]);
+              if (logOut.trim()) {
+                out.push('\nRecent commits:');
+                for (const line of logOut.trim().split('\n')) {
+                  out.push(`  - ${line}`);
+                }
+              }
+            } catch {
+              // Non-fatal if file is untracked
+            }
+          }
           return { isError: false, text: out.join('\n') };
         }
 
         case 'index_project': {
+          const targetPath = str('path');
+          let scopeLabel = this.root;
+          let scopePrefix = '';
+          if (targetPath) {
+            const safe = this.resolveSafePath(targetPath, true);
+            scopeLabel = safe.abs;
+            scopePrefix = safe.rel === '.' ? '' : safe.rel;
+          }
           const res = this.ensureIndexed(true);
+          const scopedCount = scopePrefix
+            ? Array.from(this.files.keys()).filter(
+                (k) => k === scopePrefix || k.startsWith(`${scopePrefix}/`)
+              ).length
+            : this.files.size;
           return {
             isError: false,
             text: [
-              `Indexed ${this.root} in ${res.durationMs}ms`,
+              `Indexed ${scopeLabel} in ${res.durationMs}ms`,
               '',
-              `Files in index: ${this.files.size}`,
+              `Files in index: ${scopedCount}${scopePrefix ? ` (total project: ${this.files.size})` : ''}`,
               `Added: ${res.added} | Updated: ${res.updated} | Removed: ${res.removed} | Unchanged: ${res.unchanged}`,
             ].join('\n'),
           };
@@ -2113,14 +2167,21 @@ export class NativeRepoQuiverEngine {
           const { rel } = this.resolveSafePath(filePath, false);
           const file = this.files.get(rel);
           if (!file) return { isError: true, text: `File not found in index: ${filePath}` };
+          const lower = `${file.relPath}\n${file.content}`.toLowerCase();
+          const detectedConcepts: string[] = [];
+          for (const [concept, keywords] of Object.entries(CONCEPT_MAP)) {
+            const hits = keywords.filter((kw) => lower.includes(kw)).length;
+            if (hits >= 2) detectedConcepts.push(concept);
+          }
           const out = [
             `Summary for ${file.relPath}`,
             `Language: ${file.langName} | Lines: ${file.lines.length} | Tokens: ~${file.tokens}`,
-            `Symbols: ${file.symbols.length} | Exports: ${file.exports.length} | Local imports: ${file.resolvedImports.length}`,
+            `Symbols: ${file.symbols.length} | Exports: ${file.exports.length} | Local imports: ${file.resolvedImports.length} | Used by: ${this.dependents.get(rel)?.size ?? 0}`,
+            detectedConcepts.length > 0 ? `Detected concepts: ${detectedConcepts.join(', ')}` : '',
             '',
             'Key signatures:',
             ...file.symbols.slice(0, 20).map((s) => `  - L${s.line}: ${s.signature || s.qualifiedName}`),
-          ];
+          ].filter((line, idx) => line !== '' || idx > 2);
           return { isError: false, text: out.join('\n') };
         }
 
@@ -2155,47 +2216,205 @@ export class NativeRepoQuiverEngine {
           const text = typeof args.text === 'string' ? args.text : '';
           if (!text) return { isError: true, text: 'text is required' };
           const maxTokens = num('max_tokens', 32000, 1, 200000);
-          const level = str('level', 'medium');
-          let out = text.replace(/\n{3,}/g, '\n\n');
+          const level = str('level', 'medium').toLowerCase();
+          let out = text.replace(/\r\n/g, '\n');
+
           if (level === 'high') {
+            out = out.replace(/\/\*[\s\S]*?\*\//g, '');
             out = out
               .split('\n')
-              .filter((line) => !line.trim().startsWith('//'))
+              .map((line) => line.trimEnd())
+              .filter((line) => {
+                const t = line.trim();
+                return t !== '' && !t.startsWith('//') && !t.startsWith('#');
+              })
               .join('\n');
+          } else if (level === 'medium') {
+            out = out
+              .split('\n')
+              .map((line) => line.trimEnd())
+              .filter((line) => !/^\s*(?:\/\/|#|\/\*)\s*[-=*_]{4,}/.test(line))
+              .join('\n')
+              .replace(/\n{3,}/g, '\n\n');
+          } else {
+            out = out
+              .split('\n')
+              .map((line) => line.trimEnd())
+              .join('\n')
+              .replace(/\n{3,}/g, '\n\n');
           }
+
           const maxChars = maxTokens * 4;
-          if (out.length > maxChars) out = out.slice(0, maxChars);
+          if (out.length > maxChars) {
+            out = `${out.slice(0, Math.max(0, maxChars - 24))}\n// [truncated to budget]`;
+          }
           const orig = estimateTokens(text);
           const opt = estimateTokens(out);
           const savings = orig > 0 ? (((orig - opt) / orig) * 100).toFixed(1) : '0.0';
           return {
             isError: false,
-            text: `Original: ~${orig} tokens\nOptimized: ~${opt} tokens\nBudget: ${maxTokens} tokens\nSavings: ${savings}%\n\n${out}`,
+            text: `Original: ~${orig} tokens\nOptimized: ~${opt} tokens\nLevel: ${level}\nBudget: ${maxTokens} tokens\nSavings: ${savings}%\n\n${out}`,
           };
         }
 
-        case 'detect_monorepo':
-        case 'get_project_info': {
+        case 'detect_monorepo': {
           const targetDir = str('path') ? this.resolveSafePath(str('path'), true).abs : this.root;
+          const monorepoTools: string[] = [];
+          const workspaces: string[] = [];
+
+          if (fs.existsSync(path.join(targetDir, 'pnpm-workspace.yaml'))) monorepoTools.push('pnpm workspaces');
+          if (fs.existsSync(path.join(targetDir, 'turbo.json'))) monorepoTools.push('Turborepo');
+          if (fs.existsSync(path.join(targetDir, 'nx.json'))) monorepoTools.push('Nx');
+          if (fs.existsSync(path.join(targetDir, 'lerna.json'))) monorepoTools.push('Lerna');
+          if (fs.existsSync(path.join(targetDir, 'go.work'))) monorepoTools.push('Go workspace (go.work)');
+
+          const rootPkgPath = path.join(targetDir, 'package.json');
+          if (fs.existsSync(rootPkgPath)) {
+            try {
+              const pkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8')) as {
+                workspaces?: string[] | { packages?: string[] };
+              };
+              const ws = Array.isArray(pkg.workspaces)
+                ? pkg.workspaces
+                : Array.isArray(pkg.workspaces?.packages)
+                  ? pkg.workspaces.packages
+                  : [];
+              if (ws.length > 0) {
+                monorepoTools.push('npm/yarn workspaces');
+                workspaces.push(...ws);
+              }
+            } catch {
+              // Ignore malformed package.json
+            }
+          }
+
+          const rootCargoPath = path.join(targetDir, 'Cargo.toml');
+          if (fs.existsSync(rootCargoPath)) {
+            try {
+              const cargo = fs.readFileSync(rootCargoPath, 'utf8');
+              if (/\[workspace\]/.test(cargo)) monorepoTools.push('Cargo workspace');
+            } catch {
+              // Ignore
+            }
+          }
+
           const markers: Array<{ file: string; lang: string; type: string }> = [
             { file: 'go.mod', lang: 'Go', type: 'go-module' },
             { file: 'package.json', lang: 'JavaScript/TypeScript', type: 'node' },
             { file: 'Cargo.toml', lang: 'Rust', type: 'cargo' },
             { file: 'pyproject.toml', lang: 'Python', type: 'python' },
+            { file: 'pom.xml', lang: 'Java', type: 'maven' },
+            { file: 'build.gradle', lang: 'Java/Kotlin', type: 'gradle' },
           ];
-          const found = markers.filter((m) => fs.existsSync(path.join(targetDir, m.file)));
-          if (found.length === 0) {
-            return { isError: false, text: `No project markers found at: ${targetDir}` };
-          }
-          return {
-            isError: false,
-            text: found
-              .map(
-                (m, i) =>
-                  `${i + 1}. ${path.basename(targetDir)} (${m.lang})\n   Type: ${m.type}\n   Marker: ${m.file}\n   Path: ${targetDir}`
-              )
-              .join('\n\n'),
+
+          const projects: Array<{ relDir: string; name: string; lang: string; type: string; marker: string }> = [];
+          const walkProjects = (dir: string, depth: number) => {
+            if (depth > 3 || projects.length >= 60) return;
+            const relDir = toPosix(path.relative(targetDir, dir)) || '.';
+            for (const m of markers) {
+              if (fs.existsSync(path.join(dir, m.file))) {
+                projects.push({
+                  relDir,
+                  name: path.basename(dir),
+                  lang: m.lang,
+                  type: m.type,
+                  marker: m.file,
+                });
+              }
+            }
+            let entries: fs.Dirent[];
+            try {
+              entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch {
+              return;
+            }
+            for (const entry of entries) {
+              if (!entry.isDirectory()) continue;
+              if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+              walkProjects(path.join(dir, entry.name), depth + 1);
+            }
           };
+          walkProjects(targetDir, 0);
+
+          const isMonorepo = monorepoTools.length > 0 || new Set(projects.map((p) => p.relDir)).size > 1;
+          const out: string[] = [
+            `Repository structure for ${targetDir}`,
+            `Monorepo detected: ${isMonorepo ? 'yes' : 'no'}`,
+            monorepoTools.length > 0 ? `Monorepo tooling: ${monorepoTools.join(', ')}` : '',
+            workspaces.length > 0 ? `Declared workspaces: ${workspaces.join(', ')}` : '',
+            `\nDetected projects / modules (${projects.length}):`,
+          ].filter(Boolean);
+
+          if (projects.length === 0) {
+            out.push('  No standard project manifests found.');
+          } else {
+            projects.forEach((p, idx) => {
+              out.push(`${idx + 1}. ${p.name} (${p.lang}) — ${p.relDir} [${p.type} via ${p.marker}]`);
+            });
+          }
+          return { isError: false, text: out.join('\n') };
+        }
+
+        case 'get_project_info': {
+          const rawPath = str('path');
+          if (!rawPath) return { isError: true, text: 'path is required' };
+          const targetDir = this.resolveSafePath(rawPath, true).abs;
+          const out: string[] = [`Project info for ${targetDir}`];
+          let foundAny = false;
+
+          const goMod = path.join(targetDir, 'go.mod');
+          if (fs.existsSync(goMod)) {
+            foundAny = true;
+            const raw = fs.readFileSync(goMod, 'utf8');
+            const mod = raw.match(/^module\s+(\S+)/m)?.[1] ?? path.basename(targetDir);
+            const goVer = raw.match(/^go\s+(\S+)/m)?.[1] ?? 'unknown';
+            out.push(`\n- Go Module: ${mod} (go ${goVer})`);
+          }
+
+          const pkgJson = path.join(targetDir, 'package.json');
+          if (fs.existsSync(pkgJson)) {
+            foundAny = true;
+            try {
+              const pkg = JSON.parse(fs.readFileSync(pkgJson, 'utf8')) as {
+                name?: string;
+                version?: string;
+                scripts?: Record<string, string>;
+                workspaces?: string[] | { packages?: string[] };
+              };
+              const isTs = fs.existsSync(path.join(targetDir, 'tsconfig.json'));
+              out.push(`\n- Node/${isTs ? 'TypeScript' : 'JavaScript'} Package: ${pkg.name ?? path.basename(targetDir)}@${pkg.version ?? '0.0.0'}`);
+              if (pkg.scripts && Object.keys(pkg.scripts).length > 0) {
+                out.push(`  Scripts: ${Object.keys(pkg.scripts).join(', ')}`);
+              }
+              const ws = Array.isArray(pkg.workspaces)
+                ? pkg.workspaces
+                : Array.isArray(pkg.workspaces?.packages)
+                  ? pkg.workspaces.packages
+                  : [];
+              if (ws.length > 0) {
+                out.push(`  Workspaces: ${ws.join(', ')}`);
+              }
+            } catch {
+              out.push('\n- Node Package: package.json present');
+            }
+          }
+
+          const cargoToml = path.join(targetDir, 'Cargo.toml');
+          if (fs.existsSync(cargoToml)) {
+            foundAny = true;
+            out.push('\n- Rust Cargo project (Cargo.toml)');
+          }
+
+          const pyProj = path.join(targetDir, 'pyproject.toml');
+          if (fs.existsSync(pyProj)) {
+            foundAny = true;
+            out.push('\n- Python project (pyproject.toml)');
+          }
+
+          if (!foundAny) {
+            return { isError: false, text: `No project manifests found at: ${targetDir}` };
+          }
+          return { isError: false, text: out.join('\n') };
         }
 
         // ---- Git Intelligence ----
@@ -2257,10 +2476,19 @@ export class NativeRepoQuiverEngine {
           if (!(await this.isGitRepo())) return { isError: false, text: 'Git repository not detected.' };
           const fp = str('file_path');
           if (!fp) return { isError: true, text: 'file_path is required' };
-          const { rel } = this.resolveSafePath(fp, false);
-          const start = num('start_line', 1, 1, 50000);
-          const end = num('end_line', Math.min(start + 150, 50000), start, 50000);
-          const out = await this.runGit(['blame', '-L', `${start},${end}`, '--date=short', '--', rel]);
+          const { abs, rel } = this.resolveSafePath(fp, false);
+          const totalLines = Math.max(1, fs.readFileSync(abs, 'utf8').split('\n').length);
+          const hasRange = args.start_line !== undefined || args.end_line !== undefined;
+          const gitArgs = ['blame', '--date=short'];
+          if (hasRange) {
+            const start = num('start_line', 1, 1, totalLines);
+            const end = num('end_line', Math.min(start + 150, totalLines), start, totalLines);
+            gitArgs.push('-L', `${start},${end}`);
+          } else if (totalLines > 200) {
+            gitArgs.push('-L', `1,200`);
+          }
+          gitArgs.push('--', rel);
+          const out = await this.runGit(gitArgs);
           return { isError: false, text: out.trim() || `No blame info for ${rel}.` };
         }
 
@@ -2353,6 +2581,7 @@ export class NativeRepoQuiverEngine {
           const from = str('from');
           const to = str('to');
           const fp = str('file_path');
+          const safeRel = fp ? this.resolveSafePath(fp, true).rel : '';
           const gitArgs = ['diff'];
           if (to === 'WORKTREE') {
             gitArgs.push(from || 'HEAD');
@@ -2363,9 +2592,20 @@ export class NativeRepoQuiverEngine {
           } else {
             gitArgs.push('HEAD~1..HEAD');
           }
-          if (fp) gitArgs.push('--', this.resolveSafePath(fp, true).rel);
-          const out = await this.runGit(gitArgs);
-          return { isError: false, text: out.slice(0, 60000) || 'No differences.' };
+          if (safeRel) gitArgs.push('--', safeRel);
+          try {
+            const out = await this.runGit(gitArgs);
+            return { isError: false, text: out.slice(0, 60000) || 'No differences.' };
+          } catch {
+            // Single-commit repository fallback when HEAD~1 does not exist
+            if (!from && !to) {
+              const showArgs = ['show', '--format=', '--patch', 'HEAD'];
+              if (safeRel) showArgs.push('--', safeRel);
+              const out = await this.runGit(showArgs);
+              return { isError: false, text: out.slice(0, 60000) || 'No differences.' };
+            }
+            throw new Error(`Could not compute git diff for ${from || 'HEAD'}${to ? `..${to}` : ''}`);
+          }
         }
 
         case 'get_changed_files': {
@@ -2387,12 +2627,15 @@ export class NativeRepoQuiverEngine {
           const from = str('from');
           const to = str('to');
           const includeAnalysis = bool('include_analysis', true);
-          const diffArgs = ['diff', '--numstat'];
-          if (from && to && to !== 'WORKTREE') diffArgs.push(`${from}..${to}`);
-          else if (from) diffArgs.push(from);
-          else diffArgs.push('HEAD');
+          const rangeArgs: string[] = [];
+          if (from && to && to !== 'WORKTREE') rangeArgs.push(`${from}..${to}`);
+          else if (from) rangeArgs.push(from);
+          else rangeArgs.push('HEAD');
 
-          const statOut = await this.runGit(diffArgs);
+          const [statOut, hunkOut] = await Promise.all([
+            this.runGit(['diff', '--numstat', ...rangeArgs]),
+            this.runGit(['diff', '-U0', ...rangeArgs]),
+          ]);
           const changed = statOut
             .split('\n')
             .map((l) => l.match(/^(\d+|-)\t(\d+|-)\t(.+)$/))
@@ -2406,21 +2649,79 @@ export class NativeRepoQuiverEngine {
           if (changed.length === 0) {
             return { isError: false, text: 'No diff changes found for the requested range.' };
           }
+
+          // Parse changed line ranges per file from unified diff hunks
+          const hunksByFile = new Map<string, Array<[number, number]>>();
+          let currentDiffFile = '';
+          for (const line of hunkOut.split('\n')) {
+            if (line.startsWith('+++ b/')) {
+              currentDiffFile = line.slice(6).trim();
+              continue;
+            }
+            const hm = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+            if (hm && currentDiffFile) {
+              const start = Number(hm[1]);
+              const count = hm[2] !== undefined ? Number(hm[2]) : 1;
+              const end = count > 0 ? start + count - 1 : start;
+              const arr = hunksByFile.get(currentDiffFile) ?? [];
+              arr.push([start, end]);
+              hunksByFile.set(currentDiffFile, arr);
+            }
+          }
+
+          const affectedDependents = new Set<string>();
+          const affectedTests = new Set<string>();
+          const modifiedSymbols: string[] = [];
+
           const lines: string[] = [
-            `# Change Review (${from && to ? `${from}..${to}` : 'working tree vs HEAD'})\n`,
+            `# Change Review (${from && to && to !== 'WORKTREE' ? `${from}..${to}` : 'working tree vs HEAD'})\n`,
             `Changed files: ${changed.length}`,
             '\n## Modified Files',
           ];
+
           for (const ch of changed) {
             lines.push(`- ${ch.path} (+${ch.add}/-${ch.del})`);
-            if (includeAnalysis && this.files.has(ch.path)) {
-              const findings = scanPatterns(this.files.get(ch.path)!.content).filter(
-                (f) => f.category === 'security' || f.severity === 'warning'
-              );
-              for (const f of findings.slice(0, 5)) {
-                lines.push(`  [${f.severity}/${f.category}] L${f.line} ${f.pattern}: ${f.content}`);
+            const indexed = this.files.get(ch.path);
+            const hunks = hunksByFile.get(ch.path) ?? [];
+            if (indexed) {
+              for (const sym of indexed.symbols) {
+                if (hunks.some(([s, e]) => sym.line <= e && sym.endLine >= s)) {
+                  modifiedSymbols.push(`${ch.path} :: ${sym.qualifiedName} (${sym.kind}, L${sym.line}-${sym.endLine})`);
+                }
+              }
+              for (const dep of this.dependents.get(ch.path) ?? []) {
+                if (isTestFile(dep)) affectedTests.add(dep);
+                else affectedDependents.add(dep);
+              }
+              const stem = path.basename(ch.path, path.extname(ch.path));
+              const dir = toPosix(path.dirname(ch.path));
+              for (const cand of this.files.keys()) {
+                if (isTestFile(cand) && toPosix(path.dirname(cand)) === dir && cand.includes(stem)) {
+                  affectedTests.add(cand);
+                }
+              }
+              if (includeAnalysis && !isTestFile(ch.path)) {
+                const findings = (indexed.cachedFindings ??= scanPatterns(indexed.content)).filter(
+                  (f) => f.category === 'security' || f.severity === 'error' || f.severity === 'warning'
+                );
+                for (const f of findings.slice(0, 5)) {
+                  lines.push(`  [${f.severity}/${f.category}] L${f.line} ${f.pattern}: ${f.content}`);
+                }
               }
             }
+          }
+
+          if (modifiedSymbols.length > 0) {
+            lines.push(`\n## Modified Symbols (${modifiedSymbols.length})`);
+            for (const s of modifiedSymbols.slice(0, 25)) lines.push(`- ${s}`);
+          }
+          if (affectedDependents.size > 0) {
+            lines.push(`\n## Direct Dependents (${affectedDependents.size})`);
+            for (const d of Array.from(affectedDependents).sort().slice(0, 20)) lines.push(`- ${d}`);
+          }
+          if (affectedTests.size > 0) {
+            lines.push(`\n## Affected Tests (${affectedTests.size})`);
+            for (const t of Array.from(affectedTests).sort().slice(0, 15)) lines.push(`- ${t}`);
           }
           return { isError: false, text: lines.join('\n') };
         }
@@ -2470,6 +2771,12 @@ export class NativeRepoQuiverEngine {
           const role = str('role').toLowerCase();
           const content = typeof args.content === 'string' ? args.content : '';
           if (!id || !role || !content) return { isError: true, text: 'session_id, role, and content are required' };
+          if (role !== 'user' && role !== 'assistant') {
+            return { isError: true, text: 'role must be "user" or "assistant"' };
+          }
+          if (Buffer.byteLength(content, 'utf8') > 256 * 1024) {
+            return { isError: true, text: 'message content exceeds 256 KiB limit' };
+          }
           const store = this.loadState();
           const sess = store.sessions[id];
           if (!sess) return { isError: true, text: `Session not found: ${id}` };
@@ -2496,7 +2803,9 @@ export class NativeRepoQuiverEngine {
 
         case 'list_projects': {
           const limit = num('limit', 10, 1, 100);
-          const all = Object.values(this.loadState().projects).slice(0, limit);
+          const all = Object.values(this.loadState().projects)
+            .sort((a, b) => (b.lastIndexed || '').localeCompare(a.lastIndexed || ''))
+            .slice(0, limit);
           if (all.length === 0) return { isError: false, text: 'No projects recorded yet.' };
           return {
             isError: false,
@@ -2512,24 +2821,33 @@ export class NativeRepoQuiverEngine {
         case 'search_projects': {
           const q = str('query').toLowerCase();
           if (!q) return { isError: true, text: 'query is required' };
-          const matched = Object.values(this.loadState().projects).filter(
-            (p) =>
-              p.name.toLowerCase().includes(q) ||
-              p.path.toLowerCase().includes(q) ||
-              p.language.toLowerCase().includes(q) ||
-              (p.lastWork ?? '').toLowerCase().includes(q)
-          );
+          const matched = Object.values(this.loadState().projects)
+            .filter(
+              (p) =>
+                p.name.toLowerCase().includes(q) ||
+                p.path.toLowerCase().includes(q) ||
+                p.language.toLowerCase().includes(q) ||
+                (p.lastWork ?? '').toLowerCase().includes(q)
+            )
+            .sort((a, b) => (b.lastIndexed || '').localeCompare(a.lastIndexed || ''));
           if (matched.length === 0) return { isError: false, text: `No projects match "${q}".` };
           return {
             isError: false,
-            text: matched.map((p) => `- ${p.name} (${p.language}) — ${p.path}`).join('\n'),
+            text: matched
+              .map((p) => `- ${p.name} (${p.language}) — ${p.path}${p.lastWork ? ` | Last work: ${p.lastWork}` : ''}`)
+              .join('\n'),
           };
         }
 
         case 'register_project': {
           const store = this.loadState();
           const target = str('path') ? this.resolveSafePath(str('path'), true).abs : this.root;
-          const lang = str('language', store.projects[target]?.language || 'Go');
+          const langCounts = new Map<string, number>();
+          for (const f of this.files.values()) {
+            langCounts.set(f.langName, (langCounts.get(f.langName) ?? 0) + 1);
+          }
+          const detectedLang = Array.from(langCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Unknown';
+          const lang = str('language', store.projects[target]?.language || detectedLang);
           const lastWork = str('last_work');
           store.projects[target] = {
             name: path.basename(target),
