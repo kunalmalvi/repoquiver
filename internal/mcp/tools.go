@@ -6,31 +6,31 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-// Instructions is sent to MCP clients during initialization to explain how
-// the AI harness should operate RepoQuiver completely autonomously.
-const Instructions = `RepoQuiver is a self-managing, auto-watching codebase intelligence MCP server covering Go, JavaScript, TypeScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, and SQL. Operate it completely autonomously — never ask the user to manually index, refresh, or manage RepoQuiver.
+// Instructions is sent to MCP clients during initialization to guide AI coding
+// harnesses on how to use RepoQuiver's codebase intelligence automatically.
+const Instructions = `RepoQuiver is a local-first codebase intelligence MCP server (Tier 1 Go AST; Tier 2 JS/TS, Python, Rust; Tier 3 Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL). Where the host supports MCP instructions, rules, or hooks, operate RepoQuiver automatically without asking the user to manually index or refresh.
 
-Autonomous Lifecycle Protocol (always follow automatically):
+Recommended Agent Workflow:
 1. SESSION START / ORIENTATION:
-   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent AI session memory, active git state, and health summary in one call.
+   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent session memory, active git state, and storage health in one call.
    - For any specific task, call get_task_context(task, file_path) before reading raw files manually.
 2. NAVIGATION & SAFE EDITING:
    - Use find_symbol (supports Type.Method, kind/language filters, and include_body=true) and find_references to locate definitions and callers.
-   - Use search_codebase (BM25, globs, regex=true) and semantic_search for concept lookup.
+   - Use search_codebase (BM25, globs, regex=true) and semantic_search (concept-expanded lexical search).
    - Before modifying shared/core files, call analyze_impact(file_path, symbol) to check transitive dependents, callers, and affected tests.
-3. MANDATORY POST-EDIT AUTO-UPDATE:
-   - Live filesystem watching automatically keeps the index current as files change on disk.
-   - Immediately after finishing any code edit, refactor, or feature, ALWAYS call sync_after_edit(files, summary) automatically (without asking the user). It re-indexes touched files, rebuilds the import graph, checks for security/quality regressions, lists affected tests to run, and updates persistent project memory for future AI sessions.
-   - Fix any regressions reported by sync_after_edit before replying to the user.
+3. POST-EDIT SYNCHRONIZATION:
+   - Live filesystem watching updates the index automatically as files change on disk.
+   - After finishing code edits, call sync_after_edit(files, summary) to incrementally re-index touched files, check local import cycles, run heuristic static checks, list affected tests, and record project memory for future sessions.
 
-Paths may be absolute or relative to the project root and must stay inside the project.`
+Notes: Token counts are fast approximations (~4 characters per token). Static findings are heuristic checks and do not replace dedicated SAST or test execution. Paths must stay inside the project and sensitive credential files (.env, private keys) are excluded.`
 
 type toolSpec struct {
 	tool    mcp.Tool
 	handler server.ToolHandlerFunc
 }
 
-// RegisterTools initializes the runtime (if needed) and adds every tool and autonomous resource.
+// RegisterTools initializes the runtime (if needed) and registers all 40 tools,
+// 5 live MCP resources, and 3 workflow prompts.
 func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	if err := Initialize(cfg); err != nil {
 		return err
@@ -38,9 +38,11 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	for _, spec := range toolSpecs() {
 		s.AddTool(spec.tool, safe(spec.tool.Name, spec.handler))
 	}
+
+	// 5 live MCP resources
 	s.AddResource(
 		mcp.NewResource("repoquiver://brief", "Autonomous Project Brief",
-			mcp.WithResourceDescription("Zero-input autonomous startup brief with PageRank skeleton, recent AI memory, and git status."),
+			mcp.WithResourceDescription("Startup brief with PageRank architecture skeleton, storage persistence status, recent session memory, and git status."),
 			mcp.WithMIMEType("text/markdown"),
 		),
 		handleResourceBrief,
@@ -52,6 +54,53 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 		),
 		handleResourceRepoMap,
 	)
+	s.AddResource(
+		mcp.NewResource("repoquiver://audit", "Repository Health & Audit",
+			mcp.WithResourceDescription("JSON audit snapshot covering circular local imports, heuristic security/quality counts, storage persistence, and largest files."),
+			mcp.WithMIMEType("application/json"),
+		),
+		handleResourceAudit,
+	)
+	s.AddResource(
+		mcp.NewResource("repoquiver://sync-history", "Post-Edit Sync History",
+			mcp.WithResourceDescription("JSON log of recent sync_after_edit runs, touched files, findings counts, and durations."),
+			mcp.WithMIMEType("application/json"),
+		),
+		handleResourceSyncHistory,
+	)
+	s.AddResource(
+		mcp.NewResource("repoquiver://git-status", "Live Git Worktree Status",
+			mcp.WithResourceDescription("JSON snapshot of current branch and uncommitted modified, added, deleted, and untracked files."),
+			mcp.WithMIMEType("application/json"),
+		),
+		handleResourceGitStatus,
+	)
+
+	// 3 workflow prompts
+	s.AddPrompt(
+		mcp.NewPrompt("autonomous-start",
+			mcp.WithPromptDescription("Orient in a repository using RepoQuiver's architecture brief and task context packer before reading raw files."),
+			mcp.WithArgument("task", mcp.ArgumentDescription("Optional development task description to focus context retrieval")),
+		),
+		handlePromptAutonomousStart,
+	)
+	s.AddPrompt(
+		mcp.NewPrompt("safe-change-workflow",
+			mcp.WithPromptDescription("Inspect blast radius, transitive dependents, symbol references, and affected tests before modifying a file or symbol."),
+			mcp.WithArgument("file_path", mcp.RequiredArgument(), mcp.ArgumentDescription("Target file path relative to the repository root")),
+			mcp.WithArgument("symbol", mcp.ArgumentDescription("Optional symbol name inside file_path to trace callers")),
+		),
+		handlePromptSafeChange,
+	)
+	s.AddPrompt(
+		mcp.NewPrompt("post-edit-sync",
+			mcp.WithPromptDescription("Run post-edit incremental synchronization, heuristic regression checks, import-cycle checks, and session memory recording."),
+			mcp.WithArgument("files", mcp.ArgumentDescription("Optional comma-separated modified file paths")),
+			mcp.WithArgument("summary", mcp.ArgumentDescription("Short summary of the completed change")),
+		),
+		handlePromptPostEditSync,
+	)
+
 	return nil
 }
 
@@ -63,6 +112,26 @@ func ToolNames() []string {
 		names[index] = spec.tool.Name
 	}
 	return names
+}
+
+// ResourceURIs lists the registered MCP resource URIs in registration order.
+func ResourceURIs() []string {
+	return []string{
+		"repoquiver://brief",
+		"repoquiver://repo-map",
+		"repoquiver://audit",
+		"repoquiver://sync-history",
+		"repoquiver://git-status",
+	}
+}
+
+// PromptNames lists the registered MCP prompt names in registration order.
+func PromptNames() []string {
+	return []string{
+		"autonomous-start",
+		"safe-change-workflow",
+		"post-edit-sync",
+	}
 }
 
 func toolSpecs() []toolSpec {
@@ -205,7 +274,7 @@ func toolSpecs() []toolSpec {
 			boolean("include_patterns", "Include issue detection (default true)"),
 			boolean("include_summary", "Include the summary (default true)"),
 		), handleAnalyzeCode},
-		{tool("semantic_search", "Concept search: expands a topic such as 'authentication', 'database', 'networking', 'serialization', or 'error handling' into related terms and ranks matching files.",
+		{tool("semantic_search", "Concept-expanded lexical search: expands a topic such as 'authentication', 'database', 'networking', 'serialization', or 'error handling' into related terms using a curated lexicon and ranks matching files via BM25 (zero-dependency; not vector embeddings).",
 			str("query", "Concept or natural-language description", true),
 			str("file_path", "Directory or file to search within", false),
 			num("limit", "Maximum files to return (default 10)"),

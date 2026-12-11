@@ -194,10 +194,14 @@ func (d *PatternDetector) AnalyzeFile(content string) []PatternMatch {
 			if pattern.Name == "HardcodedSecret" && secretPlaceholderRe.MatchString(line) {
 				continue
 			}
+			snippet := trimmed
+			if pattern.Name == "HardcodedSecret" {
+				snippet = redactSecretLine(trimmed)
+			}
 			matches = append(matches, PatternMatch{
 				Pattern:  pattern.Name,
 				Line:     lineNumber,
-				Content:  trimmed,
+				Content:  snippet,
 				Severity: pattern.Severity,
 				Category: pattern.Category,
 			})
@@ -554,4 +558,20 @@ func stripStringsAndComment(line string) string {
 		result.WriteByte(char)
 	}
 	return result.String()
+}
+
+var (
+	secretTokenRedactionRe  = regexp.MustCompile(`(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)`)
+	secretQuotedRedactionRe = regexp.MustCompile(`([=:]\s*)(['"])([^'"\s]{8,})(['"])`)
+)
+
+// redactSecretLine masks literal credential values before returning static
+// analysis matches so raw secrets are never echoed through MCP responses.
+func redactSecretLine(line string) string {
+	redacted := secretTokenRedactionRe.ReplaceAllString(line, "[REDACTED]")
+	redacted = secretQuotedRedactionRe.ReplaceAllString(redacted, "${1}${2}[REDACTED]${4}")
+	if redacted == line {
+		return "[REDACTED secret value]"
+	}
+	return redacted
 }

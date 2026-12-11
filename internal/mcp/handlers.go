@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -1060,7 +1061,7 @@ func handleEstimateTokens(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 	}
 	text, _ := args["text"].(string)
 	count := getCompressor().EstimateTokens(text)
-	return textResult(fmt.Sprintf("Estimated tokens: %d (characters: %d). Estimate uses ~4 characters per token.", count, len([]rune(text)))), nil
+	return textResult(fmt.Sprintf("Estimated tokens: %d (characters: %d). Fast approximate heuristic (~4 characters per token; not model-specific BPE).", count, len([]rune(text)))), nil
 }
 
 func handleOptimizeContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1102,7 +1103,7 @@ func handleGetTokenStats(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToo
 	status := index.Status()
 	var out strings.Builder
 	fmt.Fprintf(&out, "Index for %s\n\n", status.Root)
-	fmt.Fprintf(&out, "Indexed files: %d\nSource size: %d KiB\nEstimated tokens (all files): ~%d\n", stats.Files, stats.TotalBytes>>10, stats.TotalTokens)
+	fmt.Fprintf(&out, "Indexed files: %d\nSource size: %d KiB\nEstimated tokens (all files): ~%d (~approx chars/4 heuristic)\n", stats.Files, stats.TotalBytes>>10, stats.TotalTokens)
 	if len(stats.Languages) > 0 {
 		languages := make([]string, 0, len(stats.Languages))
 		for language, count := range stats.Languages {
@@ -1120,9 +1121,9 @@ func handleGetTokenStats(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToo
 	if !status.LastScan.IsZero() {
 		fmt.Fprintf(&out, "\nLast full scan: %s\n", status.LastScan.Format(time.RFC3339))
 	}
-	persistence := "on disk"
+	persistence := "persistent on disk (BadgerDB)"
 	if !status.Persistent {
-		persistence = "memory only (" + status.PersistReason + ")"
+		persistence = "DEGRADED memory-only (" + status.PersistReason + ")"
 	}
 	fmt.Fprintf(&out, "Persistence: %s\n", persistence)
 	return textResult(out.String()), nil
@@ -1253,13 +1254,13 @@ func handleSemanticSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 		ExtraTerms: conceptTerms(semantic, query),
 	})
 
-	title := fmt.Sprintf("Semantic search for %q", query)
+	title := fmt.Sprintf("Concept-expanded lexical search for %q", query)
 	if len(concepts) > 0 {
 		shown := concepts
 		if len(shown) > 2 {
 			shown = shown[:2]
 		}
-		title += " (concepts: " + strings.Join(shown, ", ") + ")"
+		title += " (lexicon concepts: " + strings.Join(shown, ", ") + ")"
 	}
 	if len(results) == 0 {
 		return textResult(title + ":\n\nNo matching files. Try other words or search_codebase for exact identifiers."), nil
@@ -1938,20 +1939,43 @@ func handleSyncAfterEdit(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 		}
 	}
 
+	cycles := index.FindImportCycles(10)
+	elapsed := time.Since(started)
+	recordSyncEvent(SyncEvent{
+		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+		Summary:       summary,
+		TouchedFiles:  touched,
+		FindingsCount: len(findings),
+		CycleCount:    len(cycles),
+		AffectedTests: len(affectedTests),
+		DurationMs:    elapsed.Milliseconds(),
+	})
+
 	var out strings.Builder
-	fmt.Fprintf(&out, "# Post-Edit Auto-Sync Complete (%s)\n", time.Since(started).Round(time.Millisecond))
+	fmt.Fprintf(&out, "# Post-Edit Auto-Sync Complete (%s)\n", elapsed.Round(time.Millisecond))
 	fmt.Fprintf(&out, "Index updated: %d files indexed\n", index.NodeCount())
 	fmt.Fprintf(&out, "Touched files (%d): %s\n", len(touched), strings.Join(touched, ", "))
-	fmt.Fprintf(&out, "Regressions / alerts in touched files: %d\n", len(findings))
+	fmt.Fprintf(&out, "Heuristic alerts in touched files: %d | Local import cycles: %d\n", len(findings), len(cycles))
 	fmt.Fprintf(&out, "Impacted dependents: %d | Affected test files: %d\n", len(externalDependents), len(affectedTests))
 
 	if len(findings) > 0 {
-		out.WriteString("\n## Issues to Fix Immediately\n")
+		out.WriteString("\n## Heuristic Findings to Review\n")
 		for idx, f := range findings {
 			if idx >= 15 {
 				break
 			}
 			fmt.Fprintf(&out, "- %s\n", f)
+		}
+	} else if runChecks {
+		out.WriteString("\nNo issues detected by enabled RepoQuiver heuristic rules on touched files.\n")
+	}
+	if len(cycles) > 0 {
+		out.WriteString("\n## Circular Local Imports Detected\n")
+		for idx, c := range cycles {
+			if idx >= 5 {
+				break
+			}
+			fmt.Fprintf(&out, "- %s\n", strings.Join(c, " -> "))
 		}
 	}
 	if len(affectedTests) > 0 {
@@ -1997,10 +2021,16 @@ func buildHarnessBriefText(maxTokens int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	status := index.Status()
+	storageLine := "persistent (BadgerDB)"
+	if !status.Persistent {
+		storageLine = "DEGRADED memory-only (" + status.PersistReason + ")"
+	}
+
 	var out strings.Builder
 	fmt.Fprintf(&out, "# Autonomous RepoQuiver Brief — %s\n", filepath.Base(index.Root()))
 	fmt.Fprintf(&out, "Workspace: %s\n", index.Root())
-	fmt.Fprintf(&out, "Indexed files: %d | Auto-Watch: %v\n", index.NodeCount(), CurrentConfig().Watch)
+	fmt.Fprintf(&out, "Indexed files: %d | Auto-Watch: %v | Storage: %s\n", index.NodeCount(), CurrentConfig().Watch, storageLine)
 
 	if projects := getProjectIndex(); projects != nil {
 		if item, ok := projects.GetProject(index.Root()); ok && item.LastWork != "" {
@@ -2008,9 +2038,9 @@ func buildHarnessBriefText(maxTokens int) (string, error) {
 		}
 	}
 	if analyzer := getGitAnalyzer(); analyzer != nil {
-		if status, err := analyzer.GetStatus(); err == nil {
-			dirty := len(status.Modified) + len(status.Added) + len(status.Deleted) + len(status.Untracked)
-			fmt.Fprintf(&out, "Git branch: %s (%d uncommitted changes)\n", status.Branch, dirty)
+		if gitStatus, err := analyzer.GetStatus(); err == nil {
+			dirty := len(gitStatus.Modified) + len(gitStatus.Added) + len(gitStatus.Deleted) + len(gitStatus.Untracked)
+			fmt.Fprintf(&out, "Git branch: %s (%d uncommitted changes)\n", gitStatus.Branch, dirty)
 		}
 	}
 
@@ -2026,7 +2056,7 @@ func buildHarnessBriefText(maxTokens int) (string, error) {
 		out.WriteString("\n## Top Architectural Modules\n")
 		out.WriteString(repoMap.Rendered)
 	}
-	out.WriteString("\n## Autonomous Operating Rule\nAlways call sync_after_edit(files, summary) automatically after editing files so RepoQuiver updates the symbol graph, checks regressions, and persists project memory without user input.\n")
+	out.WriteString("\n## Recommended Post-Edit Step\nCall sync_after_edit(files, summary) after editing files to incrementally refresh the graph, run heuristic checks, list affected tests, and record session memory.\n")
 	return out.String(), nil
 }
 
@@ -2066,6 +2096,170 @@ func handleResourceRepoMap(_ context.Context, req mcp.ReadResourceRequest) ([]mc
 			Text:     result.Rendered,
 		},
 	}, nil
+}
+
+func handleResourceAudit(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	index, err := freshIndexer()
+	if err != nil {
+		return nil, err
+	}
+	status := index.Status()
+	stats := index.Stats()
+	cycles := index.FindImportCycles(20)
+	_, _, detector, _ := getSmartSearch()
+
+	securityCount := 0
+	qualityCount := 0
+	styleCount := 0
+	scannedFiles := 0
+	for _, file := range index.Files(250) {
+		scannedFiles++
+		for _, m := range detector.AnalyzeFile(file.Content) {
+			switch m.Category {
+			case "security":
+				securityCount++
+			case "quality":
+				qualityCount++
+			default:
+				styleCount++
+			}
+		}
+	}
+
+	payload := map[string]any{
+		"workspace":           status.Root,
+		"indexedFiles":        stats.Files,
+		"estimatedTokens":     stats.TotalTokens,
+		"tokenEstimator":      "approx-chars-div-4",
+		"storagePersistent":   status.Persistent,
+		"storagePersistIssue": status.PersistReason,
+		"importCycles":        cycles,
+		"heuristicAudit": map[string]any{
+			"filesScanned":  scannedFiles,
+			"securityCount": securityCount,
+			"qualityCount":  qualityCount,
+			"styleCount":    styleCount,
+			"note":          "Heuristic pattern counts; does not replace dedicated SAST or test execution.",
+		},
+		"largestFiles": stats.Largest,
+	}
+	encoded, _ := json.MarshalIndent(payload, "", "  ")
+	return []mcp.ResourceContents{
+		mcp.TextResourceContents{
+			URI:      req.Params.URI,
+			MIMEType: "application/json",
+			Text:     string(encoded) + "\n",
+		},
+	}, nil
+}
+
+func handleResourceSyncHistory(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	payload := map[string]any{
+		"events": recentSyncEvents(25),
+	}
+	encoded, _ := json.MarshalIndent(payload, "", "  ")
+	return []mcp.ResourceContents{
+		mcp.TextResourceContents{
+			URI:      req.Params.URI,
+			MIMEType: "application/json",
+			Text:     string(encoded) + "\n",
+		},
+	}, nil
+}
+
+func handleResourceGitStatus(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+	analyzer := getGitAnalyzer()
+	var payload map[string]any
+	if analyzer == nil {
+		payload = map[string]any{
+			"available": false,
+			"reason":    "Workspace is not a git repository or git binary is unavailable",
+		}
+	} else if st, err := analyzer.GetStatus(); err != nil {
+		payload = map[string]any{
+			"available": false,
+			"reason":    err.Error(),
+		}
+	} else {
+		payload = map[string]any{
+			"available": true,
+			"branch":    st.Branch,
+			"modified":  st.Modified,
+			"added":     st.Added,
+			"deleted":   st.Deleted,
+			"untracked": st.Untracked,
+		}
+	}
+	encoded, _ := json.MarshalIndent(payload, "", "  ")
+	return []mcp.ResourceContents{
+		mcp.TextResourceContents{
+			URI:      req.Params.URI,
+			MIMEType: "application/json",
+			Text:     string(encoded) + "\n",
+		},
+	}, nil
+}
+
+// ---- Workflow Prompts ----
+
+func handlePromptAutonomousStart(_ context.Context, req mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	task := strings.TrimSpace(req.Params.Arguments["task"])
+	var body strings.Builder
+	body.WriteString("Start this coding session using RepoQuiver codebase intelligence:\n")
+	body.WriteString("1. Call `get_harness_brief()` (or read `repoquiver://brief`) to load the repository architecture map, git status, storage health, and recent session memory.\n")
+	if task != "" {
+		fmt.Fprintf(&body, "2. Call `get_task_context(task=%q)` to gather a token-budgeted context pack for this task before reading raw files.\n", task)
+	} else {
+		body.WriteString("2. Call `get_task_context(task=...)` once the task goal is clear instead of scanning directories manually.\n")
+	}
+	body.WriteString("3. Use `find_symbol` and `find_references` for exact definitions and callers.\n")
+	body.WriteString("4. After editing files, run `sync_after_edit(files, summary)` to refresh the graph, check heuristic alerts and local import cycles, and update project memory.")
+	return mcp.NewGetPromptResult(
+		"RepoQuiver autonomous repository orientation workflow",
+		[]mcp.PromptMessage{
+			mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent(body.String())),
+		},
+	), nil
+}
+
+func handlePromptSafeChange(_ context.Context, req mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	filePath := strings.TrimSpace(req.Params.Arguments["file_path"])
+	symbol := strings.TrimSpace(req.Params.Arguments["symbol"])
+	if filePath == "" {
+		filePath = "<target-file>"
+	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "Before modifying `%s`, run RepoQuiver's safe-change workflow:\n", filePath)
+	if symbol != "" {
+		fmt.Fprintf(&body, "1. Call `analyze_impact(file_path=%q, symbol=%q)` to inspect direct/transitive dependents, callers, git co-change coupling, and affected test files.\n", filePath, symbol)
+		fmt.Fprintf(&body, "2. Call `find_references(symbol=%q, file_path=%q)` to inspect all call sites before altering signatures.\n", symbol, filePath)
+	} else {
+		fmt.Fprintf(&body, "1. Call `analyze_impact(file_path=%q)` to inspect direct/transitive dependents, exported symbols, and affected test files.\n", filePath)
+		fmt.Fprintf(&body, "2. Call `get_file_context(file_path=%q)` to review imports, exports, and recent commits.\n", filePath)
+	}
+	body.WriteString("3. Implement the change cleanly, run the affected test suite, and finish by calling `sync_after_edit(files, summary)` and `review_changes()`.")
+	return mcp.NewGetPromptResult(
+		"RepoQuiver safe-change blast-radius workflow",
+		[]mcp.PromptMessage{
+			mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent(body.String())),
+		},
+	), nil
+}
+
+func handlePromptPostEditSync(_ context.Context, req mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	files := strings.TrimSpace(req.Params.Arguments["files"])
+	summary := strings.TrimSpace(req.Params.Arguments["summary"])
+	var body strings.Builder
+	body.WriteString("Finalize your code changes with RepoQuiver post-edit synchronization:\n")
+	fmt.Fprintf(&body, "1. Call `sync_after_edit(files=%q, summary=%q, record_memory=true, run_checks=true)`.\n", files, summary)
+	body.WriteString("2. Inspect any reported heuristic security/quality alerts or circular local imports and address genuine issues.\n")
+	body.WriteString("3. Run the recommended affected tests listed by `sync_after_edit` before concluding.")
+	return mcp.NewGetPromptResult(
+		"RepoQuiver post-edit synchronization workflow",
+		[]mcp.PromptMessage{
+			mcp.NewPromptMessage(mcp.RoleUser, mcp.NewTextContent(body.String())),
+		},
+	), nil
 }
 
 // ---- helpers ----

@@ -1,50 +1,40 @@
 # Contributing to RepoQuiver
 
-Thank you for contributing to RepoQuiver. Both the native Go MCP server (`cmd/`, `internal/`, `pkg/`) and the Node.js autonomous MCP runtime + React workbench (`server.ts`, `server/`, `src/`) share one strict **40-tool MCP contract** and must remain in parity.
+Thank you for contributing to RepoQuiver. Under [ADR 0001](docs/adr/0001-authoritative-engine.md), the **native Go implementation** (`cmd/`, `internal/`, `pkg/`) is the single authoritative codebase intelligence engine. The React/TypeScript workbench (`server.ts`, `server/`, `src/`) is an optional local thin client.
 
 ## Development Prerequisites
 
-- **Go 1.23+** (for the native Go binary and BadgerDB storage layer)
-- **Node.js 22+** and **npm 10+** (for the standalone Node.js MCP runtime, CLI, and React workbench)
+- **Go 1.23+** (required for authoritative core changes)
+- **Node.js 22+** and **npm 10+** (required only when touching the optional workbench or thin client)
 - **Git** (used by git intelligence tools and version stamping)
-
-## Local Setup
-
-```bash
-git clone https://github.com/kunalmalvi/repoquiver.git
-cd repoquiver
-npm install
-```
 
 ## Running Verification Suites
 
-Before opening a pull request, run the full verification checks for the layers you modified:
+Before opening a pull request, run the verification checks for the layers you modified:
 
 ```bash
-# Go MCP server
+# Authoritative Go MCP server
+gofmt -l cmd internal pkg
 go vet ./...
 go test -race -count=1 ./...
 
-# Node.js MCP runtime, CLI, and React workbench
+# Optional workbench & thin client
 npm run lint     # tsc --noEmit
-npm test         # node:test unit & CLI integration tests
+npm test         # node:test unit & security tests
 npm run build    # Vite production bundle
 ```
 
-## Parity & Engineering Guidelines
+## Engineering & Security Standards
 
-1. **Tool Schema Parity**: If you add or modify an MCP tool, update:
-   - Go registration and handler in `internal/mcp/tools.go` and `internal/mcp/handlers.go`
-   - Node.js schema and execution in `server/toolSchemas.ts` and `server/engine.ts`
-   - Tool count assertions in `internal/mcp/mcp_test.go`, `server/engine.test.ts`, and `.github/workflows/ci.yml`
-   - Documentation in `API.md`, `README.md`, and `llms.txt`
-2. **Non-Destructive Harness Merging**: Any change to `internal/harness/installer.go` or `server/harnessConfig.ts` must preserve existing user MCP entries, hooks, and markdown prose outside `<!-- REPOQUIVER:AUTO:START/END -->` markers.
-3. **Path Security**: Every file or directory input accepted by an MCP tool or HTTP endpoint must be resolved and validated against the active workspace root.
+1. **Go-First Implementation**: Implement new intelligence, parser, graph, search, MCP tool/resource/prompt, and security features in Go (`internal/`, `cmd/repoquiver`) first. Do not build competing standalone intelligence features exclusively in TypeScript.
+2. **Honest Disclosures**: Keep documentation and tool outputs accurate regarding parser tiers (Tier 1 Go AST vs Tier 2/3 structural/regex), concept-expanded lexical search (not vector embeddings), approximate `~4 chars/token` estimates, and heuristic static checks.
+3. **Security Invariants**: Preserve workspace path + symlink confinement, secret file denylisting (`IsSecretFile` / `isSecretFile`), `[REDACTED]` redaction of hardcoded secret findings, SSRF URL validation, and non-destructive/reversible harness `init` & `uninstall`.
 4. **No Mock Data**: All tools, CLI commands, and workbench views must operate on real indexed workspace files and real git/analysis outputs.
 
 ## Pull Request Checklist
 
-- [ ] Go tests (`go test -race ./...`) pass with no warnings
-- [ ] Node.js checks (`npm run lint && npm test && npm run build`) pass
-- [ ] Documentation (`README.md`, `API.md`, `SETUP.md`, `CHANGELOG.md`, `llms.txt`) reflects all behavioral changes
+- [ ] `gofmt -l cmd internal pkg` is clean and `go vet ./...` passes
+- [ ] `go test -race -count=1 ./...` passes
+- [ ] `npm run lint && npm test && npm run build` passes (when touching JS/TS files)
+- [ ] Documentation (`README.md`, `API.md`, `SETUP.md`, `CHANGELOG.md`, `docs/`) updated for behavioral changes
 - [ ] Commits are scoped and clearly described

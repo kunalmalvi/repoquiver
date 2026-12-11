@@ -55,4 +55,45 @@ func TestAutoDetectAndNonDestructiveInstall(t *testing.T) {
 	if len(installed) < 2 {
 		t.Fatalf("expected installed harnesses >= 2, got %v", installed)
 	}
+
+	// Uninstall must remove RepoQuiver entries while preserving user-authored rules and other MCP servers.
+	unres, err := Uninstall(Options{ProjectRoot: root})
+	if err != nil {
+		t.Fatalf("Uninstall failed: %v", err)
+	}
+	if len(unres.CleanedFiles) == 0 && len(unres.RemovedFiles) == 0 {
+		t.Fatalf("expected files cleaned or removed, got %+v", unres)
+	}
+	afterClaude, err := os.ReadFile(filepath.Join(root, "CLAUDE.md"))
+	if err != nil {
+		t.Fatalf("CLAUDE.md should still exist with user content: %v", err)
+	}
+	if !strings.Contains(string(afterClaude), "# My Team Rules") || strings.Contains(string(afterClaude), "REPOQUIVER:AUTO:START") {
+		t.Fatalf("CLAUDE.md uninstall did not cleanly strip RepoQuiver block:\n%s", string(afterClaude))
+	}
+	afterMCP, err := os.ReadFile(filepath.Join(root, ".mcp.json"))
+	if err != nil {
+		t.Fatalf(".mcp.json should still exist with other server: %v", err)
+	}
+	if !strings.Contains(string(afterMCP), `"other"`) || strings.Contains(string(afterMCP), `"repoquiver"`) {
+		t.Fatalf(".mcp.json uninstall did not cleanly remove only repoquiver:\n%s", string(afterMCP))
+	}
+}
+
+func TestDryRunDoesNotWriteFiles(t *testing.T) {
+	root := t.TempDir()
+	res, err := Install(Options{
+		ProjectRoot: root,
+		Harness:     "universal",
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatalf("DryRun Install failed: %v", err)
+	}
+	if !res.DryRun || len(res.WrittenFiles) == 0 {
+		t.Fatalf("expected DryRun preview files, got %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatalf("DryRun must not write AGENTS.md")
+	}
 }

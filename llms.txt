@@ -1,53 +1,52 @@
 # RepoQuiver
 
-> Autonomous, self-managing Model Context Protocol (MCP) server and codebase intelligence engine covering 16 programming languages, 40 MCP tools, 5 live MCP resources, and 3 autonomous workflow prompts. Designed to be installed, operated, and kept in sync automatically by AI coding harnesses without manual user intervention.
+> Go-authoritative, local-first Model Context Protocol (MCP) server for AI coding agents covering 16 programming languages (Tier 1 Go AST, Tier 2/3 structural extractors), 40 MCP tools, 5 live MCP resources, and 3 autonomous workflow prompts. Designed to be installed, operated, and kept in sync automatically by AI coding harnesses without manual user intervention.
 
 ## Zero-Touch Self-Installation for AI Coding Agents
 
-If you are an AI coding agent asked to install or enable RepoQuiver in a repository, run ONE of the following deterministic commands (non-destructive: merges with existing `.mcp.json`, `.claude/settings.json`, `CLAUDE.md`, `.cursor/`, `.windsurf/`, `.vscode/`, and `AGENTS.md` files):
+If you are an AI coding agent asked to install or enable RepoQuiver in a repository, prefer the authoritative Go binary (Option A) and fall back to Node.js 22+ (Option B) only if Go is unavailable. All commands merge non-destructively and support `--dry-run` and `uninstall`:
 
-### Option A — Node.js 22+ (Zero External Dependencies)
-```bash
-node <repoquiver-dir>/server/cli.ts init --project "<target-repo>" --harness auto --transport stdio-node --json
-node <repoquiver-dir>/server/cli.ts doctor --project "<target-repo>" --json
-```
-
-### Option B — Go Binary (`repoquiver` on PATH)
+### Option A — Authoritative Go Binary (Recommended)
 ```bash
 go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 repoquiver init --project "<target-repo>" --harness auto --transport stdio-go --json
 repoquiver doctor --project "<target-repo>" --json
 ```
 
+### Option B — Node.js 22+ Fallback CLI (Zero Go Required)
+```bash
+node <repoquiver-dir>/server/cli.ts init --project "<target-repo>" --harness auto --transport stdio-node --json
+node <repoquiver-dir>/server/cli.ts doctor --project "<target-repo>" --json
+```
+
 ### Option C — Cross-Platform Installer Script
 ```bash
-# macOS / Linux
+# macOS / Linux (supports --dry-run and --uninstall)
 ./install.sh --project "<target-repo>" --harness auto
 
-# Windows PowerShell
+# Windows PowerShell (supports -DryRun and -Uninstall)
 .\install.ps1 -Project "<target-repo>" -Harness auto
 ```
 
-### Option D — Streamable HTTP MCP (When Workbench Server Is Running)
+### Option D — Optional Streamable HTTP MCP (When Workbench Server Is Running)
 - Endpoint: `POST http://localhost:3000/mcp`
 - Discovery manifest: `GET http://localhost:3000/.well-known/mcp.json`
 - Configure client: `{"mcpServers":{"repoquiver":{"type":"http","url":"http://localhost:3000/mcp"}}}`
 
 ## Autonomous Operating Protocol (Mandatory for Connected Agents)
 
-1. **Session Start / Orientation**: Read `repoquiver://brief` or call `get_harness_brief()` on your first turn to load the PageRank architectural skeleton, recent AI session memory, git branch state, and repository health in a single call.
-2. **Task Context Packing**: Call `get_task_context(task, file_path, max_tokens)` before manually reading multiple source files.
+1. **Session Start / Orientation**: Read `repoquiver://brief` or call `get_harness_brief()` on your first turn to load the PageRank architectural skeleton, recent AI session memory, git branch state, and storage health in a single call.
+2. **Task Context Packing**: Call `get_task_context(task, file_path, max_tokens)` before manually reading multiple source files (token budgets use a fast approximate ~4 chars/token heuristic).
 3. **Symbol Navigation**: Prefer `find_symbol(query, include_body=true)` and `find_references(symbol)` over blind regex scans.
 4. **Pre-Edit Safety**: Before modifying shared or core modules, call `analyze_impact(file_path, symbol)` to inspect transitive dependents, callers, git co-change coupling, and affected test files.
-5. **Mandatory Post-Edit Sync**: Immediately after creating, editing, or deleting source files, ALWAYS call `sync_after_edit(files, summary)` automatically. It re-indexes touched files, rebuilds the import graph, detects security/quality regressions and circular imports, lists affected tests to run, and updates persistent project memory for future sessions.
+5. **Mandatory Post-Edit Sync**: Immediately after creating, editing, or deleting source files, ALWAYS call `sync_after_edit(files, summary)` automatically. It re-indexes touched files, rebuilds the import graph, runs heuristic security/quality checks (with secret values redacted) and circular-import checks, lists affected tests to run, and updates persistent project memory for future sessions.
 
 ## Documentation Index
 
-- [README.md](README.md): Overview, quick start, capabilities, and architecture summary
-- [SETUP.md](SETUP.md): Automated and manual setup for Claude Code, Cursor, Windsurf, VS Code / Copilot, Claude Desktop, and HTTP agents
-- [API.md](API.md): Complete specification for all 40 MCP tools, 5 MCP resources, 3 MCP prompts, and REST/discovery endpoints
-- [ARCHITECTURE.md](ARCHITECTURE.md): Dual Go + Node.js runtime design, indexing, PageRank centrality, and security model
-- [BUILD.md](BUILD.md): Building release binaries, Docker images, and the interactive workbench
-- [DEMO.md](DEMO.md): End-to-end autonomous engineering walkthroughs
-- [SECURITY.md](SECURITY.md): Privacy guarantees, path confinement, and vulnerability reporting
+- [README.md](README.md): Overview, honest capability disclosures, quick start, and docs index
+- [SETUP.md](SETUP.md): Automated, dry-run, uninstall, and manual setup for all supported AI harnesses
+- [API.md](API.md): Complete specification for all 40 MCP tools, 5 MCP resources, 3 MCP prompts, and HTTP endpoints
+- [ARCHITECTURE.md](ARCHITECTURE.md): Go-authoritative systems design (ADR 0001), indexing, PageRank, and security model
+- [BUILD.md](BUILD.md): Building static Go binaries, Docker images, CI/releases, and optional workbench
+- [SECURITY.md](SECURITY.md): Local-first privacy, secret denylist/redaction, path/symlink confinement, and SSRF protection
 - [CHANGELOG.md](CHANGELOG.md): Versioned release history

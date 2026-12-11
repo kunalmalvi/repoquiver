@@ -229,7 +229,7 @@ func TestOutputIsCapped(t *testing.T) {
 // messages over a byte stream.
 func TestStdioProtocol(t *testing.T) {
 	setupProject(t)
-	mcpServer := server.NewMCPServer("test", "0", server.WithToolCapabilities(false), server.WithResourceCapabilities(false, true), server.WithInstructions(Instructions))
+	mcpServer := server.NewMCPServer("test", "0", server.WithToolCapabilities(false), server.WithResourceCapabilities(false, true), server.WithPromptCapabilities(true), server.WithInstructions(Instructions))
 	if err := RegisterTools(mcpServer, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -284,6 +284,26 @@ func TestStdioProtocol(t *testing.T) {
 		t.Fatalf("search over stdio: %s", content)
 	}
 
+	send(map[string]interface{}{"jsonrpc": "2.0", "id": 4, "method": "resources/list"})
+	resources := receive(4)["result"].(map[string]interface{})["resources"].([]interface{})
+	if len(resources) != 5 {
+		t.Fatalf("resources/list returned %d resources, want 5", len(resources))
+	}
+
+	send(map[string]interface{}{"jsonrpc": "2.0", "id": 5, "method": "prompts/list"})
+	prompts := receive(5)["result"].(map[string]interface{})["prompts"].([]interface{})
+	if len(prompts) != 3 {
+		t.Fatalf("prompts/list returned %d prompts, want 3", len(prompts))
+	}
+
+	send(map[string]interface{}{"jsonrpc": "2.0", "id": 6, "method": "prompts/get", "params": map[string]interface{}{
+		"name": "safe-change-workflow", "arguments": map[string]interface{}{"file_path": "store/store.go", "symbol": "Save"}}})
+	promptResp := receive(6)["result"].(map[string]interface{})
+	messages := promptResp["messages"].([]interface{})
+	if len(messages) == 0 {
+		t.Fatalf("prompts/get returned no messages: %v", promptResp)
+	}
+
 	cancel()
 	_ = clientOut.Close()
 	_ = clientIn.Close()
@@ -291,6 +311,21 @@ func TestStdioProtocol(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("stdio server did not stop")
+	}
+}
+
+func TestSecretFilesAreBlocked(t *testing.T) {
+	root := setupProject(t)
+	writeProjectFile(t, root, ".env", "API_KEY=supersecretvalue1234567890\n")
+	writeProjectFile(t, root, "server.key", "-----BEGIN PRIVATE KEY-----\nabc\n")
+
+	for _, secretFile := range []string{".env", "server.key"} {
+		if text, isErr := call(t, handleAnalyzeCode, map[string]interface{}{"file_path": secretFile}); !isErr {
+			t.Fatalf("analyze_code must reject secret file %s, got: %s", secretFile, text)
+		}
+		if text, isErr := call(t, handleGetCodeSummary, map[string]interface{}{"file_path": secretFile}); !isErr {
+			t.Fatalf("get_code_summary must reject secret file %s, got: %s", secretFile, text)
+		}
 	}
 }
 
@@ -411,5 +446,3 @@ func TestGitReviewBlameAndHotspotsTools(t *testing.T) {
 		t.Fatalf("sync_after_edit failed (err=%v):\n%s", isErr, syncOut)
 	}
 }
-
-

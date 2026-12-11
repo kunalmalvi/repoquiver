@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 64" fill="none">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0F172A"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" stroke="#1E293B" stroke-width="1.5"/>
+  <path d="M20 44V22L32 15L44 22V44L32 50L20 44Z" stroke="#334155" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M32 15V50" stroke="#14B8A6" stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M24 27L32 22L40 27" stroke="#5EEAD4" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 37L32 32L40 37" stroke="#14B8A6" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="15" r="3" fill="#5EEAD4"/>
+  <circle cx="20" cy="22" r="2.5" fill="#94A3B8"/>
+  <circle cx="44" cy="22" r="2.5" fill="#94A3B8"/>
+  <circle cx="32" cy="50" r="3" fill="#14B8A6"/>
+  <text x="74" y="40" fill="#0F172A" font-family="system-ui, -apple-system, 'Segoe UI', Inter, sans-serif" font-size="28" font-weight="700" letter-spacing="-0.6">Repo<tspan fill="#0D9488">Quiver</tspan></text>
+</svg>

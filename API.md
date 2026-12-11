@@ -268,9 +268,9 @@ Stored under `<project>/.repoquiver/` and preserved across restarts.
 
 | Tool | Required Params | Optional Params (Defaults) | Description |
 |------|-----------------|----------------------------|-------------|
-| `estimate_tokens` | `text` | — | Estimate token count (~4 chars/token) |
-| `optimize_context` | `text` | `max_tokens` (`32000`), `level` (`low`\|`medium`\|`high`, default `medium`) | Strip decorative comments/blank lines and trim cleanly to token budget |
-| `get_token_stats` | — | — | Indexed file count, total size, tokens by language, largest files, persistence status |
+| `estimate_tokens` | `text` | — | Fast approximate token heuristic (~4 chars/token; not model-specific BPE) |
+| `optimize_context` | `text` | `max_tokens` (`32000`), `level` (`low`\|`medium`\|`high`, default `medium`) | Strip decorative comments/blank lines and trim cleanly to an approximate token budget |
+| `get_token_stats` | — | — | Indexed file count, total size, approximate tokens by language, largest files, persistence status (including explicit `DEGRADED (memory-only)` disclosure) |
 
 ---
 
@@ -298,31 +298,33 @@ Stored in `HISTORY_DIR` across repositories on the machine.
 
 ## MCP Resources (5)
 
+All 5 live MCP resources are implemented natively in the **authoritative Go core** (`internal/mcp`) and delegated automatically by the optional thin workbench client:
+
 | URI | MIME Type | Runtimes | Purpose |
 |-----|-----------|----------|---------|
-| `repoquiver://brief` | `text/markdown` | Go stdio & Node HTTP/stdio | Zero-input autonomous startup brief (PageRank map, AI memory, git status, health) |
-| `repoquiver://repo-map` | `text/plain` | Go stdio & Node HTTP/stdio | Token-budgeted architectural skeleton ranked by centrality |
-| `repoquiver://audit` | `application/json` | Node HTTP/stdio | Full JSON security/quality findings, complexity hotspots, circular import cycles, orphan files |
-| `repoquiver://sync-history` | `application/json` | Node HTTP/stdio | Recent auto-watch and `sync_after_edit` verification events |
-| `repoquiver://git-status` | `text/plain` | Node HTTP/stdio | Active git branch, remotes, and uncommitted working tree files |
+| `repoquiver://brief` | `text/markdown` | Go core & Thin client | Zero-input autonomous startup brief (PageRank map, AI memory, git status, storage health) |
+| `repoquiver://repo-map` | `text/plain` | Go core & Thin client | Token-budgeted architectural skeleton ranked by centrality |
+| `repoquiver://audit` | `application/json` | Go core & Thin client | Full JSON heuristic findings (secrets redacted), complexity hotspots, circular import cycles, orphan files |
+| `repoquiver://sync-history` | `application/json` | Go core & Thin client | Recent auto-watch and `sync_after_edit` verification events |
+| `repoquiver://git-status` | `text/plain` | Go core & Thin client | Active git branch, remotes, and uncommitted working tree files |
 
 ---
 
 ## MCP Prompts (3)
 
-Available in the Node HTTP/stdio MCP runtime via `prompts/list` and `prompts/get`:
+All 3 autonomous workflow prompts are served natively via `prompts/list` and `prompts/get` in the **authoritative Go core** (`internal/mcp`) and delegated by the optional thin workbench client:
 
 | Name | Arguments | Purpose |
 |------|-----------|---------|
 | `autonomous-start` | `task` (required) | Injects the live repository brief and autonomous operating instructions for a new task |
 | `safe-change-workflow` | `file_path` (required), `symbol` (optional) | Runs pre-edit impact analysis followed by mandatory post-edit `sync_after_edit` |
-| `post-edit-sync` | `summary` (required) | Runs immediate post-edit graph refresh, regression/cycle checks, and memory persistence |
+| `post-edit-sync` | `summary` (required) | Runs immediate post-edit graph refresh, heuristic regression/cycle checks, and memory persistence |
 
 ---
 
-## Discovery & Workbench HTTP API
+## Discovery & Optional Workbench HTTP API
 
-Served by `server.ts` (default `http://localhost:3000`):
+Served by `server.ts` (default `http://localhost:3000`; bridges to Go core when `repoquiver` binary is available):
 
 | Method & Path | Purpose |
 |---------------|---------|
@@ -330,15 +332,15 @@ Served by `server.ts` (default `http://localhost:3000`):
 | `GET /mcp` | Human- and machine-readable HTTP MCP endpoint summary |
 | `GET /.well-known/mcp.json` | Standard MCP discovery manifest (transports, CLI auto-install commands, capabilities) |
 | `GET /llms.txt` | Machine-readable AI agent self-install and operating specification |
-| `GET /api/health` | Readiness, active workspace, engine mode (`native-engine` or `go-mcp`), version (`1.3.0`), tool count (`40`), auto-watch status |
+| `GET /api/health` | Readiness, active workspace, engine mode (`go-mcp` / `native-engine`), `engineModeLabel`, version (`1.4.0`), tool/resource/prompt counts (`40/5/3`), auto-watch status |
 | `GET /api/tools` | JSON Schema catalog of all 40 MCP tools |
 | `POST /api/tools/:name` | Execute any tool (`{ "arguments": { ... } }`) |
-| `GET /api/file?path=...` | Read a workspace-confined source file with extracted symbols and dependency edges |
-| `GET /api/audit` | Full repository audit (findings, complexity hotspots, import cycles, orphan modules) |
+| `GET /api/file?path=...` | Read a workspace-confined, non-secret source file with extracted symbols and dependency edges |
+| `GET /api/audit` | Full repository audit (redacted heuristic findings, complexity hotspots, import cycles, orphan modules) |
 | `GET /api/harness?transport=...` | Harness detection status, generated configs/rules/hooks, CLI init command, AI self-install prompt, sync journal |
 | `POST /api/harness/install` | Non-destructively install one harness (`claude`, `cursor`, `windsurf`, `vscode`, `universal`) |
 | `POST /api/harness/install-auto` | Auto-detect and install (`mode: "auto"`) or install all 5 harnesses (`mode: "all"`) |
 | `POST /api/harness/sync` | Post-edit sync webhook (used by HTTP `PostToolUse` hooks or CI scripts) |
 | `GET /api/workspaces` | List local and cloned workspaces |
 | `POST /api/workspaces/switch` | Switch active workspace directory |
-| `POST /api/workspaces/clone` | Shallow-clone a public `https://` Git repository for live inspection |
+| `POST /api/workspaces/clone` | SSRF-hardened shallow clone of a public `https://` Git repository for live inspection |

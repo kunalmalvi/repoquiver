@@ -4,41 +4,44 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-11
+
+### Added
+- **Authoritative Go Core MCP Parity (40 Tools · 5 Live Resources · 3 Workflow Prompts)**:
+  - Completed Go MCP parity by adding `repoquiver://audit`, `repoquiver://sync-history`, and `repoquiver://git-status` resources plus `autonomous-start`, `safe-change-workflow`, and `post-edit-sync` workflow prompts in `internal/mcp`.
+  - Added deterministic local import cycle detection (`internal/indexer/audit.go`) and thread-safe sync event history tracking in the Go core.
+  - Added reversible `uninstall` subcommand and `--dry-run` preview mode in both Go (`internal/harness`, `cmd/repoquiver`) and Node (`server/harnessConfig.ts`, `server/cli.ts`), plus installer script flags (`--dry-run`, `--uninstall` in `install.sh`; `-DryRun`, `-Uninstall` in `install.ps1`).
+  - Expanded `doctor` diagnostics with Go runtime version, OS/arch, storage persistence status, local import cycle count, and full 40/5/3 MCP surface counts.
+- **Security Hardening**:
+  - Secret and credential file denylist (`IsSecretFile` / `isSecretFile`) excluding `.env`, private keys, and auth configs from indexing and direct file reads.
+  - Automatic `[REDACTED]` value redaction for `HardcodedSecret` static findings in both Go and TypeScript.
+  - Symlink realpath escape validation (`fs.realpathSync`) in TypeScript workspace path resolution matching Go's `filepath.EvalSymlinks`.
+  - Strict SSRF protection on optional workbench Git cloning (`validateGitRepoUrl`) blocking private/RFC 1918 IPs, link-local metadata, loopback, embedded credentials, and non-HTTPS schemes, plus `GIT_TERMINAL_PROMPT=0`.
+- **Architecture, Engineering, Security & Brand Documentation**:
+  - Formalized [ADR 0001](docs/adr/0001-authoritative-engine.md) designating Go as the single authoritative intelligence engine and the React workbench as an optional thin local client.
+  - Created original geometric vector SVG brand assets (`brand/` and `public/favicon.svg`) and brand guidelines.
+  - Added engineering audit, language support matrix (Tier 1–3), feature completeness, benchmark methodology, threat model, privacy, path confinement, architecture deep-dives, per-harness integration guides, release process, and automated GitHub release workflow (`.github/workflows/release.yml`).
+
+### Changed
+- **Optional Workbench Thin-Client Delegation**: `server/mcpBridge.ts` now auto-discovers `repoquiver` on `PATH` / `./bin/repoquiver` / `REPOQUIVER_BIN`, delegates `resources/read` and `prompts/get` to the Go core when active, and transparently displays the active runtime mode (`Go Authoritative Core` vs `TS Fallback Preview`) in the workbench sidebar.
+- **Honest Engineering Disclosures**: Explicitly surfaced approximate token estimation (`~4 chars/token`, not BPE), concept-expanded lexical search (not vector embeddings), Tier 1–3 parser boundaries, heuristic static analysis disclaimers, and `DEGRADED (memory-only)` storage warnings when BadgerDB falls back to memory.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added
-- **Zero-Touch AI Harness Bootstrapper (`init`, `sync`, `doctor`)**:
-  - Unified CLI subcommands in both Go (`repoquiver init|sync|doctor`) and Node.js (`node server/cli.ts init|sync|doctor|serve`, exposed via `package.json` `bin`).
-  - Automatic detection of installed AI harnesses (`--harness auto`) across Claude Code, Cursor, Windsurf, VS Code / Copilot, and Universal (`AGENTS.md`), plus non-destructive JSON and marked-markdown merging.
-  - Cross-platform zero-touch installer scripts (`install.sh` and `install.ps1`).
-- **Machine-Readable AI Agent Discovery**:
-  - Root `llms.txt` and live `GET /llms.txt`, `GET /.well-known/mcp.json`, and `GET /mcp` discovery endpoints.
-  - Offline-capable transport-aware Claude Code `PostToolUse` hooks (`repoquiver sync` / `node server/cli.ts sync` for stdio transports, webhook for HTTP transport).
-- **Autonomous Lifecycle MCP Tools, Resources, and Prompts**:
-  - Added `get_harness_brief` and `sync_after_edit` (bringing the MCP surface to **40 tools**).
-  - Added **5 live MCP resources** (`repoquiver://brief`, `repoquiver://repo-map`, `repoquiver://audit`, `repoquiver://sync-history`, `repoquiver://git-status`; core 2 also built into the Go stdio server).
-  - Added **3 autonomous MCP prompts** (`autonomous-start`, `safe-change-workflow`, `post-edit-sync`).
-- **Streamable HTTP MCP & Interactive Workbench**:
-  - Express + Vite server exposing `POST /mcp`, REST endpoints, and a 9-view React workbench including an **AI Harness** bootstrap & protocol verifier view.
-  - Zero-dependency 16-language TypeScript native engine (`server/engine.ts`) and standalone Node.js stdio server (`server/mcpStdio.ts`).
-
-### Changed
-- Enabled live filesystem auto-watching (`--watch` / `WATCH`) **by default (`true`)** in both the Go binary and Node.js runtime; pass `--watch=false` or `WATCH=false` to disable.
-- Updated CI workflow (`.github/workflows/ci.yml`) to verify all 40 tools across Linux, macOS, and Windows plus Node.js typecheck, unit tests, and workbench build.
+- Zero-touch AI harness bootstrapper (`init`, `sync`, `doctor`), `llms.txt`, `/.well-known/mcp.json`, offline `PostToolUse` hooks, `get_harness_brief`, `sync_after_edit`, Streamable HTTP `/mcp`, and interactive 9-view React workbench.
+- Enabled live filesystem watching (`--watch=true`) by default.
 
 ## [1.2.0] - 2026-12-06
 
 ### Added
 - Architectural navigation, impact, and review tools: `get_repo_map`, `find_symbol`, `find_references`, `analyze_impact`, `review_changes`, `get_git_blame`, and `get_code_hotspots`.
-- Expanded multi-language parser coverage to **16 languages** (`generic_parser.go`) alongside `tsconfig.json` path alias resolution.
-- Expanded static security/quality pattern checks (command injection, insecure TLS, weak cryptography, swallowed errors, unclosed resources, deep nesting, cyclomatic complexity).
+- Expanded multi-language parser coverage to 16 languages plus `tsconfig.json` path alias resolution.
 
 ## [1.1.0] - 2026-11-28
 
 ### Added
-- Token-budgeted `get_task_context` packer with 1-hop import graph expansion and full/excerpt/outline fallback tiers.
-- Automatic staleness refresh (`--refresh-interval`) and optional `fsnotify` watcher.
-- Persistent per-project sessions and cross-project history index.
+- Token-budgeted `get_task_context` packer with 1-hop import graph expansion, automatic staleness refresh (`--refresh-interval`), persistent sessions, and cross-project history.
 
 ## [1.0.0] - 2026-11-15
 

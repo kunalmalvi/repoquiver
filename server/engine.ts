@@ -488,6 +488,53 @@ interface SecurityPatternFinding {
   content: string;
 }
 
+const SECRET_TOKEN_REDACT_RE =
+  /(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)/g;
+const SECRET_QUOTED_REDACT_RE = /([=:]\s*)(['"])([^'"\s]{8,})(['"])/g;
+
+function redactSecretLine(line: string): string {
+  const redacted = line
+    .replace(SECRET_TOKEN_REDACT_RE, '[REDACTED]')
+    .replace(SECRET_QUOTED_REDACT_RE, '$1$2[REDACTED]$4');
+  return redacted === line ? '[REDACTED secret value]' : redacted;
+}
+
+export function isSecretFile(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').trim();
+  if (!normalized || normalized === '.') return false;
+  const base = path.posix.basename(normalized).toLowerCase();
+  if (base === '.env.example' || base === '.env.sample' || base === '.env.template') {
+    return false;
+  }
+  if (base === '.env' || base.startsWith('.env.')) return true;
+  if (
+    base === '.npmrc' ||
+    base === '.pypirc' ||
+    base === '.netrc' ||
+    base === '.dockercfg' ||
+    base === '.htpasswd' ||
+    base === 'id_rsa' ||
+    base.startsWith('id_rsa.') ||
+    base === 'id_ed25519' ||
+    base.startsWith('id_ed25519.') ||
+    base === 'id_ecdsa' ||
+    base === 'id_dsa' ||
+    base === 'credentials.json' ||
+    base === 'secrets.json' ||
+    base === 'secrets.yaml' ||
+    base === 'secrets.yml' ||
+    base === 'secrets.toml'
+  ) {
+    return true;
+  }
+  if (base.startsWith('service-account') && base.endsWith('.json')) return true;
+  const ext = path.posix.extname(base).toLowerCase();
+  if (ext === '.pem' || ext === '.key' || ext === '.p12' || ext === '.pfx' || ext === '.jks' || ext === '.keystore') {
+    return true;
+  }
+  return false;
+}
+
 function scanPatterns(content: string): SecurityPatternFinding[] {
   const findings: SecurityPatternFinding[] = [];
   const rules: Array<{
@@ -545,12 +592,13 @@ function scanPatterns(content: string): SecurityPatternFinding[] {
     const line = lines[i];
     for (const rule of rules) {
       if (rule.re.test(line)) {
+        const snippet = rule.pattern === 'HardcodedSecret' ? redactSecretLine(line.trim()) : line.trim();
         findings.push({
           category: rule.category,
           severity: rule.severity,
           pattern: rule.pattern,
           line: i + 1,
-          content: line.trim().slice(0, 160),
+          content: snippet.slice(0, 160),
         });
       }
     }
@@ -771,11 +819,21 @@ export class NativeRepoQuiverEngine {
     if (!fs.existsSync(candidate)) {
       throw new Error(`Path does not exist: ${inputPath}`);
     }
-    const stat = fs.statSync(candidate);
+    const realRoot = fs.realpathSync(this.root);
+    const realCandidate = fs.realpathSync(candidate);
+    const realRel = path.relative(realRoot, realCandidate);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new Error(`Path escapes project root via symlink: ${inputPath}`);
+    }
+    const stat = fs.statSync(realCandidate);
     if (!allowDirectory && stat.isDirectory()) {
       throw new Error(`Expected a file, got directory: ${inputPath}`);
     }
-    return { abs: candidate, rel: rel === '' ? '.' : toPosix(rel) };
+    const posixRel = rel === '' ? '.' : toPosix(rel);
+    if (!allowDirectory && isSecretFile(posixRel)) {
+      throw new Error(`Access denied for sensitive credential/secret file: ${posixRel}`);
+    }
+    return { abs: realCandidate, rel: posixRel };
   }
 
   ensureIndexed(force = false): {
@@ -822,6 +880,7 @@ export class NativeRepoQuiverEngine {
 
         const absPath = path.join(dir, entry.name);
         const relPath = toPosix(path.relative(this.root, absPath));
+        if (isSecretFile(relPath)) continue;
         let stat: fs.Stats;
         try {
           stat = fs.statSync(absPath);

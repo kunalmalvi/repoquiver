@@ -1,0 +1,29 @@
+# RepoQuiver Threat Model
+
+## Scope & Assets Protected
+
+RepoQuiver executes locally inside a developer workstation or CI environment with read access to a single target repository and write access to its own local index/memory directories (`.repoquiver/`, `~/.repoquiver/`) and opt-in harness config files (`repoquiver init`).
+
+**Protected Assets:**
+1. Host filesystem outside the configured `PROJECT_PATH`.
+2. Repository secrets and credentials (`.env`, private keys, tokens, `.npmrc`, `credentials.json`).
+3. Localhost / RFC1918 / cloud-metadata network services reachable from the optional web workbench backend.
+4. User-authored AI harness configuration files (`CLAUDE.md`, `.mcp.json`, `.claude/settings.json`, `AGENTS.md`, etc.).
+
+## Threat Matrix & Mitigations
+
+| Threat | Attack Vector | Mitigation Implemented | Verified Where |
+| :--- | :--- | :--- | :--- |
+| **Path Traversal** | `../../etc/passwd` or absolute path outside `PROJECT_PATH` passed to MCP tools or `/api/file` | Canonical path resolution (`filepath.Clean` + `filepath.Rel` in Go; `path.resolve` + `path.relative` in TS) rejecting any `..` escape | `internal/mcp/runtime.go`, `server/engine.ts`, unit tests |
+| **Symlink Escape** | Symlink inside workspace pointing to `/etc/shadow` or `~/.ssh/id_rsa` | `filepath.EvalSymlinks` (Go) and `fs.realpathSync` (TS) verified against canonicalized workspace root | `internal/mcp/runtime.go`, `server/engine.ts`, unit tests |
+| **Secret File Exfiltration** | Agent or UI requests `.env`, `.env.local`, `server.key`, `id_rsa`, `.npmrc`, `credentials.json` | Explicit secret-file denylist in BOTH indexer discovery and direct file-read handlers | `internal/indexer/discover.go`, `internal/mcp/runtime.go`, `server/engine.ts`, unit tests |
+| **Secret Leakage via Static Findings** | `HardcodedSecret` detector prints the literal API key / token in tool output | Automatic redaction replacing matched secret values with `[REDACTED]` before formatting findings | `internal/smartsearch/pattern.go`, `server/engine.ts`, unit tests |
+| **SSRF via Git Clone Import** | Workbench user/API submits `https://169.254.169.254/...`, `https://127.0.0.1/...`, `https://[::1]/...`, `https://10.0.0.1/...`, or `https://user:pass@host/repo` | Strict `validateGitRepoUrl`: HTTPS only, rejects embedded credentials, loopback, `0.0.0.0`, IPv6 private/loopback, RFC1918, `169.254.*`, `.local`, `.internal`; invokes `git` with `execFile` (`--` separator, `GIT_TERMINAL_PROMPT=0`, no shell) | `server/mcpBridge.ts`, `server/engine.test.ts` |
+| **Command Injection via Git Arguments** | Malicious ref or file path starting with `-` (e.g. `--upload-pack=...`) | Argument validation rejecting leading `-`, null bytes, and control chars; `exec.Command` / `execFile` without shell interpolation; `--` path separator | `internal/git/analyzer.go`, `server/engine.ts`, `server/mcpBridge.ts` |
+| **Destructive Harness Config Overwrite** | `repoquiver init` clobbering user's existing `.mcp.json` or `CLAUDE.md` | Non-destructive JSON key merge, bounded `<!-- REPOQUIVER:AUTO:START/END -->` markdown blocks, `--dry-run`, backup support, and clean `repoquiver uninstall` | `internal/harness/installer.go`, `server/harnessConfig.ts`, unit tests |
+| **Context Bomb / Memory Exhaustion** | Huge generated files or massive diffs crashing MCP transport | `1 MiB` index file cap, `5 MiB` analysis read cap, `50,000` file cap, `100,000` rune response cap (`60,000` for diffs) | `internal/indexer/discover.go`, `internal/mcp/handlers.go` |
+
+## Residual Risks & Operational Guidance
+
+- The optional React workbench (`npm run dev` / `server.ts`) is designed for **local single-user use on `localhost:3000`** and does not implement multi-tenant authentication. Do not expose port 3000 directly to untrusted public networks.
+- Static analysis rules (`analyze_code`, `detect_patterns`, `sync_after_edit`) are **heuristic checks** and do not replace dedicated SAST, secret-scanning pre-commit hooks, or dependency auditing tools.

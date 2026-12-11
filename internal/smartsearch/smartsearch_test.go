@@ -24,10 +24,21 @@ func load() {
 	_ = data
 }
 `
-	found := patternsFound(NewPatternDetector().AnalyzeFile(source))
+	matches := NewPatternDetector().AnalyzeFile(source)
+	found := patternsFound(matches)
 	for _, want := range []string{"HardcodedSecret", "ErrorNotReturned", "UnclosedResource"} {
 		if found[want] == 0 {
 			t.Fatalf("expected %s, got %v", want, found)
+		}
+	}
+	for _, m := range matches {
+		if m.Pattern == "HardcodedSecret" {
+			if strings.Contains(m.Content, "sk-1234567890abcdefghijklmnop") {
+				t.Fatalf("HardcodedSecret leaked raw secret value: %s", m.Content)
+			}
+			if !strings.Contains(m.Content, "[REDACTED]") {
+				t.Fatalf("HardcodedSecret must redact secret value: %s", m.Content)
+			}
 		}
 	}
 }
@@ -190,4 +201,3 @@ func run(user string) {
 		t.Fatalf("expected complexity & duplicate findings, got %+v", refs)
 	}
 }
-

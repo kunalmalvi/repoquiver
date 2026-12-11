@@ -93,10 +93,10 @@ go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 
 ```bash
 # macOS / Linux
-VERSION=1.3.0 ./build.sh
+VERSION=1.4.0 ./build.sh
 
 # Windows PowerShell
-.\build.ps1 -Version 1.3.0
+.\build.ps1 -Version 1.4.0
 ```
 
 Produces 6 static artifacts:
@@ -108,7 +108,7 @@ dist/repoquiver-<version>-<os>-<arch>[.exe]
 ### Explicit Version Stamping
 
 ```bash
-go build -ldflags "-s -w -X main.version=1.3.0" -o repoquiver ./cmd/repoquiver
+go build -trimpath -ldflags "-s -w -X main.version=1.4.0" -o repoquiver ./cmd/repoquiver
 ```
 
 ---
@@ -119,7 +119,7 @@ go build -ldflags "-s -w -X main.version=1.3.0" -o repoquiver ./cmd/repoquiver
 FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /out/repoquiver ./cmd/repoquiver
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/repoquiver ./cmd/repoquiver
 
 FROM alpine:3.20
 RUN apk add --no-cache git
@@ -139,10 +139,10 @@ docker run --rm -i \
 
 ---
 
-## 4. Continuous Integration
+## 4. Continuous Integration & Automated Releases
 
-`.github/workflows/ci.yml` executes three verification jobs:
-
-1. **Go Matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: `go mod verify`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...`, `go test -race -count=1 ./...` (Linux), plus a binary smoke test confirming `--version` and **40** registered tools.
-2. **Workbench (`ubuntu-latest`, Node.js 22)**: `npm ci`, `npm run lint`, `npm test`, `npm run build`.
-3. **`go install` Verification (on push)**: Installs the pushed commit via `go install` and verifies `--version` and **40** tools.
+- **CI (`.github/workflows/ci.yml`)**:
+  1. **Go Authoritative Core (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: `go mod verify`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...`, `go test -race -count=1 ./...` (Linux), plus binary smoke tests verifying `--version`, **40** tools, `doctor --json`, and `init --dry-run --json`.
+  2. **Optional Workbench (`ubuntu-latest`, Node.js 22)**: `npm install --no-audit --no-fund`, `npm run lint`, `npm test`, `npm run build`.
+  3. **`go install` Verification (on push)**: Installs the pushed commit via `go install` and verifies `--version` and **40** tools.
+- **Releases (`.github/workflows/release.yml`)**: Pushing a `v*` tag compiles all 6 static Go binaries (`linux/darwin/windows` × `amd64/arm64`), generates `checksums.txt`, and publishes a GitHub Release. See [docs/releases/release-process.md](docs/releases/release-process.md).

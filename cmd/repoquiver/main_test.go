@@ -23,6 +23,9 @@ func TestInvalidProjectFailsFast(t *testing.T) {
 func TestInitSyncAndDoctorSubcommands(t *testing.T) {
 	t.Setenv("HISTORY_DIR", t.TempDir())
 	root := t.TempDir()
+	if code := run([]string{"init", "--project", root, "--harness", "universal", "--dry-run", "--json"}); code != 0 {
+		t.Fatalf("init --dry-run returned %d, want 0", code)
+	}
 	if code := run([]string{"init", "--project", root, "--harness", "universal", "--json"}); code != 0 {
 		t.Fatalf("init returned %d, want 0", code)
 	}
@@ -31,5 +34,8 @@ func TestInitSyncAndDoctorSubcommands(t *testing.T) {
 	}
 	if code := run([]string{"sync", "--project", root, "--summary", "cli test"}); code != 0 {
 		t.Fatalf("sync returned %d, want 0", code)
+	}
+	if code := run([]string{"uninstall", "--project", root, "--json"}); code != 0 {
+		t.Fatalf("uninstall returned %d, want 0", code)
 	}
 }

@@ -18,25 +18,31 @@ Automatically detects Go 1.23+ or Node.js 22+, installs RepoQuiver, configures e
 .\install.ps1 -Project "C:\path\to\your\repo" -Harness auto
 ```
 
-### Option B: Unified CLI (`init` + `doctor`)
+### Option B: Unified CLI (`init`, `doctor`, `uninstall`)
 
-Use either the Go binary or the zero-dependency Node.js CLI directly:
+Use the **authoritative Go binary** directly (or the Node.js 22+ fallback CLI if Go is not installed):
 
 ```bash
-# Go binary (after: go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest)
+# Go binary (recommended — authoritative core)
+go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
+repoquiver init --project /path/to/your/repo --harness auto --dry-run
 repoquiver init --project /path/to/your/repo --harness auto
 repoquiver doctor --project /path/to/your/repo
 
-# Node.js 22+ (no Go toolchain required)
+# Cleanly remove RepoQuiver entries anytime without touching other user settings
+repoquiver uninstall --project /path/to/your/repo --harness all
+
+# Node.js 22+ fallback (no Go toolchain required)
 node /path/to/repoquiver/server/cli.ts init --project /path/to/your/repo --harness auto
 node /path/to/repoquiver/server/cli.ts doctor --project /path/to/your/repo
+node /path/to/repoquiver/server/cli.ts uninstall --project /path/to/your/repo --harness all
 ```
 
 **Supported `--harness` values:** `auto` (default — detects installed harnesses on the host & workspace plus `AGENTS.md`), `all` (configures all 5 harnesses), `claude`, `cursor`, `windsurf`, `vscode`, `universal`.
 
-**Supported `--transport` values:** `stdio-node` (default in Node CLI), `stdio-go` (default in Go CLI), `http` (requires `--server-url`, default `http://localhost:3000`).
+**Supported `--transport` values:** `stdio-go` (recommended, default in Go CLI), `stdio-node` (fallback in Node CLI), `http` (requires `--server-url`, default `http://localhost:3000`).
 
-### Option C: Live Web Workbench One-Click Bootstrap
+### Option C: Optional Web Workbench One-Click Bootstrap
 
 Start the workbench (`npm run dev`), open `http://localhost:3000`, navigate to **AI Harness**, select your transport, and click **Auto-Detect & Install** (or **Install All 5**).
 
@@ -44,16 +50,19 @@ Start the workbench (`npm run dev`), open `http://localhost:3000`, navigate to *
 
 Point any AI coding agent with terminal/file tools to [`llms.txt`](llms.txt) (or `http://localhost:3000/llms.txt` when the server is running):
 
-> Read `llms.txt`, run `init --project . --harness auto --json` and `doctor --project . --json`, then operate RepoQuiver autonomously (`get_harness_brief`, `analyze_impact`, `sync_after_edit`) on every task.
+> Read `llms.txt`, run `repoquiver init --project . --harness auto --json` and `repoquiver doctor --project . --json`, then operate RepoQuiver autonomously (`get_harness_brief`, `analyze_impact`, `sync_after_edit`) on every task.
 
 ---
 
-## 2. How Non-Destructive Merging Works
+## 2. Non-Destructive Merging & Reversible Uninstall
 
-Running `repoquiver init` or clicking **Install** in the workbench never overwrites your existing setup:
+Running `repoquiver init` or `repoquiver uninstall` never overwrites unrelated user configuration:
 
-- **JSON configs** (`.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`): merges only the `repoquiver` server entry and deduplicates only RepoQuiver's `PostToolUse` hook, preserving all other MCP servers and hooks.
-- **Markdown rules** (`CLAUDE.md`, `.windsurfrules`, `.github/copilot-instructions.md`, `AGENTS.md`): updates only the section bounded by `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`, leaving all custom team notes intact.
+- **Dry-Run Preview**: Pass `--dry-run` to inspect every file that would be touched without writing to disk.
+- **JSON configs** (`.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`): `init` merges only the `repoquiver` server entry and deduplicates RepoQuiver's `PostToolUse` hook; `uninstall` removes only those entries while leaving all other MCP servers and hooks intact.
+- **Markdown rules** (`CLAUDE.md`, `.windsurfrules`, `.github/copilot-instructions.md`, `AGENTS.md`): `init` updates only the section bounded by `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`; `uninstall` removes only that marked block (and `.cursor/rules/repoquiver.mdc`), preserving all custom team notes.
+
+See per-harness guides in [`docs/integrations/`](docs/integrations/claude-code.md).
 
 ---
 
@@ -216,7 +225,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
   | node server/mcpStdio.ts --project /path/to/your/repo
 ```
 
-Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.3.0"}` and **40** registered tools.
+Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.4.0"}` and **40** registered tools, **5** live resources, and **3** workflow prompts.
 
 ---
 

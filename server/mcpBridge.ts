@@ -34,10 +34,71 @@ export interface WorkspaceEntry {
   repoUrl?: string;
 }
 
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.arpa')
+  ) {
+    return true;
+  }
+
+  // IPv6 private/link-local/mapped ranges
+  if (host.includes(':')) {
+    if (
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('fe8') ||
+      host.startsWith('fe9') ||
+      host.startsWith('fea') ||
+      host.startsWith('feb') ||
+      host.startsWith('::ffff:')
+    ) {
+      return true;
+    }
+    return true; // Reject raw IPv6 literals for public git repository cloning
+  }
+
+  // IPv4 literal check (decimal or dotted-quad)
+  if (/^\d+$/.test(host)) return true;
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((n) => Number(n));
+    if (octets.some((n) => n > 255)) return true;
+    const [a, b] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    ) {
+      return true;
+    }
+  }
+
+  // Require a valid public domain name with a TLD
+  if (!host.includes('.')) return true;
+  return false;
+}
+
 export function validateGitRepoUrl(raw: string): { valid: boolean; normalized: string; slug: string; error?: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
     return { valid: false, normalized: '', slug: '', error: 'Repository URL is required.' };
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    return { valid: false, normalized: '', slug: '', error: 'Repository URL contains invalid characters.' };
   }
   let parsed: URL;
   try {
@@ -48,7 +109,10 @@ export function validateGitRepoUrl(raw: string): { valid: boolean; normalized: s
   if (parsed.protocol !== 'https:') {
     return { valid: false, normalized: '', slug: '', error: 'Only https:// Git repository URLs are supported.' };
   }
-  if (!parsed.hostname || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+  if (parsed.username || parsed.password) {
+    return { valid: false, normalized: '', slug: '', error: 'Embedded credentials in repository URLs are not allowed.' };
+  }
+  if (isPrivateOrBlockedHost(parsed.hostname)) {
     return { valid: false, normalized: '', slug: '', error: 'Public remote repository host is required.' };
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\.git$/, '');
@@ -66,8 +130,34 @@ export function validateGitRepoUrl(raw: string): { valid: boolean; normalized: s
 function findAvailableGoBinary(): string | null {
   const explicitBin = process.env.REPOQUIVER_BIN;
   if (explicitBin && fs.existsSync(explicitBin)) return explicitBin;
-  const tmpBin = path.join(os.tmpdir(), 'repoquiver-bin');
-  if (fs.existsSync(tmpBin)) return tmpBin;
+
+  const localCandidates = [
+    path.join(process.cwd(), 'bin', process.platform === 'win32' ? 'repoquiver.exe' : 'repoquiver'),
+    path.join(process.cwd(), process.platform === 'win32' ? 'repoquiver.exe' : 'repoquiver'),
+    path.join(os.tmpdir(), 'repoquiver-bin'),
+  ];
+  for (const candidate of localCandidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const binName = process.platform === 'win32' ? 'repoquiver.exe' : 'repoquiver';
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, binName);
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // ignore
+    }
+  }
   return null;
 }
 
@@ -83,7 +173,7 @@ export class RepoQuiverRuntime {
   private startPromise: Promise<boolean> | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
-  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.3.0' };
+  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.4.0' };
   private cachedTools: ToolSchemaDefinition[] = MCP_TOOL_SCHEMAS;
   private engineMode: 'go-mcp' | 'native-engine' = 'native-engine';
 
@@ -175,13 +265,13 @@ export class RepoQuiverRuntime {
       const initRes = (await this.sendRpc('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'repoquiver-workbench', version: '1.3.0' },
+        clientInfo: { name: 'repoquiver-workbench', version: '1.4.0' },
       })) as { serverInfo?: { name?: string; version?: string } };
 
       if (initRes?.serverInfo?.name) {
         this.serverInfo = {
           name: initRes.serverInfo.name,
-          version: initRes.serverInfo.version || '1.3.0',
+          version: initRes.serverInfo.version || '1.4.0',
         };
       }
       this.sendNotification('notifications/initialized', {});
@@ -267,6 +357,38 @@ export class RepoQuiverRuntime {
       isError: res.isError,
       durationMs: Date.now() - started,
     };
+  }
+
+  async readGoResource(uri: string): Promise<{ contents: Array<{ uri: string; mimeType?: string; text?: string }> } | null> {
+    await this.ensureReady();
+    if (this.engineMode !== 'go-mcp' || !this.proc || this.proc.killed) {
+      return null;
+    }
+    try {
+      return (await this.sendRpc('resources/read', { uri })) as {
+        contents: Array<{ uri: string; mimeType?: string; text?: string }>;
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getGoPrompt(
+    name: string,
+    args: Record<string, string>
+  ): Promise<{ description?: string; messages: Array<{ role: string; content: { type: string; text: string } }> } | null> {
+    await this.ensureReady();
+    if (this.engineMode !== 'go-mcp' || !this.proc || this.proc.killed) {
+      return null;
+    }
+    try {
+      return (await this.sendRpc('prompts/get', { name, arguments: args })) as {
+        description?: string;
+        messages: Array<{ role: string; content: { type: string; text: string } }>;
+      };
+    } catch {
+      return null;
+    }
   }
 
   readSourceFile(relPath: string) {
@@ -358,7 +480,11 @@ export class RepoQuiverRuntime {
       await execFileAsync(
         'git',
         ['clone', '--depth', '50', '--', check.normalized, targetDir],
-        { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 }
+        {
+          timeout: 60_000,
+          maxBuffer: 10 * 1024 * 1024,
+          env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        }
       );
     }
 
@@ -379,7 +505,13 @@ export class RepoQuiverRuntime {
       ready: true,
       projectPath: this.activeRoot,
       engineMode: this.engineMode,
+      engineModeLabel:
+        this.engineMode === 'go-mcp'
+          ? 'Go Authoritative Core (stdio)'
+          : 'Local TypeScript Fallback (Go binary not on PATH)',
       toolCount: this.cachedTools.length,
+      resourceCount: 5,
+      promptCount: 3,
       serverInfo: this.serverInfo,
       autoWatch: this.nativeEngine.getAutoWatchStatus(),
       workspaces: this.listWorkspaces(),

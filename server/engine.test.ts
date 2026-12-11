@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NativeRepoQuiverEngine } from './engine.ts';
+import { NativeRepoQuiverEngine, isSecretFile } from './engine.ts';
 import { RepoQuiverRuntime, validateGitRepoUrl } from './mcpBridge.ts';
 import { handleMcpJsonRpc } from './mcpProtocol.ts';
 import {
@@ -13,6 +13,7 @@ import {
   generateHarnessBundles,
   installAutoHarnesses,
   installHarnessBundle,
+  uninstallHarnesses,
 } from './harnessConfig.ts';
 
 test('NativeRepoQuiverEngine indexes real files, resolves imports, finds symbols, references, and blast-radius impact', async () => {
@@ -97,15 +98,72 @@ func ComputeTotal() int {
   }
 });
 
-test('validateGitRepoUrl enforces strict https public repository URLs', () => {
+test('validateGitRepoUrl enforces strict https public repository URLs and blocks SSRF targets', () => {
   const ok = validateGitRepoUrl('https://github.com/kunalmalvi/repoquiver');
   assert.equal(ok.valid, true);
   assert.equal(ok.slug, 'kunalmalvi-repoquiver');
 
-  assert.equal(validateGitRepoUrl('http://github.com/a/b').valid, false);
-  assert.equal(validateGitRepoUrl('file:///etc/passwd').valid, false);
-  assert.equal(validateGitRepoUrl('https://localhost/a/b').valid, false);
-  assert.equal(validateGitRepoUrl('not-a-url').valid, false);
+  const blocked = [
+    'http://github.com/a/b',
+    'file:///etc/passwd',
+    'https://localhost/a/b',
+    'https://127.0.0.1/a/b',
+    'https://[::1]/a/b',
+    'https://0.0.0.0/a/b',
+    'https://10.0.0.1/a/b',
+    'https://172.16.0.5/a/b',
+    'https://192.168.1.10/a/b',
+    'https://169.254.169.254/latest/meta-data',
+    'https://internal.local/a/b',
+    'https://git.corp.internal/a/b',
+    'https://user:secret@github.com/a/b',
+    'not-a-url',
+  ];
+  for (const url of blocked) {
+    assert.equal(validateGitRepoUrl(url).valid, false, `Expected URL to be blocked: ${url}`);
+  }
+});
+
+test('secret files and symlink escapes are blocked and HardcodedSecret values are redacted', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-sec-test-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rq-outside-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, '.env'), 'DATABASE_URL=postgres://secret\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, '.env.example'), 'DATABASE_URL=postgres://example\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'server.key'), '-----BEGIN PRIVATE KEY-----\nsecret\n', 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'credentials.json'), '{"token":"abc"}\n', 'utf8');
+    fs.writeFileSync(
+      path.join(tmpDir, 'leak.ts'),
+      'export const apiKey = "sk-99887766554433221100aabbcc";\n',
+      'utf8'
+    );
+    const outsideFile = path.join(outsideDir, 'outside.ts');
+    fs.writeFileSync(outsideFile, 'export const secret = 1;\n', 'utf8');
+    fs.symlinkSync(outsideFile, path.join(tmpDir, 'escape-link.ts'));
+
+    assert.equal(isSecretFile('.env'), true);
+    assert.equal(isSecretFile('.env.local'), true);
+    assert.equal(isSecretFile('.env.example'), false);
+    assert.equal(isSecretFile('certs/server.pem'), true);
+
+    const engine = new NativeRepoQuiverEngine(tmpDir);
+    assert.throws(() => engine.readSourceFile('.env'), /Access denied/);
+    assert.throws(() => engine.readSourceFile('server.key'), /Access denied/);
+    assert.throws(() => engine.readSourceFile('credentials.json'), /Access denied/);
+    assert.throws(() => engine.readSourceFile('escape-link.ts'), /escapes project root via symlink/);
+    // .env.example template remains readable
+    assert.match(engine.readSourceFile('.env.example').content, /example/);
+
+    // HardcodedSecret findings must redact literal value
+    const audit = engine.runRepositoryAudit();
+    const secretFinding = audit.findings.find((f) => f.pattern === 'HardcodedSecret' && f.file === 'leak.ts');
+    assert.ok(secretFinding, 'Expected HardcodedSecret finding on leak.ts');
+    assert.doesNotMatch(secretFinding.content, /sk-99887766554433221100aabbcc/);
+    assert.match(secretFinding.content, /\[REDACTED\]/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
 });
 
 test('runRepositoryAudit detects circular dependencies, security findings, complexity, and orphan modules', () => {
@@ -273,6 +331,27 @@ test('installHarnessBundle merges configs non-destructively while preserving exi
     const claudeMd = fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8');
     assert.match(claudeMd, /Existing Project Notes/);
     assert.match(claudeMd, /sync_after_edit/);
+
+    // Non-destructive uninstall must remove RepoQuiver blocks/keys while preserving user files
+    const dryUninstall = uninstallHarnesses({ projectRoot: tmpDir, dryRun: true });
+    assert.ok(dryUninstall.cleanedFiles.includes('.mcp.json'));
+    assert.ok(dryUninstall.cleanedFiles.includes('CLAUDE.md'));
+    assert.match(fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8'), /sync_after_edit/);
+
+    const uninstallRes = uninstallHarnesses({ projectRoot: tmpDir });
+    assert.ok(uninstallRes.cleanedFiles.includes('.mcp.json'));
+    assert.ok(uninstallRes.cleanedFiles.includes('CLAUDE.md'));
+    assert.ok(uninstallRes.removedFiles.includes('.claude/settings.json'));
+
+    const afterMcp = JSON.parse(fs.readFileSync(path.join(tmpDir, '.mcp.json'), 'utf8')) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.ok(afterMcp.mcpServers.existingTool, 'existing MCP server still preserved after uninstall');
+    assert.equal(afterMcp.mcpServers.repoquiver, undefined, 'repoquiver removed after uninstall');
+
+    const afterClaude = fs.readFileSync(path.join(tmpDir, 'CLAUDE.md'), 'utf8');
+    assert.match(afterClaude, /Existing Project Notes/);
+    assert.doesNotMatch(afterClaude, /REPOQUIVER:AUTO:START/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -385,6 +464,15 @@ test('server/cli.ts executes init, doctor, and sync end-to-end', () => {
     assert.equal(syncJson.ok, true);
     assert.equal(syncJson.event.trigger, 'post-edit-hook');
     assert.equal(syncJson.event.memoryRecorded, true);
+
+    const uninstallOut = execFileSync(
+      process.execPath,
+      [tsxCli, cliPath, 'uninstall', '--project', tmpDir, '--json'],
+      { encoding: 'utf8', timeout: 15_000 }
+    );
+    const uninstallJson = JSON.parse(uninstallOut) as { ok: boolean; removedFiles: string[] };
+    assert.equal(uninstallJson.ok, true);
+    assert.ok(uninstallJson.removedFiles.includes('AGENTS.md'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -9,6 +9,7 @@ import {
   generateHarnessBundles,
   installAutoHarnesses,
   installHarnessBundle,
+  uninstallHarnesses,
 } from './harnessConfig.ts';
 import type { HarnessId, TransportMode } from './harnessConfig.ts';
 import { RepoQuiverRuntime } from './mcpBridge.ts';
@@ -16,7 +17,7 @@ import { handleMcpJsonRpc } from './mcpProtocol.ts';
 import type { McpJsonRpcRequest } from './mcpProtocol.ts';
 import { MCP_TOOL_SCHEMAS } from './toolSchemas.ts';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const THIS_FILE = fileURLToPath(import.meta.url);
 const STDIO_SCRIPT = path.resolve(path.dirname(THIS_FILE), 'mcpStdio.ts');
 
@@ -80,8 +81,9 @@ Usage:
 
 Commands:
   init       Auto-detect AI coding harnesses and install MCP configs, agent rules, and post-edit hooks
-  serve      Start the autonomous MCP stdio server (default when no command is given)
-  sync       Run incremental post-edit re-index, regression/cycle verification, and memory update
+  uninstall  Safely remove only RepoQuiver-managed MCP entries, marker blocks, and hooks
+  serve      Start the MCP stdio server (default when no command is given)
+  sync       Run incremental post-edit re-index, heuristic checks, and memory update
   doctor     Verify runtime, Git availability, repository index, and installed AI harness configs
 
 Flags:
@@ -89,16 +91,18 @@ Flags:
   --harness <target>      init: auto (default), all, claude, cursor, windsurf, vscode, universal
   --transport <mode>      init: stdio-node (default), stdio-go, or http
   --server-url <url>      init: base URL for HTTP transport (default: http://localhost:3000)
+  --dry-run               init/uninstall: preview changes without modifying files
   --files <a,b>           sync: comma-separated list of edited files (auto-detected if omitted)
   --summary <text>        sync: short summary recorded into persistent project memory
   --trigger <source>      sync: post-edit-hook | mcp-harness | manual (default: post-edit-hook)
-  --json                  Emit structured JSON output (init, sync, doctor)
+  --json                  Emit structured JSON output (init, uninstall, sync, doctor)
   --list-tools            Print all ${MCP_TOOL_SCHEMAS.length} MCP tool names and exit
   --version, -v           Print version and exit
   --help, -h              Show this help text
 
 Examples:
-  node server/cli.ts init --project /path/to/repo --harness auto
+  node server/cli.ts init --project /path/to/repo --harness auto --dry-run
+  node server/cli.ts uninstall --project /path/to/repo
   node server/cli.ts doctor --project /path/to/repo
   node server/cli.ts sync --project /path/to/repo --summary "Refactored auth middleware"
   node server/cli.ts serve --project /path/to/repo
@@ -130,6 +134,7 @@ async function runInit(flags: Record<string, string | boolean>): Promise<number>
   const harnessArg = getStringFlag(flags, 'harness', 'auto').toLowerCase();
   const transport = validateTransport(getStringFlag(flags, 'transport', 'stdio-node'));
   const serverOrigin = getStringFlag(flags, 'server-url', 'http://localhost:3000');
+  const dryRun = Boolean(flags['dry-run']);
   const jsonOut = Boolean(flags.json);
 
   const validSingle: HarnessId[] = ['claude', 'cursor', 'windsurf', 'vscode', 'universal'];
@@ -144,6 +149,7 @@ async function runInit(flags: Record<string, string | boolean>): Promise<number>
       cliScriptPath: THIS_FILE,
       transport,
       mode: harnessArg,
+      dryRun,
     });
     selectedHarnesses = res.selectedHarnesses;
     writtenFiles = res.writtenFiles;
@@ -155,6 +161,7 @@ async function runInit(flags: Record<string, string | boolean>): Promise<number>
       stdioScriptPath: STDIO_SCRIPT,
       cliScriptPath: THIS_FILE,
       transport,
+      dryRun,
     });
     selectedHarnesses = [harnessArg as HarnessId];
     writtenFiles = res.writtenFiles;
@@ -165,10 +172,12 @@ async function runInit(flags: Record<string, string | boolean>): Promise<number>
     return 2;
   }
 
-  // Warm the initial index so the first AI turn is instant
-  const engine = new NativeRepoQuiverEngine(projectRoot);
-  const stats = engine.ensureIndexed(true);
-  const indexedFiles = stats.added + stats.updated + stats.unchanged;
+  let indexedFiles = 0;
+  if (!dryRun) {
+    const engine = new NativeRepoQuiverEngine(projectRoot);
+    const stats = engine.ensureIndexed(true);
+    indexedFiles = stats.added + stats.updated + stats.unchanged;
+  }
 
   if (jsonOut) {
     process.stdout.write(
@@ -176,6 +185,7 @@ async function runInit(flags: Record<string, string | boolean>): Promise<number>
         {
           ok: true,
           version: VERSION,
+          dryRun,
           projectRoot,
           transport,
           harnesses: selectedHarnesses,
@@ -190,12 +200,31 @@ async function runInit(flags: Record<string, string | boolean>): Promise<number>
     return 0;
   }
 
-  process.stdout.write(`RepoQuiver ${VERSION} initialized for ${projectRoot}\n`);
+  process.stdout.write(`RepoQuiver ${VERSION} ${dryRun ? 'dry-run preview' : 'initialized'} for ${projectRoot}\n`);
   process.stdout.write(`  Transport: ${transport}\n`);
   process.stdout.write(`  Harnesses: ${selectedHarnesses.join(', ')}\n`);
   process.stdout.write(`  Files configured (${writtenFiles.length}): ${writtenFiles.join(', ')}\n`);
-  process.stdout.write(`  Initial index: ${indexedFiles} source files ready (${MCP_TOOL_SCHEMAS.length} MCP tools)\n`);
-  process.stdout.write(`  Next: open your AI coding harness in this workspace — RepoQuiver operates automatically.\n`);
+  if (!dryRun) {
+    process.stdout.write(`  Initial index: ${indexedFiles} source files ready (${MCP_TOOL_SCHEMAS.length} MCP tools)\n`);
+  }
+  return 0;
+}
+
+async function runUninstall(flags: Record<string, string | boolean>): Promise<number> {
+  const projectRoot = resolveProjectDir(flags);
+  if (!fs.existsSync(projectRoot) || !fs.statSync(projectRoot).isDirectory()) {
+    process.stderr.write(`Error: project directory not found: ${projectRoot}\n`);
+    return 1;
+  }
+  const dryRun = Boolean(flags['dry-run']);
+  const res = uninstallHarnesses({ projectRoot, dryRun });
+  if (flags.json) {
+    process.stdout.write(JSON.stringify({ ok: true, version: VERSION, ...res }, null, 2) + '\n');
+    return 0;
+  }
+  process.stdout.write(`RepoQuiver ${VERSION} ${dryRun ? 'uninstall dry-run' : 'uninstalled'} for ${projectRoot}\n`);
+  process.stdout.write(`  Cleaned files (${res.cleanedFiles.length}): ${res.cleanedFiles.join(', ') || 'none'}\n`);
+  process.stdout.write(`  Removed files (${res.removedFiles.length}): ${res.removedFiles.join(', ') || 'none'}\n`);
   return 0;
 }
 
@@ -363,6 +392,9 @@ async function main(): Promise<void> {
   switch (command) {
     case 'init':
       code = await runInit(flags);
+      break;
+    case 'uninstall':
+      code = await runUninstall(flags);
       break;
     case 'sync':
       code = await runSync(flags);

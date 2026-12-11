@@ -29,7 +29,10 @@ export interface HealthResponse {
   ready: boolean;
   projectPath: string;
   engineMode?: 'go-mcp' | 'native-engine';
+  engineModeLabel?: string;
   toolCount: number;
+  resourceCount?: number;
+  promptCount?: number;
   workspaces?: WorkspaceInfo[];
   serverInfo?: {
     name?: string;

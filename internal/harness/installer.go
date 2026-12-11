@@ -27,7 +27,7 @@ RepoQuiver is connected via MCP and watches this repository automatically. Opera
 3. **Check blast radius before edits**: Before modifying shared or core files, call ` + "`analyze_impact(file_path, symbol)`" + ` to inspect transitive dependents, callers, and affected test files.
 4. **Always sync & verify after edits**: Immediately after editing, creating, or deleting code files, ALWAYS call ` + "`sync_after_edit(files, summary)`" + ` automatically. It incrementally updates the symbol/import graph, checks for security regressions or circular imports, lists affected tests to run, and persists project memory for future sessions. Fix any reported regressions before replying.`
 
-// Options controls how harness files are generated and installed.
+// Options controls how harness files are generated, installed, or uninstalled.
 type Options struct {
 	ProjectRoot string
 	Harness     string // auto, all, claude, cursor, windsurf, vscode, universal
@@ -35,14 +35,24 @@ type Options struct {
 	ServerURL   string // default http://localhost:3000
 	BinaryPath  string // defaults to "repoquiver"
 	HomeDir     string // optional override for testing
+	DryRun      bool   // when true, report planned changes without modifying files
 }
 
-// InstallResult summarizes what Install wrote to disk.
+// InstallResult summarizes what Install wrote (or would write in DryRun) to disk.
 type InstallResult struct {
 	ProjectRoot       string   `json:"projectRoot"`
 	Transport         string   `json:"transport"`
+	DryRun            bool     `json:"dryRun"`
 	SelectedHarnesses []string `json:"selectedHarnesses"`
 	WrittenFiles      []string `json:"writtenFiles"`
+}
+
+// UninstallResult summarizes what Uninstall removed or cleaned.
+type UninstallResult struct {
+	ProjectRoot  string   `json:"projectRoot"`
+	DryRun       bool     `json:"dryRun"`
+	CleanedFiles []string `json:"cleanedFiles"`
+	RemovedFiles []string `json:"removedFiles"`
 }
 
 type fileSpec struct {
@@ -194,21 +204,23 @@ func Install(opts Options) (*InstallResult, error) {
 			if err != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
 				return nil, fmt.Errorf("refusing to write outside project: %s", spec.relPath)
 			}
-			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-				return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(absPath), err)
-			}
-
-			nextContent := spec.content
-			if existing, err := os.ReadFile(absPath); err == nil {
-				if spec.format == "json" {
-					nextContent = mergeJSON(string(existing), spec.content, spec.relPath)
-				} else {
-					nextContent = mergeMarkedMarkdown(string(existing), spec.content)
+			if !opts.DryRun {
+				if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+					return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(absPath), err)
 				}
-			}
 
-			if err := os.WriteFile(absPath, []byte(nextContent), 0o644); err != nil {
-				return nil, fmt.Errorf("write %s: %w", spec.relPath, err)
+				nextContent := spec.content
+				if existing, err := os.ReadFile(absPath); err == nil {
+					if spec.format == "json" {
+						nextContent = mergeJSON(string(existing), spec.content, spec.relPath)
+					} else {
+						nextContent = mergeMarkedMarkdown(string(existing), spec.content)
+					}
+				}
+
+				if err := os.WriteFile(absPath, []byte(nextContent), 0o644); err != nil {
+					return nil, fmt.Errorf("write %s: %w", spec.relPath, err)
+				}
 			}
 			if !writtenSeen[spec.relPath] {
 				writtenSeen[spec.relPath] = true
@@ -220,9 +232,126 @@ func Install(opts Options) (*InstallResult, error) {
 	return &InstallResult{
 		ProjectRoot:       root,
 		Transport:         transport,
+		DryRun:            opts.DryRun,
 		SelectedHarnesses: selected,
 		WrittenFiles:      written,
 	}, nil
+}
+
+// Uninstall safely removes only RepoQuiver-managed MCP server entries,
+// Claude PostToolUse hooks, and bounded REPOQUIVER:AUTO markdown blocks,
+// leaving all user-authored rules and other MCP servers intact.
+func Uninstall(opts Options) (*UninstallResult, error) {
+	root, err := filepath.Abs(opts.ProjectRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve project root: %w", err)
+	}
+	info, err := os.Stat(root)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("project directory not found: %s", root)
+	}
+
+	res := &UninstallResult{
+		ProjectRoot:  root,
+		DryRun:       opts.DryRun,
+		CleanedFiles: []string{},
+		RemovedFiles: []string{},
+	}
+
+	target := strings.ToLower(strings.TrimSpace(opts.Harness))
+	if target == "" || target == "auto" {
+		target = "all"
+	}
+
+	var jsonFiles []string
+	var markdownFiles []string
+	removeCursorRule := false
+	switch target {
+	case "all":
+		jsonFiles = []string{".mcp.json", ".claude/settings.json", ".cursor/mcp.json", ".windsurf/mcp.json", ".vscode/mcp.json"}
+		markdownFiles = []string{"CLAUDE.md", ".windsurfrules", ".github/copilot-instructions.md", "AGENTS.md"}
+		removeCursorRule = true
+	case "claude":
+		jsonFiles = []string{".mcp.json", ".claude/settings.json"}
+		markdownFiles = []string{"CLAUDE.md"}
+	case "cursor":
+		jsonFiles = []string{".cursor/mcp.json"}
+		removeCursorRule = true
+	case "windsurf":
+		jsonFiles = []string{".windsurf/mcp.json"}
+		markdownFiles = []string{".windsurfrules"}
+	case "vscode":
+		jsonFiles = []string{".vscode/mcp.json"}
+		markdownFiles = []string{".github/copilot-instructions.md"}
+	case "universal":
+		jsonFiles = []string{".mcp.json"}
+		markdownFiles = []string{"AGENTS.md"}
+	default:
+		return nil, fmt.Errorf("unsupported harness %q (use all, auto, claude, cursor, windsurf, vscode, or universal)", target)
+	}
+
+	for _, rel := range jsonFiles {
+		absPath := filepath.Join(root, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			continue
+		}
+		updated, changed, empty := stripRepoQuiverJSON(string(raw), rel)
+		if !changed {
+			continue
+		}
+		if empty {
+			if !opts.DryRun {
+				_ = os.Remove(absPath)
+			}
+			res.RemovedFiles = append(res.RemovedFiles, rel)
+		} else {
+			if !opts.DryRun {
+				if err := os.WriteFile(absPath, []byte(updated), 0o644); err != nil {
+					return nil, fmt.Errorf("write %s: %w", rel, err)
+				}
+			}
+			res.CleanedFiles = append(res.CleanedFiles, rel)
+		}
+	}
+
+	for _, rel := range markdownFiles {
+		absPath := filepath.Join(root, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(absPath)
+		if err != nil {
+			continue
+		}
+		updated, changed, empty := stripMarkedMarkdown(string(raw))
+		if !changed {
+			continue
+		}
+		if empty {
+			if !opts.DryRun {
+				_ = os.Remove(absPath)
+			}
+			res.RemovedFiles = append(res.RemovedFiles, rel)
+		} else {
+			if !opts.DryRun {
+				if err := os.WriteFile(absPath, []byte(updated), 0o644); err != nil {
+					return nil, fmt.Errorf("write %s: %w", rel, err)
+				}
+			}
+			res.CleanedFiles = append(res.CleanedFiles, rel)
+		}
+	}
+
+	if removeCursorRule {
+		cursorRuleRel := ".cursor/rules/repoquiver.mdc"
+		cursorRuleAbs := filepath.Join(root, filepath.FromSlash(cursorRuleRel))
+		if _, err := os.Stat(cursorRuleAbs); err == nil {
+			if !opts.DryRun {
+				_ = os.Remove(cursorRuleAbs)
+			}
+			res.RemovedFiles = append(res.RemovedFiles, cursorRuleRel)
+		}
+	}
+
+	return res, nil
 }
 
 func buildServerEntry(transport, root, serverURL, binary string) map[string]any {
@@ -413,4 +542,81 @@ func mergeMarkedMarkdown(existingRaw, incomingRaw string) string {
 		return incomingRaw
 	}
 	return trimmed + "\n\n" + strings.TrimSpace(incomingRaw) + "\n"
+}
+
+func stripRepoQuiverJSON(existingRaw, relPath string) (string, bool, bool) {
+	existing := map[string]any{}
+	if err := json.Unmarshal([]byte(existingRaw), &existing); err != nil {
+		return existingRaw, false, false
+	}
+	changed := false
+	for _, key := range []string{"mcpServers", "servers"} {
+		if curMap, ok := existing[key].(map[string]any); ok {
+			if _, has := curMap["repoquiver"]; has {
+				delete(curMap, "repoquiver")
+				changed = true
+				if len(curMap) == 0 {
+					delete(existing, key)
+				} else {
+					existing[key] = curMap
+				}
+			}
+		}
+	}
+	if relPath == ".claude/settings.json" {
+		if curHooks, ok := existing["hooks"].(map[string]any); ok {
+			if curPost, ok := curHooks["PostToolUse"].([]any); ok {
+				filtered := make([]any, 0, len(curPost))
+				for _, item := range curPost {
+					raw, _ := json.Marshal(item)
+					lower := strings.ToLower(string(raw))
+					if strings.Contains(lower, "repoquiver") || strings.Contains(lower, "/api/harness/sync") {
+						changed = true
+						continue
+					}
+					filtered = append(filtered, item)
+				}
+				if changed {
+					if len(filtered) == 0 {
+						delete(curHooks, "PostToolUse")
+					} else {
+						curHooks["PostToolUse"] = filtered
+					}
+					if len(curHooks) == 0 {
+						delete(existing, "hooks")
+					} else {
+						existing["hooks"] = curHooks
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return existingRaw, false, false
+	}
+	if len(existing) == 0 {
+		return "", true, true
+	}
+	return mustJSON(existing), true, false
+}
+
+func stripMarkedMarkdown(existingRaw string) (string, bool, bool) {
+	startIdx := strings.Index(existingRaw, markerStart)
+	endIdx := strings.Index(existingRaw, markerEnd)
+	if startIdx == -1 || endIdx == -1 || endIdx < startIdx {
+		return existingRaw, false, false
+	}
+	before := strings.TrimRight(existingRaw[:startIdx], " \t\r\n")
+	after := strings.TrimLeft(existingRaw[endIdx+len(markerEnd):], " \t\r\n")
+	var parts []string
+	if before != "" {
+		parts = append(parts, before)
+	}
+	if after != "" {
+		parts = append(parts, after)
+	}
+	if len(parts) == 0 {
+		return "", true, true
+	}
+	return strings.Join(parts, "\n\n") + "\n", true, false
 }

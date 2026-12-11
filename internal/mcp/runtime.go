@@ -35,7 +35,45 @@ var (
 	patternDetector  *smartsearch.PatternDetector
 	refactorDetector *smartsearch.RefactoringDetector
 	projectIndex     *project.Index
+	syncMu           sync.Mutex
+	syncHistory      []SyncEvent
 )
+
+// SyncEvent records one post-edit synchronization run for repoquiver://sync-history.
+type SyncEvent struct {
+	Timestamp     string   `json:"timestamp"`
+	Summary       string   `json:"summary"`
+	TouchedFiles  []string `json:"touchedFiles"`
+	FindingsCount int      `json:"findingsCount"`
+	CycleCount    int      `json:"cycleCount"`
+	AffectedTests int      `json:"affectedTests"`
+	DurationMs    int64    `json:"durationMs"`
+}
+
+func recordSyncEvent(evt SyncEvent) {
+	syncMu.Lock()
+	defer syncMu.Unlock()
+	syncHistory = append(syncHistory, evt)
+	if len(syncHistory) > 50 {
+		syncHistory = syncHistory[len(syncHistory)-50:]
+	}
+}
+
+func recentSyncEvents(limit int) []SyncEvent {
+	syncMu.Lock()
+	defer syncMu.Unlock()
+	if len(syncHistory) == 0 {
+		return []SyncEvent{}
+	}
+	if limit <= 0 || limit > len(syncHistory) {
+		limit = len(syncHistory)
+	}
+	out := make([]SyncEvent, limit)
+	for i := 0; i < limit; i++ {
+		out[i] = syncHistory[len(syncHistory)-1-i]
+	}
+	return out
+}
 
 // Initialize builds the process-wide tool runtime from the loaded config. It is
 // safe to call more than once; the first successful initialization wins.
@@ -161,6 +199,9 @@ func Close() error {
 	projectIndex = nil
 	cfg = nil
 	runtimeReady = false
+	syncMu.Lock()
+	syncHistory = nil
+	syncMu.Unlock()
 	return err
 }
 
@@ -237,6 +278,9 @@ func readProjectFile(filePath string) (string, string, string, error) {
 	absolute, relative, err := resolveProjectPath(filePath, true)
 	if err != nil {
 		return "", "", "", err
+	}
+	if indexer.IsSecretFile(relative) {
+		return "", "", "", fmt.Errorf("access denied for sensitive credential/secret file: %s", relative)
 	}
 	info, err := os.Stat(absolute)
 	if err != nil {

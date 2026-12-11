@@ -11,7 +11,7 @@ on:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
+    name: go-core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -43,7 +43,7 @@ jobs:
         if: runner.os == 'Linux'
         run: go test -race -count=1 ./...
 
-      - name: Smoke-test the binary
+      - name: Smoke-test authoritative Go binary
         shell: bash
         run: |
           BIN=./repoquiver
@@ -53,9 +53,11 @@ jobs:
           go build -o "$BIN" ./cmd/repoquiver
           "$BIN" --version
           test "$("$BIN" --list-tools | wc -l | tr -d ' \r')" = "40"
+          "$BIN" doctor --project . --json >/dev/null
+          "$BIN" init --project . --harness universal --dry-run --json >/dev/null
 
   workbench:
-    name: workbench (Node.js)
+    name: optional-workbench (Node.js)
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -72,7 +74,7 @@ jobs:
       - name: Typecheck
         run: npm run lint
 
-      - name: Unit tests
+      - name: Unit & security tests
         run: npm test
 
       - name: Build workbench
@@ -80,7 +82,7 @@ jobs:
 
   # Checks that the install command in the README works for the pushed commit.
   go-install:
-    name: go install
+    name: go install verification
     if: github.event_name == 'push' && github.repository == 'kunalmalvi/repoquiver'
     runs-on: ubuntu-latest
     steps:

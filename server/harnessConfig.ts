@@ -484,7 +484,8 @@ export function installHarnessBundle(opts: {
   cliScriptPath?: string;
   transport?: TransportMode;
   homeDir?: string;
-}): { writtenFiles: string[]; bundle: HarnessBundle } {
+  dryRun?: boolean;
+}): { writtenFiles: string[]; bundle: HarnessBundle; dryRun: boolean } {
   const bundles = generateHarnessBundles(opts);
   const target = bundles.find((b) => b.id === opts.harnessId);
   if (!target) {
@@ -500,24 +501,26 @@ export function installHarnessBundle(opts: {
     if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
       throw new Error(`Refusing to write outside workspace: ${file.relPath}`);
     }
-    fs.mkdirSync(path.dirname(absTarget), { recursive: true });
+    if (!opts.dryRun) {
+      fs.mkdirSync(path.dirname(absTarget), { recursive: true });
 
-    let nextContent = file.content;
-    if (fs.existsSync(absTarget)) {
-      const existing = fs.readFileSync(absTarget, 'utf8');
-      if (file.format === 'json') {
-        nextContent = mergeJsonConfig(existing, file.content, file.relPath);
-      } else {
-        nextContent = mergeMarkdownWithMarkers(existing, file.content);
+      let nextContent = file.content;
+      if (fs.existsSync(absTarget)) {
+        const existing = fs.readFileSync(absTarget, 'utf8');
+        if (file.format === 'json') {
+          nextContent = mergeJsonConfig(existing, file.content, file.relPath);
+        } else {
+          nextContent = mergeMarkdownWithMarkers(existing, file.content);
+        }
       }
-    }
 
-    fs.writeFileSync(absTarget, nextContent, 'utf8');
+      fs.writeFileSync(absTarget, nextContent, 'utf8');
+    }
     writtenFiles.push(file.relPath);
   }
 
   const refreshed = generateHarnessBundles(opts).find((b) => b.id === opts.harnessId)!;
-  return { writtenFiles, bundle: refreshed };
+  return { writtenFiles, bundle: refreshed, dryRun: Boolean(opts.dryRun) };
 }
 
 export function installAutoHarnesses(opts: {
@@ -528,7 +531,8 @@ export function installAutoHarnesses(opts: {
   transport?: TransportMode;
   mode?: 'auto' | 'all';
   homeDir?: string;
-}): AutoInstallResult {
+  dryRun?: boolean;
+}): AutoInstallResult & { dryRun: boolean } {
   const mode = opts.mode ?? 'auto';
   const initialBundles = generateHarnessBundles(opts);
 
@@ -540,7 +544,6 @@ export function installAutoHarnesses(opts: {
     if (selectedIds.length === 0) {
       selectedIds = ['universal'];
     } else if (!selectedIds.includes('universal')) {
-      // Always include AGENTS.md for cross-harness interoperability
       selectedIds.push('universal');
     }
   }
@@ -555,8 +558,123 @@ export function installAutoHarnesses(opts: {
 
   return {
     mode,
+    dryRun: Boolean(opts.dryRun),
     selectedHarnesses: selectedIds,
     writtenFiles: Array.from(writtenSet),
     bundles: generateHarnessBundles(opts),
+  };
+}
+
+export interface UninstallHarnessesResult {
+  projectRoot: string;
+  dryRun: boolean;
+  cleanedFiles: string[];
+  removedFiles: string[];
+}
+
+export function uninstallHarnesses(opts: {
+  projectRoot: string;
+  dryRun?: boolean;
+}): UninstallHarnessesResult {
+  const rootResolved = path.resolve(opts.projectRoot);
+  const cleanedFiles: string[] = [];
+  const removedFiles: string[] = [];
+
+  const jsonFiles = [
+    '.mcp.json',
+    '.claude/settings.json',
+    '.cursor/mcp.json',
+    '.windsurf/mcp.json',
+    '.vscode/mcp.json',
+  ];
+  for (const rel of jsonFiles) {
+    const abs = path.join(rootResolved, rel);
+    if (!fs.existsSync(abs)) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(fs.readFileSync(abs, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      parsed = raw as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    let changed = false;
+    for (const key of ['mcpServers', 'servers']) {
+      const section = parsed[key];
+      if (section && typeof section === 'object' && !Array.isArray(section)) {
+        const record = section as Record<string, unknown>;
+        if ('repoquiver' in record) {
+          delete record.repoquiver;
+          changed = true;
+          if (Object.keys(record).length === 0) {
+            delete parsed[key];
+          }
+        }
+      }
+    }
+    if (rel === '.claude/settings.json' && parsed.hooks && typeof parsed.hooks === 'object' && !Array.isArray(parsed.hooks)) {
+      const hooks = parsed.hooks as Record<string, unknown>;
+      if (Array.isArray(hooks.PostToolUse)) {
+        const filtered = hooks.PostToolUse.filter((item) => {
+          const s = JSON.stringify(item).toLowerCase();
+          return !s.includes('repoquiver') && !s.includes('/api/harness/sync') && !s.includes('post-edit-hook');
+        });
+        if (filtered.length !== hooks.PostToolUse.length) {
+          changed = true;
+          if (filtered.length === 0) {
+            delete hooks.PostToolUse;
+          } else {
+            hooks.PostToolUse = filtered;
+          }
+          if (Object.keys(hooks).length === 0) {
+            delete parsed.hooks;
+          }
+        }
+      }
+    }
+
+    if (!changed) continue;
+    if (Object.keys(parsed).length === 0) {
+      if (!opts.dryRun) fs.rmSync(abs, { force: true });
+      removedFiles.push(rel);
+    } else {
+      if (!opts.dryRun) fs.writeFileSync(abs, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+      cleanedFiles.push(rel);
+    }
+  }
+
+  const markdownFiles = ['CLAUDE.md', '.windsurfrules', '.github/copilot-instructions.md', 'AGENTS.md'];
+  for (const rel of markdownFiles) {
+    const abs = path.join(rootResolved, rel);
+    if (!fs.existsSync(abs)) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    const startIdx = raw.indexOf(MARKER_START);
+    const endIdx = raw.indexOf(MARKER_END);
+    if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) continue;
+    const before = raw.slice(0, startIdx).trimEnd();
+    const after = raw.slice(endIdx + MARKER_END.length).trimStart();
+    const remaining = [before, after].filter(Boolean).join('\n\n');
+    if (!remaining) {
+      if (!opts.dryRun) fs.rmSync(abs, { force: true });
+      removedFiles.push(rel);
+    } else {
+      if (!opts.dryRun) fs.writeFileSync(abs, remaining + '\n', 'utf8');
+      cleanedFiles.push(rel);
+    }
+  }
+
+  const cursorRuleRel = '.cursor/rules/repoquiver.mdc';
+  const cursorRuleAbs = path.join(rootResolved, cursorRuleRel);
+  if (fs.existsSync(cursorRuleAbs)) {
+    if (!opts.dryRun) fs.rmSync(cursorRuleAbs, { force: true });
+    removedFiles.push(cursorRuleRel);
+  }
+
+  return {
+    projectRoot: rootResolved,
+    dryRun: Boolean(opts.dryRun),
+    cleanedFiles,
+    removedFiles,
   };
 }

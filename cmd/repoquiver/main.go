@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 
 	"github.com/kunalmalvi/repoquiver/internal/config"
@@ -24,7 +25,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "1.3.0"
+var version = "1.4.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -35,6 +36,8 @@ func run(args []string) int {
 		switch args[0] {
 		case "init":
 			return runInit(args[1:])
+		case "uninstall":
+			return runUninstall(args[1:])
 		case "sync":
 			return runSync(args[1:])
 		case "doctor":
@@ -54,8 +57,8 @@ func run(args []string) int {
 	versionFlag := flags.Bool("version", false, "print the version and exit")
 	listToolsFlag := flags.Bool("list-tools", false, "print the tool names and exit")
 	flags.Usage = func() {
-		fmt.Fprintf(os.Stderr, "RepoQuiver %s - Autonomous MCP server for code context\n\n", version)
-		fmt.Fprintf(os.Stderr, "Usage:\n  repoquiver [flags]                   Start MCP stdio server\n  repoquiver init [flags]              Auto-detect and configure AI harnesses\n  repoquiver sync [flags]              Run offline post-edit index & regression sync\n  repoquiver doctor [flags]            Verify runtime, index, and harness setup\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "RepoQuiver %s - Codebase intelligence MCP server\n\n", version)
+		fmt.Fprintf(os.Stderr, "Usage:\n  repoquiver [flags]                   Start MCP stdio server\n  repoquiver init [flags]              Auto-detect and configure AI harnesses (--dry-run supported)\n  repoquiver uninstall [flags]         Safely remove RepoQuiver harness config entries\n  repoquiver sync [flags]              Run offline post-edit index & heuristic sync\n  repoquiver doctor [flags]            Verify runtime, storage persistence, index, and harness setup\n\nFlags:\n")
 		flags.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nEnvironment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR\n")
 	}
@@ -101,6 +104,7 @@ func run(args []string) int {
 		version,
 		server.WithToolCapabilities(true),
 		server.WithResourceCapabilities(false, true),
+		server.WithPromptCapabilities(true),
 		server.WithInstructions(mcp.Instructions),
 	)
 	if err := mcp.RegisterTools(mcpServer, cfg); err != nil {
@@ -143,6 +147,7 @@ func runInit(args []string) int {
 	harnessFlag := flags.String("harness", "auto", "auto, all, claude, cursor, windsurf, vscode, or universal")
 	transportFlag := flags.String("transport", "stdio-go", "stdio-go or http")
 	serverURLFlag := flags.String("server-url", "http://localhost:3000", "base URL for HTTP transport")
+	dryRunFlag := flags.Bool("dry-run", false, "preview files without writing to disk")
 	jsonFlag := flags.Bool("json", false, "output JSON")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -161,6 +166,7 @@ func runInit(args []string) int {
 		Transport:   *transportFlag,
 		ServerURL:   *serverURLFlag,
 		BinaryPath:  exePath,
+		DryRun:      *dryRunFlag,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init failed: %v\n", err)
@@ -172,10 +178,51 @@ func runInit(args []string) int {
 		fmt.Println(string(b))
 		return 0
 	}
-	fmt.Printf("RepoQuiver %s initialized for %s\n", version, res.ProjectRoot)
+	action := "initialized"
+	if res.DryRun {
+		action = "dry-run preview"
+	}
+	fmt.Printf("RepoQuiver %s %s for %s\n", version, action, res.ProjectRoot)
 	fmt.Printf("  Transport: %s\n", res.Transport)
 	fmt.Printf("  Harnesses: %s\n", strings.Join(res.SelectedHarnesses, ", "))
 	fmt.Printf("  Files (%d): %s\n", len(res.WrittenFiles), strings.Join(res.WrittenFiles, ", "))
+	return 0
+}
+
+func runUninstall(args []string) int {
+	flags := flag.NewFlagSet("repoquiver uninstall", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	projectFlag := flags.String("project", ".", "target repository directory")
+	harnessFlag := flags.String("harness", "all", "all, auto, claude, cursor, windsurf, vscode, or universal")
+	dryRunFlag := flags.Bool("dry-run", false, "preview removals without modifying files")
+	jsonFlag := flags.Bool("json", false, "output JSON")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	res, err := harness.Uninstall(harness.Options{
+		ProjectRoot: *projectFlag,
+		Harness:     *harnessFlag,
+		DryRun:      *dryRunFlag,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "uninstall failed: %v\n", err)
+		return 1
+	}
+	if *jsonFlag {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(b))
+		return 0
+	}
+	action := "uninstalled"
+	if res.DryRun {
+		action = "uninstall dry-run"
+	}
+	fmt.Printf("RepoQuiver %s %s for %s\n", version, action, res.ProjectRoot)
+	fmt.Printf("  Cleaned files (%d): %s\n", len(res.CleanedFiles), joinOrNone(res.CleanedFiles))
+	fmt.Printf("  Removed files (%d): %s\n", len(res.RemovedFiles), joinOrNone(res.RemovedFiles))
 	return 0
 }
 
@@ -256,21 +303,33 @@ func runDoctor(args []string) int {
 		fmt.Fprintf(os.Stderr, "index check failed: %v\n", err)
 		return 1
 	}
+	status := mcp.Indexer().Status()
 	indexedFiles := mcp.Indexer().NodeCount()
+	cycles := mcp.Indexer().FindImportCycles(10)
 	gitVer := "unavailable"
 	if out, err := exec.Command("git", "--version").Output(); err == nil {
 		gitVer = strings.TrimSpace(string(out))
 	}
 	detected := harness.Detect(cfg.ProjectPath, "")
 	installed := harness.Installed(cfg.ProjectPath)
+	storageMode := "persistent (BadgerDB)"
+	if !status.Persistent {
+		storageMode = "degraded memory-only (" + status.PersistReason + ")"
+	}
 
 	report := map[string]any{
 		"ok":                 true,
 		"version":            version,
+		"runtime":            fmt.Sprintf("%s (%s/%s)", runtime.Version(), runtime.GOOS, runtime.GOARCH),
 		"projectRoot":        cfg.ProjectPath,
 		"git":                gitVer,
 		"indexedFiles":       indexedFiles,
+		"storagePersistent":  status.Persistent,
+		"storageMode":        storageMode,
+		"importCycles":       len(cycles),
 		"toolCount":          len(mcp.ToolNames()),
+		"resourceCount":      len(mcp.ResourceURIs()),
+		"promptCount":        len(mcp.PromptNames()),
 		"detectedHarnesses":  detected,
 		"installedHarnesses": installed,
 	}
@@ -280,9 +339,12 @@ func runDoctor(args []string) int {
 		return 0
 	}
 	fmt.Printf("RepoQuiver Doctor (%s)\n", version)
+	fmt.Printf("  Runtime:            %s (%s/%s)\n", runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("  Project:            %s\n", cfg.ProjectPath)
+	fmt.Printf("  Storage:            %s\n", storageMode)
 	fmt.Printf("  Git:                %s\n", gitVer)
-	fmt.Printf("  Indexed files:      %d (%d MCP tools ready)\n", indexedFiles, len(mcp.ToolNames()))
+	fmt.Printf("  Indexed files:      %d (import cycles: %d)\n", indexedFiles, len(cycles))
+	fmt.Printf("  MCP surface:        %d tools, %d resources, %d prompts\n", len(mcp.ToolNames()), len(mcp.ResourceURIs()), len(mcp.PromptNames()))
 	fmt.Printf("  Detected harnesses: %s\n", joinOrNone(detected))
 	fmt.Printf("  Installed configs:  %s\n", joinOrNone(installed))
 	return 0

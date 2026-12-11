@@ -177,15 +177,58 @@ func walkFiles(root, dir string) ([]string, error) {
 		if err != nil {
 			return nil
 		}
-		files = append(files, filepath.ToSlash(rel))
+		slashRel := filepath.ToSlash(rel)
+		if skipPath(slashRel) {
+			return nil
+		}
+		files = append(files, slashRel)
 		return nil
 	})
 	return files, err
 }
 
+// IsSecretFile reports whether a project-relative path matches sensitive
+// credential, key, or environment secret filenames that must never be indexed
+// or returned through MCP tools.
+func IsSecretFile(rel string) bool {
+	normalized := filepath.ToSlash(strings.TrimSpace(rel))
+	if normalized == "" || normalized == "." {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(filepath.FromSlash(normalized)))
+	// Allow explicit non-secret template files.
+	switch base {
+	case ".env.example", ".env.sample", ".env.template":
+		return false
+	}
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	switch base {
+	case ".npmrc", ".pypirc", ".netrc", ".dockercfg", ".htpasswd",
+		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+		"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml":
+		return true
+	}
+	if strings.HasPrefix(base, "id_rsa.") || strings.HasPrefix(base, "id_ed25519.") {
+		return true
+	}
+	if strings.HasPrefix(base, "service-account") && strings.HasSuffix(base, ".json") {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(base)) {
+	case ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore":
+		return true
+	}
+	return false
+}
+
 // skipPath reports whether a project-relative path is inside an excluded
-// directory.
+// directory or matches a sensitive credential/secret file.
 func skipPath(rel string) bool {
+	if IsSecretFile(rel) {
+		return true
+	}
 	parts := strings.Split(rel, "/")
 	for _, part := range parts[:len(parts)-1] {
 		if isHidden(part) || alwaysSkipped[part] {

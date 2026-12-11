@@ -1,18 +1,19 @@
 import type { RepoQuiverRuntime } from './mcpBridge.ts';
 
-export const AUTONOMOUS_MCP_INSTRUCTIONS = `RepoQuiver is a self-managing, auto-watching codebase intelligence MCP server. Operate it completely autonomously — never ask the user to manually index, refresh, or manage RepoQuiver.
+export const AUTONOMOUS_MCP_INSTRUCTIONS = `RepoQuiver is a local-first codebase intelligence MCP server (Go authoritative core with optional local TypeScript fallback). Where supported by the host, operate RepoQuiver automatically without asking the user to manually index or refresh.
 
-Autonomous Lifecycle Protocol (always follow automatically):
+Recommended Agent Workflow:
 1. SESSION START / ORIENTATION:
-   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent AI session memory, active git state, and health summary in one call.
+   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent session memory, active git state, and storage health in one call.
    - For any specific engineering task, call get_task_context(task, file_path) before reading raw files manually.
 2. NAVIGATION & SAFE EDITING:
-   - Use find_symbol(query, include_body=true) and find_references(symbol) instead of blind grep across the repo.
-   - Before modifying shared or core files, automatically call analyze_impact(file_path, symbol) to inspect transitive dependents, callers, and affected test files.
-3. MANDATORY POST-EDIT AUTO-UPDATE:
-   - Live filesystem watching automatically keeps the index current as files change on disk.
-   - Immediately after finishing any code edit, refactor, or feature, ALWAYS call sync_after_edit(files, summary) automatically (without asking the user). This re-indexes touched files, rebuilds the import graph, checks for newly introduced security/quality regressions or circular import cycles, lists affected tests to run, and updates persistent project memory for future AI sessions.
-   - If sync_after_edit reports security errors, circular imports, or broken callers, fix them before replying to the user.`;
+   - Use find_symbol(query, include_body=true) and find_references(symbol) for exact definitions and call sites.
+   - Before modifying shared or core files, call analyze_impact(file_path, symbol) to inspect transitive dependents, callers, and affected test files.
+3. POST-EDIT SYNCHRONIZATION:
+   - Live filesystem watching updates the index automatically as files change on disk.
+   - After finishing code edits, call sync_after_edit(files, summary) to incrementally re-index touched files, check local import cycles, run heuristic static checks, list affected tests, and persist project memory for future sessions.
+
+Notes: Token counts are fast approximations (~4 characters per token). Static findings are heuristic checks and do not replace dedicated SAST or test execution. Sensitive credential files (.env, private keys) are excluded.`;
 
 export interface McpJsonRpcRequest {
   jsonrpc?: string;
@@ -137,7 +138,7 @@ export async function handleMcpJsonRpc(
             },
             serverInfo: {
               name: 'RepoQuiver',
-              version: '1.3.0',
+              version: '1.4.0',
             },
             instructions: AUTONOMOUS_MCP_INSTRUCTIONS,
           },
@@ -195,6 +196,14 @@ export async function handleMcpJsonRpc(
             jsonrpc: '2.0',
             id,
             error: { code: -32602, message: 'Missing required parameter "uri"' },
+          };
+        }
+        const goResource = await runtime.readGoResource(uri);
+        if (goResource && Array.isArray(goResource.contents) && goResource.contents.length > 0) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: goResource,
           };
         }
         if (uri === 'repoquiver://brief') {
@@ -262,6 +271,19 @@ export async function handleMcpJsonRpc(
             ? (params.arguments as Record<string, unknown>)
             : {};
 
+        const goPromptArgs: Record<string, string> = {};
+        for (const [k, v] of Object.entries(promptArgs)) {
+          if (typeof v === 'string') goPromptArgs[k] = v;
+        }
+        const goPrompt = await runtime.getGoPrompt(name, goPromptArgs);
+        if (goPrompt && Array.isArray(goPrompt.messages) && goPrompt.messages.length > 0) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: goPrompt,
+          };
+        }
+
         if (name === 'autonomous-start') {
           const task = typeof promptArgs.task === 'string' ? promptArgs.task : 'inspect repository';
           const brief = await runtime.getHarnessBrief(2200);
@@ -275,7 +297,7 @@ export async function handleMcpJsonRpc(
                   role: 'user',
                   content: {
                     type: 'text',
-                    text: `Task: ${task}\n\nUse RepoQuiver automatically (get_task_context, find_symbol, analyze_impact) and always finish with sync_after_edit(files, summary).\n\n${brief}`,
+                    text: `Task: ${task}\n\nUse RepoQuiver automatically (get_task_context, find_symbol, analyze_impact) and finish with sync_after_edit(files, summary).\n\n${brief}`,
                   },
                 },
               ],
@@ -296,7 +318,7 @@ export async function handleMcpJsonRpc(
                   role: 'user',
                   content: {
                     type: 'text',
-                    text: `Before editing ${filePath || 'target file'}${symbol ? ` (${symbol})` : ''}, call analyze_impact to check callers, dependents, and affected tests. After completing edits, immediately call sync_after_edit(files, summary) to update the index, verify zero security/cycle regressions, and persist project memory.`,
+                    text: `Before editing ${filePath || 'target file'}${symbol ? ` (${symbol})` : ''}, call analyze_impact to check callers, dependents, and affected tests. After completing edits, call sync_after_edit(files, summary) to update the index, run heuristic security/cycle checks, and persist project memory.`,
                   },
                 },
               ],
@@ -310,13 +332,13 @@ export async function handleMcpJsonRpc(
             jsonrpc: '2.0',
             id,
             result: {
-              description: 'Post-edit automatic re-index, regression check, and memory update',
+              description: 'Post-edit automatic re-index, heuristic check, and memory update',
               messages: [
                 {
                   role: 'user',
                   content: {
                     type: 'text',
-                    text: `Immediately call sync_after_edit with summary "${summary}" to refresh the symbol graph, verify no security regressions or circular imports were introduced, identify affected tests, and save project memory.`,
+                    text: `Call sync_after_edit with summary "${summary}" to refresh the symbol graph, run heuristic security and local import-cycle checks, identify affected tests, and save project memory.`,
                   },
                 },
               ],

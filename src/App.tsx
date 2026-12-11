@@ -272,8 +272,11 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:sticky lg:top-0 lg:h-screen lg:flex lg:w-60 lg:flex-col lg:border-r lg:border-slate-200 lg:bg-white lg:shrink-0">
-        <div className="flex h-14 items-center border-b border-slate-200 px-5">
-          <span className="text-base font-bold tracking-tight text-slate-900">RepoQuiver</span>
+        <div className="flex h-14 items-center gap-2.5 border-b border-slate-200 px-5">
+          <img src="/favicon.svg" alt="" className="h-6 w-6 shrink-0" />
+          <span className="text-base font-bold tracking-tight text-slate-900">
+            Repo<span className="text-teal-700">Quiver</span>
+          </span>
         </div>
 
         <nav aria-label="Primary navigation" className="flex-1 space-y-1 p-3">
@@ -354,9 +357,18 @@ export default function App() {
             </div>
           )}
 
-          <div className="text-[11px] text-slate-500">
-            {health?.serverInfo?.version ? `MCP ${health.serverInfo.version}` : 'MCP Engine'}
-            {tools.length > 0 ? ` · ${tools.length} tools` : ''}
+          <div className="space-y-0.5 text-[11px] text-slate-500">
+            <div className="font-mono tabular-nums">
+              {health?.serverInfo?.version ? `v${health.serverInfo.version}` : 'MCP'}
+              {tools.length > 0 ? ` · ${tools.length} tools` : ''}
+              {health?.resourceCount ? ` · ${health.resourceCount} res` : ''}
+            </div>
+            <div
+              className="truncate text-[10px] text-slate-400"
+              title={health?.engineModeLabel || 'MCP runtime mode'}
+            >
+              {health?.engineMode === 'go-mcp' ? 'Go Authoritative Core' : 'TS Fallback Preview'}
+            </div>
           </div>
         </div>
       </aside>
@@ -372,7 +384,12 @@ export default function App() {
           />
           <div className="relative z-50 flex w-64 max-w-[80vw] flex-col bg-white border-r border-slate-200">
             <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5">
-              <span className="text-base font-bold tracking-tight text-slate-900">RepoQuiver</span>
+              <div className="flex items-center gap-2.5">
+                <img src="/favicon.svg" alt="" className="h-6 w-6 shrink-0" />
+                <span className="text-base font-bold tracking-tight text-slate-900">
+                  Repo<span className="text-teal-700">Quiver</span>
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
