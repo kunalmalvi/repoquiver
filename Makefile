@@ -28,13 +28,13 @@ vet:
 ## check: everything Go CI runs
 check: vet test race
 
-## web-test: typecheck and run Node.js engine/parser unit tests
+## web-test: typecheck and run workbench unit tests
 web-test:
-	npm run lint && npm test
+	bun run lint && bun run test
 
 ## web-build: build the interactive web workbench bundle
 web-build:
-	npm run build
+	bun run build
 
 ## install: install into $GOBIN (or $GOPATH/bin)
 install:

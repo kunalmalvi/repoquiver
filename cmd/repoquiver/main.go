@@ -132,7 +132,8 @@ func run(args []string) int {
 	mcp.WarmUp()
 
 	logger.Info("RepoQuiver %s serving MCP over stdio for %s", version, cfg.ProjectPath)
-	if err := server.ServeStdio(mcpServer); err != nil && !errors.Is(err, context.Canceled) {
+	// One worker keeps tool calls sequential: handlers share index and session state.
+	if err := server.ServeStdio(mcpServer, server.WithWorkerPoolSize(1)); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("server stopped: %v", err)
 		return 1
 	}

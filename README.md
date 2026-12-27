@@ -78,7 +78,7 @@ RepoQuiver avoids overstated claims and explicitly documents its real engineerin
 | **Token Budgets (`estimate_tokens`, `get_task_context`)** | Fast approximate heuristic (`~4 characters per token`). | Approximate relative budgeting, not model-specific BPE tokenization. |
 | **Static Checks (`detect_patterns`, `sync_after_edit`)** | Heuristic pattern scanner (hardcoded secrets, SQLi/CMDi sinks, insecure TLS, weak crypto, swallowed errors, complexity, import cycles). | Screening aid only—does not guarantee security or replace SAST, compilers, or test suites. Matched secret literals are redacted as `[REDACTED]`. |
 | **Storage (`<project>/.repoquiver/`)** | Embedded BadgerDB with generation manifests and process lock awareness (`internal/datadir`). | If another process locks the index DB, RepoQuiver degrades explicitly to memory-only mode and reports `degraded memory-only` with the reason in `doctor` and `get_harness_brief`. |
-| **Go / MCP SDK Versions** | Declared `go 1.26` and `github.com/mark3labs/mcp-go v0.25.0` in `go.mod`. | Upgrading to `mcp-go v1.x` is tracked in [Remediation Report](docs/engineering/remediation-report.md) and must be executed with a live Go toolchain + full protocol test run. |
+| **Go / MCP SDK Versions** | Declared `go 1.26` and `github.com/mark3labs/mcp-go v1.10.0` in `go.mod`. | Tool calls are processed one at a time. |
 
 ---
 

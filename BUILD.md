@@ -80,8 +80,8 @@ go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 | `make race` | `go test -race ./...` |
 | `make vet` | `go vet ./...` |
 | `make check` | `vet`, `test`, and `race` |
-| `make web-test` | `npm run lint && npm test` |
-| `make web-build` | `npm run build` |
+| `make web-test` | `bun run lint && bun run test` |
+| `make web-build` | `bun run build` |
 | `make all` | Cross-compile release binaries for Windows, macOS, and Linux (`amd64` + `arm64`) into `dist/` |
 | `make clean` | Remove `dist/` and local binaries |
 
