@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - Type-aware references for Go, TypeScript, JavaScript, Python and Rust through installed language servers (`gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`). `find_references` and symbol-level `analyze_impact` use them when enabled with `--lsp`, `REPOQUIVER_LSP=1`, `lsp: true`, or `repoquiver init --lsp`.
+- Name matches that a server did not report are listed separately as "matched by name only", because a server sees only what the project's settings include.
 - `repoquiver doctor` lists the language servers it can use.
 
 ### Security
