@@ -139,6 +139,13 @@ func resolveTarget(root, rel string) (path string, linked bool, err error) {
 			}
 			linked = linked || i == len(parts)-1
 			next = target
+			if info, statErr = os.Stat(next); statErr != nil {
+				return unresolved, linked, fmt.Errorf("check %s: %w", rel, statErr)
+			}
+		}
+		// Windows reports a child of a regular file as merely missing, so check here.
+		if i < len(parts)-1 && !info.IsDir() {
+			return unresolved, linked, fmt.Errorf("refusing to write %s: %s is not a directory", rel, part)
 		}
 		current = next
 	}

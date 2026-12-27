@@ -129,9 +129,9 @@ func TestProjectInSubdirectorySeesOnlyItself(t *testing.T) {
 
 func TestUnusualFileNamesAreReported(t *testing.T) {
 	repo := newTestRepo(t)
-	names := []string{"café.go", "日本/ファイル.go", "a -> b.go"}
+	names := []string{"café.go", "日本/ファイル.go"}
 	if os.PathSeparator == '/' {
-		names = append(names, `say "hi".go`)
+		names = append(names, "a -> b.go", `say "hi".go`) // invalid on Windows
 	}
 	for _, name := range names {
 		repo.write(name, "package x\n")
