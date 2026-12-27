@@ -5,7 +5,7 @@ import (
 	"os"
 )
 
-var apiKey = "sk-1234567890abcdefghijklmnop"
+var apiKey = "sk-1234567890abcdefghijklmnop" //nolint:unused // deliberate demo finding
 
 func main() {
 	fmt.Println("Starting application...")

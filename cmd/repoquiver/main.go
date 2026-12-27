@@ -25,7 +25,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "1.4.0"
+var version = "1.5.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -126,13 +126,14 @@ func run(args []string) int {
 			// Queries still rescan on demand, so watching is an optimization.
 			logger.Warn("file watching disabled: %v", err)
 		} else {
-			defer fileWatcher.Close()
+			defer func() { _ = fileWatcher.Close() }()
 		}
 	}
 	mcp.WarmUp()
 
 	logger.Info("RepoQuiver %s serving MCP over stdio for %s", version, cfg.ProjectPath)
-	if err := server.ServeStdio(mcpServer); err != nil && !errors.Is(err, context.Canceled) {
+	// One worker keeps tool calls sequential: handlers share index and session state.
+	if err := server.ServeStdio(mcpServer, server.WithWorkerPoolSize(1)); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("server stopped: %v", err)
 		return 1
 	}

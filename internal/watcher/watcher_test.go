@@ -28,7 +28,7 @@ func TestWatcherKeepsIndexCurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	idx := indexer.New(root, 2, storage.NewMemoryStorage())
-	defer idx.Close()
+	defer func() { _ = idx.Close() }()
 	if _, err := idx.Index(""); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestWatcherKeepsIndexCurrent(t *testing.T) {
 	if err := watch.Start(root); err != nil {
 		t.Fatal(err)
 	}
-	defer watch.Close()
+	defer func() { _ = watch.Close() }()
 
 	created := filepath.Join(root, "pkg", "new.go")
 	if err := os.MkdirAll(filepath.Dir(created), 0o755); err != nil {

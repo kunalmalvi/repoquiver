@@ -1,7 +1,7 @@
 # Build, Release & Deployment Guide
 
 This guide covers building, testing, and packaging RepoQuiver:
-- **Go 1.23+ Authoritative MCP Server & CLI** (`cmd/repoquiver/`, `internal/`) — zero Node.js dependency
+- **Go 1.26+ Authoritative MCP Server & CLI** (`cmd/repoquiver/`, `internal/`) — zero Node.js dependency
 - **Optional Thin React/TypeScript Workbench** (`server.ts`, `server/mcpBridge.ts`, `src/`) — standardized on Bun (`bun.lock`) and backed strictly by the Go binary
 
 ---
@@ -35,13 +35,15 @@ bun run dev
 NODE_ENV=production bun run start
 ```
 
+The server listens on `127.0.0.1` and accepts only loopback `Host` headers. Behind a proxy or in a container, set `HOST` (for example `0.0.0.0`) and `ALLOWED_HOSTS` (comma-separated public hostnames). There is no built-in authentication.
+
 ---
 
 ## 2. Go Native Binary
 
 ### Prerequisites
 
-- **Go 1.23+** (`go version`)
+- **Go 1.26+** (`go version`)
 - **Git** (optional; used by `make` and release scripts for version stamping)
 
 The Go server has zero CGO dependencies and cross-compiles cleanly from any OS.
@@ -78,8 +80,8 @@ go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 | `make race` | `go test -race ./...` |
 | `make vet` | `go vet ./...` |
 | `make check` | `vet`, `test`, and `race` |
-| `make web-test` | `npm run lint && npm test` |
-| `make web-build` | `npm run build` |
+| `make web-test` | `bun run lint && bun run test` |
+| `make web-build` | `bun run build` |
 | `make all` | Cross-compile release binaries for Windows, macOS, and Linux (`amd64` + `arm64`) into `dist/` |
 | `make clean` | Remove `dist/` and local binaries |
 
@@ -87,10 +89,10 @@ go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 
 ```bash
 # macOS / Linux
-VERSION=1.4.0 ./build.sh
+VERSION=1.5.0 ./build.sh
 
 # Windows PowerShell
-.\build.ps1 -Version 1.4.0
+.\build.ps1 -Version 1.5.0
 ```
 
 Produces 6 static artifacts:
@@ -102,7 +104,7 @@ dist/repoquiver-<version>-<os>-<arch>[.exe]
 ### Explicit Version Stamping
 
 ```bash
-go build -trimpath -ldflags "-s -w -X main.version=1.4.0" -o repoquiver ./cmd/repoquiver
+go build -trimpath -ldflags "-s -w -X main.version=1.5.0" -o repoquiver ./cmd/repoquiver
 ```
 
 ---

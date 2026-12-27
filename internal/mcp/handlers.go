@@ -144,7 +144,7 @@ func handleGetRepoMap(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 	if index.NodeCount() == 0 {
 		return textResult(emptyIndexMessage(index)), nil
 	}
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	scope := getStringArg(args, "scope", "")
 	if scope != "" {
 		if _, _, err := resolveProjectPath(scope, true); err != nil {
@@ -180,7 +180,7 @@ func handleGetRepoMap(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 }
 
 func handleFindSymbol(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "query"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -247,7 +247,7 @@ func handleFindSymbol(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 }
 
 func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "symbol"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -320,7 +320,7 @@ func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -430,7 +430,7 @@ func handleReviewChanges(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 		return errorResult("%v", err), nil
 	}
 
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	from := getStringArg(args, "from", "")
 	to := getStringArg(args, "to", "")
 	includeAnalysis := getBoolArg(args, "include_analysis", true)
@@ -606,7 +606,7 @@ func handleReviewChanges(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 }
 
 func handleSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "query"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -677,7 +677,7 @@ func formatSearchResults(title string, results []indexer.SearchResult) string {
 }
 
 func handleGetRelated(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -726,7 +726,7 @@ func handleGetRelated(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 }
 
 func handleGetProjectGraph(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	index, err := freshIndexer()
 	if err != nil {
 		return errorResult("%v", err), nil
@@ -793,7 +793,7 @@ func handleIndexProject(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 	if index == nil {
 		return errorResult("indexer not initialized"), nil
 	}
-	target := getStringArg(req.Params.Arguments, "path", "")
+	target := getStringArg(req.GetArguments(), "path", "")
 	if target != "" {
 		if _, _, err := resolveProjectPath(target, true); err != nil {
 			return errorResult("Invalid path: %v", err), nil
@@ -829,7 +829,7 @@ func handleIndexProject(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 }
 
 func handleGetFileContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -865,7 +865,7 @@ func handleGetFileContext(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleGetTaskContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	task := getStringArg(args, "task", "")
 	anchor := getStringArg(args, "file_path", "")
 	if task == "" && anchor == "" {
@@ -936,7 +936,7 @@ func handleCreateSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 		return errorResult("session manager not initialized"), nil
 	}
 	projectPath := CurrentConfig().ProjectPath
-	projectID := getStringArg(req.Params.Arguments, "project_id", projectPath)
+	projectID := getStringArg(req.GetArguments(), "project_id", projectPath)
 	created, err := sessions.CreateSession(projectID)
 	if err != nil {
 		return errorResult("Failed to create session: %v", err), nil
@@ -951,7 +951,7 @@ func handleCreateSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 }
 
 func handleGetSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "session_id"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -979,7 +979,7 @@ func handleListSessions(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 	if sessions == nil {
 		return errorResult("session manager not initialized"), nil
 	}
-	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 20), 20, 1, 500)
+	limit := boundedInt(getIntArg(req.GetArguments(), "limit", 20), 20, 1, 500)
 	all := sessions.ListSessions()
 	if len(all) == 0 {
 		return textResult("No sessions yet. Use create_session to start one."), nil
@@ -1001,7 +1001,7 @@ func handleListSessions(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 }
 
 func handleAddMessage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "session_id", "role", "content"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1019,7 +1019,7 @@ func handleAddMessage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 }
 
 func handleGetConversationHistory(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "session_id"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1055,7 +1055,7 @@ func handleGetConversationHistory(_ context.Context, req mcp.CallToolRequest) (*
 // ---- Tokens ----
 
 func handleEstimateTokens(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "text"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1065,7 +1065,7 @@ func handleEstimateTokens(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleOptimizeContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "text"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1132,7 +1132,7 @@ func handleGetTokenStats(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToo
 // ---- Monorepo ----
 
 func handleDetectMonorepo(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	target := getStringArg(req.Params.Arguments, "path", "")
+	target := getStringArg(req.GetArguments(), "path", "")
 	absolute, _, err := resolveProjectPath(target, true)
 	if err != nil {
 		return errorResult("Invalid path: %v", err), nil
@@ -1163,7 +1163,7 @@ func handleDetectMonorepo(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleGetProjectInfo(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1200,7 +1200,7 @@ func truncate(value string, maxLen int) string {
 // ---- Analysis ----
 
 func handleAnalyzeCode(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1226,7 +1226,7 @@ func handleAnalyzeCode(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 }
 
 func handleSemanticSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "query"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1269,7 +1269,7 @@ func handleSemanticSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleGetCodeSummary(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1303,7 +1303,7 @@ func handleGetCodeSummary(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleDetectPatterns(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1409,7 +1409,7 @@ func handleGetCommits(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 	if analyzer == nil {
 		return gitUnavailable(), nil
 	}
-	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 10), 10, 1, 200)
+	limit := boundedInt(getIntArg(req.GetArguments(), "limit", 10), 10, 1, 200)
 	commits, err := analyzer.GetCommits(limit)
 	if err != nil {
 		return errorResult("Failed to get commits: %v", err), nil
@@ -1421,7 +1421,7 @@ func handleGetCommits(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 }
 
 func handleGetFileHistory(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1445,7 +1445,7 @@ func handleGetFileHistory(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 }
 
 func handleGetGitBlame(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1524,7 +1524,7 @@ func handleGetCodeHotspots(_ context.Context, req mcp.CallToolRequest) (*mcp.Cal
 	if err != nil {
 		return errorResult("%v", err), nil
 	}
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	days := boundedInt(getIntArg(args, "days", 90), 90, 1, 3650)
 	limit := boundedInt(getIntArg(args, "limit", 15), 15, 1, 50)
 
@@ -1592,7 +1592,7 @@ func handleGetCodeHotspots(_ context.Context, req mcp.CallToolRequest) (*mcp.Cal
 }
 
 func handleSearchCommits(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "query"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1655,7 +1655,7 @@ func handleGetDiff(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolRes
 	if analyzer == nil {
 		return gitUnavailable(), nil
 	}
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	from := getStringArg(args, "from", "")
 	to := getStringArg(args, "to", "")
 	paths := []string{}
@@ -1677,7 +1677,7 @@ func handleGetDiff(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolRes
 }
 
 func handleGetChangedFiles(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "commit_hash"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1708,7 +1708,7 @@ func handleListProjects(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 	if projects == nil {
 		return errorResult("project history is unavailable (see server logs)"), nil
 	}
-	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 10), 10, 1, 100)
+	limit := boundedInt(getIntArg(req.GetArguments(), "limit", 10), 10, 1, 100)
 	recent := projects.GetRecentProjects(limit)
 	if len(recent) == 0 {
 		return textResult("No projects recorded yet. Projects are recorded when they are indexed or a session is created."), nil
@@ -1732,7 +1732,7 @@ func handleListProjects(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTo
 }
 
 func handleSearchProjects(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	if err := validateRequired(args, "query"); err != nil {
 		return errorResult("%v", err), nil
 	}
@@ -1762,7 +1762,7 @@ func handleRegisterProject(_ context.Context, req mcp.CallToolRequest) (*mcp.Cal
 	if projects == nil {
 		return errorResult("project history is unavailable (see server logs)"), nil
 	}
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	absolute, _, err := resolveProjectPath(getStringArg(args, "path", ""), true)
 	if err != nil {
 		return errorResult("Invalid project path: %v", err), nil
@@ -1784,7 +1784,7 @@ func handleGetProjectActivity(_ context.Context, req mcp.CallToolRequest) (*mcp.
 	if projects == nil {
 		return errorResult("project history is unavailable (see server logs)"), nil
 	}
-	absolute, _, err := resolveProjectPath(getStringArg(req.Params.Arguments, "path", ""), true)
+	absolute, _, err := resolveProjectPath(getStringArg(req.GetArguments(), "path", ""), true)
 	if err != nil {
 		return errorResult("Invalid project path: %v", err), nil
 	}
@@ -1836,7 +1836,7 @@ func handleSyncAfterEdit(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	}
 	recordIndex(index)
 
-	args := req.Params.Arguments
+	args := req.GetArguments()
 	rawFiles := getStringArg(args, "files", "")
 	summary := getStringArg(args, "summary", "")
 	recordMemory := getBoolArg(args, "record_memory", true)
@@ -2061,7 +2061,7 @@ func buildHarnessBriefText(maxTokens int) (string, error) {
 }
 
 func handleGetHarnessBrief(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	maxTokens := boundedInt(getIntArg(req.Params.Arguments, "max_tokens", 2500), 2500, 500, 12000)
+	maxTokens := boundedInt(getIntArg(req.GetArguments(), "max_tokens", 2500), 2500, 500, 12000)
 	text, err := buildHarnessBriefText(maxTokens)
 	if err != nil {
 		return errorResult("%v", err), nil

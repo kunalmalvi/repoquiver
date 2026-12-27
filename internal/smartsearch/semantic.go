@@ -349,10 +349,7 @@ func keywordMatches(keyword string, words map[string]bool, original string) bool
 		return false
 	}
 	if !strings.ContainsAny(keyword, " -_") {
-		if words[keyword] {
-			return true
-		}
-		return false
+		return words[keyword]
 	}
 	padded := " " + strings.ToLower(original) + " "
 	normalized := strings.NewReplacer("-", " ", "_", " ", "/", " ", ".", " ").Replace(padded)

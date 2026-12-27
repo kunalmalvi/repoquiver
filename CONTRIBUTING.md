@@ -4,8 +4,8 @@ Thank you for contributing to RepoQuiver. Under [ADR 0001](docs/adr/0001-authori
 
 ## Development Prerequisites
 
-- **Go 1.23+** (required for authoritative core changes)
-- **Node.js 22+** and **npm 10+** (required only when touching the optional workbench or thin client)
+- **Go 1.26+** (required for authoritative core changes)
+- **Node.js 22+** and **Bun 1.4+** (required only when touching the optional workbench or thin client)
 - **Git** (used by git intelligence tools and version stamping)
 
 ## Running Verification Suites
@@ -19,9 +19,10 @@ go vet ./...
 go test -race -count=1 ./...
 
 # Optional workbench & thin client
-npm run lint     # tsc --noEmit
-npm test         # node:test unit & security tests
-npm run build    # Vite production bundle
+bun install --frozen-lockfile
+bun run lint     # tsc --noEmit
+bun run test     # node:test unit & security tests
+bun run build    # Vite production bundle
 ```
 
 ## Engineering & Security Standards
@@ -35,6 +36,6 @@ npm run build    # Vite production bundle
 
 - [ ] `gofmt -l cmd internal pkg` is clean and `go vet ./...` passes
 - [ ] `go test -race -count=1 ./...` passes
-- [ ] `npm run lint && npm test && npm run build` passes (when touching JS/TS files)
+- [ ] `bun run lint && bun run test && bun run build` passes (when touching JS/TS files)
 - [ ] Documentation (`README.md`, `API.md`, `SETUP.md`, `CHANGELOG.md`, `docs/`) updated for behavioral changes
 - [ ] Commits are scoped and clearly described

@@ -75,7 +75,7 @@ export function GoEngineUnavailableState({
           </h3>
         </div>
         <p className="text-xs text-slate-600">
-          Install Go 1.23+, build or install <code className="font-mono text-slate-800">repoquiver</code> onto your{' '}
+          Install Go 1.26+, build or install <code className="font-mono text-slate-800">repoquiver</code> onto your{' '}
           <code className="font-mono text-slate-800">PATH</code> (or point{' '}
           <code className="font-mono text-slate-800">REPOQUIVER_BIN</code> at the executable), then click{' '}
           <strong>Retry connection</strong>.

@@ -12,7 +12,7 @@
 
 | Dependency | Minimum Version | Purpose |
 |------------|-----------------|---------|
-| **Go** | `1.23+` | Building the authoritative native binary (`go.mod`) |
+| **Go** | `1.26+` | Building the authoritative native binary (`go.mod`) |
 | **MCP Protocol** | `2024-11-05` | JSON-RPC 2.0 stdio and Streamable HTTP (`POST /mcp`) |
 | **Git** | `2.20+` (optional) | Git intelligence tools (`get_git_blame`, `get_code_hotspots`, `review_changes`, etc.) |
 | **Bun** | `1.4+` (optional) | Required only for the optional local thin web workbench (`bun.lock`); never required for the Go MCP binary |

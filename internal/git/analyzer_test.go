@@ -268,5 +268,3 @@ func TestGetStatus(t *testing.T) {
 		t.Fatalf("unexpected untracked: %+v", status.Untracked)
 	}
 }
-
-

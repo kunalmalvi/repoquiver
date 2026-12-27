@@ -21,7 +21,7 @@ Any client supporting **MCP `2024-11-05`** over **stdio** or **Streamable HTTP**
 
 ## Streamable HTTP Transport (Optional Local Workbench Server)
 
-When running `npm run dev` (or `NODE_ENV=production npm start`) on `http://localhost:3000`:
+When running `bun run dev` (or `NODE_ENV=production bun run start`) on `http://localhost:3000`:
 
 ```json
 {

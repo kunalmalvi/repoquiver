@@ -412,7 +412,6 @@ func buildExcerpt(file graph.FileSnapshot, content string, matches []indexer.Lin
 				}
 				if t := indexer.EstimateTokens(tight.String()); t <= budget {
 					out.WriteString(tight.String())
-					used += t
 				}
 			}
 			break

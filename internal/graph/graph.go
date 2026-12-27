@@ -397,11 +397,3 @@ func cloneNode(node *Node) *Node {
 	}
 	return &clone
 }
-
-func contains(s, substr string) bool {
-	return strings.Contains(s, substr)
-}
-
-func containsAt(s, substr string) bool {
-	return strings.Contains(s, substr)
-}

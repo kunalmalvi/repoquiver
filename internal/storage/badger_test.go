@@ -31,7 +31,7 @@ func TestBadgerReplacesGenerations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	loaded, err := reopened.LoadGraph(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +51,7 @@ func TestOpenFallsBackWhenLocked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Close()
+	defer func() { _ = holder.Close() }()
 	store, err := Open(dir)
 	if err == nil {
 		t.Fatal("expected a lock error")

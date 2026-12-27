@@ -827,7 +827,7 @@ func buildTerms(query string, extra []WeightedTerm) ([]searchTerm, []string) {
 
 func splitQuery(query string) []string {
 	return strings.FieldsFunc(query, func(r rune) bool {
-		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '.' || r == '-' || r == '/')
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' && r != '-' && r != '/'
 	})
 }
 
