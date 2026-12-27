@@ -97,6 +97,34 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@latest
           "$(go env GOPATH)/bin/govulncheck" ./...
 
+  type-aware:
+    name: type-aware references (real language servers)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install language servers
+        run: |
+          # gopls may need a newer Go than this project to build.
+          GOTOOLCHAIN=auto go install golang.org/x/tools/gopls@v0.25.0
+          npm install -g typescript@5.9 typescript-language-server@4 pyright@1
+          rustup component add rust-analyzer
+
+      - name: Test against the real servers
+        env:
+          REQUIRE_LANGUAGE_SERVERS: '1'
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          go test -race -count=1 -v ./internal/lsp/
+          go test -count=1 -v -run TypeAware ./internal/mcp/ ./internal/indexer/
+
   workbench:
     name: optional-workbench (Bun)
     runs-on: ubuntu-latest

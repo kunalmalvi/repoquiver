@@ -38,6 +38,7 @@ type Options struct {
 	BinaryPath  string // defaults to "repoquiver"
 	HomeDir     string // optional override for testing
 	DryRun      bool   // when true, report planned changes without modifying files
+	LSP         bool   // start the server with type-aware references enabled
 }
 
 // InstallResult summarizes what Install wrote (or would write in DryRun) to disk.
@@ -197,6 +198,9 @@ func Install(opts Options) (*InstallResult, error) {
 	}
 
 	entry := buildServerEntry(transport, root, serverURL, binary)
+	if env, ok := entry["env"].(map[string]string); ok && opts.LSP {
+		env["REPOQUIVER_LSP"] = "1"
+	}
 	changes, err := newChangeSet(root)
 	if err != nil {
 		return nil, err

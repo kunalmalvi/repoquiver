@@ -18,8 +18,8 @@ RepoQuiver follows [Semantic Versioning](https://semver.org/) and publishes cros
 ```bash
 git checkout main
 git pull --ff-only
-git tag -a v1.7.0 -m "Release v1.7.0"
-git push origin v1.7.0
+git tag -a v1.8.0 -m "Release v1.8.0"
+git push origin v1.8.0
 ```
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which:

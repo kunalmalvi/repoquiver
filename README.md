@@ -138,6 +138,27 @@ Complete parameter tables and JSON-RPC examples live in [API.md](API.md).
 
 ---
 
+## Type-Aware References (optional)
+
+By default, references are matched by name, so two methods called `Close` are mixed together. With language servers enabled, `find_references` and symbol-level `analyze_impact` report only the usages of the definition you ask about.
+
+| Language | Install |
+|---|---|
+| Go | `go install golang.org/x/tools/gopls@latest` |
+| TypeScript, JavaScript | `npm install -g typescript@5 typescript-language-server` |
+| Python | `npm install -g pyright` |
+| Rust | `rustup component add rust-analyzer` |
+
+Turn it on with `repoquiver init --lsp`, the `--lsp` flag, or `REPOQUIVER_LSP=1`. Check what was found with `repoquiver doctor`.
+
+**Enable it only for projects you trust.** Language servers can execute code from the project. RepoQuiver disables Rust build scripts and procedural macros, overrides compiler wrappers and toolchain files, ignores programs that the project supplies (including through `PATH`), and tells Go not to fetch modules. It does not sandbox the servers or control their network access, and repositories cloned in the web workbench never use them.
+
+- A server only sees what its project settings include (build tags, `tsconfig.json`, Cargo features). Name matches it did not report are listed separately as "matched by name only", so check them before treating code as unused.
+- Without a server for a language, or if it cannot answer, results are name matches and the output says why.
+- `review_changes` always matches by name.
+- The first query waits while the server loads the project. Servers can use gigabytes of memory on large projects and stop after 10 idle minutes.
+- Results depend on the project's dependencies being installed.
+
 ## Security & Local-First Privacy
 
 - **100% Local Execution**: No cloud accounts, telemetry, or external AI API calls.

@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"path"
 	"sort"
 	"strings"
@@ -288,6 +289,8 @@ type ReferenceOptions struct {
 	Scope        string
 	IncludeTests bool
 	Limit        int
+	Context      context.Context // bounds a server query; may be nil
+	NamesOnly    bool            // do not ask language servers
 }
 
 // ReferenceHit is one occurrence of a symbol in a file.
@@ -299,6 +302,7 @@ type ReferenceHit struct {
 	EnclosingSymbol string
 	Text            string
 	IsTest          bool
+	Target          string // the definition used, when a server tells them apart
 }
 
 // ReferenceResult summarizes definitions and references across the project.
@@ -310,6 +314,12 @@ type ReferenceResult struct {
 	TotalFiles  int
 	TotalHits   int
 	Truncated   bool
+	Engines     []string // language servers that answered
+	Notes       []string // why a server's answer is missing
+	// Unconfirmed are name matches in a server's language that it did not
+	// report, up to the limit; UnconfirmedTotal counts them all.
+	Unconfirmed      []ReferenceHit
+	UnconfirmedTotal int
 }
 
 // FindReferences locates word-boundary occurrences of a symbol across the
@@ -384,14 +394,7 @@ func (i *Indexer) FindReferences(opts ReferenceOptions) ReferenceResult {
 		}
 	}
 
-	type perFileHits struct {
-		filePath string
-		priority int
-		defs     []ReferenceHit
-		refs     []ReferenceHit
-		tests    []ReferenceHit
-	}
-	bucket := make([]perFileHits, len(files))
+	bucket := make([]fileHits, len(files))
 	parallelFor(len(files), func(idx int) {
 		f := files[idx]
 		if !inScope(f.Path, scope) {
@@ -423,7 +426,7 @@ func (i *Indexer) FindReferences(opts ReferenceOptions) ReferenceResult {
 		content := strings.ReplaceAll(f.Content, "\r\n", "\n")
 		lines := strings.Split(content, "\n")
 		mask := codeMask{language: f.Language}
-		out := perFileHits{filePath: f.Path, priority: prio}
+		out := fileHits{filePath: f.Path, priority: prio}
 		// The syntax tree knows exactly what is code; the line mask covers other
 		// languages and files with syntax errors.
 		var codeLines []string
@@ -478,6 +481,12 @@ func (i *Indexer) FindReferences(opts ReferenceOptions) ReferenceResult {
 		bucket[idx] = out
 	})
 
+	if !opts.NamesOnly {
+		res.Engines, res.Notes = i.refine(opts.Context, files, bucket, refineRequest{
+			name: targetName, parent: targetParent, defFile: defFile, scope: scope, includeTests: opts.IncludeTests,
+		})
+	}
+
 	sort.Slice(bucket, func(a, b int) bool {
 		if bucket[a].priority != bucket[b].priority {
 			return bucket[a].priority > bucket[b].priority
@@ -487,6 +496,12 @@ func (i *Indexer) FindReferences(opts ReferenceOptions) ReferenceResult {
 
 	touchedFiles := make(map[string]bool)
 	for _, b := range bucket {
+		res.UnconfirmedTotal += len(b.unconfirmed)
+		for _, u := range b.unconfirmed {
+			if len(res.Unconfirmed) < limit {
+				res.Unconfirmed = append(res.Unconfirmed, u)
+			}
+		}
 		if len(b.defs) == 0 && len(b.refs) == 0 && len(b.tests) == 0 {
 			continue
 		}
@@ -719,6 +734,7 @@ type ImpactOptions struct {
 	FilePath string
 	Symbol   string // optional: narrow caller analysis to a specific symbol
 	Depth    int    // max transitive dependent hops (default 3)
+	Context  context.Context
 }
 
 // ImpactReport describes the blast radius of changing a file or symbol.
@@ -799,11 +815,19 @@ func (i *Indexer) AnalyzeImpact(opts ImpactOptions) (ImpactReport, bool) {
 			Symbol:       report.TargetSymbol,
 			FilePath:     file.Path,
 			IncludeTests: true,
-			Limit:        80,
+			Limit:        300,
+			Context:      opts.Context,
 		})
 		report.SymbolReferences = &refs
+		// Unconfirmed matches still count: missing a test is worse than
+		// running one too many.
 		for _, t := range refs.TestRefs {
 			testSet[t.FilePath] = true
+		}
+		for _, u := range refs.Unconfirmed {
+			if u.IsTest {
+				testSet[u.FilePath] = true
+			}
 		}
 	}
 
@@ -816,7 +840,7 @@ func (i *Indexer) AnalyzeImpact(opts ImpactOptions) (ImpactReport, bool) {
 	// Risk tier based on blast radius + symbol call count.
 	blast := len(report.DirectDependents)*2 + len(report.TransitiveDependents)
 	if report.SymbolReferences != nil {
-		blast += len(report.SymbolReferences.References)
+		blast += len(report.SymbolReferences.References) + report.SymbolReferences.UnconfirmedTotal
 	}
 	switch {
 	case blast >= 25 || len(report.DirectDependents) >= 10:

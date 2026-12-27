@@ -123,6 +123,7 @@ type Indexer struct {
 	closed    atomic.Bool
 	closeOnce sync.Once
 	retried   sync.Map // files whose degraded parse was already repeated
+	precise   ReferenceProvider
 	closeErr  error
 	stop      chan struct{}
 	done      chan struct{}
