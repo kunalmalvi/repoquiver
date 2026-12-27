@@ -16,11 +16,14 @@ type fakeProvider struct {
 	err     error
 }
 
-func (f fakeProvider) Server(language string) string {
-	if language == "go" {
-		return "gopls"
+func (f fakeProvider) Server(language string) (string, error) {
+	switch language {
+	case "go":
+		return "gopls", nil
+	case "py":
+		return "", errors.New("pyright is unavailable: not installed")
 	}
-	return ""
+	return "", nil
 }
 
 func (f fakeProvider) References(_ context.Context, _ string, at lsp.Position, _ map[string]string) ([]lsp.Position, error) {
@@ -73,9 +76,34 @@ func TestTypeAwareReferencesSeparateSameNamedMethods(t *testing.T) {
 		t.Fatalf("metadata: %v %+v", one.Engines, one.References[0])
 	}
 
+	// The server's answer does not include b.Close(); it stays visible, apart.
+	if got := places(one.Unconfirmed); got != "use.go:5" || one.UnconfirmedTotal != 1 {
+		t.Fatalf("unconfirmed: %s (%d)", got, one.UnconfirmedTotal)
+	}
+	if !strings.Contains(strings.Join(one.Notes, " "), "pyright is unavailable") {
+		t.Fatalf("notes: %v", one.Notes)
+	}
+
 	both := index.FindReferences(ReferenceOptions{Symbol: "Close"})
 	if got := places(both.References); got != "use.go:4=A.Close use.go:5=B.Close web.py:2" {
 		t.Fatalf("Close: %s", got)
+	}
+}
+
+func TestDeclaredColumnSkipsTheReceiver(t *testing.T) {
+	cases := map[string]int{
+		"func (e *Error) Error() string":   16,
+		"func (s *Set[T]) Set(v T)":        17,
+		"func Map[T any](x T)":             5,
+		"class Error(Error):":              6,
+		"pub fn new<T>(value: T) -> new {": 7,
+	}
+	for line, want := range cases {
+		name := line[want:]
+		name = name[:strings.IndexAny(name, "([<")]
+		if got := declaredColumn(line, name); got != want {
+			t.Errorf("%q: %d, want %d", line, got, want)
+		}
 	}
 }
 

@@ -30,6 +30,7 @@ type Position struct {
 	Path   string // slash-separated, relative to the project root
 	Line   int    // 1-based
 	Column int    // 0-based byte offset in the line
+	Name   string // in a query, the identifier expected at this position
 }
 
 // Manager starts language servers on demand and keeps them running.
@@ -41,6 +42,10 @@ type Manager struct {
 	failed  map[string]error // servers that could not start
 	idle    *time.Timer
 	closed  bool
+
+	toolchainOnce sync.Once
+	toolchain     string
+	toolchainErr  error
 }
 
 // NewManager serves the project at root.
@@ -48,16 +53,18 @@ func NewManager(root string) *Manager {
 	return &Manager{root: root, clients: map[string]*client{}, failed: map[string]error{}}
 }
 
-// Server names the usable language server for a parser language key, or "".
-func (m *Manager) Server(language string) string {
+// Server names the usable language server for a parser language key. It returns
+// "" and no error for a language without one, and an error saying why a
+// supported server cannot be used.
+func (m *Manager) Server(language string) (string, error) {
 	spec := specFor(language)
 	if spec == nil {
-		return ""
+		return "", nil
 	}
 	if _, err := spec.prepare(m); err != nil {
-		return ""
+		return "", fmt.Errorf("%s is unavailable: %w", spec.name, err)
 	}
-	return spec.name
+	return spec.name, nil
 }
 
 // Available lists the servers that can run, and why the others cannot.
@@ -111,6 +118,9 @@ func (m *Manager) References(ctx context.Context, language string, at Position, 
 	if at.Line < 1 || at.Line > len(source) || at.Column < 0 || at.Column > len(source[at.Line-1]) {
 		return nil, fmt.Errorf("position %s:%d is outside the file", at.Path, at.Line)
 	}
+	if !strings.HasPrefix(source[at.Line-1][at.Column:], at.Name) {
+		return nil, fmt.Errorf("%s changed since it was indexed", at.Path)
+	}
 	uri := m.uri(at.Path)
 	if err := c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
 		"uri": uri, "languageId": languageID(at.Path), "version": 1, "text": strings.Join(source, "\n"),
@@ -151,6 +161,11 @@ func (m *Manager) References(ctx context.Context, language string, at Position, 
 		break
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			// A server that does not answer is replaced next time.
+			c.close()
+			delete(m.clients, spec.name)
+		}
 		return nil, err
 	}
 
@@ -225,7 +240,7 @@ func (m *Manager) client(ctx context.Context, spec *serverSpec) (*client, error)
 	}
 	cmd := exec.Command(run.path, run.args...)
 	cmd.Dir = m.root
-	cmd.Env = append(os.Environ(), run.env...)
+	cmd.Env = m.environment(run.env)
 	rootURI := m.uri("")
 	c, err := startClient(cmd, rootURI, run.configure)
 	if err != nil {
@@ -318,6 +333,9 @@ func (m *Manager) relative(uri string) (string, bool) {
 	full := parsed.Path
 	if runtime.GOOS == "windows" {
 		full = strings.TrimPrefix(full, "/")
+		if parsed.Host != "" { // a network share
+			full = "//" + parsed.Host + parsed.Path
+		}
 	}
 	full = filepath.FromSlash(full)
 	roots := []string{m.root}

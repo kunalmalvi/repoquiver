@@ -246,7 +246,7 @@ func handleFindSymbol(_ context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 	return textResult(out.String()), nil
 }
 
-func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleFindReferences(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	if err := validateRequired(args, "symbol"); err != nil {
 		return errorResult("%v", err), nil
@@ -280,8 +280,9 @@ func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 		Scope:        scope,
 		IncludeTests: includeTests,
 		Limit:        limit,
+		Context:      ctx,
 	})
-	if result.TotalHits == 0 {
+	if result.TotalHits == 0 && result.UnconfirmedTotal == 0 {
 		return textResult(strings.Join(append([]string{fmt.Sprintf("No references found for %q.", symbol)}, result.Notes...), "\n")), nil
 	}
 
@@ -325,13 +326,27 @@ func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", t.FilePath, t.Line, t.Kind, caller, t.Text)
 		}
 	}
+	if result.UnconfirmedTotal > 0 {
+		fmt.Fprintf(&out, "\nMatched by name only, not reported by the language server (%d):\n", result.UnconfirmedTotal)
+		for n, u := range result.Unconfirmed {
+			if n >= maxUnconfirmedShown {
+				fmt.Fprintf(&out, "  ... +%d more\n", result.UnconfirmedTotal-n)
+				break
+			}
+			fmt.Fprintf(&out, "  - %s:%d [%s]: %s\n", u.FilePath, u.Line, u.Kind, u.Text)
+		}
+	}
 	if result.Truncated {
 		out.WriteString("\n[additional references omitted; pass scope or raise limit]\n")
 	}
 	return textResult(out.String()), nil
 }
 
-func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+// maxUnconfirmedShown keeps unrelated same-named matches from crowding out the
+// confirmed ones.
+const maxUnconfirmedShown = 25
+
+func handleAnalyzeImpact(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.GetArguments()
 	if err := validateRequired(args, "file_path"); err != nil {
 		return errorResult("%v", err), nil
@@ -348,6 +363,7 @@ func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	depth := boundedInt(getIntArg(args, "depth", 3), 3, 1, 6)
 
 	report, ok := index.AnalyzeImpact(indexer.ImpactOptions{
+		Context:  ctx,
 		FilePath: filePath,
 		Symbol:   symbol,
 		Depth:    depth,
@@ -365,6 +381,15 @@ func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	fmt.Fprintf(&out, "Risk level: %s\n", strings.ToUpper(report.RiskLevel))
 	fmt.Fprintf(&out, "Direct dependents: %d | Transitive dependents: %d | Affected tests: %d\n",
 		len(report.DirectDependents), len(report.TransitiveDependents), len(report.AffectedTests))
+	if refs := report.SymbolReferences; refs != nil {
+		if len(refs.Engines) > 0 {
+			fmt.Fprintf(&out, "Type-aware references from %s; %d further matches are by name only.\n",
+				strings.Join(refs.Engines, ", "), refs.UnconfirmedTotal)
+		}
+		for _, note := range refs.Notes {
+			fmt.Fprintf(&out, "Note: %s\n", note)
+		}
+	}
 	if note := indexer.DependencyNote(report.TargetFile); note != "" {
 		out.WriteString(note + "\n")
 	}
@@ -516,6 +541,7 @@ func handleReviewChanges(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 				fmt.Fprintf(&out, "    * %s (L%d)\n", sig, sym.Location.Line)
 				if sym.Exported {
 					refs := index.FindReferences(indexer.ReferenceOptions{
+						NamesOnly:    true, // one server query per changed symbol would be too slow
 						Symbol:       sym.QualifiedName(),
 						FilePath:     fileSnap.Path,
 						IncludeTests: true,

@@ -519,7 +519,9 @@ export class GoMcpBridge {
     this.stopGoProcess();
     let stderrTail = '';
 
-    const child = spawn(binPath, ['--project', rootDir, '--watch', '--refresh-interval', '2s'], {
+    // Language servers can run project code, so never for a repository cloned by URL.
+    const trust = rootDir.startsWith(WORKSPACES_ROOT + path.sep) ? ['--lsp=false'] : [];
+    const child = spawn(binPath, ['--project', rootDir, '--watch', '--refresh-interval', '2s', ...trust], {
       cwd: rootDir,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

@@ -151,9 +151,11 @@ By default, references are matched by name, so two methods called `Close` are mi
 
 Turn it on with `repoquiver init --lsp`, the `--lsp` flag, or `REPOQUIVER_LSP=1`. Check what was found with `repoquiver doctor`.
 
-**Enable it only for projects you trust.** Language servers can execute code from the project. RepoQuiver disables Rust build scripts and procedural macros, does not run TypeScript from the project's `node_modules`, and stops Go from downloading modules, but it does not sandbox the servers.
+**Enable it only for projects you trust.** Language servers can execute code from the project. RepoQuiver disables Rust build scripts and procedural macros, overrides compiler wrappers and toolchain files, ignores programs that the project supplies (including through `PATH`), and tells Go not to fetch modules. It does not sandbox the servers or control their network access, and repositories cloned in the web workbench never use them.
 
+- A server only sees what its project settings include (build tags, `tsconfig.json`, Cargo features). Name matches it did not report are listed separately as "matched by name only", so check them before treating code as unused.
 - Without a server for a language, or if it cannot answer, results are name matches and the output says why.
+- `review_changes` always matches by name.
 - The first query waits while the server loads the project. Servers can use gigabytes of memory on large projects and stop after 10 idle minutes.
 - Results depend on the project's dependencies being installed.
 

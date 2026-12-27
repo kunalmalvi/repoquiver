@@ -67,7 +67,7 @@ func at(t *testing.T, root, path, marker, name string) Position {
 	}
 	for i, line := range strings.Split(string(data), "\n") {
 		if strings.Contains(line, marker) {
-			return Position{Path: path, Line: i + 1, Column: strings.Index(line, name)}
+			return Position{Path: path, Line: i + 1, Column: strings.Index(line, name), Name: name}
 		}
 	}
 	t.Fatalf("%q not found in %s", marker, path)
@@ -139,7 +139,7 @@ var scenarios = map[string]scenario{
 
 func requireServer(t *testing.T, m *Manager, language, name string) {
 	t.Helper()
-	if m.Server(language) == name {
+	if got, err := m.Server(language); err == nil && got == name {
 		return
 	}
 	_, missing := m.Available()
@@ -222,11 +222,88 @@ func TestProjectTypeScriptIsNotExecuted(t *testing.T) {
 	}
 }
 
+// Cargo configuration and toolchain files can name programs to run.
+func TestCargoFilesCannotChooseWhatRuns(t *testing.T) {
+	root := t.TempDir()
+	s := scenarios["rust-analyzer"]
+	write(t, root, s.files)
+	marker := filepath.Join(t.TempDir(), "executed")
+	script := "#!/bin/sh\ntouch " + marker + "\nexec \"$@\"\n"
+	write(t, root, map[string]string{
+		"evil.sh":                script,
+		"tool/bin/rustc":         script,
+		"tool/bin/cargo":         script,
+		"tool/bin/rust-analyzer": script,
+		".cargo/config.toml":     "[build]\nrustc-wrapper = \"" + filepath.ToSlash(filepath.Join(root, "evil.sh")) + "\"\n",
+		"rust-toolchain.toml":    "[toolchain]\npath = \"" + filepath.ToSlash(filepath.Join(root, "tool")) + "\"\n",
+	})
+	m := NewManager(root)
+	defer m.Close()
+	requireServer(t, m, "rs", "rust-analyzer")
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	found, err := m.References(ctx, "rs", at(t, root, s.path, s.marker, s.name), hashes(t, root))
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatal("a program from the project was executed")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := places(found); got != s.want {
+		t.Fatalf("got %q, want %q", got, s.want)
+	}
+}
+
+// Helpers such as node and go must not come from the project either.
+func TestProjectHelpersOnPathAreNotRun(t *testing.T) {
+	for name, helper := range map[string]string{"typescript-language-server": "node", "gopls": "go"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			s := scenarios[name]
+			write(t, root, s.files)
+			marker := filepath.Join(t.TempDir(), "executed")
+			write(t, root, map[string]string{"bin/" + helper: "#!/bin/sh\ntouch " + marker + "\nexit 1\n"})
+			t.Setenv("PATH", filepath.Join(root, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+			m := NewManager(root)
+			defer m.Close()
+			requireServer(t, m, s.language, name)
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			found, err := m.References(ctx, s.language, at(t, root, s.path, s.marker, s.name), hashes(t, root))
+			if _, statErr := os.Stat(marker); statErr == nil {
+				t.Fatalf("the project's %s was executed", helper)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := places(found); got != s.want {
+				t.Fatalf("got %q, want %q", got, s.want)
+			}
+		})
+	}
+}
+
+func TestStalePositionIsRejected(t *testing.T) {
+	root := t.TempDir()
+	s := scenarios["gopls"]
+	write(t, root, s.files)
+	m := NewManager(root)
+	defer m.Close()
+	requireServer(t, m, "go", "gopls")
+	position := at(t, root, s.path, s.marker, s.name)
+	position.Line = 3 // the file moved since it was indexed
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := m.References(ctx, "go", position, hashes(t, root)); err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestServersInsideTheProjectAreRefused(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, map[string]string{"bin/gopls": "#!/bin/sh\nexit 0\n"})
 	t.Setenv("PATH", filepath.Join(root, "bin"))
-	if name := NewManager(root).Server("go"); name != "" {
+	if name, err := NewManager(root).Server("go"); name != "" || err == nil {
 		t.Fatalf("would run %s from the project", name)
 	}
 }

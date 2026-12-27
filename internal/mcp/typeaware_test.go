@@ -35,7 +35,7 @@ func TestTypeAwareReferencesEndToEnd(t *testing.T) {
 
 	text, isError := call(t, handleFindReferences, map[string]interface{}{"symbol": "A.Close"})
 	if isError || !strings.Contains(text, "Type-aware results from gopls.") ||
-		!strings.Contains(text, "main.go:9 ") || strings.Contains(text, "main.go:10 ") {
+		!strings.Contains(text, "main.go:9 ") || !strings.Contains(text, "Matched by name only") {
 		t.Fatalf("A.Close:\n%s", text)
 	}
 	text, _ = call(t, handleFindReferences, map[string]interface{}{"symbol": "Close"})

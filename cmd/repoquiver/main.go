@@ -166,6 +166,10 @@ func runInit(args []string) int {
 	if resolved, err := os.Executable(); err == nil && resolved != "" {
 		exePath = resolved
 	}
+	if *lspFlag && *transportFlag == "http" {
+		fmt.Fprintln(os.Stderr, "init failed: --lsp applies to the stdio transport; for HTTP, start the server with REPOQUIVER_LSP=1")
+		return 1
+	}
 	res, err := harness.Install(harness.Options{
 		ProjectRoot: *projectFlag,
 		Harness:     *harnessFlag,
@@ -327,7 +331,10 @@ func runDoctor(args []string) int {
 		storageMode = "degraded memory-only (" + status.PersistReason + ")"
 	}
 
-	enabled, _ := config.ParseBool(os.Getenv("REPOQUIVER_LSP"))
+	enabled := false
+	if loaded, err := loadConfig(""); err == nil {
+		enabled = loaded.LSP
+	}
 	ready, missing := lsp.NewManager(cfg.ProjectPath).Available()
 
 	report := map[string]any{

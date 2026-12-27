@@ -164,7 +164,7 @@ func (c *client) answer(m message) {
 	if err != nil {
 		return
 	}
-	_ = c.write(message{ID: m.ID, Result: raw})
+	_ = c.send(message{ID: m.ID, Result: raw})
 }
 
 func (c *client) notified(m message) {
@@ -223,6 +223,23 @@ func (c *client) settle(ctx context.Context, quiet time.Duration, needStatus boo
 	}
 }
 
+// writeTimeout bounds how long a server may refuse to read.
+var writeTimeout = 10 * time.Second
+
+// send writes m, killing a server that stops reading so that no caller, and no
+// shutdown, can block on it.
+func (c *client) send(m message) error {
+	sent := make(chan error, 1)
+	go func() { sent <- c.write(m) }()
+	select {
+	case err := <-sent:
+		return err
+	case <-time.After(writeTimeout):
+		kill(c.cmd) // unblocks the writer
+		return errors.New("the server stopped reading")
+	}
+}
+
 func (c *client) write(m message) error {
 	m.JSONRPC = "2.0"
 	body, err := json.Marshal(m)
@@ -240,7 +257,7 @@ func (c *client) notify(method string, params any) error {
 	if err != nil {
 		return err
 	}
-	return c.write(message{Method: method, Params: raw})
+	return c.send(message{Method: method, Params: raw})
 }
 
 // call sends a request and decodes the response into result, which may be nil.
@@ -262,29 +279,22 @@ func (c *client) call(ctx context.Context, method string, params, result any) er
 	}()
 
 	rawID := json.RawMessage(strconv.Itoa(id))
-	// A server that stops reading must not block past the deadline.
-	sent := make(chan error, 1)
-	go func() { sent <- c.write(message{ID: &rawID, Method: method, Params: raw}) }()
-	for {
-		select {
-		case err := <-sent:
-			if err != nil {
-				return fmt.Errorf("%s: %w", method, err)
-			}
-			sent = nil
-		case m := <-reply:
-			if m.Error != nil {
-				return m.Error
-			}
-			if result == nil || len(m.Result) == 0 {
-				return nil
-			}
-			return json.Unmarshal(m.Result, result)
-		case <-c.done:
-			return fmt.Errorf("%s: the server exited", method)
-		case <-ctx.Done():
-			return fmt.Errorf("%s: %w", method, ctx.Err())
+	if err := c.send(message{ID: &rawID, Method: method, Params: raw}); err != nil {
+		return fmt.Errorf("%s: %w", method, err)
+	}
+	select {
+	case m := <-reply:
+		if m.Error != nil {
+			return m.Error
 		}
+		if result == nil || len(m.Result) == 0 {
+			return nil
+		}
+		return json.Unmarshal(m.Result, result)
+	case <-c.done:
+		return fmt.Errorf("%s: the server exited", method)
+	case <-ctx.Done():
+		return fmt.Errorf("%s: %w", method, ctx.Err())
 	}
 }
 

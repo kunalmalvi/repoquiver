@@ -10,7 +10,7 @@ RepoQuiver is built as **100% local-first developer infrastructure**.
 
 ## Network Activity
 
-- **Go Core (`repoquiver` stdio server):** Makes **zero outbound network requests** during indexing, search, graph analysis, git inspection, or MCP serving.
+- **Go Core (`repoquiver` stdio server):** Makes **zero outbound network requests** during indexing, search, graph analysis, git inspection, or MCP serving. The exception is outside its control: if you enable type-aware references (`--lsp`), third-party language servers run on your machine, and RepoQuiver asks them not to download but cannot enforce it.
 - **Optional Web Workbench (`/api/project/github`):** Only initiates an outbound `git clone --depth 1` when a user explicitly submits a public HTTPS repository URL in the workspace switcher.
 - **Install Scripts (`install.sh` / `install.ps1`):** Download release archives or clone from `github.com/kunalmalvi/repoquiver` only when explicitly invoked by the user.
 

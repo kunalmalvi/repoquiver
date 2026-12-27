@@ -17,7 +17,8 @@ import (
 // language servers do.
 type ReferenceProvider interface {
 	// Server names what answers for a language, or "" if nothing does.
-	Server(language string) string
+	// It returns an error saying why a supported server cannot be used.
+	Server(language string) (string, error)
 	References(ctx context.Context, language string, at lsp.Position, files map[string]string) ([]lsp.Position, error)
 }
 
@@ -27,7 +28,7 @@ func (i *Indexer) SetReferenceProvider(p ReferenceProvider) { i.precise = p }
 
 const (
 	// preciseTimeout covers a server loading a project for the first time.
-	preciseTimeout = 90 * time.Second
+	preciseTimeout = 60 * time.Second
 	// maxPreciseDefinitions bounds the queries for a common name.
 	maxPreciseDefinitions = 8
 )
@@ -50,6 +51,8 @@ type fileHits struct {
 	defs     []ReferenceHit
 	refs     []ReferenceHit
 	tests    []ReferenceHit
+	// unconfirmed are name matches that a server did not report.
+	unconfirmed []ReferenceHit
 }
 
 func definitionsOf(files []graph.FileSnapshot, request refineRequest) []definition {
@@ -123,7 +126,14 @@ func (i *Indexer) refine(ctx context.Context, files []graph.FileSnapshot, bucket
 	servers := map[string]string{} // language to server
 	server := func(language string) string {
 		if _, ok := servers[language]; !ok {
-			servers[language] = i.precise.Server(language)
+			name, err := i.precise.Server(language)
+			if note := ""; err != nil {
+				note = fmt.Sprintf("%v; those files are matched by name.", err)
+				if !slices.Contains(notes, note) {
+					notes = append(notes, note)
+				}
+			}
+			servers[language] = name
 		}
 		return servers[language]
 	}
@@ -137,7 +147,7 @@ func (i *Indexer) refine(ctx context.Context, files []graph.FileSnapshot, bucket
 		if d.line < 1 || d.line > len(code) {
 			continue
 		}
-		column := findIdentifierOccurrence(code[d.line-1], request.name)
+		column := declaredColumn(code[d.line-1], request.name)
 		if column < 0 {
 			continue
 		}
@@ -145,7 +155,7 @@ func (i *Indexer) refine(ctx context.Context, files []graph.FileSnapshot, bucket
 			asked = append(asked, name)
 		}
 		positions, err := i.precise.References(ctx, d.file.Language,
-			lsp.Position{Path: d.file.Path, Line: d.line, Column: column}, hashes)
+			lsp.Position{Path: d.file.Path, Line: d.line, Column: column, Name: request.name}, hashes)
 		if err != nil {
 			failed[name] = err
 			continue
@@ -169,11 +179,31 @@ func (i *Indexer) refine(ctx context.Context, files []graph.FileSnapshot, bucket
 		return nil, notes
 	}
 
-	// Drop name matches in the languages that were answered precisely.
-	for n := range bucket {
-		if bucket[n].filePath != "" && slices.Contains(engines, server(files[n].Language)) {
-			bucket[n].refs, bucket[n].tests = nil, nil
+	// A server only sees what its project settings include, so name matches it
+	// did not report are listed separately, never dropped. Declarations of the
+	// name are not usages.
+	confirmed := map[lsp.Position]bool{}
+	for _, name := range engines {
+		for _, u := range found[name] {
+			confirmed[lsp.Position{Path: u.at.Path, Line: u.at.Line}] = true
 		}
+	}
+	for n := range bucket {
+		if bucket[n].filePath == "" || !slices.Contains(engines, server(files[n].Language)) {
+			continue
+		}
+		declared := map[int]bool{}
+		for _, s := range files[n].Symbols {
+			if s.Name == request.name {
+				declared[s.Location.Line] = true
+			}
+		}
+		for _, hit := range append(bucket[n].refs, bucket[n].tests...) {
+			if !declared[hit.Line] && !confirmed[lsp.Position{Path: hit.FilePath, Line: hit.Line}] {
+				bucket[n].unconfirmed = append(bucket[n].unconfirmed, hit)
+			}
+		}
+		bucket[n].refs, bucket[n].tests = nil, nil
 	}
 	seen := map[lsp.Position]bool{}
 	lines := map[int][2][]string{}
@@ -219,4 +249,33 @@ func (i *Indexer) refine(ctx context.Context, files []graph.FileSnapshot, bucket
 		}
 	}
 	return engines, notes
+}
+
+// declaredColumn finds the declared name on a definition line. In
+// `func (e *Error) Error()` that is the one followed by a parameter list, not
+// the receiver type.
+func declaredColumn(line, name string) int {
+	first, generic := -1, -1
+	for from := 0; from < len(line); {
+		at := findIdentifierOccurrence(line[from:], name)
+		if at < 0 {
+			break
+		}
+		at += from
+		from = at + len(name)
+		if first < 0 {
+			first = at
+		}
+		rest := strings.TrimLeft(line[from:], " \t")
+		if strings.HasPrefix(rest, "(") {
+			return at
+		}
+		if generic < 0 && (strings.HasPrefix(rest, "[") || strings.HasPrefix(rest, "<")) {
+			generic = at
+		}
+	}
+	if generic >= 0 {
+		return generic
+	}
+	return first
 }
