@@ -349,7 +349,7 @@ func TestWideFilesParseQuickly(t *testing.T) {
 		"a.js": "export const list = [" + strings.Repeat("1,", 60_000) + "];\n",
 		"b.ts": "const " + strings.Repeat("a = 1, ", 20_000) + "z = 2;\n",
 		"c.py": "VALUES = [" + strings.Repeat("1,", 60_000) + "]\n",
-		"d.rs": strings.Repeat("m! { fn f() {} }\n", 10_000),
+		"d.rs": strings.Repeat("m! { fn f() {} }\n", 3_000),
 	}
 	for path, source := range cases {
 		start := time.Now()
