@@ -37,7 +37,7 @@ Write-Host "  Runtime:          Go authoritative core ($(go version))"
 if (-not $DryRun) {
     Push-Location $RepoRoot
     try {
-        & go install ./cmd/repoquiver
+        & go install -tags "grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust" ./cmd/repoquiver
     } finally {
         Pop-Location
     }
