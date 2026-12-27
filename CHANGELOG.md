@@ -6,12 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [1.8.2] - 2026-12-27
 
-### Fixed
-- Type-aware Python references could come back empty when asked before Pyright had listed the project's files. The query now waits for it.
-
-## [1.8.1] - 2026-12-27
+Version 1.8.1 was not published; its fixes are included here.
 
 ### Fixed
+- Type-aware Python references could come back empty when asked before Pyright had listed the project's files.
 - Windows: type-aware Go references failed when the project path contained a short name such as `RUNNER~1`.
 - The TypeScript install hint now names version 5; version 7 has no `tsserver`.
 
