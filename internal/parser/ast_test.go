@@ -149,14 +149,14 @@ pub(crate) mod inline { use super::*; pub fn x() {} }
 #[derive(Debug)]
 pub struct S<'a> { f: &'a str }
 pub enum E { A }
-pub trait T { fn req(&self); }
+pub trait T { fn req(&self); type Out; }
 impl<'a> T for S<'a> { fn req(&self) {} }
 impl S<'_> { pub const C: u8 = 1; pub async unsafe fn go() {} }
 macro_rules! m { () => {} }
 extern "C" { fn ext(); }
 `
 	got, result := describe(t, "l.rs", source)
-	want := "function:x struct:S enum:E trait:T method:T.req method:S.req constant:S.C method:S.go macro:m function:ext"
+	want := "function:x struct:S enum:E trait:T method:T.req type:T.Out method:S.req constant:S.C method:S.go macro:m function:ext"
 	if got != want {
 		t.Fatalf("symbols\ngot  %s\nwant %s", got, want)
 	}

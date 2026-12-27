@@ -65,7 +65,7 @@ func (w rustWalker) walk(n *ts.Node, scope rustScope) {
 		w.declare(n, "struct", rustScope{}, true)
 	case "enum_item":
 		w.declare(n, "enum", rustScope{}, true)
-	case "type_item":
+	case "type_item", "associated_type":
 		w.declare(n, "type", scope, true)
 	case "const_item", "static_item":
 		w.declare(n, "constant", scope, false)
