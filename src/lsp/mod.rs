@@ -1,8 +1,20 @@
-//! Type-aware references from installed language servers. Types only until
-//! ported.
+//! Type-aware references from installed language servers.
+//!
+//! Language servers can execute code from the project they analyze, so callers
+//! must only create a [`Manager`] for projects the user trusts.
+
+mod client;
+mod manager;
+mod mirror;
+mod project;
+mod servers;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::time::Instant;
+
+pub use manager::Manager;
 
 /// A place in a project file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]

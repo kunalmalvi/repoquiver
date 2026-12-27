@@ -1,0 +1,414 @@
+//! Parsing with per-thread parsers, iterative tree traversal, and the builder
+//! that collects a `ParseResult`. Nothing here recurses, so deeply nested input
+//! cannot overflow the stack.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::time::Instant;
+
+use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Range, Tree, TreeCursor};
+
+use super::text::normalize_signature;
+use super::Lang;
+use crate::model::{Location, ParseResult, Symbol};
+
+/// Bounds the text read for one signature; far above what is kept.
+const MAX_SIGNATURE_BYTES: usize = 2048;
+
+thread_local! {
+    static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
+}
+
+/// Parses `buffer`, limited to `ranges` when not empty. `None` when the
+/// deadline passes first.
+pub(super) fn parse(lang: Lang, buffer: &str, ranges: &[Range], deadline: Instant) -> Option<Tree> {
+    PARSER.with_borrow_mut(|parser| {
+        // A cancelled parse would otherwise resume on the next call.
+        parser.reset();
+        parser.set_language(&lang.grammar()).ok()?;
+        parser.set_included_ranges(ranges).ok()?;
+        let bytes = buffer.as_bytes();
+        let mut read = |offset: usize, _: Point| bytes.get(offset..).unwrap_or_default();
+        let mut expired = |_: &ParseState| Instant::now() >= deadline;
+        let options = ParseOptions::new().progress_callback(&mut expired);
+        parser.parse_with_options(&mut read, None, Some(options))
+    })
+}
+
+/// One file: its CRLF-normalized text, split into lines.
+pub(super) struct Source<'a> {
+    pub lang: Lang,
+    pub text: &'a str,
+    pub lines: Vec<&'a str>,
+}
+
+impl<'a> Source<'a> {
+    pub fn new(lang: Lang, text: &'a str) -> Self {
+        Source {
+            lang,
+            text,
+            lines: text.split('\n').collect(),
+        }
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> &'a str {
+        self.text.get(start..end).unwrap_or_default()
+    }
+
+    /// The source text of a node.
+    pub fn of(&self, node: Node) -> &'a str {
+        self.slice(node.start_byte(), node.end_byte())
+    }
+
+    /// The text of an optional node, or "".
+    pub fn text_of(&self, node: Option<Node>) -> &'a str {
+        node.map_or("", |n| self.of(n))
+    }
+
+    /// Where the node's first line ends, or the node if sooner. Bounded, so that
+    /// minified files stay linear.
+    pub fn first_line_end(&self, node: Node) -> usize {
+        let start = node.start_byte();
+        let limit = node.end_byte().min(start + MAX_SIGNATURE_BYTES);
+        let head = &self.text.as_bytes()[start..limit.min(self.text.len()).max(start)];
+        head.iter()
+            .position(|&b| b == b'\n')
+            .map_or(limit, |at| start + at)
+    }
+
+    /// The normalized source between two offsets.
+    pub fn snippet(&self, start: usize, end: usize) -> String {
+        let mut end = end
+            .min(self.text.len())
+            .min(start.saturating_add(MAX_SIGNATURE_BYTES));
+        while end > start && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = self.slice(start, end);
+        normalize_signature(text.strip_prefix('\u{feff}').unwrap_or(text))
+    }
+
+    /// The normalized text of the line the node starts on. A very long line is
+    /// read from the node on.
+    pub fn line_signature(&self, node: Node) -> String {
+        let column = node.start_position().column;
+        let line_start = node.start_byte().saturating_sub(column);
+        let start = if column < MAX_SIGNATURE_BYTES {
+            line_start
+        } else {
+            node.start_byte()
+        };
+        let rest = self
+            .lines
+            .get(node.start_position().row)
+            .map_or(0, |l| l.len());
+        self.snippet(start, line_start + rest)
+    }
+
+    /// Whether only whitespace precedes the node on its line.
+    pub fn starts_line(&self, node: Node) -> bool {
+        let start = node.start_byte();
+        let line = self.slice(start.saturating_sub(node.start_position().column), start);
+        line.trim_start_matches('\u{feff}').trim().is_empty()
+    }
+}
+
+pub(super) fn start_line(node: Node) -> usize {
+    node.start_position().row + 1
+}
+
+pub(super) fn end_line(node: Node) -> usize {
+    let end = node.end_position();
+    let line = end.row + 1;
+    if end.column == 0 && line > start_line(node) {
+        line - 1
+    } else {
+        line
+    }
+}
+
+/// All direct children, named and anonymous.
+pub(super) fn children(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).collect()
+}
+
+/// The named direct children.
+pub(super) fn named(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).collect()
+}
+
+pub(super) fn field<'t>(node: Node<'t>, name: &str) -> Option<Node<'t>> {
+    node.child_by_field_name(name)
+}
+
+/// The first direct child, named or not, of the given kind.
+pub(super) fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).find(|c| c.kind() == kind);
+    found
+}
+
+/// Visits a tree in source order with a per-node scope. `visit` queues the
+/// children to visit next, in source order, each with its own scope.
+pub(super) fn preorder<'t, S>(
+    root: Node<'t>,
+    scope: S,
+    mut visit: impl FnMut(Node<'t>, S, &mut Vec<(Node<'t>, S)>),
+) {
+    let mut stack = vec![(root, scope)];
+    let mut next = Vec::new();
+    while let Some((node, scope)) = stack.pop() {
+        visit(node, scope, &mut next);
+        stack.extend(next.drain(..).rev());
+    }
+}
+
+/// Visits every node in source order; `visit` returns whether to descend.
+pub(super) fn traverse<'t>(root: Node<'t>, mut visit: impl FnMut(Node<'t>) -> bool) {
+    let mut cursor: TreeCursor<'t> = root.walk();
+    let mut depth = 0usize;
+    loop {
+        if visit(cursor.node()) && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+        }
+    }
+}
+
+/// Node kinds that are comments or literal text. Interpolated code is held in
+/// sibling or child nodes of other kinds and stays visible.
+fn non_code_kinds(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Go => &[
+            "comment",
+            "interpreted_string_literal_content",
+            "raw_string_literal_content",
+            "escape_sequence",
+            "rune_literal",
+        ],
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => &[
+            "comment",
+            "html_comment",
+            "hash_bang_line",
+            "string_fragment",
+            "escape_sequence",
+            "jsx_text",
+            "regex_pattern",
+        ],
+        Lang::Python => &["comment", "string_content", "escape_sequence"],
+        Lang::Rust => &[
+            "line_comment",
+            "block_comment",
+            "string_content",
+            "escape_sequence",
+            "char_literal",
+            "lifetime",
+        ],
+        Lang::Java => &[
+            "line_comment",
+            "block_comment",
+            "string_fragment",
+            "multiline_string_fragment",
+            "escape_sequence",
+            "character_literal",
+        ],
+        Lang::C | Lang::Cpp => &[
+            "comment",
+            "string_content",
+            "escape_sequence",
+            "char_literal",
+            "raw_string_content",
+            "system_lib_string",
+        ],
+        Lang::CSharp => &[
+            "comment",
+            "string_literal_content",
+            "string_content",
+            "escape_sequence",
+            "character_literal",
+            "verbatim_string_literal",
+            "raw_string_content",
+        ],
+        Lang::Ruby => &[
+            "comment",
+            "string_content",
+            "heredoc_content",
+            "escape_sequence",
+            "character",
+            "uninterpreted",
+        ],
+        Lang::Php => &[
+            "comment",
+            "string_content",
+            "escape_sequence",
+            "nowdoc_string",
+            "text",
+        ],
+        Lang::Kotlin => &[
+            "line_comment",
+            "block_comment",
+            "string_content",
+            "escape_sequence",
+            "character_literal",
+        ],
+        Lang::Swift => &[
+            "comment",
+            "multiline_comment",
+            "line_str_text",
+            "multi_line_str_text",
+            "str_escaped_char",
+            "raw_str_part",
+            "raw_str_end_part",
+            "regex_literal",
+        ],
+        Lang::Proto => &["comment", "string"],
+        Lang::GraphQl => &["comment", "string_value"],
+    }
+}
+
+/// Start and end byte offsets, in pairs and in order, of the comments and
+/// literal text in the tree.
+pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
+    let kinds = non_code_kinds(source.lang);
+    let mut spans = Vec::new();
+    // Kotlin splits "$name" into a "$" fragment followed by a fragment that
+    // starts with the name.
+    let mut dollar_end = None;
+    traverse(root, |node| {
+        if !node.is_named() || !kinds.contains(&node.kind()) {
+            return true;
+        }
+        let (mut start, end) = (node.start_byte(), node.end_byte());
+        if source.lang == Lang::Kotlin && node.kind() == "string_content" {
+            let text = source.of(node);
+            if dollar_end == Some(start) {
+                let name = |c: char| c == '_' || c.is_alphanumeric();
+                start += text.find(|c| !name(c)).unwrap_or(text.len());
+            }
+            dollar_end = (text == "$").then_some(end);
+        }
+        if start < end {
+            spans.push(start as u32);
+            spans.push(end as u32);
+        }
+        false
+    });
+    spans
+}
+
+/// Collects a `ParseResult` without duplicate imports or exports.
+pub(super) struct Builder {
+    pub result: ParseResult,
+    imports: HashSet<String>,
+    sub_imports: HashSet<String>,
+    exports: HashSet<String>,
+}
+
+impl Builder {
+    pub fn new(path: &str, language: &str) -> Self {
+        Builder {
+            result: ParseResult {
+                file: path.to_string(),
+                language: language.to_string(),
+                ..ParseResult::default()
+            },
+            imports: HashSet::new(),
+            sub_imports: HashSet::new(),
+            exports: HashSet::new(),
+        }
+    }
+
+    /// An empty builder for the same file.
+    pub fn empty(&self) -> Self {
+        Builder::new(&self.result.file, &self.result.language)
+    }
+
+    pub fn add_import(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() && self.imports.insert(name.to_string()) {
+            self.result.imports.push(name.to_string());
+        }
+    }
+
+    pub fn add_sub_import(&mut self, name: &str) {
+        if !name.is_empty() && self.sub_imports.insert(name.to_string()) {
+            self.result.sub_imports.push(name.to_string());
+        }
+    }
+
+    pub fn add_export(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() && self.exports.insert(name.to_string()) {
+            self.result.exports.push(name.to_string());
+        }
+    }
+
+    /// Lists an import even when repeated, as some languages did before.
+    pub fn push_import(&mut self, name: &str) {
+        self.imports.insert(name.to_string());
+        self.result.imports.push(name.to_string());
+    }
+
+    /// Lists an export even when repeated, as some languages did before.
+    pub fn push_export(&mut self, name: &str) {
+        self.exports.insert(name.to_string());
+        self.result.exports.push(name.to_string());
+    }
+
+    pub fn has_export(&self, name: &str) -> bool {
+        self.exports.contains(name)
+    }
+
+    /// Records a symbol covering `node`. The line is that of its name, not of
+    /// any decorator, so reference search can recognize the definition.
+    pub fn add_symbol(&mut self, symbol: Symbol, node: Node, name: Option<Node>) {
+        let line = start_line(name.unwrap_or(node));
+        self.push(symbol, line, end_line(node));
+    }
+
+    /// Records a symbol at explicit lines. Unnamed symbols are ignored.
+    pub fn push(&mut self, mut symbol: Symbol, line: usize, end_line: usize) {
+        if symbol.name.is_empty() {
+            return;
+        }
+        symbol.location = Location {
+            file: self.result.file.clone(),
+            line,
+            end_line,
+            ..Location::default()
+        };
+        self.result.symbols.push(symbol);
+    }
+}
+
+/// A symbol without a location.
+pub(super) fn symbol(
+    name: &str,
+    kind: &str,
+    parent: Option<&str>,
+    exported: bool,
+    signature: String,
+    doc: String,
+) -> Symbol {
+    Symbol {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        parent: parent.unwrap_or_default().to_string(),
+        exported,
+        signature,
+        doc,
+        location: Location::default(),
+    }
+}

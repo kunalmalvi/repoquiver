@@ -1,0 +1,620 @@
+//! Resolution of the declaration-based languages. These need no parser: the
+//! names come from the file contents.
+
+use std::sync::Arc;
+
+use super::*;
+
+/// Resolves in-memory files; language keys follow the extension.
+fn resolve(files: &[(&str, &str)]) -> BTreeMap<String, Vec<String>> {
+    let root = tempfile::tempdir().unwrap();
+    resolve_in(root.path(), files)
+}
+
+fn resolve_in(root: &Path, files: &[(&str, &str)]) -> BTreeMap<String, Vec<String>> {
+    let mut snapshots: Vec<Arc<FileSnapshot>> = files
+        .iter()
+        .map(|&(path, content)| {
+            Arc::new(FileSnapshot {
+                path: path.to_string(),
+                language: crate::util::ext(path).trim_start_matches('.').to_string(),
+                content: content.to_string(),
+                ..FileSnapshot::default()
+            })
+        })
+        .collect();
+    snapshots.sort_by(|a, b| a.path.cmp(&b.path));
+    resolve_all(root, &snapshots, &mut FactsCache::default())
+}
+
+#[track_caller]
+fn expect(resolved: &BTreeMap<String, Vec<String>>, want: &[(&str, &str)]) {
+    for (file, deps) in want {
+        let got = resolved
+            .get(*file)
+            .map_or_else(String::new, |d| d.join(" "));
+        assert_eq!(&got, deps, "dependencies of {file}");
+    }
+}
+
+#[test]
+fn csharp_namespaces_and_usings() {
+    let resolved = resolve(&[
+        (
+            "Models/User.cs",
+            "namespace App.Models;\npublic class User { public string Name { get; set; } }\n",
+        ),
+        (
+            "Models/Order.cs",
+            "namespace App.Models { public record Order(int Id); public enum State { New } }\n",
+        ),
+        (
+            "Other/User.cs",
+            "namespace Legacy { public class User {} }\n",
+        ),
+        (
+            "Services/UserService.cs",
+            "using System.Linq;\nusing App.Models;\n\nnamespace App.Services;\n\
+             // Order is only mentioned in a comment\n\
+             public class UserService { public User Get() => new User { Name = \"State\" }; }\n",
+        ),
+        (
+            "Services/Relative.cs",
+            "namespace App\n{\n    using Models;\n    class Relative { Order o; }\n}\n",
+        ),
+        (
+            "Full.cs",
+            "class Full { object a = new App.Models.User(); object b = global::Legacy.User.Empty; }\n",
+        ),
+        (
+            "Alias.cs",
+            "using M = App.Models;\nclass Alias { M.Order order; }\n",
+        ),
+        (
+            "Unrelated.cs",
+            "namespace Elsewhere; class Unrelated { User u; Order o; }\n",
+        ),
+        (
+            "Interpolated.cs",
+            "using App.Models;\nclass Interpolated { string s = $\"{{Order}} {State.New}\"; }\n",
+        ),
+    ]);
+    expect(
+        &resolved,
+        &[
+            ("Services/UserService.cs", "Models/User.cs"),
+            ("Services/Relative.cs", "Models/Order.cs"),
+            ("Full.cs", "Models/User.cs Other/User.cs"),
+            ("Alias.cs", "Models/Order.cs"),
+            ("Unrelated.cs", ""),
+            ("Interpolated.cs", "Models/Order.cs"),
+            ("Models/User.cs", ""),
+        ],
+    );
+}
+
+#[test]
+fn csharp_partial_classes_extensions_attributes_and_global_usings() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("App.csproj"),
+        "<Project><ItemGroup><Using Include=\"App.Extra\" /></ItemGroup></Project>\n",
+    )
+    .unwrap();
+    let resolved = resolve_in(
+        root.path(),
+        &[
+            ("Globals.cs", "global using App.Util;\n"),
+            (
+                "Util/Ext.cs",
+                "namespace App.Util;\npublic static class Ext\n{\n    public static string Slug(this string s) => s;\n}\n",
+            ),
+            (
+                "Util/Audit.cs",
+                "namespace App.Util;\npublic class AuditAttribute : System.Attribute {}\n",
+            ),
+            ("Extra/Clock.cs", "namespace App.Extra; public class Clock {}\n"),
+            (
+                "Form.cs",
+                "namespace App.Ui;\npublic partial class Form\n{\n    public Form() { InitializeComponent(); }\n}\n",
+            ),
+            (
+                "Form.Designer.cs",
+                "namespace App.Ui;\npartial class Form\n{\n    private void InitializeComponent()\n    {\n        var x = 1;\n    }\n}\n",
+            ),
+            (
+                "Main.cs",
+                "using App.Ui;\n[Audit]\nclass Main { Clock c; Form f = new Form(); string s = \"a\".Slug(); }\n",
+            ),
+        ],
+    );
+    expect(
+        &resolved,
+        &[
+            (
+                "Main.cs",
+                "Extra/Clock.cs Form.Designer.cs Form.cs Util/Audit.cs Util/Ext.cs",
+            ),
+            ("Form.cs", "Form.Designer.cs"),
+            ("Form.Designer.cs", ""),
+        ],
+    );
+}
+
+#[test]
+fn php_use_statements_namespaces_and_requires() {
+    let resolved = resolve(&[
+        (
+            "app/Models/User.php",
+            "<?php\nnamespace App\\Models;\nclass User {}\n",
+        ),
+        (
+            "app/Models/Post.php",
+            "<?php\nnamespace App\\Models;\nfinal class Post { public function author() { return User::class; } }\n",
+        ),
+        (
+            "app/Support/Loggable.php",
+            "<?php\nnamespace App\\Support;\ntrait Loggable {}\n",
+        ),
+        (
+            "app/Support/helpers.php",
+            "<?php\nnamespace App\\Support;\nif (!function_exists('slug')) {\n    function slug($s) { return $s; }\n}\n",
+        ),
+        (
+            "app/Http/Controller.php",
+            "<?php\nnamespace App\\Http;\n\nuse App\\Models\\{User, Post as Article};\nuse function App\\Support\\slug;\n\
+             class Controller\n{\n    use \\App\\Support\\Loggable;\n    // new Post in a comment\n    public function show() { return slug('App\\Models\\Post'); }\n}\n",
+        ),
+        (
+            "app/Http/Qualified.php",
+            "<?php\nnamespace App\\Http;\nuse App\\Models;\n$a = new Models\\user();\n$b = new Post();\n",
+        ),
+        ("public/index.php", "<html>User</html>\n<?php\nrequire_once __DIR__ . '/../bootstrap.php';\n\
+             include dirname(__DIR__) . '/config/app.php';\nrequire 'routes.php'; // require 'bootstrap.php'\n?>\n<b>Post</b>\n"),
+        ("public/routes.php", "<?php\nreturn [];\n"),
+        ("bootstrap.php", "<?php\n$x = 1;\n"),
+        ("config/app.php", "<?php\nreturn ['model' => \\App\\Models\\User::class];\n"),
+    ]);
+    expect(
+        &resolved,
+        &[
+            (
+                "app/Http/Controller.php",
+                "app/Models/Post.php app/Models/User.php app/Support/Loggable.php app/Support/helpers.php",
+            ),
+            // `Post` without a use statement means App\Http\Post.
+            ("app/Http/Qualified.php", "app/Models/User.php"),
+            ("app/Models/Post.php", "app/Models/User.php"),
+            (
+                "public/index.php",
+                "bootstrap.php config/app.php public/routes.php",
+            ),
+            ("config/app.php", "app/Models/User.php"),
+        ],
+    );
+}
+
+#[test]
+fn kotlin_packages_imports_and_java_interop() {
+    let resolved = resolve(&[
+        (
+            "core/Models.kt",
+            "package com.x.core\n\ndata class User(val name: String)\nclass Order\nfun String.shout() = uppercase()\n",
+        ),
+        (
+            "core/Format.kt",
+            "package com.x.core\n\nfun format(value: Int): String = \"$value\"\nval DEFAULT_NAME = \"x\"\n",
+        ),
+        (
+            "core/Other.java",
+            "package com.x.core;\npublic class Other {}\n",
+        ),
+        (
+            "app/Imports.kt",
+            "package com.x.app\nimport com.x.core.User\nimport com.x.core.format as render\nfun a(u: User) = render(1)\n",
+        ),
+        (
+            "app/Wildcard.kt",
+            "package com.x.app\nimport com.x.core.*\nfun b() = \"hi\".shout()\n",
+        ),
+        (
+            "core/Same.kt",
+            "package com.x.core\nfun c() { val x = Other(); println(\"name: ${DEFAULT_NAME}\") }\n",
+        ),
+        ("app/Full.kt", "package com.x.app\nval o = com.x.core.Order()\n"),
+        (
+            "app/Use.java",
+            "package com.x.app;\nimport com.x.core.User;\nclass Use {}\n",
+        ),
+        (
+            "app/None.kt",
+            "package com.x.app\n// User\nfun d() = \"Order\"\n",
+        ),
+        (
+            "core/Member.kt",
+            "package com.x.core\nclass Member { fun format(x: Int) = x }\n",
+        ),
+        (
+            "core/build.gradle.kts",
+            "val DEFAULT_NAME = \"script\"\n",
+        ),
+    ]);
+    expect(
+        &resolved,
+        &[
+            ("app/Imports.kt", "core/Format.kt core/Models.kt"),
+            ("app/Wildcard.kt", "core/Models.kt"),
+            ("core/Same.kt", "core/Format.kt core/Other.java"),
+            ("app/Full.kt", "core/Models.kt"),
+            ("app/Use.java", "core/Models.kt"),
+            ("app/None.kt", ""),
+            // Declaring a method is not calling the function of that name.
+            ("core/Member.kt", ""),
+        ],
+    );
+}
+
+#[test]
+fn swift_modules_and_extensions() {
+    let resolved = resolve(&[
+        (
+            "Sources/Core/User.swift",
+            "import Foundation\npublic struct User { let name: String\n  func hello() { greet() } }\n",
+        ),
+        (
+            "Sources/Core/User+Greet.swift",
+            "extension User {\n    func greet() {}\n}\n",
+        ),
+        (
+            "Sources/Core/String+Slug.swift",
+            "extension String {\n    var slugified: String { self }\n}\n",
+        ),
+        (
+            "Sources/App/main.swift",
+            "import Core\nlet u = User(name: \"A b\".slugified)\n",
+        ),
+        ("Sources/App/NoImport.swift", "let v: User? = nil\n"),
+        (
+            "Tests/CoreTests/UserTests.swift",
+            "@testable import Core\nfinal class UserTests { func testIt() { _ = User(name: \"\") } }\n",
+        ),
+        (
+            "Package.swift",
+            "let package = Package(name: \"Demo\")\n",
+        ),
+    ]);
+    expect(
+        &resolved,
+        &[
+            ("Sources/Core/User.swift", "Sources/Core/User+Greet.swift"),
+            ("Sources/Core/User+Greet.swift", "Sources/Core/User.swift"),
+            (
+                "Sources/App/main.swift",
+                "Sources/Core/String+Slug.swift Sources/Core/User+Greet.swift Sources/Core/User.swift",
+            ),
+            ("Sources/App/NoImport.swift", ""),
+            (
+                "Tests/CoreTests/UserTests.swift",
+                "Sources/Core/User+Greet.swift Sources/Core/User.swift",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn ruby_requires_and_autoloaded_constants() {
+    let resolved = resolve(&[
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\n  def admin?\n    false\n  end\nend\n",
+        ),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+        ),
+        (
+            "app/controllers/users_controller.rb",
+            "class UsersController\n  def show\n    # Billing::Invoice\n    @user = User.find(\"Billing\")\n  end\nend\n",
+        ),
+        (
+            "app/models/billing/invoice.rb",
+            "module Billing\n  class Invoice\n    STATES = %w[User].freeze\n  end\nend\n",
+        ),
+        (
+            "app/services/charge.rb",
+            "module Billing\n  class Charge\n    def call = Invoice::STATES\n  end\nend\n",
+        ),
+        (
+            "lib/gem.rb",
+            "require_relative 'gem/client'\nrequire \"json\"\nrequire 'gem/version'\n",
+        ),
+        (
+            "lib/gem/client.rb",
+            "module Gem2\n  class Client\n  end\nend\n",
+        ),
+        (
+            "lib/gem/version.rb",
+            "module Gem2\n  VERSION = '1'\nend\n",
+        ),
+        (
+            "spec/client_spec.rb",
+            "require 'spec_helper'\nRSpec.describe Gem2::Client do\n  it(Gem2::VERSION) {}\nend\n",
+        ),
+        ("spec/spec_helper.rb", "require 'gem'\n"),
+        (
+            "lib/core_ext/string.rb",
+            "class String\n  def shout\n    upcase\n  end\nend\n",
+        ),
+    ]);
+    expect(
+        &resolved,
+        &[
+            ("app/models/user.rb", "app/models/application_record.rb"),
+            ("app/controllers/users_controller.rb", "app/models/user.rb"),
+            ("app/services/charge.rb", "app/models/billing/invoice.rb"),
+            ("app/models/billing/invoice.rb", ""),
+            ("lib/gem.rb", "lib/gem/client.rb lib/gem/version.rb"),
+            (
+                "spec/client_spec.rb",
+                "lib/gem/client.rb lib/gem/version.rb spec/spec_helper.rb",
+            ),
+            ("spec/spec_helper.rb", "lib/gem.rb"),
+            ("lib/core_ext/string.rb", ""),
+        ],
+    );
+}
+
+#[test]
+fn dependents_of_some_files_stay_unknown() {
+    let file = |path: &str, content: &str| FileSnapshot {
+        path: path.to_string(),
+        language: crate::util::ext(path).trim_start_matches('.').to_string(),
+        content: content.to_string(),
+        ..FileSnapshot::default()
+    };
+    let conformance = file("A.swift", "extension Array: Shape {}\n");
+    assert!(dependents_unknown(&conformance, false));
+    assert!(!dependents_unknown(&conformance, true));
+    assert!(dependents_unknown(
+        &file("a.rb", "class String\n  def x\n  end\nend\n"),
+        false
+    ));
+    assert!(dependents_unknown(&file("a.sql", ""), true));
+    for resolved in ["A.cs", "a.php", "a.kt", "a.swift", "a.rb", "a.go"] {
+        assert!(
+            !dependents_unknown(&file(resolved, ""), false),
+            "{resolved}"
+        );
+    }
+}
+
+#[test]
+fn lexing_blanks_comments_and_text_but_keeps_embedded_code() {
+    use super::lex::{code_only, Dialect};
+    let cases = [
+        (
+            Dialect::CSharp,
+            "a(@\"x\"\"y\", $\"{{n}} {Used}\", '\\'', \"\"\"\n raw \"\"\") // c",
+            "a(@\"    \", $\"       Used \", '  ', \"\"\"\n     \"\"\")     ",
+        ),
+        (
+            Dialect::Kotlin,
+            "/* a /* b */ c */ \"x $y ${Z(\"w\")}\"",
+            "                  \"   y   Z(\" \") \"",
+        ),
+        (
+            Dialect::Swift,
+            "#\"a \" \\#(B)\"# + \"\\(C)\"",
+            "#\"       B \"# + \"  C \"",
+        ),
+        (
+            Dialect::Php,
+            "x<?php echo '?>'; # c ?>y",
+            "       echo '  ';        ",
+        ),
+        (
+            Dialect::Ruby,
+            "a = <<~SQL + 1\n  User\n  SQL\n%w[User] ?\" x =~ /User/ # User",
+            "a = <<~SQL + 1\n      \n  SQL\n%w[    ] ?\" x =~ /    /       ",
+        ),
+    ];
+    for (dialect, source, want) in cases {
+        assert_eq!(code_only(source, dialect), want, "{dialect:?}");
+    }
+    // Deep nesting and unterminated literals must not overflow or panic.
+    for dialect in [Dialect::CSharp, Dialect::Kotlin, Dialect::Ruby] {
+        let deep = "$\"{\"${\"#{é\\".repeat(20_000);
+        assert_eq!(code_only(&deep, dialect).len(), deep.len());
+    }
+}
+
+// The tests below index real files and need the parsers.
+
+fn expect_indexed(files: &[(&str, &str)], want: &[(&str, &str)]) {
+    let root = tempfile::tempdir().unwrap();
+    for (rel, content) in files {
+        let full = root.path().join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, content).unwrap();
+    }
+    let storage = crate::storage::MemoryStorage::default();
+    let indexer = crate::indexer::Indexer::new(root.path(), 2, Box::new(storage));
+    indexer.index("").unwrap();
+    for (file, deps) in want {
+        let entry = indexer
+            .get_file_info(file)
+            .unwrap_or_else(|| panic!("{file} is not indexed"));
+        assert_eq!(
+            &entry.resolved_imports.join(" "),
+            deps,
+            "dependencies of {file}"
+        );
+    }
+}
+
+#[test]
+fn python_submodules_and_subdirectory_roots() {
+    expect_indexed(
+        &[
+            ("app/__init__.py", ""),
+            ("app/models.py", "class User:\n    pass\n"),
+            ("app/svc.py", "from app import (\n    models,  # ORM\n)\n"),
+            (
+                "app/api.py",
+                "from app import models as m, missing\nfrom . import models\n",
+            ),
+            ("backend/pkg/__init__.py", ""),
+            ("backend/pkg/core.py", "X = 1\n"),
+            (
+                "backend/pkg/use.py",
+                "from pkg.core import X\nimport pkg.core\n",
+            ),
+            ("tests/test_core.py", "from pkg import core\n"),
+            ("other/logging/a.py", ""),
+            ("other/run.py", "import logging\n"),
+        ],
+        &[
+            ("app/svc.py", "app/__init__.py app/models.py"),
+            ("app/api.py", "app/__init__.py app/models.py"),
+            ("backend/pkg/use.py", "backend/pkg/core.py"),
+            ("tests/test_core.py", "backend/pkg/core.py"),
+            ("other/run.py", ""),
+        ],
+    );
+}
+
+#[test]
+fn java_across_source_roots() {
+    expect_indexed(
+        &[
+            (
+                "core/src/main/java/com/x/User.java",
+                "package com.x;\npublic class User {}\n",
+            ),
+            (
+                "web/src/main/java/com/x/web/C.java",
+                "package com.x.web;\nimport com.x.User;\nimport java.util.List;\npublic class C {}\n",
+            ),
+            (
+                "web/src/test/java/com/x/web/CTest.java",
+                "package com.x.web;\nimport static com.x.web.C.run;\npublic class CTest {}\n",
+            ),
+            (
+                "other/src/main/java/com/x/web/C2.java",
+                "package com.x.web;\npublic class C2 {}\n",
+            ),
+            (
+                "other/src/main/java/com/y/Missing2.java",
+                "package com.y;\nimport com.y.Nope;\npublic class Missing2 {}\n",
+            ),
+        ],
+        &[
+            (
+                "web/src/main/java/com/x/web/C.java",
+                "core/src/main/java/com/x/User.java",
+            ),
+            (
+                "web/src/test/java/com/x/web/CTest.java",
+                "web/src/main/java/com/x/web/C.java",
+            ),
+            ("other/src/main/java/com/y/Missing2.java", ""),
+        ],
+    );
+}
+
+#[test]
+fn tsconfig_extends_and_nearest() {
+    expect_indexed(
+        &[
+            ("tsconfig.json", "{\"extends\":\"./tsconfig.base\"}"),
+            (
+                "tsconfig.base.json",
+                "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"libs/*\"]}}}",
+            ),
+            ("libs/util.ts", "export const u=1\n"),
+            ("src/main.ts", "import {u} from '@lib/util'\n"),
+            (
+                "packages/web/tsconfig.json",
+                "{\"compilerOptions\":{\"paths\":{\"#/*\":[\"./src/*\"]}}}",
+            ),
+            ("packages/web/src/h.ts", "export const h=1\n"),
+            (
+                "packages/web/src/i.ts",
+                "import {h} from '#/h'\nimport {u} from '@lib/util'\n",
+            ),
+        ],
+        &[
+            ("src/main.ts", "libs/util.ts"),
+            (
+                "packages/web/src/i.ts",
+                "libs/util.ts packages/web/src/h.ts",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn c_includes_name_files_only() {
+    expect_indexed(
+        &[
+            (
+                "main.cpp",
+                "#include <string>\n#include <memory>\n#include \"string/pool.hpp\"\n#include <lib/a.h>\n",
+            ),
+            ("string/pool.hpp", "int a;\n"),
+            ("memory/arena.cpp", "int b;\n"),
+            ("include/lib/a.h", "int c;\n"),
+            ("string/unrelated.cc", "int d;\n"),
+        ],
+        &[("main.cpp", "include/lib/a.h string/pool.hpp")],
+    );
+}
+
+#[test]
+fn rust_modules() {
+    expect_indexed(
+        &[
+            ("Cargo.toml", "[package]\nname='x'\n"),
+            ("src/lib.rs", "mod net;\npub mod types;\n"),
+            (
+                "src/net.rs",
+                "mod tcp;\nuse crate::{\n    types::Config, // one\n    types::Other,\n};\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+            ),
+            (
+                "src/net/tcp.rs",
+                "use super::helper;\nuse crate::{types::{Config, Other}, more::{self, Thing}};\n",
+            ),
+            ("src/types.rs", "pub struct Config;\npub struct Other;\n"),
+            ("src/more.rs", "pub struct Thing;\n"),
+        ],
+        &[
+            ("src/net.rs", "src/net/tcp.rs src/types.rs"),
+            ("src/net/tcp.rs", "src/more.rs src/net.rs src/types.rs"),
+        ],
+    );
+}
+
+#[test]
+fn go_modules_in_a_monorepo() {
+    expect_indexed(
+        &[
+            ("go.mod", "module example.com/app\n"),
+            ("tools/go.mod", "module example.com/app/tools\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/app/tools/gen\"\n",
+            ),
+            ("tools/gen/gen.go", "package gen\n"),
+        ],
+        &[("main.go", "tools/gen/gen.go")],
+    );
+}
+
+#[test]
+fn dependency_notes_name_unresolved_languages() {
+    assert!(dependency_note("schema.sql").contains("SQL imports are not resolved"));
+    assert!(dependency_note("api.graphql").contains("GraphQL"));
+    for resolved in ["A.cs", "a.php", "a.swift", "a.go", "notes.txt"] {
+        assert_eq!(dependency_note(resolved), "", "{resolved}");
+    }
+}

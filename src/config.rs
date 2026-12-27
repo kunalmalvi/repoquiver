@@ -81,24 +81,39 @@ impl Config {
                 config.refresh_interval = parse_refresh_interval(&text)?;
             }
         }
-        config.history_dir = parsed.history_dir.filter(|v| !v.trim().is_empty()).map(PathBuf::from);
+        config.history_dir = parsed
+            .history_dir
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
         config.normalize()?;
         Ok(config)
     }
 
     /// Overlays the environment variables that are set.
     pub fn apply_env(&mut self) -> Result<()> {
-        let var = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         if let Some(value) = var("PROJECT_PATH") {
             self.project_path = PathBuf::from(value);
         }
-        for (name, target) in [("WATCH", &mut self.watch), ("VERBOSE", &mut self.verbose), ("REPOQUIVER_LSP", &mut self.lsp)] {
+        for (name, target) in [
+            ("WATCH", &mut self.watch),
+            ("VERBOSE", &mut self.verbose),
+            ("REPOQUIVER_LSP", &mut self.lsp),
+        ] {
             if let Some(value) = var(name) {
-                *target = parse_bool(&value).map_err(|e| anyhow!("invalid {name} {}: {e}", crate::util::quote(&value)))?;
+                *target = parse_bool(&value)
+                    .map_err(|e| anyhow!("invalid {name} {}: {e}", crate::util::quote(&value)))?;
             }
         }
         if let Some(value) = var("WORKERS") {
-            let workers: i64 = value.parse().map_err(|e| anyhow!("invalid WORKERS {}: {e}", crate::util::quote(&value)))?;
+            let workers: i64 = value
+                .parse()
+                .map_err(|e| anyhow!("invalid WORKERS {}: {e}", crate::util::quote(&value)))?;
             self.workers = workers.max(0) as usize;
         }
         if let Some(value) = var("REFRESH_INTERVAL") {
@@ -125,7 +140,13 @@ impl Config {
             self.workers = 4;
         }
         self.workers = self.workers.min(64);
-        if self.project_path.as_os_str().to_string_lossy().trim().is_empty() {
+        if self
+            .project_path
+            .as_os_str()
+            .to_string_lossy()
+            .trim()
+            .is_empty()
+        {
             self.project_path = PathBuf::from(".");
         }
         self.project_path = absolute(&self.project_path).context("invalid project path")?;
@@ -161,12 +182,19 @@ pub fn parse_refresh_interval(value: &str) -> Result<Option<Duration>> {
         "0" | "always" => return Ok(Some(Duration::ZERO)),
         _ => {}
     }
-    let invalid = || anyhow!("invalid refresh interval {}: use a duration like 2s, 0, or off", crate::util::quote(&value));
+    let invalid = || {
+        anyhow!(
+            "invalid refresh interval {}: use a duration like 2s, 0, or off",
+            crate::util::quote(&value)
+        )
+    };
     if let Ok(seconds) = value.parse::<f64>() {
         if seconds < 0.0 {
             return Ok(None);
         }
-        return Duration::try_from_secs_f64(seconds).map(Some).map_err(|_| invalid());
+        return Duration::try_from_secs_f64(seconds)
+            .map(Some)
+            .map_err(|_| invalid());
     }
     let negative = value.starts_with('-');
     let mut rest = value.trim_start_matches(['-', '+']);
@@ -175,10 +203,14 @@ pub fn parse_refresh_interval(value: &str) -> Result<Option<Duration>> {
         return Err(invalid());
     }
     while !rest.is_empty() {
-        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').ok_or_else(invalid)?;
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .ok_or_else(invalid)?;
         let number: f64 = rest[..digits].parse().map_err(|_| invalid())?;
         rest = &rest[digits..];
-        let end = rest.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(rest.len());
+        let end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
         let unit = match &rest[..end] {
             "ns" => 1e-9,
             "us" | "µs" | "μs" => 1e-6,
@@ -194,7 +226,9 @@ pub fn parse_refresh_interval(value: &str) -> Result<Option<Duration>> {
     if negative && total > 0.0 {
         return Ok(None);
     }
-    Duration::try_from_secs_f64(total).map(Some).map_err(|_| invalid())
+    Duration::try_from_secs_f64(total)
+        .map(Some)
+        .map_err(|_| invalid())
 }
 
 pub fn parse_bool(value: &str) -> Result<bool> {
@@ -211,9 +245,18 @@ mod tests {
 
     #[test]
     fn intervals_and_booleans() {
-        assert_eq!(parse_refresh_interval("2s").unwrap(), Some(Duration::from_secs(2)));
-        assert_eq!(parse_refresh_interval("1m30s").unwrap(), Some(Duration::from_secs(90)));
-        assert_eq!(parse_refresh_interval("500ms").unwrap(), Some(Duration::from_millis(500)));
+        assert_eq!(
+            parse_refresh_interval("2s").unwrap(),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            parse_refresh_interval("1m30s").unwrap(),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(
+            parse_refresh_interval("500ms").unwrap(),
+            Some(Duration::from_millis(500))
+        );
         assert_eq!(parse_refresh_interval("off").unwrap(), None);
         assert_eq!(parse_refresh_interval("-3s").unwrap(), None);
         assert!(parse_refresh_interval("soon").is_err());
@@ -225,7 +268,11 @@ mod tests {
     fn file_then_environment() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("c.yaml");
-        std::fs::write(&file, "workers: 100\nrefresh_interval: 5\nlsp: true\nport: 9\n").unwrap();
+        std::fs::write(
+            &file,
+            "workers: 100\nrefresh_interval: 5\nlsp: true\nport: 9\n",
+        )
+        .unwrap();
         let config = Config::load(&file).unwrap();
         assert_eq!((config.workers, config.lsp), (64, true));
         assert_eq!(config.refresh_interval, Some(Duration::from_secs(5)));

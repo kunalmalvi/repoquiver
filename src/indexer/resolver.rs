@@ -1,0 +1,249 @@
+//! Maps raw imports to indexed files in the project.
+//!
+//! Go, JS/TS, Python, Rust, Java, C/C++, and Protobuf imports name files or
+//! directories, so they are resolved from the path. C#, PHP, Kotlin, Ruby, and
+//! Swift imports name declarations, which are looked up in an index built from
+//! the file contents (the submodules).
+
+mod csharp;
+mod jvm;
+mod lex;
+mod manifest;
+mod paths;
+mod php;
+mod ruby;
+mod swift;
+#[cfg(test)]
+mod tests;
+mod tsconfig;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::model::FileSnapshot;
+use paths::PathResolver;
+
+/// Dependencies by file, collected from all resolvers.
+type Links = HashMap<String, BTreeSet<String>>;
+
+fn link<'a>(links: &mut Links, from: &str, targets: impl IntoIterator<Item = &'a str>) {
+    for target in targets {
+        if target != from {
+            match links.get_mut(from) {
+                Some(found) => {
+                    found.insert(target.to_string());
+                }
+                None => {
+                    links.insert(from.to_string(), BTreeSet::from([target.to_string()]));
+                }
+            }
+        }
+    }
+}
+
+/// The candidates sharing the longest directory prefix with `from`, which is
+/// where a name declared more than once most likely comes from.
+fn closest<'a>(from: &str, candidates: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    let mut best = None;
+    for file in candidates {
+        let common = from
+            .bytes()
+            .zip(file.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let shared = from.as_bytes()[..common]
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(0, |at| at + 1);
+        if best.is_none_or(|best| shared > best) {
+            found.clear();
+            best = Some(shared);
+        }
+        if best == Some(shared) {
+            found.push(file);
+        }
+    }
+    found
+}
+
+/// What the declaration-based resolvers extracted from one file.
+enum Facts {
+    CSharp(csharp::Facts),
+    Php(php::Facts),
+    Jvm(jvm::Facts),
+    Swift(swift::Facts),
+    Ruby(ruby::Facts),
+}
+
+/// Extracted facts by path, with the content hash they came from, so an update
+/// only analyzes the files that changed.
+#[derive(Default)]
+pub(super) struct FactsCache(HashMap<String, (String, Arc<Facts>)>);
+
+fn analyze(file: &FileSnapshot) -> Option<Facts> {
+    Some(match file.language.as_str() {
+        "cs" => Facts::CSharp(csharp::analyze(&file.content)),
+        "php" => Facts::Php(php::analyze(&file.path, &file.content)),
+        "kt" | "java" => Facts::Jvm(jvm::analyze(&file.language, &file.content)),
+        "swift" => Facts::Swift(swift::analyze(&file.path, &file.content)),
+        "rb" => Facts::Ruby(ruby::analyze(&file.content)),
+        _ => return None,
+    })
+}
+
+/// Facts for every file that needs them, reusing the cache and dropping entries
+/// for files that are gone.
+fn collect_facts<'a>(
+    files: &'a [Arc<FileSnapshot>],
+    cache: &mut FactsCache,
+) -> Vec<(&'a FileSnapshot, Arc<Facts>)> {
+    // Java facts only matter for linking with Kotlin.
+    let kotlin = files.iter().any(|f| f.language == "kt");
+    let wanted: Vec<&FileSnapshot> = files
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|f| match f.language.as_str() {
+            "cs" | "php" | "kt" | "swift" | "rb" => true,
+            "java" => kotlin,
+            _ => false,
+        })
+        .collect();
+    let facts = super::parallel_map(&wanted, |file| match cache.0.get(&file.path) {
+        Some((hash, facts)) if *hash == file.hash && !hash.is_empty() => Some(facts.clone()),
+        _ => analyze(file).map(Arc::new),
+    });
+    cache.0.clear();
+    wanted
+        .into_iter()
+        .zip(facts)
+        .filter_map(|(file, facts)| {
+            let facts = facts?;
+            let entry = (file.hash.clone(), facts.clone());
+            cache.0.insert(file.path.clone(), entry);
+            Some((file, facts))
+        })
+        .collect()
+}
+
+/// The resolved local dependencies of every file that has any, sorted.
+pub(super) fn resolve_all(
+    root: &Path,
+    files: &[Arc<FileSnapshot>],
+    cache: &mut FactsCache,
+) -> BTreeMap<String, Vec<String>> {
+    let manifests = manifest::scan(root);
+    let mut paths = PathResolver::new(root, files, manifests.go_modules);
+    let mut links = Links::new();
+    for file in files {
+        // Ruby and Kotlin imports are handled with their declarations below.
+        if matches!(file.language.as_str(), "rb" | "kt") {
+            continue;
+        }
+        for imported in &file.imports {
+            let found = paths.resolve_one(&file.path, &file.language, imported);
+            link(&mut links, &file.path, found.iter().map(String::as_str));
+        }
+        if file.language == "py" {
+            for imported in &file.sub_imports {
+                let found = paths.py_sub_import(&file.path, imported);
+                link(&mut links, &file.path, found.iter().map(String::as_str));
+            }
+        }
+    }
+
+    let facts = collect_facts(files, cache);
+    let mut csharp = Vec::new();
+    let mut php = Vec::new();
+    let mut jvm = Vec::new();
+    let mut swift = Vec::new();
+    let mut ruby = Vec::new();
+    for (file, facts) in &facts {
+        let path = file.path.as_str();
+        match facts.as_ref() {
+            Facts::CSharp(facts) => csharp.push((path, facts)),
+            Facts::Php(facts) => php.push((path, facts)),
+            Facts::Jvm(facts) => jvm.push((*file, facts)),
+            Facts::Swift(facts) => swift.push((path, facts)),
+            Facts::Ruby(facts) => ruby.push((*file, facts)),
+        }
+    }
+    csharp::link_all(&csharp, &manifests.csharp_usings, &mut links);
+    php::link_all(&php, &paths.files, &mut links);
+    jvm::link_all(&jvm, &mut paths, &mut links);
+    swift::link_all(&swift, &mut links);
+    ruby::link_all(&ruby, &paths.files, &mut links);
+
+    links
+        .into_iter()
+        .map(|(from, targets)| (from, targets.into_iter().collect()))
+        .collect()
+}
+
+/// The languages whose dependencies can be determined.
+pub fn language_resolved(language: &str) -> bool {
+    matches!(
+        language,
+        "go" | "js"
+            | "ts"
+            | "py"
+            | "rs"
+            | "c"
+            | "cpp"
+            | "rb"
+            | "java"
+            | "kt"
+            | "proto"
+            | "cs"
+            | "php"
+            | "swift"
+    )
+}
+
+/// Whether a file can be used without any trace that names it, so that finding
+/// no dependents says nothing.
+fn unnameable(file: &FileSnapshot) -> bool {
+    match file.language.as_str() {
+        "swift" => swift::analyze(&file.path, &file.content).only_extends(),
+        "kt" => jvm::analyze("kt", &file.content).only_operators(),
+        "rb" => ruby::analyze(&file.content).only_reopens_core(),
+        _ => false,
+    }
+}
+
+/// Whether the dependents of a file are unknown rather than none.
+pub fn dependents_unknown(file: &FileSnapshot, has_dependents: bool) -> bool {
+    !language_resolved(&file.language) || (!has_dependents && unnameable(file))
+}
+
+/// Explains why dependency results for a file are unavailable, or returns ""
+/// when imports of its language are resolved.
+pub fn dependency_note(file_path: &str) -> String {
+    let slashed = crate::util::to_slash(Path::new(file_path));
+    let language = super::discover::detect_language(&slashed);
+    if language.is_empty() || language_resolved(language) {
+        return String::new();
+    }
+    format!(
+        "Dependency data unavailable: {} imports are not resolved, so dependents cannot be determined.",
+        super::language_name(language)
+    )
+}
+
+impl super::Indexer {
+    /// [`dependency_note`], also explaining files whose dependents cannot be
+    /// found although their language is resolved.
+    pub fn file_dependency_note(&self, file_path: &str) -> String {
+        let note = dependency_note(file_path);
+        let Some(file) = self.get_file_info(file_path).filter(|_| note.is_empty()) else {
+            return note;
+        };
+        let used = !self.get_related(&file.path, 1, "dependents").is_empty();
+        if used || !unnameable(&file) {
+            return note;
+        }
+        "Dependency data unavailable: this file only extends types declared elsewhere, so dependents cannot be determined."
+            .to_string()
+    }
+}

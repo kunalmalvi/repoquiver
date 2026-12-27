@@ -4,7 +4,10 @@
 /// The final extension of a path including its dot, or "". Unlike
 /// `Path::extension`, ".env" has the extension ".env".
 pub fn ext(path: &str) -> &str {
-    let name = path.rsplit(['/', std::path::MAIN_SEPARATOR]).next().unwrap_or("");
+    let name = path
+        .rsplit(['/', std::path::MAIN_SEPARATOR])
+        .next()
+        .unwrap_or("");
     match name.rfind('.') {
         Some(at) => &name[at..],
         None => "",
@@ -90,7 +93,9 @@ pub fn quote(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\x0b' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
             c if c.is_control() || (c.is_whitespace() && c != ' ') => {
                 out.push_str(&format!("\\u{:04x}", c as u32))
             }

@@ -17,9 +17,15 @@ impl fmt::Display for AppError {
 impl std::error::Error for AppError {}
 
 pub fn invalid_input(field: &str, reason: &str) -> AppError {
-    AppError { code: "INVALID_INPUT", message: format!("invalid {field}: {reason}") }
+    AppError {
+        code: "INVALID_INPUT",
+        message: format!("invalid {field}: {reason}"),
+    }
 }
 
 pub fn not_found(resource: &str) -> AppError {
-    AppError { code: "NOT_FOUND", message: format!("{resource} not found") }
+    AppError {
+        code: "NOT_FOUND",
+        message: format!("{resource} not found"),
+    }
 }
