@@ -591,9 +591,10 @@ func trailingComment(line string) string {
 	for index := 0; index < len(line); index++ {
 		c := line[index]
 		if quote != 0 {
-			if c == '\\' {
+			switch c {
+			case '\\':
 				index++
-			} else if c == quote {
+			case quote:
 				quote = 0
 			}
 			continue

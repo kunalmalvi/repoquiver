@@ -321,9 +321,10 @@ func countRustBraces(line string) (int, int) {
 	for index := 0; index < len(line); index++ {
 		c := line[index]
 		if inString {
-			if c == '\\' {
+			switch c {
+			case '\\':
 				index++
-			} else if c == '"' {
+			case '"':
 				inString = false
 			}
 			continue

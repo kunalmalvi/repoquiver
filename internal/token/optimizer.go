@@ -252,9 +252,10 @@ func (s *commentScanner) openBlock(code string) {
 	for index := 0; index < len(code); index++ {
 		switch c := code[index]; {
 		case quote != 0:
-			if c == '\\' {
+			switch c {
+			case '\\':
 				index++
-			} else if c == quote {
+			case quote:
 				quote = 0
 			}
 		case c == '"' || c == '\'' || c == '`':
@@ -285,7 +286,7 @@ func isDirective(trimmed string) bool {
 func isDecorativeComment(trimmed string, comment bool) bool {
 	empty := strings.TrimSpace(strings.Trim(trimmed, "/#*=-_ ")) == ""
 	// A bare "#----" separator is safe to drop in any language.
-	if isDirective(trimmed) || (!comment && !(empty && strings.HasPrefix(trimmed, "#"))) {
+	if isDirective(trimmed) || (!comment && (!empty || !strings.HasPrefix(trimmed, "#"))) {
 		return false
 	}
 	// Removing only one delimiter of a block comment would break the code.
