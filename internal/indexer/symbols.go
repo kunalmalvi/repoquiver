@@ -420,14 +420,15 @@ func (i *Indexer) FindReferences(opts ReferenceOptions) ReferenceResult {
 			prio = 2
 		}
 
-		lines := strings.Split(strings.ReplaceAll(f.Content, "\r\n", "\n"), "\n")
+		content := strings.ReplaceAll(f.Content, "\r\n", "\n")
+		lines := strings.Split(content, "\n")
 		mask := codeMask{language: f.Language}
 		out := perFileHits{filePath: f.Path, priority: prio}
 		// The syntax tree knows exactly what is code; the line mask covers other
 		// languages and files with syntax errors.
 		var codeLines []string
-		if code, ok := parser.CodeOnly(f.Path, []byte(f.Content)); ok {
-			codeLines = strings.Split(code, "\n")
+		if f.Lexed {
+			codeLines = strings.Split(parser.BlankSpans(content, f.NonCode), "\n")
 		}
 		for lineIdx, rawLine := range lines {
 			lineNum := lineIdx + 1

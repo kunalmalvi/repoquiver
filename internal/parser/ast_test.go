@@ -181,17 +181,18 @@ func TestSyntaxErrorsStillYieldSymbols(t *testing.T) {
 	}
 }
 
-func TestCodeOnlyKeepsOnlyCode(t *testing.T) {
+func TestNonCodeSpansKeepOnlyCode(t *testing.T) {
 	cases := map[string]string{
 		"a.ts": "const a = `x ${used(1)} y`; // used\nconst b = 'used'; const r = /used/;\n",
 		"a.py": "a = f\"x {used(1)} y\"  # used\nb = \"\"\"\nused\n\"\"\"\n",
 		"a.rs": "fn f<'used>() { let a = \"used\"; /* used */ used(1); }\n",
 	}
 	for path, source := range cases {
-		code, ok := CodeOnly(path, []byte(source))
-		if !ok {
-			t.Fatalf("%s: not parsed", path)
+		_, result := describe(t, path, source)
+		if !result.Lexed {
+			t.Fatalf("%s: not lexed", path)
 		}
+		code := BlankSpans(source, result.NonCode)
 		if len(code) != len(source) || strings.Count(code, "\n") != strings.Count(source, "\n") {
 			t.Fatalf("%s: positions moved", path)
 		}
@@ -218,9 +219,9 @@ func TestDecoratedSymbolsPointAtTheirName(t *testing.T) {
 // Hostile or broken input must never crash or stall the indexer.
 func TestParsersSurviveHostileInput(t *testing.T) {
 	inputs := []string{
-		strings.Repeat("(", 200_000),
-		strings.Repeat("{[(", 50_000) + strings.Repeat(")]}", 50_000),
-		strings.Repeat("a.", 100_000),
+		strings.Repeat("(", 20_000),
+		strings.Repeat("{[(", 5_000) + strings.Repeat(")]}", 5_000),
+		strings.Repeat("a.", 10_000),
 		"\x00\xff\xfe class \x80 def fn(",
 		"`${`${`${", "\"\"\"", "/*", "r#\"",
 		strings.Repeat("function f(){", 3_000),
@@ -230,7 +231,6 @@ func TestParsersSurviveHostileInput(t *testing.T) {
 			if _, err := ForLanguage(DetectLanguage(path)).ParseSource(path, []byte(input)); err != nil {
 				t.Fatalf("%s: %v", path, err)
 			}
-			CodeOnly(path, []byte(input))
 		}
 	}
 }

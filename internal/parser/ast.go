@@ -206,6 +206,7 @@ func parseWithSyntax(path string, content []byte, extract func(*syntaxTree) *Par
 	result := extract(t)
 	result.Dependencies = append([]string(nil), result.Imports...)
 	if !t.root.HasError() {
+		result.NonCode, result.Lexed = t.nonCodeSpans(), true
 		return result, nil
 	}
 	result.ParseError = "syntax error: structure may be incomplete"
@@ -224,32 +225,34 @@ var nonCode = map[string]bool{
 	"jsx_text": true, "regex_pattern": true, "char_literal": true, "lifetime": true,
 }
 
-// CodeOnly returns content with comments and literal text blanked, keeping line
-// and column positions. ok is false when there is no clean syntax tree.
-func CodeOnly(path string, content []byte) (code string, ok bool) {
-	t := parseSyntax(path, content)
-	if t == nil {
-		return "", false
-	}
-	defer t.release()
-	if t.root.HasError() {
-		return "", false
-	}
-	out := append([]byte(nil), t.src...)
-	var blank func(*ts.Node)
-	blank = func(n *ts.Node) {
+// nonCodeSpans returns the start and end byte offsets, in pairs and in order,
+// of the comments and literal text in the file.
+func (t *syntaxTree) nonCodeSpans() []uint32 {
+	spans := []uint32{}
+	var visit func(*ts.Node)
+	visit = func(n *ts.Node) {
 		if nonCode[t.kind(n)] {
-			for i := n.StartByte(); i < n.EndByte() && int(i) < len(out); i++ {
-				if out[i] != '\n' {
-					out[i] = ' '
-				}
-			}
+			spans = append(spans, n.StartByte(), n.EndByte())
 			return
 		}
 		for i := 0; i < n.ChildCount(); i++ {
-			blank(n.Child(i))
+			visit(n.Child(i))
 		}
 	}
-	blank(t.root)
-	return string(out), true
+	visit(t.root)
+	return spans
+}
+
+// BlankSpans replaces the spans with spaces, keeping line and column positions.
+// content must be the CRLF-normalized source the spans were taken from.
+func BlankSpans(content string, spans []uint32) string {
+	out := []byte(content)
+	for i := 0; i+1 < len(spans); i += 2 {
+		for at := int(spans[i]); at < int(spans[i+1]) && at < len(out); at++ {
+			if out[at] != '\n' {
+				out[at] = ' '
+			}
+		}
+	}
+	return string(out)
 }

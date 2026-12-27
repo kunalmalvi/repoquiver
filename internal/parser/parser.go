@@ -26,6 +26,10 @@ type ParseResult struct {
 	// SubImports lists names that may be modules rather than symbols, such as
 	// "app.models" for `from app import models`.
 	SubImports []string
+	// Lexed reports that NonCode holds the positions of all comments and
+	// literal text, as start and end byte offsets in pairs.
+	Lexed   bool
+	NonCode []uint32
 	// ParseError is set when the parser recovered from a syntax error and
 	// the result is partial.
 	ParseError string

@@ -465,6 +465,7 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 		file.Exports = append([]string(nil), parsed.Exports...)
 		file.Symbols = convertSymbols(rel, parsed.Symbols)
 		file.SubImports = append([]string(nil), parsed.SubImports...)
+		file.Lexed, file.NonCode = parsed.Lexed, parsed.NonCode
 	} else if err != nil {
 		logger.Debug("indexing %s without structure: %v", rel, err)
 	}
