@@ -27,11 +27,11 @@ var levelNames = []string{
 }
 
 type Logger struct {
-	mu       sync.Mutex
-	writers  []io.Writer
-	level    Level
-	prefix   string
-	timeFmt  string
+	mu      sync.Mutex
+	writers []io.Writer
+	level   Level
+	prefix  string
+	timeFmt string
 }
 
 var defaultLogger *Logger
@@ -78,7 +78,7 @@ func (l *Logger) log(level Level, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	timestamp := time.Now().Format(l.timeFmt)
 	levelName := levelNames[level]
-	
+
 	if l.prefix != "" {
 		msg = fmt.Sprintf("[%s] [%s] [%s] %s", timestamp, levelName, l.prefix, msg)
 	} else {
@@ -87,11 +87,11 @@ func (l *Logger) log(level Level, format string, args ...interface{}) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	
+
 	for _, w := range l.writers {
-		fmt.Fprintln(w, msg)
+		_, _ = fmt.Fprintln(w, msg)
 	}
-	
+
 	if level == FatalLevel {
 		os.Exit(1)
 	}

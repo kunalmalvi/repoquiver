@@ -376,7 +376,7 @@ func TestPersistedIndexSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	third := New(root, 2, reopened)
-	defer third.Close()
+	defer func() { _ = third.Close() }()
 	if third.NodeCount() != 4 {
 		t.Fatalf("expected 4 files loaded from disk, got %d", third.NodeCount())
 	}
@@ -391,13 +391,13 @@ func TestSecondProcessFallsBackToMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Close()
+	defer func() { _ = holder.Close() }()
 	store, openErr := storage.Open(root)
 	if openErr == nil {
 		t.Fatal("expected the locked index to fail to open")
 	}
 	idx := New(root, 2, store)
-	defer idx.Close()
+	defer func() { _ = idx.Close() }()
 	if _, err := idx.Index(""); err != nil {
 		t.Fatalf("indexing must still work in memory: %v", err)
 	}
@@ -559,4 +559,3 @@ func TestFindSymbolsReferencesRepoMapAndImpact(t *testing.T) {
 		t.Fatalf("AnalyzeImpact: ok=%v report=%+v", ok, impact)
 	}
 }
-

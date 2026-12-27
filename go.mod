@@ -1,6 +1,8 @@
 module github.com/kunalmalvi/repoquiver
 
-go 1.23
+go 1.26.0
+
+toolchain go1.26.12
 
 require (
 	github.com/dgraph-io/badger/v4 v4.2.0

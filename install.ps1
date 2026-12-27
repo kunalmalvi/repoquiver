@@ -1,5 +1,5 @@
 # RepoQuiver Cross-Platform Installer (Windows PowerShell)
-# Installs the authoritative Go binary (Go 1.23+ required) and non-destructively
+# Installs the authoritative Go binary (Go 1.26+ required) and non-destructively
 # configures (or cleanly uninstalls) AI coding harness integrations.
 #
 # Usage:
@@ -29,7 +29,7 @@ if ($DryRun) {
 }
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-    Write-Error "Go 1.23+ was not found on PATH. Install Go from https://go.dev/dl or download a prebuilt repoquiver release binary, then re-run."
+    Write-Error "Go 1.26+ was not found on PATH. Install Go from https://go.dev/dl or download a prebuilt repoquiver release binary, then re-run."
     exit 1
 }
 

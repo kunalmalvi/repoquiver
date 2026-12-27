@@ -165,4 +165,3 @@ func TestHandleLogin(t *testing.T) { _ = HandleLogin("alice") }
 		t.Fatalf("expected signature in outline, got:\n%s", outline)
 	}
 }
-

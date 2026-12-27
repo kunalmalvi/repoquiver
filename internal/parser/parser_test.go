@@ -8,11 +8,11 @@ import (
 
 func TestGoParserParseFile(t *testing.T) {
 	p := NewGoParser()
-	
+
 	// Create a temp Go file
 	dir := t.TempDir()
 	testFile := filepath.Join(dir, "test.go")
-	
+
 	content := `package main
 
 import (
@@ -32,26 +32,26 @@ type MyStruct struct {
 	Name string
 }
 `
-	
+
 	err := os.WriteFile(testFile, []byte(content), 0644)
 	if err != nil {
 		t.Fatalf("failed to write test file: %v", err)
 	}
-	
+
 	result, err := p.ParseFile(testFile)
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
-	
+
 	if result.Language != "go" {
 		t.Errorf("expected language 'go', got '%s'", result.Language)
 	}
-	
+
 	// Check imports
 	if len(result.Imports) != 2 {
 		t.Errorf("expected 2 imports, got %d", len(result.Imports))
 	}
-	
+
 	// Check exports (exported functions)
 	hasExportedFunc := false
 	for _, exp := range result.Exports {
@@ -62,7 +62,7 @@ type MyStruct struct {
 	if !hasExportedFunc {
 		t.Error("expected ExportedFunc in exports")
 	}
-	
+
 	// Check symbols
 	if len(result.Symbols) < 3 {
 		t.Errorf("expected at least 3 symbols, got %d", len(result.Symbols))
@@ -72,7 +72,7 @@ type MyStruct struct {
 func TestGoParserSupportedExtensions(t *testing.T) {
 	p := NewGoParser()
 	exts := p.SupportedExtensions()
-	
+
 	if len(exts) != 1 || exts[0] != ".go" {
 		t.Errorf("expected ['.go'], got %v", exts)
 	}
@@ -80,11 +80,11 @@ func TestGoParserSupportedExtensions(t *testing.T) {
 
 func TestJSParserParseFile(t *testing.T) {
 	p := NewJSParser()
-	
+
 	// Create a temp JS file
 	dir := t.TempDir()
 	testFile := filepath.Join(dir, "test.js")
-	
+
 	content := `import { something } from 'lodash';
 import foo from 'bar';
 
@@ -98,26 +98,26 @@ export default class MyClass {
 	constructor() {}
 }
 `
-	
+
 	err := os.WriteFile(testFile, []byte(content), 0644)
 	if err != nil {
 		t.Fatalf("failed to write test file: %v", err)
 	}
-	
+
 	result, err := p.ParseFile(testFile)
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
-	
+
 	if result.Language != "js" {
 		t.Errorf("expected language 'js', got '%s'", result.Language)
 	}
-	
+
 	// Check imports
 	if len(result.Imports) < 2 {
 		t.Errorf("expected at least 2 imports, got %d", len(result.Imports))
 	}
-	
+
 	// Check exports
 	if len(result.Exports) < 2 {
 		t.Errorf("expected at least 2 exports, got %d", len(result.Exports))
@@ -127,7 +127,7 @@ export default class MyClass {
 func TestJSParserSupportedExtensions(t *testing.T) {
 	p := NewJSParser()
 	exts := p.SupportedExtensions()
-	
+
 	if len(exts) < 4 {
 		t.Errorf("expected multiple extensions, got %v", exts)
 	}
@@ -135,11 +135,11 @@ func TestJSParserSupportedExtensions(t *testing.T) {
 
 func TestPythonParserParseFile(t *testing.T) {
 	p := NewPythonParser()
-	
+
 	// Create a temp Python file
 	dir := t.TempDir()
 	testFile := filepath.Join(dir, "test.py")
-	
+
 	content := `import os
 from pathlib import Path
 from typing import List, Dict
@@ -158,26 +158,26 @@ class MyClass:
 def regular_function():
     return "hello"
 `
-	
+
 	err := os.WriteFile(testFile, []byte(content), 0644)
 	if err != nil {
 		t.Fatalf("failed to write test file: %v", err)
 	}
-	
+
 	result, err := p.ParseFile(testFile)
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
-	
+
 	if result.Language != "python" {
 		t.Errorf("expected language 'python', got '%s'", result.Language)
 	}
-	
+
 	// Check imports
 	if len(result.Imports) < 2 {
 		t.Errorf("expected at least 2 imports, got %d", len(result.Imports))
 	}
-	
+
 	// Check for class
 	hasClass := false
 	for _, sym := range result.Symbols {
@@ -188,7 +188,7 @@ def regular_function():
 	if !hasClass {
 		t.Error("expected MyClass in symbols")
 	}
-	
+
 	// Check for functions
 	hasMain := false
 	for _, sym := range result.Symbols {
@@ -204,7 +204,7 @@ def regular_function():
 func TestPythonParserSupportedExtensions(t *testing.T) {
 	p := NewPythonParser()
 	exts := p.SupportedExtensions()
-	
+
 	if len(exts) != 1 || exts[0] != ".py" {
 		t.Errorf("expected ['.py'], got %v", exts)
 	}
@@ -212,11 +212,11 @@ func TestPythonParserSupportedExtensions(t *testing.T) {
 
 func TestRustParserParseFile(t *testing.T) {
 	p := NewRustParser()
-	
+
 	// Create a temp Rust file
 	dir := t.TempDir()
 	testFile := filepath.Join(dir, "test.rs")
-	
+
 	content := `use std::collections::HashMap;
 use crate::module::something;
 
@@ -243,26 +243,26 @@ struct PrivateStruct {
 
 fn private_function() {}
 `
-	
+
 	err := os.WriteFile(testFile, []byte(content), 0644)
 	if err != nil {
 		t.Fatalf("failed to write test file: %v", err)
 	}
-	
+
 	result, err := p.ParseFile(testFile)
 	if err != nil {
 		t.Fatalf("ParseFile failed: %v", err)
 	}
-	
+
 	if result.Language != "rust" {
 		t.Errorf("expected language 'rust', got '%s'", result.Language)
 	}
-	
+
 	// Check imports
 	if len(result.Imports) < 2 {
 		t.Errorf("expected at least 2 imports, got %d", len(result.Imports))
 	}
-	
+
 	// Check for struct - look for any struct (pub or not)
 	hasStruct := false
 	for _, sym := range result.Symbols {
@@ -280,7 +280,7 @@ fn private_function() {}
 func TestRustParserSupportedExtensions(t *testing.T) {
 	p := NewRustParser()
 	exts := p.SupportedExtensions()
-	
+
 	if len(exts) != 1 || exts[0] != ".rs" {
 		t.Errorf("expected ['.rs'], got %v", exts)
 	}
@@ -299,7 +299,7 @@ func TestDetectLanguage(t *testing.T) {
 		{"test.rs", "rs"},
 		{"test.unknown", ""},
 	}
-	
+
 	for _, tt := range tests {
 		result := DetectLanguage(tt.path)
 		if result != tt.expected {
@@ -307,17 +307,17 @@ func TestDetectLanguage(t *testing.T) {
 		}
 	}
 	extra := map[string]string{
-		"App.java":     "java",
-		"engine.cpp":   "cpp",
-		"header.h":     "c",
-		"Program.cs":   "cs",
-		"worker.rb":    "rb",
-		"index.php":    "php",
-		"Main.kt":      "kt",
-		"View.swift":   "swift",
-		"api.proto":    "proto",
-		"schema.gql":   "graphql",
-		"init.sql":     "sql",
+		"App.java":   "java",
+		"engine.cpp": "cpp",
+		"header.h":   "c",
+		"Program.cs": "cs",
+		"worker.rb":  "rb",
+		"index.php":  "php",
+		"Main.kt":    "kt",
+		"View.swift": "swift",
+		"api.proto":  "proto",
+		"schema.gql": "graphql",
+		"init.sql":   "sql",
 	}
 	for file, want := range extra {
 		if got := DetectLanguage(file); got != want {

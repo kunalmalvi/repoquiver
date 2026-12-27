@@ -19,13 +19,13 @@ type RepoMapOptions struct {
 
 // RepoMapEntry is one ranked file in the architectural map.
 type RepoMapEntry struct {
-	Path          string
-	Language      string
-	Rank          float64
-	Dependents    int
-	Dependencies  int
-	Symbols       []graph.Symbol
-	OmittedSyms   int
+	Path         string
+	Language     string
+	Rank         float64
+	Dependents   int
+	Dependencies int
+	Symbols      []graph.Symbol
+	OmittedSyms  int
 }
 
 // RepoMapResult holds the rendered architectural map and metadata.
@@ -280,9 +280,9 @@ func selectMapSymbols(symbols []graph.Symbol, max int) []graph.Symbol {
 	}
 	// Prefer exported symbols and top-level types/functions first, keeping file order.
 	type rankedSym struct {
-		idx   int
-		prio  int
-		sym   graph.Symbol
+		idx  int
+		prio int
+		sym  graph.Symbol
 	}
 	ranked := make([]rankedSym, len(symbols))
 	for idx, s := range symbols {

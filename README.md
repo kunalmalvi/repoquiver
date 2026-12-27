@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/kunalmalvi/repoquiver/actions/workflows/ci.yml"><img src="https://github.com/kunalmalvi/repoquiver/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.23+" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.26+" /></a>
   <a href="API.md"><img src="https://img.shields.io/badge/MCP-Stdio%20%2B%20HTTP%20Proxy-1E293B" alt="MCP Protocol" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
 </p>
@@ -78,7 +78,7 @@ RepoQuiver avoids overstated claims and explicitly documents its real engineerin
 | **Token Budgets (`estimate_tokens`, `get_task_context`)** | Fast approximate heuristic (`~4 characters per token`). | Approximate relative budgeting, not model-specific BPE tokenization. |
 | **Static Checks (`detect_patterns`, `sync_after_edit`)** | Heuristic pattern scanner (hardcoded secrets, SQLi/CMDi sinks, insecure TLS, weak crypto, swallowed errors, complexity, import cycles). | Screening aid only—does not guarantee security or replace SAST, compilers, or test suites. Matched secret literals are redacted as `[REDACTED]`. |
 | **Storage (`<project>/.repoquiver/`)** | Embedded BadgerDB with generation manifests and process lock awareness (`internal/datadir`). | If another process locks the index DB, RepoQuiver degrades explicitly to memory-only mode and reports `degraded memory-only` with the reason in `doctor` and `get_harness_brief`. |
-| **Go / MCP SDK Versions** | Declared `go 1.23` and `github.com/mark3labs/mcp-go v0.25.0` in `go.mod`. | Upgrading to Go 1.24+ and `mcp-go v1.x` is tracked in [Remediation Report](docs/engineering/remediation-report.md) and must be executed with a live Go toolchain + full protocol test run. |
+| **Go / MCP SDK Versions** | Declared `go 1.26` and `github.com/mark3labs/mcp-go v0.25.0` in `go.mod`. | Upgrading to `mcp-go v1.x` is tracked in [Remediation Report](docs/engineering/remediation-report.md) and must be executed with a live Go toolchain + full protocol test run. |
 
 ---
 
@@ -86,7 +86,7 @@ RepoQuiver avoids overstated claims and explicitly documents its real engineerin
 
 ### 1. Native Go Binary (Authoritative — Required)
 
-Requires **Go 1.23+** (or a prebuilt binary from [GitHub Releases](https://github.com/kunalmalvi/repoquiver/releases)):
+Requires **Go 1.26+** (or a prebuilt binary from [GitHub Releases](https://github.com/kunalmalvi/repoquiver/releases)):
 
 ```bash
 go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest

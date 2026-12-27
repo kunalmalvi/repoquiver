@@ -8,14 +8,14 @@ import (
 type ErrorCode string
 
 const (
-	ErrCodeNotFound       ErrorCode = "NOT_FOUND"
-	ErrCodeInvalidInput   ErrorCode = "INVALID_INPUT"
-	ErrCodeParseError     ErrorCode = "PARSE_ERROR"
-	ErrCodeStorageError   ErrorCode = "STORAGE_ERROR"
-	ErrCodeIndexError     ErrorCode = "INDEX_ERROR"
-	ErrCodeTimeout        ErrorCode = "TIMEOUT"
-	ErrCodePermission     ErrorCode = "PERMISSION_DENIED"
-	ErrCodeUnknown        ErrorCode = "UNKNOWN"
+	ErrCodeNotFound     ErrorCode = "NOT_FOUND"
+	ErrCodeInvalidInput ErrorCode = "INVALID_INPUT"
+	ErrCodeParseError   ErrorCode = "PARSE_ERROR"
+	ErrCodeStorageError ErrorCode = "STORAGE_ERROR"
+	ErrCodeIndexError   ErrorCode = "INDEX_ERROR"
+	ErrCodeTimeout      ErrorCode = "TIMEOUT"
+	ErrCodePermission   ErrorCode = "PERMISSION_DENIED"
+	ErrCodeUnknown      ErrorCode = "UNKNOWN"
 )
 
 type AppError struct {

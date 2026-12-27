@@ -4,6 +4,19 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- The optional workbench now listens on `127.0.0.1` instead of `0.0.0.0`, rejects unknown `Host` headers, and refuses cross-origin state-changing requests.
+
+### Changed
+- **Breaking for remote or proxied workbench setups:** set `HOST` to listen on another interface and `ALLOWED_HOSTS` (comma-separated hostnames) to serve other names.
+- Minimum Go version is now 1.26 (1.23 no longer receives security fixes).
+
+### Fixed
+- `gofmt` and `golangci-lint` failures in CI.
+- Dependabot updates for the Bun lockfile.
+
 ## [1.4.0] - 2026-12-11
 
 ### Added

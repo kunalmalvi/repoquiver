@@ -7,14 +7,14 @@ import (
 )
 
 type ContextSuggestion struct {
-	FilePath     string   `json:"file_path"`
-	Reason       string   `json:"reason"`
-	Priority     int      `json:"priority"`
-	SuggestionType string  `json:"type"` // "related", "dependency", "test", "config"
+	FilePath       string `json:"file_path"`
+	Reason         string `json:"reason"`
+	Priority       int    `json:"priority"`
+	SuggestionType string `json:"type"` // "related", "dependency", "test", "config"
 }
 
 type ContextAdvisor struct {
-	semantic *SemanticSearch
+	semantic   *SemanticSearch
 	summarizer *Summarizer
 }
 
@@ -27,109 +27,109 @@ func NewContextAdvisor() *ContextAdvisor {
 
 func (a *ContextAdvisor) GetSuggestionsForTask(filePath, content, taskDescription string) []ContextSuggestion {
 	var suggestions []ContextSuggestion
-	
+
 	// Detect concepts in current file
 	concepts := a.semantic.DetectConcepts(filePath, content)
-	
+
 	// Get related concepts
 	for _, concept := range concepts {
 		related := a.semantic.GetRelatedConcepts(concept)
 		for _, r := range related {
 			suggestions = append(suggestions, ContextSuggestion{
-				FilePath:     "related:" + r,
-				Reason:       "Related to detected concept: " + concept,
-				Priority:     3,
+				FilePath:       "related:" + r,
+				Reason:         "Related to detected concept: " + concept,
+				Priority:       3,
 				SuggestionType: "related",
 			})
 		}
 	}
-	
+
 	// Detect what the user is trying to do
 	taskLower := strings.ToLower(taskDescription)
-	
+
 	// Auth-related tasks
 	if strings.Contains(taskLower, "auth") || strings.Contains(taskLower, "login") || strings.Contains(taskLower, "password") {
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:authentication",
-			Reason:       "Task involves authentication",
-			Priority:     10,
+			FilePath:       "concept:authentication",
+			Reason:         "Task involves authentication",
+			Priority:       10,
 			SuggestionType: "context",
 		})
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:security",
-			Reason:       "May need security-related context",
-			Priority:     9,
+			FilePath:       "concept:security",
+			Reason:         "May need security-related context",
+			Priority:       9,
 			SuggestionType: "context",
 		})
 	}
-	
+
 	// Database tasks
-	if strings.Contains(taskLower, "database") || strings.Contains(taskLower, "db") || 
-	   strings.Contains(taskLower, "save") || strings.Contains(taskLower, "query") {
+	if strings.Contains(taskLower, "database") || strings.Contains(taskLower, "db") ||
+		strings.Contains(taskLower, "save") || strings.Contains(taskLower, "query") {
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:database",
-			Reason:       "Task involves database operations",
-			Priority:     10,
+			FilePath:       "concept:database",
+			Reason:         "Task involves database operations",
+			Priority:       10,
 			SuggestionType: "context",
 		})
 	}
-	
+
 	// API tasks
-	if strings.Contains(taskLower, "api") || strings.Contains(taskLower, "endpoint") || 
-	   strings.Contains(taskLower, "request") || strings.Contains(taskLower, "http") {
+	if strings.Contains(taskLower, "api") || strings.Contains(taskLower, "endpoint") ||
+		strings.Contains(taskLower, "request") || strings.Contains(taskLower, "http") {
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:api",
-			Reason:       "Task involves API endpoints",
-			Priority:     10,
+			FilePath:       "concept:api",
+			Reason:         "Task involves API endpoints",
+			Priority:       10,
 			SuggestionType: "context",
 		})
 	}
-	
+
 	// Testing tasks
 	if strings.Contains(taskLower, "test") || strings.Contains(taskLower, "mock") {
 		// Suggest related test files
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "type:test",
-			Reason:       "Task involves testing",
-			Priority:     10,
+			FilePath:       "type:test",
+			Reason:         "Task involves testing",
+			Priority:       10,
 			SuggestionType: "test",
 		})
 	}
-	
+
 	// Refactoring tasks
-	if strings.Contains(taskLower, "refactor") || strings.Contains(taskLower, "improve") || 
-	   strings.Contains(taskLower, "clean") {
+	if strings.Contains(taskLower, "refactor") || strings.Contains(taskLower, "improve") ||
+		strings.Contains(taskLower, "clean") {
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:error_handling",
-			Reason:       "May need to review error handling",
-			Priority:     8,
+			FilePath:       "concept:error_handling",
+			Reason:         "May need to review error handling",
+			Priority:       8,
 			SuggestionType: "context",
 		})
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "type:refactoring",
-			Reason:       "Running refactoring analysis",
-			Priority:     10,
+			FilePath:       "type:refactoring",
+			Reason:         "Running refactoring analysis",
+			Priority:       10,
 			SuggestionType: "refactoring",
 		})
 	}
-	
+
 	// Performance tasks
-	if strings.Contains(taskLower, "performance") || strings.Contains(taskLower, "optimize") || 
-	   strings.Contains(taskLower, "speed") {
+	if strings.Contains(taskLower, "performance") || strings.Contains(taskLower, "optimize") ||
+		strings.Contains(taskLower, "speed") {
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:cache",
-			Reason:       "May benefit from caching context",
-			Priority:     9,
+			FilePath:       "concept:cache",
+			Reason:         "May benefit from caching context",
+			Priority:       9,
 			SuggestionType: "context",
 		})
 		suggestions = append(suggestions, ContextSuggestion{
-			FilePath:     "concept:async",
-			Reason:       "May need async/concurrent patterns",
-			Priority:     8,
+			FilePath:       "concept:async",
+			Reason:         "May need async/concurrent patterns",
+			Priority:       8,
 			SuggestionType: "context",
 		})
 	}
-	
+
 	return suggestions
 }
 
@@ -138,13 +138,13 @@ func (a *ContextAdvisor) RecommendContextFiles(filePath, task string, projectFil
 	if data, err := os.ReadFile(filePath); err == nil {
 		content = string(data)
 	}
-	
+
 	// Get suggestions
 	suggestions := a.GetSuggestionsForTask(filePath, content, task)
-	
+
 	// Filter project files based on suggestions
 	var recommendations []ContextSuggestion
-	
+
 	for _, s := range suggestions {
 		if strings.HasPrefix(s.FilePath, "concept:") {
 			concept := strings.TrimPrefix(s.FilePath, "concept:")
@@ -155,9 +155,9 @@ func (a *ContextAdvisor) RecommendContextFiles(filePath, task string, projectFil
 				for _, pc := range pfConcepts {
 					if pc == concept {
 						recommendations = append(recommendations, ContextSuggestion{
-							FilePath:     pf,
-							Reason:       s.Reason,
-							Priority:     s.Priority,
+							FilePath:       pf,
+							Reason:         s.Reason,
+							Priority:       s.Priority,
 							SuggestionType: "related",
 						})
 					}
@@ -165,7 +165,7 @@ func (a *ContextAdvisor) RecommendContextFiles(filePath, task string, projectFil
 			}
 		}
 	}
-	
+
 	return recommendations
 }
 
@@ -173,21 +173,21 @@ func (a *ContextAdvisor) GenerateTaskSummary(suggestions []ContextSuggestion) st
 	if len(suggestions) == 0 {
 		return "No specific context suggestions for this task."
 	}
-	
+
 	output := "💡 Context Suggestions for this task:\n\n"
-	
+
 	// Group by type
 	byType := make(map[string][]ContextSuggestion)
 	for _, s := range suggestions {
 		byType[s.SuggestionType] = append(byType[s.SuggestionType], s)
 	}
-	
+
 	for _, suggestionType := range []string{"context", "related", "test", "refactoring"} {
 		items, ok := byType[suggestionType]
 		if !ok {
 			continue
 		}
-		
+
 		output += "📌 " + suggestionType + ":\n"
 		seen := make(map[string]bool)
 		for _, s := range items {
@@ -198,24 +198,24 @@ func (a *ContextAdvisor) GenerateTaskSummary(suggestions []ContextSuggestion) st
 		}
 		output += "\n"
 	}
-	
+
 	return output
 }
 
 func (a *ContextAdvisor) GetOptimalContextWindow(taskDescription string, availableFiles []string) []string {
 	suggestions := a.GetSuggestionsForTask("", "", taskDescription)
-	
+
 	// Score each file
 	type scoredFile struct {
-		path   string
-		score  int
+		path  string
+		score int
 	}
-	
+
 	var scored []scoredFile
-	
+
 	for _, f := range availableFiles {
 		score := 0
-		
+
 		// Check if file matches any suggested concepts
 		for _, s := range suggestions {
 			if strings.HasPrefix(s.FilePath, "concept:") {
@@ -236,14 +236,14 @@ func (a *ContextAdvisor) GetOptimalContextWindow(taskDescription string, availab
 				}
 			}
 		}
-		
+
 		// Boost recently modified files
-		
+
 		if score > 0 {
 			scored = append(scored, scoredFile{path: f, score: score})
 		}
 	}
-	
+
 	// Sort by score
 	for i := 0; i < len(scored)-1; i++ {
 		for j := i + 1; j < len(scored); j++ {
@@ -252,7 +252,7 @@ func (a *ContextAdvisor) GetOptimalContextWindow(taskDescription string, availab
 			}
 		}
 	}
-	
+
 	// Return top results
 	result := make([]string, min(10, len(scored)))
 	for i, s := range scored {
@@ -261,6 +261,6 @@ func (a *ContextAdvisor) GetOptimalContextWindow(taskDescription string, availab
 		}
 		result[i] = s.path
 	}
-	
+
 	return result
 }

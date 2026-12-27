@@ -308,7 +308,8 @@ func TestStdioProtocol(t *testing.T) {
 	_ = clientOut.Close()
 	_ = clientIn.Close()
 	select {
-	case <-done:
+	case serveErr := <-done:
+		t.Logf("stdio server stopped: %v", serveErr)
 	case <-time.After(5 * time.Second):
 		t.Fatal("stdio server did not stop")
 	}

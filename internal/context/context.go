@@ -3,10 +3,10 @@ package context
 import "github.com/kunalmalvi/repoquiver/internal/graph"
 
 type ContextRequest struct {
-	Query     string
-	Hint      string
-	FilePath  string
-	Limit     int
+	Query    string
+	Hint     string
+	FilePath string
+	Limit    int
 }
 
 type ContextItem struct {
@@ -16,8 +16,8 @@ type ContextItem struct {
 }
 
 type ContextService struct {
-	graph   *graph.Graph
-	ranker  *Ranker
+	graph  *graph.Graph
+	ranker *Ranker
 }
 
 func NewContextService(g *graph.Graph) *ContextService {

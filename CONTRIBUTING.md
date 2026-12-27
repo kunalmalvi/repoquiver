@@ -4,7 +4,7 @@ Thank you for contributing to RepoQuiver. Under [ADR 0001](docs/adr/0001-authori
 
 ## Development Prerequisites
 
-- **Go 1.23+** (required for authoritative core changes)
+- **Go 1.26+** (required for authoritative core changes)
 - **Node.js 22+** and **npm 10+** (required only when touching the optional workbench or thin client)
 - **Git** (used by git intelligence tools and version stamping)
 

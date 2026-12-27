@@ -126,7 +126,7 @@ func run(args []string) int {
 			// Queries still rescan on demand, so watching is an optimization.
 			logger.Warn("file watching disabled: %v", err)
 		} else {
-			defer fileWatcher.Close()
+			defer func() { _ = fileWatcher.Close() }()
 		}
 	}
 	mcp.WarmUp()

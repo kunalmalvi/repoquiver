@@ -264,10 +264,7 @@ func shouldIgnore(root, filePath string) bool {
 			return true
 		}
 	}
-	if indexer.IsSecretFile(filepath.ToSlash(rel)) {
-		return true
-	}
-	return false
+	return indexer.IsSecretFile(filepath.ToSlash(rel))
 }
 
 func isEditorTempFile(filePath string) bool {

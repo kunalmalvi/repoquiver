@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # RepoQuiver Cross-Platform Installer (macOS / Linux)
-# Installs the authoritative Go binary (Go 1.23+ required) and non-destructively
+# Installs the authoritative Go binary (Go 1.26+ required) and non-destructively
 # configures (or cleanly uninstalls) AI coding harness integrations.
 #
 # Usage:
@@ -61,7 +61,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 if ! command -v go >/dev/null 2>&1; then
-  echo "Error: Go 1.23+ was not found on PATH." >&2
+  echo "Error: Go 1.26+ was not found on PATH." >&2
   echo "Install Go from https://go.dev/dl or download a prebuilt repoquiver release binary, then re-run." >&2
   exit 1
 fi
