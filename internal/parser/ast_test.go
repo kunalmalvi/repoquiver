@@ -185,7 +185,7 @@ func TestNonCodeSpansKeepOnlyCode(t *testing.T) {
 	cases := map[string]string{
 		"a.ts": "const a = `x ${used(1)} y`; // used\nconst b = 'used'; const r = /used/;\n",
 		"a.py": "a = f\"x {used(1)} y\"  # used\nb = \"\"\"\nused\n\"\"\"\n",
-		"a.rs": "fn f<'used>() { let a = \"used\"; /* used */ used(1); }\n",
+		"a.rs": "fn f<'used>() { let a = \"used\"; /* used */ used(1); let c = r#\"used\"#; }\n",
 	}
 	for path, source := range cases {
 		_, result := describe(t, path, source)

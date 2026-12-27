@@ -16,7 +16,7 @@ build() {
     local output="$OUTPUT_DIR/$BINARY-$VERSION-$goos-$goarch$ext"
     echo "  $goos/$goarch -> $output"
     CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch \
-        go build -ldflags="-s -w -X main.version=$VERSION" -o "$output" ./cmd/repoquiver
+        go build -tags "grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust" -ldflags="-s -w -X main.version=$VERSION" -o "$output" ./cmd/repoquiver
 }
 
 build windows amd64 .exe

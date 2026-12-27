@@ -88,7 +88,7 @@ fi
 if [[ ! -x "${BIN_PATH}" ]] && [[ "${DRY_RUN}" -eq 1 ]]; then
   TMP_BIN="$(mktemp -t repoquiver-dryrun.XXXXXX)"
   trap 'rm -f "${TMP_BIN}"' EXIT
-  (cd "${REPO_ROOT}" && go build -o "${TMP_BIN}" ./cmd/repoquiver)
+  (cd "${REPO_ROOT}" && go build -tags "grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust" -o "${TMP_BIN}" ./cmd/repoquiver)
   BIN_PATH="${TMP_BIN}"
 fi
 

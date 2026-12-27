@@ -34,7 +34,7 @@ foreach ($plat in $platforms) {
     Write-Host "  $($plat.GOOS)/$($plat.GOARCH) -> $output" -ForegroundColor Yellow
     $env:GOOS = $plat.GOOS
     $env:GOARCH = $plat.GOARCH
-    & go build -ldflags="-s -w -X main.version=$Version" -o $output ./cmd/repoquiver
+    & go build -tags "grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust" -ldflags="-s -w -X main.version=$Version" -o $output ./cmd/repoquiver
     if ($LASTEXITCODE -ne 0) {
         Write-Host "Build failed for $($plat.GOOS)/$($plat.GOARCH)" -ForegroundColor Red
         exit 1
