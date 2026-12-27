@@ -26,7 +26,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "1.8.0"
+var version = "1.8.1"
 
 func main() {
 	os.Exit(run(os.Args[1:]))

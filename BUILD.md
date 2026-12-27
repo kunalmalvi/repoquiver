@@ -89,10 +89,10 @@ go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
 
 ```bash
 # macOS / Linux
-VERSION=1.8.0 ./build.sh
+VERSION=1.8.1 ./build.sh
 
 # Windows PowerShell
-.\build.ps1 -Version 1.8.0
+.\build.ps1 -Version 1.8.1
 ```
 
 Produces 6 static artifacts:
@@ -104,7 +104,7 @@ dist/repoquiver-<version>-<os>-<arch>[.exe]
 ### Explicit Version Stamping
 
 ```bash
-go build -trimpath -ldflags "-s -w -X main.version=1.8.0" -o repoquiver ./cmd/repoquiver
+go build -trimpath -ldflags "-s -w -X main.version=1.8.1" -o repoquiver ./cmd/repoquiver
 ```
 
 ---
