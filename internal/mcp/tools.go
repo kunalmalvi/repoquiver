@@ -171,7 +171,7 @@ func toolSpecs() []toolSpec {
 			num("limit", "Maximum symbols to return (default 20, max 100)"),
 		), handleFindSymbol},
 		{tool("find_references",
-			"Find all word-boundary references and call sites of a symbol across the indexed codebase, skipping comments and strings, and tagging each hit with its enclosing caller symbol.",
+			"Find all word-boundary references and call sites of a symbol across the indexed codebase, skipping comments and strings, and tagging each hit with its enclosing caller symbol. Type-aware through language servers when the server runs with --lsp.",
 			str("symbol", "Symbol name or qualified name (e.g. Save or Store.Save)", true),
 			str("file_path", "Optional defining file path to prioritize its importers", false),
 			str("scope", "Optional directory to restrict the search to", false),

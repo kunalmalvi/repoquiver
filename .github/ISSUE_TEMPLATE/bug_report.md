@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: RepoQuiver version & runtime
-      placeholder: "e.g. v1.7.0 (Go binary on macOS arm64)"
+      placeholder: "e.g. v1.8.0 (Go binary on macOS arm64)"
     validations:
       required: true
   - type: textarea

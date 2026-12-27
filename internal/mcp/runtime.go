@@ -12,6 +12,7 @@ import (
 	"github.com/kunalmalvi/repoquiver/internal/git"
 	"github.com/kunalmalvi/repoquiver/internal/indexer"
 	"github.com/kunalmalvi/repoquiver/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/lsp"
 	"github.com/kunalmalvi/repoquiver/internal/monorepo"
 	"github.com/kunalmalvi/repoquiver/internal/project"
 	"github.com/kunalmalvi/repoquiver/internal/session"
@@ -37,6 +38,7 @@ var (
 	projectIndex     *project.Index
 	syncMu           sync.Mutex
 	syncHistory      []SyncEvent
+	languageServers  *lsp.Manager
 )
 
 // SyncEvent records one post-edit synchronization run for repoquiver://sync-history.
@@ -110,6 +112,11 @@ func Initialize(cfgInput *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize indexer: %w", err)
 	}
+	var newServers *lsp.Manager
+	if cfgCopy.LSP {
+		newServers = lsp.NewManager(cfgCopy.ProjectPath)
+		newIndexer.SetReferenceProvider(newServers)
+	}
 	newSessions, err := session.NewSessionManager(cfgCopy.ProjectPath)
 	if err != nil {
 		_ = newIndexer.Close()
@@ -137,6 +144,7 @@ func Initialize(cfgInput *config.Config) error {
 	}
 
 	cfg = &cfgCopy
+	languageServers = newServers
 	idx = newIndexer
 	sessMgr = newSessions
 	projectIndex = newProjectIndex
@@ -190,6 +198,10 @@ func Close() error {
 		return nil
 	}
 	var err error
+	if languageServers != nil {
+		languageServers.Close()
+		languageServers = nil
+	}
 	if idx != nil {
 		err = idx.Close()
 	}

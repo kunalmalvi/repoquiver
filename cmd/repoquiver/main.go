@@ -18,6 +18,7 @@ import (
 	"github.com/kunalmalvi/repoquiver/internal/config"
 	"github.com/kunalmalvi/repoquiver/internal/harness"
 	"github.com/kunalmalvi/repoquiver/internal/logger"
+	"github.com/kunalmalvi/repoquiver/internal/lsp"
 	"github.com/kunalmalvi/repoquiver/internal/mcp"
 	"github.com/kunalmalvi/repoquiver/internal/watcher"
 	mcpapi "github.com/mark3labs/mcp-go/mcp"
@@ -25,7 +26,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "1.7.0"
+var version = "1.8.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -54,13 +55,14 @@ func run(args []string) int {
 	watchFlag := flags.Bool("watch", true, "watch files for changes automatically (default true, pass --watch=false to disable)")
 	verboseFlag := flags.Bool("verbose", false, "debug logging to stderr (same as VERBOSE=true)")
 	refreshFlag := flags.String("refresh-interval", "", "max index staleness before a query rescans, e.g. 2s, 0, off")
+	lspFlag := flags.Bool("lsp", false, "type-aware references through installed language servers; trusted projects only")
 	versionFlag := flags.Bool("version", false, "print the version and exit")
 	listToolsFlag := flags.Bool("list-tools", false, "print the tool names and exit")
 	flags.Usage = func() {
 		fmt.Fprintf(os.Stderr, "RepoQuiver %s - Codebase intelligence MCP server\n\n", version)
 		fmt.Fprintf(os.Stderr, "Usage:\n  repoquiver [flags]                   Start MCP stdio server\n  repoquiver init [flags]              Auto-detect and configure AI harnesses (--dry-run supported)\n  repoquiver uninstall [flags]         Safely remove RepoQuiver harness config entries\n  repoquiver sync [flags]              Run offline post-edit index & heuristic sync\n  repoquiver doctor [flags]            Verify runtime, storage persistence, index, and harness setup\n\nFlags:\n")
 		flags.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nEnvironment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR\n")
+		fmt.Fprintf(os.Stderr, "\nEnvironment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR, REPOQUIVER_LSP\n")
 	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -92,6 +94,8 @@ func run(args []string) int {
 			cfg.Verbose = *verboseFlag
 		case "refresh-interval":
 			cfg.RefreshIntervalRaw = *refreshFlag
+		case "lsp":
+			cfg.LSP = *lspFlag
 		}
 	})
 	if err := cfg.Normalize(); err != nil {
@@ -149,6 +153,7 @@ func runInit(args []string) int {
 	transportFlag := flags.String("transport", "stdio-go", "stdio-go or http")
 	serverURLFlag := flags.String("server-url", "http://localhost:3000", "base URL for HTTP transport")
 	dryRunFlag := flags.Bool("dry-run", false, "preview files without writing to disk")
+	lspFlag := flags.Bool("lsp", false, "enable type-aware references (language servers can run project code; trusted projects only)")
 	jsonFlag := flags.Bool("json", false, "output JSON")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -168,6 +173,7 @@ func runInit(args []string) int {
 		ServerURL:   *serverURLFlag,
 		BinaryPath:  exePath,
 		DryRun:      *dryRunFlag,
+		LSP:         *lspFlag,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init failed: %v\n", err)
@@ -321,8 +327,12 @@ func runDoctor(args []string) int {
 		storageMode = "degraded memory-only (" + status.PersistReason + ")"
 	}
 
+	enabled, _ := config.ParseBool(os.Getenv("REPOQUIVER_LSP"))
+	ready, missing := lsp.NewManager(cfg.ProjectPath).Available()
+
 	report := map[string]any{
 		"ok":                 true,
+		"languageServers":    map[string]any{"enabled": enabled, "ready": ready, "unavailable": missing},
 		"version":            version,
 		"runtime":            fmt.Sprintf("%s (%s/%s)", runtime.Version(), runtime.GOOS, runtime.GOARCH),
 		"projectRoot":        cfg.ProjectPath,
@@ -351,6 +361,11 @@ func runDoctor(args []string) int {
 	fmt.Printf("  MCP surface:        %d tools, %d resources, %d prompts\n", len(mcp.ToolNames()), len(mcp.ResourceURIs()), len(mcp.PromptNames()))
 	fmt.Printf("  Detected harnesses: %s\n", joinOrNone(detected))
 	fmt.Printf("  Installed configs:  %s\n", joinOrNone(installed))
+	state := "off (enable with --lsp or REPOQUIVER_LSP=1)"
+	if enabled {
+		state = "on"
+	}
+	fmt.Printf("  Type-aware refs:    %s; servers found: %s\n", state, joinOrNone(ready))
 	return 0
 }
 

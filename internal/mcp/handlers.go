@@ -282,11 +282,17 @@ func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 		Limit:        limit,
 	})
 	if result.TotalHits == 0 {
-		return textResult(fmt.Sprintf("No references found for %q.", symbol)), nil
+		return textResult(strings.Join(append([]string{fmt.Sprintf("No references found for %q.", symbol)}, result.Notes...), "\n")), nil
 	}
 
 	var out strings.Builder
 	fmt.Fprintf(&out, "References for %q (%d total hits across %d files):\n", symbol, result.TotalHits, result.TotalFiles)
+	if len(result.Engines) > 0 {
+		fmt.Fprintf(&out, "Type-aware results from %s.\n", strings.Join(result.Engines, ", "))
+	}
+	for _, note := range result.Notes {
+		fmt.Fprintf(&out, "Note: %s\n", note)
+	}
 	if len(result.Definitions) > 0 {
 		fmt.Fprintf(&out, "\nDefinitions (%d):\n", len(result.Definitions))
 		for _, d := range result.Definitions {
@@ -300,6 +306,9 @@ func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 			if r.EnclosingSymbol != "" {
 				caller = fmt.Sprintf(" in %s", r.EnclosingSymbol)
 			}
+			if r.Target != "" {
+				caller += " -> " + r.Target
+			}
 			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", r.FilePath, r.Line, r.Kind, caller, r.Text)
 		}
 	}
@@ -309,6 +318,9 @@ func handleFindReferences(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 			caller := ""
 			if t.EnclosingSymbol != "" {
 				caller = fmt.Sprintf(" in %s", t.EnclosingSymbol)
+			}
+			if t.Target != "" {
+				caller += " -> " + t.Target
 			}
 			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", t.FilePath, t.Line, t.Kind, caller, t.Text)
 		}
@@ -400,6 +412,9 @@ func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 			caller := ""
 			if r.EnclosingSymbol != "" {
 				caller = fmt.Sprintf(" in %s", r.EnclosingSymbol)
+			}
+			if r.Target != "" {
+				caller += " -> " + r.Target
 			}
 			fmt.Fprintf(&out, "  - %s:%d [%s%s]: %s\n", r.FilePath, r.Line, r.Kind, caller, r.Text)
 		}

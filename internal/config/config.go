@@ -35,6 +35,10 @@ type Config struct {
 	// HistoryDir stores cross-project history. Empty means the user config
 	// directory (for example ~/.config/repoquiver on Linux).
 	HistoryDir string `yaml:"history_dir"`
+
+	// LSP makes reference search ask installed language servers. It is off by
+	// default because servers can execute code from the project.
+	LSP bool `yaml:"lsp"`
 }
 
 func Load(filePath string) (*Config, error) {
@@ -102,6 +106,13 @@ func (c *Config) ApplyEnv() error {
 	}
 	if value := strings.TrimSpace(os.Getenv("HISTORY_DIR")); value != "" {
 		c.HistoryDir = value
+	}
+	if value := strings.TrimSpace(os.Getenv("REPOQUIVER_LSP")); value != "" {
+		enabled, err := ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid REPOQUIVER_LSP %q: %w", value, err)
+		}
+		c.LSP = enabled
 	}
 	return c.Normalize()
 }

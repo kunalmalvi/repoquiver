@@ -4,6 +4,15 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-27
+
+### Added
+- Type-aware references for Go, TypeScript, JavaScript, Python and Rust through installed language servers (`gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`). `find_references` and symbol-level `analyze_impact` use them when enabled with `--lsp`, `REPOQUIVER_LSP=1`, `lsp: true`, or `repoquiver init --lsp`.
+- `repoquiver doctor` lists the language servers it can use.
+
+### Security
+- Type-aware references are off by default: language servers can execute code from the project. Enable them only for projects you trust.
+
 ## [1.7.0] - 2026-12-27
 
 ### Changed
