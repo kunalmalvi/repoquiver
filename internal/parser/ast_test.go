@@ -235,6 +235,49 @@ func TestParsersSurviveHostileInput(t *testing.T) {
 	}
 }
 
+func TestRustItemsInsideMacros(t *testing.T) {
+	source := `cfg_rt! {
+    /// Spawns.
+    pub fn spawn() {}
+
+    cfg_unix! {
+        pub struct Stdin;
+    }
+}
+
+impl Handle {
+    cfg_metrics! {
+        pub fn count(&self) -> u64 { 0 }
+    }
+}
+
+fn body() {
+    quote! { fn generated() {} };
+}
+
+select! { a = run() => {} }
+`
+	got, result := describe(t, "m.rs", source)
+	if want := "function:spawn struct:Stdin method:Handle.count function:body"; got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if s := result.Symbols[0]; s.Location.Line != 3 || s.Doc != "Spawns." || !s.Exported {
+		t.Fatalf("metadata %+v", s)
+	}
+}
+
+func TestJSBlockLocalsAndMinifiedBundles(t *testing.T) {
+	got, _ := describe(t, "a.ts", "for (const x of list) { const inner = 1; }\nif (a) { let y = 2; function helper() {} }\n")
+	if want := "function:helper"; got != want {
+		t.Fatalf("got %s want %s", got, want)
+	}
+	minified := "import a from './a';" + strings.Repeat("function x(){return 1};", 400)
+	got, result := describe(t, "v.min.js", minified)
+	if got != "" || len(result.Imports) != 1 {
+		t.Fatalf("minified: %d symbols, imports %v", len(result.Symbols), result.Imports)
+	}
+}
+
 func symbolNames(result *ParseResult) string {
 	names := []string{}
 	for _, s := range result.Symbols {

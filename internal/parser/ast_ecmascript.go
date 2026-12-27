@@ -7,6 +7,11 @@ import (
 	ts "github.com/odvcencio/gotreesitter"
 )
 
+// isMinified reports a generated bundle: sizeable, with very long lines.
+func isMinified(src []byte, lines int) bool {
+	return len(src) > 4096 && len(src)/lines > 400
+}
+
 type jsScope struct {
 	class    string // class whose body is being walked
 	local    bool   // inside a function body
@@ -22,6 +27,10 @@ type jsWalker struct {
 func extractJS(t *syntaxTree, path string) *ParseResult {
 	w := jsWalker{t, newBuilder(path, detectJSType(path))}
 	w.walk(t.root, jsScope{})
+	// Names in minified bundles are meaningless and would drown real ones.
+	if isMinified(t.src, len(t.lines)) {
+		w.result.Symbols = []Symbol{}
+	}
 	// Mark symbols exported later via `export { name }` or `export default name`.
 	for i := range w.result.Symbols {
 		if s := &w.result.Symbols[i]; s.Parent == "" && w.exports[s.Name] {
@@ -150,6 +159,11 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 			}
 		}
 		w.walkChildren(n, inner(scope))
+
+	case "for_statement", "for_in_statement", "while_statement", "do_statement",
+		"if_statement", "switch_statement", "try_statement":
+		// Variables in control-flow blocks are as local as those in functions.
+		w.walkChildren(n, jsScope{local: true})
 
 	default:
 		// Wrappers such as `declare`, namespaces, and blocks keep the export

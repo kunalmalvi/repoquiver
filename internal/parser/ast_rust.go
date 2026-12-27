@@ -9,7 +9,12 @@ import (
 type rustScope struct {
 	parent  string // impl target or trait whose body is being walked
 	modules int    // enclosing inline modules
+	local   bool   // inside a function body
+	macros  int    // enclosing item-wrapping macros
 }
+
+// maxMacroDepth bounds how far nested item-wrapping macros are followed.
+const maxMacroDepth = 4
 
 type rustWalker struct {
 	*syntaxTree
@@ -45,12 +50,17 @@ func (w rustWalker) walk(n *ts.Node, scope rustScope) {
 			w.addImport("mod:" + name)
 			return
 		}
-		w.walkChildren(body, rustScope{modules: scope.modules + 1})
+		inner := scope
+		inner.parent, inner.modules = "", scope.modules+1
+		w.walkChildren(body, inner)
 	case "impl_item":
-		w.walkChildren(w.field(n, "body"), rustScope{parent: w.baseType(w.field(n, "type")), modules: scope.modules})
+		inner := scope
+		inner.parent = w.baseType(w.field(n, "type"))
+		w.walkChildren(w.field(n, "body"), inner)
 	case "trait_item":
-		name := w.declare(n, "trait", rustScope{}, true)
-		w.walkChildren(w.field(n, "body"), rustScope{parent: name, modules: scope.modules})
+		inner := scope
+		inner.parent = w.declare(n, "trait", rustScope{}, true)
+		w.walkChildren(w.field(n, "body"), inner)
 	case "struct_item", "union_item":
 		w.declare(n, "struct", rustScope{}, true)
 	case "enum_item":
@@ -67,10 +77,37 @@ func (w rustWalker) walk(n *ts.Node, scope rustScope) {
 			kind = "method"
 		}
 		w.declare(n, kind, scope, true)
-		w.walkChildren(w.field(n, "body"), rustScope{modules: scope.modules})
+		w.walkChildren(w.field(n, "body"), rustScope{modules: scope.modules, local: true, macros: scope.macros})
+	case "macro_invocation":
+		w.macroItems(n, scope)
 	default:
 		w.walkChildren(n, scope)
 	}
+}
+
+// macroItems reads declarations wrapped in an item-level macro, such as
+// `cfg_rt! { pub fn spawn() {} }`. Bodies that are not plain Rust are ignored.
+func (w rustWalker) macroItems(n *ts.Node, scope rustScope) {
+	body := w.child(n, "token_tree")
+	if scope.local || scope.macros >= maxMacroDepth || body == nil {
+		return
+	}
+	text := w.text(body)
+	if len(text) < 2 || text[0] != '{' || text[len(text)-1] != '}' {
+		return
+	}
+	// Leading newlines keep line numbers the same as in the file.
+	padded := strings.Repeat("\n", int(body.StartPoint().Row)) + " " + text[1:len(text)-1]
+	t := parseSyntax(w.result.File, []byte(padded))
+	if t == nil {
+		return
+	}
+	defer t.release()
+	if t.root.HasError() {
+		return
+	}
+	scope.macros++
+	rustWalker{t, w.builder}.walk(t.root, scope)
 }
 
 // declare records an item and returns its name. Items without a parent that
