@@ -22,6 +22,7 @@ export interface WorkspaceInfo {
   path: string;
   source: 'local' | 'cloned';
   repoUrl?: string;
+  warning?: string;
 }
 
 export interface EngineDiagnostics {
@@ -79,8 +80,11 @@ export interface SourceFileResponse {
   tokens: number;
   lineCount: number;
   content: string;
+  indexed: boolean;
+  contextNote?: string;
   symbols: SourceSymbol[];
   imports: string[];
+  exports: string[];
   dependents: string[];
 }
 
@@ -148,9 +152,13 @@ export async function fetchSourceFile(filePath: string): Promise<SourceFileRespo
   return data;
 }
 
-export async function cloneWorkspaceRepo(url: string): Promise<{ active: WorkspaceInfo; workspaces: WorkspaceInfo[] }> {
+export async function cloneWorkspaceRepo(
+  url: string,
+  signal?: AbortSignal
+): Promise<{ active: WorkspaceInfo; workspaces: WorkspaceInfo[] }> {
   const res = await fetch('/api/workspaces/clone', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url }),
   });
@@ -182,32 +190,22 @@ export async function switchWorkspaceDir(targetPath: string): Promise<{ active: 
   return { active: data.active, workspaces: data.workspaces ?? [] };
 }
 
-export interface AuditFinding {
-  file: string;
-  line: number;
-  category: string;
-  severity: 'error' | 'warning' | 'info';
-  pattern: string;
-  content: string;
-}
-
-export interface ComplexityHotspot {
-  file: string;
-  name: string;
-  line: number;
-  complexity: number;
-  language: string;
-}
-
 export interface RepositoryAuditReport {
-  scannedFiles: number;
-  durationMs: number;
-  findings: AuditFinding[];
-  countsBySeverity: { error: number; warning: number; info: number };
-  complexityHotspots: ComplexityHotspot[];
-  circularDependencies: string[][];
-  orphanFiles: Array<{ path: string; language: string; lines: number; symbols: number }>;
-  directories: Array<{ directory: string; files: number; symbols: number; tokens: number }>;
+  workspace: string;
+  indexedFiles: number;
+  estimatedTokens: number;
+  tokenEstimator: string;
+  storagePersistent: boolean;
+  storagePersistIssue: string;
+  importCycles: string[][];
+  heuristicAudit: {
+    filesScanned: number;
+    securityCount: number;
+    qualityCount: number;
+    styleCount: number;
+    note: string;
+  };
+  largestFiles: Array<{ path: string; tokens: number }>;
 }
 
 export async function fetchRepositoryAudit(): Promise<RepositoryAuditReport> {
@@ -224,9 +222,9 @@ export type TransportMode = 'stdio-go' | 'http';
 
 export interface HarnessFileSpec {
   relPath: string;
-  format: 'json' | 'markdown';
-  purpose: string;
-  content: string;
+  exists: boolean;
+  /** Edited by hand, so an install leaves it alone. */
+  skipped: boolean;
 }
 
 export interface HarnessBundle {
@@ -236,25 +234,17 @@ export interface HarnessBundle {
   detected: boolean;
   detectionReason: string;
   installed: boolean;
-  installedFiles: string[];
   files: HarnessFileSpec[];
+  planError?: string;
 }
 
 export interface SyncEventRecord {
-  id: string;
-  projectPath: string;
   timestamp: string;
-  trigger: 'auto-watch' | 'mcp-harness' | 'post-edit-hook' | 'manual';
-  filesChanged: string[];
-  added: number;
-  updated: number;
-  removed: number;
-  symbolsIndexed: number;
-  issuesFound: number;
-  cyclesFound: number;
-  affectedTests: number;
   summary: string;
-  memoryRecorded: boolean;
+  touchedFiles: string[];
+  findingsCount: number;
+  cycleCount: number;
+  affectedTests: number;
   durationMs: number;
 }
 
@@ -266,8 +256,8 @@ export interface HarnessStatusResponse {
   stdioCommand: string;
   initCommand: string;
   aiInstallPrompt: string;
-  autoWatch: { active: boolean; watchedDirs: number; lastScanAt: string | null };
   syncEvents: SyncEventRecord[];
+  syncError?: string;
   bundles: HarnessBundle[];
 }
 
@@ -284,7 +274,12 @@ export async function installHarnessConfig(
   harnessId: HarnessId,
   transport: TransportMode,
   dryRun = false
-): Promise<{ writtenFiles: string[]; bundle: HarnessBundle; dryRun: boolean }> {
+): Promise<{
+  writtenFiles: string[];
+  skippedFiles: string[];
+  bundle: { id: HarnessId; name: string };
+  dryRun: boolean;
+}> {
   const res = await fetch('/api/harness/install', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -292,14 +287,20 @@ export async function installHarnessConfig(
   });
   const data = (await res.json().catch(() => ({}))) as {
     writtenFiles?: string[];
-    bundle?: HarnessBundle;
+    skippedFiles?: string[];
+    bundle?: { id: HarnessId; name: string };
     dryRun?: boolean;
     error?: string;
   };
   if (!res.ok || !data.bundle) {
     throw new Error(data.error || 'Failed to install harness configuration');
   }
-  return { writtenFiles: data.writtenFiles ?? [], bundle: data.bundle, dryRun: Boolean(data.dryRun) };
+  return {
+    writtenFiles: data.writtenFiles ?? [],
+    skippedFiles: data.skippedFiles ?? [],
+    bundle: data.bundle,
+    dryRun: Boolean(data.dryRun),
+  };
 }
 
 export async function installAutoHarnessConfigs(
@@ -311,7 +312,7 @@ export async function installAutoHarnessConfigs(
   dryRun: boolean;
   selectedHarnesses: HarnessId[];
   writtenFiles: string[];
-  bundles: HarnessBundle[];
+  skippedFiles: string[];
 }> {
   const res = await fetch('/api/harness/install-auto', {
     method: 'POST',
@@ -323,10 +324,10 @@ export async function installAutoHarnessConfigs(
     dryRun?: boolean;
     selectedHarnesses?: HarnessId[];
     writtenFiles?: string[];
-    bundles?: HarnessBundle[];
+    skippedFiles?: string[];
     error?: string;
   };
-  if (!res.ok || !Array.isArray(data.bundles)) {
+  if (!res.ok) {
     throw new Error(data.error || 'Failed to auto-install harness configurations');
   }
   return {
@@ -334,7 +335,7 @@ export async function installAutoHarnessConfigs(
     dryRun: Boolean(data.dryRun),
     selectedHarnesses: data.selectedHarnesses ?? [],
     writtenFiles: data.writtenFiles ?? [],
-    bundles: data.bundles,
+    skippedFiles: data.skippedFiles ?? [],
   };
 }
 
@@ -346,7 +347,6 @@ export async function uninstallHarnessConfigs(
   dryRun: boolean;
   cleanedFiles: string[];
   removedFiles: string[];
-  bundles: HarnessBundle[];
 }> {
   const res = await fetch('/api/harness/uninstall', {
     method: 'POST',
@@ -358,10 +358,9 @@ export async function uninstallHarnessConfigs(
     dryRun?: boolean;
     cleanedFiles?: string[];
     removedFiles?: string[];
-    bundles?: HarnessBundle[];
     error?: string;
   };
-  if (!res.ok || !Array.isArray(data.bundles)) {
+  if (!res.ok) {
     throw new Error(data.error || 'Failed to uninstall harness configurations');
   }
   return {
@@ -369,28 +368,27 @@ export async function uninstallHarnessConfigs(
     dryRun: Boolean(data.dryRun),
     cleanedFiles: data.cleanedFiles ?? [],
     removedFiles: data.removedFiles ?? [],
-    bundles: data.bundles,
   };
 }
 
-export async function triggerHarnessSync(opts: {
-  summary?: string;
-  trigger?: 'post-edit-hook' | 'mcp-harness' | 'manual';
-} = {}): Promise<{ event: SyncEventRecord; report: string }> {
+export async function triggerHarnessSync(
+  summary: string
+): Promise<{ report: string; isError: boolean; durationMs: number }> {
   const res = await fetch('/api/harness/sync', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(opts),
+    body: JSON.stringify({ summary }),
   });
   const data = (await res.json().catch(() => ({}))) as {
-    event?: SyncEventRecord;
     report?: string;
+    isError?: boolean;
+    durationMs?: number;
     error?: string;
   };
-  if (!res.ok || !data.event) {
+  if (!res.ok || typeof data.report !== 'string') {
     throw new Error(data.error || 'Post-edit sync failed');
   }
-  return { event: data.event, report: data.report ?? '' };
+  return { report: data.report, isError: Boolean(data.isError), durationMs: data.durationMs ?? 0 };
 }
 
 export async function callLiveMcpRpc(

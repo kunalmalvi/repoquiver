@@ -19,9 +19,20 @@ import { CopyButton } from './CopyButton';
 interface HarnessAutoViewProps {
   workspaceKey: string;
   toolCount: number;
+  resourceCount: number;
+  promptCount: number;
 }
 
-export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProps) {
+function leftAlone(files: string[]): string {
+  return files.length > 0 ? `. Left unchanged because they were edited by hand: ${files.join(', ')}` : '';
+}
+
+export function HarnessAutoView({
+  workspaceKey,
+  toolCount,
+  resourceCount,
+  promptCount,
+}: HarnessAutoViewProps) {
   const [transport, setTransport] = useState<TransportMode>('stdio-go');
   const [status, setStatus] = useState<HarnessStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -61,7 +72,9 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
     setError('');
     try {
       const res = await installHarnessConfig(selectedHarness, transport);
-      setInstallNotice(`Configured ${res.bundle.name}: ${res.writtenFiles.join(', ')}`);
+      setInstallNotice(
+        `Configured ${res.bundle.name}: ${res.writtenFiles.join(', ') || 'no files'}${leftAlone(res.skippedFiles)}`
+      );
       await loadStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to install harness configuration');
@@ -79,7 +92,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
       const res = await installAutoHarnessConfigs(mode, transport, dryRun);
       const prefix = res.dryRun ? '[Dry-run preview — no files modified] Would configure' : 'Configured';
       setInstallNotice(
-        `${prefix} ${res.selectedHarnesses.join(', ')} (${res.writtenFiles.length} files): ${res.writtenFiles.join(', ')}`
+        `${prefix} ${res.selectedHarnesses.join(', ')} (${res.writtenFiles.length} files): ${res.writtenFiles.join(', ')}${leftAlone(res.skippedFiles)}`
       );
       if (!dryRun) {
         await loadStatus();
@@ -120,17 +133,14 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
     }
   }
 
-  async function handleRpcProbe(kind: 'initialize' | 'brief' | 'sync') {
+  async function handleRpcProbe(kind: 'tools' | 'brief' | 'sync') {
     setRpcLoading(true);
     setRpcError('');
     try {
-      if (kind === 'initialize') {
-        setRpcLabel('POST /mcp -> initialize');
-        const res = await callLiveMcpRpc('initialize', {
-          protocolVersion: '2024-11-05',
-          capabilities: {},
-          clientInfo: { name: 'ai-harness-check', version: '1.3.0' },
-        });
+      if (kind === 'tools') {
+        // `initialize` and `ping` are answered by the HTTP proxy; `tools/list` reaches the Go binary.
+        setRpcLabel('POST /mcp -> tools/list');
+        const res = await callLiveMcpRpc('tools/list');
         setRpcOutput(JSON.stringify(res, null, 2));
       } else if (kind === 'brief') {
         setRpcLabel('POST /mcp -> resources/read (repoquiver://brief)');
@@ -141,11 +151,13 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
         setRpcOutput(text);
       } else {
         setRpcLabel('POST /api/harness/sync -> sync_after_edit');
-        const res = await triggerHarnessSync({
-          trigger: 'mcp-harness',
-          summary: 'Verified index, dependency graph, and security health via autonomous post-edit sync',
-        });
-        setRpcOutput(res.report);
+        const res = await triggerHarnessSync('Manual post-edit sync from the workbench');
+        if (res.isError) {
+          setRpcOutput('');
+          setRpcError(res.report);
+        } else {
+          setRpcOutput(res.report);
+        }
         await loadStatus();
       }
     } catch (err) {
@@ -167,46 +179,34 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
         aria-label="Autonomous MCP metrics"
         className="rounded-lg border border-slate-200 bg-white"
       >
-        <div className="grid grid-cols-1 divide-y divide-slate-200 sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+        <div className="grid grid-cols-1 divide-y divide-slate-200 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
           <div className="p-5">
-            <p className="text-xs font-medium text-slate-500">Auto-Watch Directories</p>
-            <p className="mt-1.5 text-2xl font-semibold tracking-tight text-slate-900 tabular-nums">
-              {loading && !status ? '—' : formatNumber(status?.autoWatch.watchedDirs ?? 0)}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              {status?.autoWatch.active
-                ? 'Live filesystem auto-sync active'
-                : 'On-demand incremental refresh'}
-            </p>
-          </div>
-
-          <div className="p-5 sm:border-l sm:border-slate-200 lg:border-l-0">
             <p className="text-xs font-medium text-slate-500">MCP Capabilities</p>
             <p className="mt-1.5 text-2xl font-semibold tracking-tight text-slate-900 tabular-nums">
               {toolCount > 0 ? `${toolCount} tools` : '—'}
             </p>
-            <p className="mt-1 text-xs text-slate-500">
-              5 live resources · 3 autonomous prompts
+            <p className="mt-1 text-xs text-slate-500 tabular-nums">
+              {toolCount > 0 ? `${resourceCount} resources · ${promptCount} prompts` : 'Not connected'}
             </p>
           </div>
 
-          <div className="p-5 sm:border-t sm:border-slate-200 lg:border-t-0">
+          <div className="p-5">
             <p className="text-xs font-medium text-slate-500">Post-Edit Syncs</p>
             <p className="mt-1.5 text-2xl font-semibold tracking-tight text-slate-900 tabular-nums">
-              {loading && !status ? '—' : formatNumber(status?.syncEvents.length ?? 0)}
+              {!status || status.syncError ? '—' : formatNumber(status.syncEvents.length)}
             </p>
             <p className="mt-1 text-xs text-slate-500">
-              Watcher, MCP tool & hook updates
+              Recent runs recorded by this engine
             </p>
           </div>
 
-          <div className="p-5 sm:border-l sm:border-t sm:border-slate-200 lg:border-l-0 lg:border-t-0">
+          <div className="p-5">
             <p className="text-xs font-medium text-slate-500">Workspace Harnesses</p>
             <p className="mt-1.5 text-2xl font-semibold tracking-tight text-slate-900 tabular-nums">
-              {loading && !status ? '—' : `${installedCount} / ${bundles.length || 5}`}
+              {status ? `${installedCount} / ${bundles.length}` : '—'}
             </p>
             <p className="mt-1 text-xs text-slate-500 tabular-nums">
-              {detectedCount} detected on this machine
+              {status ? `${detectedCount} detected on this machine` : 'Not available'}
             </p>
           </div>
         </div>
@@ -279,7 +279,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
               className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5 text-slate-500" />
-              <span>{autoInstalling === 'all' ? 'Installing...' : 'Install All 5'}</span>
+              <span>{autoInstalling === 'all' ? 'Installing...' : 'Install All'}</span>
             </button>
 
             {installedCount > 0 && !uninstallConfirm && (
@@ -351,7 +351,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
               <CopyButton text={status?.initCommand ?? ''} label="Copy command" />
             </div>
             <pre className="overflow-x-auto rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-xs text-slate-800">
-              {status?.initCommand ?? 'node server/cli.ts init --harness auto'}
+              {status?.initCommand ?? (loading ? 'Loading...' : 'Unavailable')}
             </pre>
 
             <div className="pt-2 space-y-2 border-t border-slate-100 text-xs">
@@ -402,7 +402,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
               <CopyButton text={status?.aiInstallPrompt ?? ''} label="Copy prompt" />
             </div>
             <pre className="max-h-40 overflow-auto rounded-md border border-slate-200 bg-slate-50 px-3.5 py-2.5 font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words">
-              {status?.aiInstallPrompt ?? 'Loading self-install prompt...'}
+              {status?.aiInstallPrompt ?? (loading ? 'Loading...' : 'Unavailable')}
             </pre>
           </div>
         </div>
@@ -481,36 +481,27 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {activeBundle.files.map((file, idx) => {
-                const spanFull =
-                  activeBundle.files.length % 2 === 1 && idx === activeBundle.files.length - 1;
-                return (
-                  <div
-                    key={file.relPath}
-                    className={`flex flex-col rounded-lg border border-slate-200 bg-slate-50/40 min-w-0 ${
-                      spanFull ? 'lg:col-span-2' : ''
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-white px-3.5 py-2.5 rounded-t-lg">
-                      <div className="min-w-0">
-                        <p className="font-mono text-xs font-semibold text-slate-900 truncate">
-                          {file.relPath}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate">{file.purpose}</p>
-                      </div>
-                      <CopyButton text={file.content} label="Copy" />
-                    </div>
-                    <pre
-                      className={`max-h-56 flex-1 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 ${
-                        file.format === 'markdown' ? 'whitespace-pre-wrap break-words' : ''
-                      }`}
+            <div>
+              <p className="text-xs font-medium text-slate-500">Files covered by this install</p>
+              {activeBundle.planError && (
+                <p role="alert" className="mt-1.5 text-xs text-red-700 break-words">
+                  {activeBundle.planError}
+                </p>
+              )}
+              <ul className="mt-1.5 divide-y divide-slate-100 rounded-lg border border-slate-200">
+                {activeBundle.files.map((file) => (
+                  <li key={file.relPath} className="flex items-center justify-between gap-3 px-3.5 py-2">
+                    <span className="min-w-0 truncate font-mono text-xs text-slate-900" title={file.relPath}>
+                      {file.relPath}
+                    </span>
+                    <span
+                      className={`shrink-0 text-[11px] ${file.exists ? 'text-emerald-700' : 'text-slate-500'}`}
                     >
-                      {file.content}
-                    </pre>
-                  </div>
-                );
-              })}
+                      {file.skipped ? 'Edited by hand, left unchanged' : file.exists ? 'File exists' : 'Not present'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             </div>
           </div>
         )}
@@ -528,7 +519,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
               Live MCP Protocol Verification
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Exercise the JSON-RPC 2.0 handshake, autonomous brief resource, and post-edit sync directly against the active runtime.
+              List tools, read the brief resource, and run a post-edit sync against the active Go engine.
             </p>
           </div>
 
@@ -547,7 +538,7 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
                 <div className="min-w-0">
                   <span className="text-xs font-medium text-slate-500">Local Stdio Server</span>
                   <p className="font-mono text-xs text-slate-700 truncate">
-                    {status?.stdioCommand ?? 'node server/mcpStdio.ts'}
+                    {status?.stdioCommand ?? (loading ? 'Loading...' : 'Unavailable')}
                   </p>
                 </div>
                 <CopyButton text={status?.stdioCommand ?? ''} label="Copy cmd" />
@@ -557,12 +548,12 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleRpcProbe('initialize')}
+                onClick={() => void handleRpcProbe('tools')}
                 disabled={rpcLoading}
                 className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
               >
                 <Terminal className="h-3.5 w-3.5 text-slate-500" />
-                <span>Test initialize</span>
+                <span>Test tools/list</span>
               </button>
               <button
                 type="button"
@@ -614,10 +605,10 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
           <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
-                Post-Edit & Auto-Watch Journal
+                Post-Edit Sync Journal
               </h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Automatic re-indexes, graph updates, and memory writes triggered by disk changes or AI harnesses.
+                sync_after_edit runs held in the engine's memory; the list clears when the engine restarts.
               </p>
             </div>
             <button
@@ -632,36 +623,40 @@ export function HarnessAutoView({ workspaceKey, toolCount }: HarnessAutoViewProp
           </div>
 
           <div className="max-h-[420px] flex-1 overflow-y-auto divide-y divide-slate-100">
-            {!status || status.syncEvents.length === 0 ? (
+            {status?.syncError ? (
+              <div role="alert" className="px-5 py-8 text-center text-xs text-red-700">
+                {status.syncError}
+              </div>
+            ) : !status || status.syncEvents.length === 0 ? (
               <div className="px-5 py-12 text-center text-xs text-slate-500">
-                No automatic sync events recorded for this workspace yet. Edit any source file on disk or select <span className="font-mono text-slate-700">Run sync_after_edit</span> to verify the post-edit pipeline.
+                No sync events recorded yet. Select{' '}
+                <span className="font-mono text-slate-700">Run sync_after_edit</span> to verify the post-edit
+                pipeline.
               </div>
             ) : (
-              status.syncEvents.map((ev) => (
-                <div key={ev.id} className="px-5 py-3.5 space-y-1">
+              status.syncEvents.map((ev, idx) => (
+                <div key={`${ev.timestamp}-${idx}`} className="px-5 py-3.5 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-slate-900">
-                      {ev.trigger}
-                    </span>
+                    <span className="text-xs text-slate-700">{ev.summary}</span>
                     <span className="font-mono text-xs text-slate-400 tabular-nums">
                       {ev.timestamp.slice(0, 19).replace('T', ' ')} · {ev.durationMs}ms
                     </span>
                   </div>
-                  <p className="text-xs text-slate-700">{ev.summary}</p>
+                  {ev.touchedFiles.length > 0 && (
+                    <p className="font-mono text-[11px] text-slate-500 break-all">{ev.touchedFiles.join(', ')}</p>
+                  )}
                   <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums">
-                    <span>
-                      +{ev.added} / ~{ev.updated} / -{ev.removed} files
+                    <span className={ev.findingsCount > 0 ? 'text-red-700 font-medium' : 'text-emerald-700'}>
+                      {ev.findingsCount} alert{ev.findingsCount === 1 ? '' : 's'}
                     </span>
-                    <span>{formatNumber(ev.symbolsIndexed)} symbols</span>
-                    <span className={ev.issuesFound > 0 ? 'text-red-700 font-medium' : 'text-emerald-700'}>
-                      {ev.issuesFound} alert{ev.issuesFound === 1 ? '' : 's'}
-                    </span>
-                    {ev.cyclesFound > 0 && (
+                    {ev.cycleCount > 0 && (
                       <span className="text-red-700 font-medium">
-                        {ev.cyclesFound} cycle{ev.cyclesFound === 1 ? '' : 's'}
+                        {ev.cycleCount} cycle{ev.cycleCount === 1 ? '' : 's'}
                       </span>
                     )}
-                    {ev.memoryRecorded && <span>memory updated</span>}
+                    <span>
+                      {ev.affectedTests} affected test{ev.affectedTests === 1 ? '' : 's'}
+                    </span>
                   </div>
                 </div>
               ))

@@ -84,11 +84,11 @@ rl.on('line', (line) => {
     return reply({ prompts: [{ name: 'autonomous-start' }] });
   }
   if (req.method === 'resources/read') {
-    return reply({ contents: [{ uri: req.params.uri, mimeType: 'application/json', text: JSON.stringify({ scannedFiles: 1, findings: [], countsBySeverity: { error: 0, warning: 0, info: 0 }, complexityHotspots: [], circularDependencies: [], orphanFiles: [], directories: [] }) }] });
+    return reply({ contents: [{ uri: req.params.uri, mimeType: 'application/json', text: JSON.stringify({ indexedFiles: 1, estimatedTokens: 12, importCycles: [], heuristicAudit: { filesScanned: 1, securityCount: 0, qualityCount: 0, styleCount: 0 }, largestFiles: [{ Path: 'hello.go', Tokens: 12 }] }) }] });
   }
   if (req.method === 'tools/call') {
     if (req.params.name === 'get_file_context') {
-      return reply({ isError: false, content: [{ type: 'text', text: 'Language: Go | Lines: 3\\nLocal dependencies:\\n- internal/core.go\\nUsed by:\\n- cmd/main.go\\n' }] });
+      return reply({ isError: false, content: [{ type: 'text', text: 'File: hello.go\\nLanguage: Go\\nLines: 3 | Size: 52 bytes | ~13 tokens\\n\\nExports:\\n  - Hello\\n\\nDepends on (local files):\\n  - internal/core.go\\n\\nUsed by:\\n  - cmd/main.go\\n\\nSymbols:\\n  - [function] func Hello() string (L3)\\n' }] });
     }
     return reply({ isError: false, content: [{ type: 'text', text: 'Matched symbol Hello in hello.go:3' }] });
   }
@@ -119,12 +119,15 @@ rl.on('line', (line) => {
       assert.match(callRes.text, /Matched symbol Hello/);
 
       const audit = await bridge.getAuditReport();
-      assert.equal(audit.scannedFiles, 1);
+      assert.equal(audit.indexedFiles, 1);
+      assert.deepEqual(audit.largestFiles, [{ path: 'hello.go', tokens: 12 }]);
 
       const fileRes = await bridge.readSourceFileWithContext('hello.go');
       assert.equal(fileRes.language, 'Go');
       assert.deepEqual(fileRes.imports, ['internal/core.go']);
       assert.deepEqual(fileRes.dependents, ['cmd/main.go']);
+      assert.deepEqual(fileRes.symbols.map((sym) => [sym.name, sym.line, sym.exported]), [['Hello', 3, true]]);
+      assert.equal(fileRes.indexed, true);
       assert.match(fileRes.content, /func Hello/);
 
       const notifRes = await bridge.forwardJsonRpc({ jsonrpc: '2.0', method: 'notifications/initialized' });
@@ -176,7 +179,23 @@ test('isSecretFile and readConfinedSourceFile block secrets, path traversal, and
   assert.equal(isSecretFile('certs/server.key'), true);
   assert.equal(isSecretFile('certs/server.pem'), true);
   assert.equal(isSecretFile('.ssh/id_rsa'), true);
-  assert.equal(isSecretFile('.ssh/id_ed25519.pub'), false);
+  // Go's IsSecretFile rejects `id_ed25519.*`, public half included; the viewer mirrors it.
+  assert.equal(isSecretFile('.ssh/id_ed25519.pub'), true);
+  for (const blocked of [
+    '.git/config',
+    'vendor/lib/.git/HEAD',
+    '.GIT/config',
+    '.repoquiver/index/000001.vlog',
+    'config/secrets.toml',
+    '.dockercfg',
+    '.env.dist',
+    '.env.production.example',
+  ]) {
+    assert.equal(isSecretFile(blocked), true, blocked);
+  }
+  for (const allowed of ['.env.sample', '.github/workflows/ci.yml', '.gitignore', 'docs/git/notes.md']) {
+    assert.equal(isSecretFile(allowed), false, allowed);
+  }
   assert.equal(isSecretFile('config/service-account-prod.json'), true);
   assert.equal(isSecretFile('src/main.ts'), false);
 

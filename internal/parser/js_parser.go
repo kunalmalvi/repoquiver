@@ -275,7 +275,8 @@ func jsHeaderSignature(lines []string, start int) string {
 	return strings.Join(parts, " ")
 }
 
-// countBraces counts braces outside string literals and line comments.
+// countBraces counts braces outside string literals, regex literals, and
+// comments.
 func countBraces(line string) (int, int) {
 	opens, closes := 0, 0
 	var quote byte
@@ -297,6 +298,15 @@ func countBraces(line string) (int, int) {
 		case '/':
 			if index+1 < len(line) && line[index+1] == '/' {
 				return opens, closes
+			}
+			if index+1 < len(line) && line[index+1] == '*' {
+				end := strings.Index(line[index+2:], "*/")
+				if end < 0 {
+					return opens, closes
+				}
+				index += end + 3
+			} else if end := RegexLiteralEnd(line, index); end > 0 {
+				index = end - 1
 			}
 		case '{':
 			opens++

@@ -3,6 +3,8 @@ package smartsearch
 import (
 	"fmt"
 	"strings"
+
+	"github.com/kunalmalvi/repoquiver/internal/parser"
 )
 
 type FileSummary struct {
@@ -42,13 +44,14 @@ func (s *Summarizer) SummarizeFile(filePath, content string, imports, exports []
 	summary.Language = detectLanguageFromPath(filePath)
 
 	// Detect concepts
-	summary.Concepts = s.semantic.DetectConcepts(filePath, content)
+	evidence := s.semantic.detect(filePath, content)
+	for _, item := range evidence {
+		summary.Concepts = append(summary.Concepts, item.name)
+	}
 
-	// Determine purpose based on concepts and content
-	summary.Purpose = s.determinePurpose(summary.Concepts, content)
-
-	// Extract main features
-	summary.MainFeatures = s.extractFeatures(content, summary.Concepts)
+	symbols := parseSymbols(filePath, content)
+	summary.Purpose = determinePurpose(filePath, evidence, symbols)
+	summary.MainFeatures = extractFeatures(evidence, symbols)
 
 	// Determine complexity
 	summary.Complexity = s.assessComplexity(lineCount, len(imports), len(exports), len(summary.Concepts))
@@ -56,92 +59,82 @@ func (s *Summarizer) SummarizeFile(filePath, content string, imports, exports []
 	return summary
 }
 
-func (s *Summarizer) determinePurpose(concepts []string, content string) string {
-	if len(concepts) == 0 {
-		// Try to guess from content
-		lower := strings.ToLower(content)
-		if strings.Contains(lower, "package main") {
-			return "Main application entry point"
-		}
-		if strings.Contains(lower, "function") || strings.Contains(lower, "def ") {
-			return "Utility/helper module"
-		}
-		return "General purpose file"
-	}
-
-	// Primary concept determines purpose
-	primary := concepts[0]
-	switch primary {
-	case "api":
-		return "API endpoint/handler module"
-	case "database":
-		return "Data access/repository layer"
-	case "authentication":
-		return "Authentication/authorization module"
-	case "config":
-		return "Configuration module"
-	case "testing":
-		return "Test suite"
-	case "crud":
-		return "CRUD operations module"
-	case "cache":
-		return "Caching layer"
-	case "message_queue":
-		return "Message queue/event handling"
-	default:
-		return fmt.Sprintf("%s module", strings.ReplaceAll(primary, "_", " "))
-	}
+// conceptPurposes names the role a file's path points to.
+var conceptPurposes = map[string]string{
+	"api":            "API endpoint/handler module",
+	"database":       "Data access/repository layer",
+	"authentication": "Authentication/authorization module",
+	"config":         "Configuration module",
+	"cache":          "Caching layer",
+	"message_queue":  "Message queue/event handling",
 }
 
-func (s *Summarizer) extractFeatures(content string, concepts []string) []string {
+// parseSymbols returns the symbols the indexer would record for the file.
+func parseSymbols(filePath, content string) []parser.Symbol {
+	p := parser.ForLanguage(parser.DetectLanguage(filePath))
+	if p == nil {
+		return nil
+	}
+	result, err := p.ParseSource(filePath, []byte(content))
+	if err != nil || result == nil {
+		return nil
+	}
+	return result.Symbols
+}
+
+// determinePurpose claims a role only when the path or the entry point shows it.
+func determinePurpose(filePath string, evidence []conceptEvidence, symbols []parser.Symbol) string {
+	if parser.IsTestPath(filePath) {
+		return "Test code"
+	}
+	if strings.HasSuffix(filePath, ".go") {
+		for _, symbol := range symbols {
+			if symbol.Name == "main" && symbol.Type == "function" {
+				return "Main application entry point"
+			}
+		}
+	}
+	for _, item := range evidence {
+		if !item.fromPath {
+			continue
+		}
+		label, ok := conceptPurposes[item.name]
+		if !ok {
+			label = strings.ReplaceAll(item.name, "_", " ") + " module"
+		}
+		return label + " (suggested by its path)"
+	}
+	return "Not determined from the file path"
+}
+
+func extractFeatures(evidence []conceptEvidence, symbols []parser.Symbol) []string {
 	var features []string
-	lines := strings.Split(content, "\n")
-
-	// Look for function/method definitions
-	funcCount := 0
-	classCount := 0
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "func ") || strings.HasPrefix(trimmed, "def ") ||
-			strings.HasPrefix(trimmed, "function ") || strings.HasPrefix(trimmed, "fn ") {
-			funcCount++
-		}
-		if strings.HasPrefix(trimmed, "class ") || strings.HasPrefix(trimmed, "struct ") ||
-			strings.HasPrefix(trimmed, "type ") {
-			classCount++
+	functions, types := 0, 0
+	for _, symbol := range symbols {
+		switch symbol.Type {
+		case "function", "method", "async_function", "async_method", "rpc":
+			functions++
+		case "class", "struct", "interface", "type", "enum", "trait", "record", "protocol", "object", "message", "actor":
+			types++
 		}
 	}
-
-	if funcCount > 0 {
-		features = append(features, fmt.Sprintf("%d function(s)", funcCount))
+	if functions > 0 {
+		features = append(features, fmt.Sprintf("%d function(s)", functions))
 	}
-	if classCount > 0 {
-		features = append(features, fmt.Sprintf("%d type(s) defined", classCount))
+	if types > 0 {
+		features = append(features, fmt.Sprintf("%d type(s) defined", types))
 	}
 
-	// Add concept-based features
-	for _, concept := range concepts {
-		switch concept {
-		case "api":
-			features = append(features, "Handles HTTP requests")
-		case "database":
-			features = append(features, "Data persistence operations")
-		case "authentication":
-			features = append(features, "Authentication/authorization logic")
-		case "validation":
-			features = append(features, "Input validation")
-		case "async":
-			features = append(features, "Async/await operations")
-		case "logging":
-			features = append(features, "Logging capabilities")
+	for _, item := range evidence {
+		if len(item.keywords) >= minContentKeywords {
+			features = append(features, fmt.Sprintf("Uses %s terms: %s",
+				strings.ReplaceAll(item.name, "_", " "), strings.Join(item.keywords, ", ")))
 		}
 	}
 
 	if len(features) == 0 {
-		features = append(features, "General utility")
+		features = append(features, "No functions or types found")
 	}
-
 	return features
 }
 

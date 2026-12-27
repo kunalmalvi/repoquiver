@@ -1,24 +1,30 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Search } from 'lucide-react';
 import { callMcpTool } from '../lib/mcpClient';
 import type { McpToolDefinition } from '../lib/mcpClient';
-import { coerceToolArguments, getToolCategory } from '../utils/mcpParsers';
+import { booleanDefault, coerceToolArguments, getToolCategory } from '../utils/mcpParsers';
 import { CopyButton } from './CopyButton';
 
 interface ToolCatalogViewProps {
   tools: McpToolDefinition[];
+  /** A tool picked elsewhere, e.g. in the command palette. */
+  target?: { name: string; seq: number } | null;
 }
 
-export function ToolCatalogView({ tools }: ToolCatalogViewProps) {
+export function ToolCatalogView({ tools, target = null }: ToolCatalogViewProps) {
   const [filterText, setFilterText] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('All');
-  const [selectedName, setSelectedName] = useState<string>(tools[0]?.name ?? 'get_repo_map');
+  const [selectedName, setSelectedName] = useState<string>(
+    target?.name ?? tools[0]?.name ?? 'get_repo_map'
+  );
   const [formValues, setFormValues] = useState<Record<string, string | boolean>>({});
   const [output, setOutput] = useState('');
   const [isToolError, setIsToolError] = useState(false);
   const [durationMs, setDurationMs] = useState<number | null>(null);
   const [validationError, setValidationError] = useState('');
   const [running, setRunning] = useState(false);
+  // A response is shown only while the tool that was run is still selected.
+  const runRequest = useRef(0);
 
   const categories = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -47,14 +53,23 @@ export function ToolCatalogView({ tools }: ToolCatalogViewProps) {
     [tools, filteredTools, selectedName]
   );
 
-  function selectTool(tool: McpToolDefinition) {
-    setSelectedName(tool.name);
+  function selectTool(name: string) {
+    runRequest.current += 1;
+    setRunning(false);
+    setSelectedName(name);
     setFormValues({});
     setValidationError('');
     setOutput('');
     setIsToolError(false);
     setDurationMs(null);
   }
+
+  useEffect(() => {
+    if (!target) return;
+    setFilterText('');
+    setSelectedCategory('All');
+    selectTool(target.name);
+  }, [target]);
 
   async function handleExecute(e: React.FormEvent) {
     e.preventDefault();
@@ -69,16 +84,19 @@ export function ToolCatalogView({ tools }: ToolCatalogViewProps) {
     setValidationError('');
     setRunning(true);
     setIsToolError(false);
+    const request = ++runRequest.current;
     try {
       const res = await callMcpTool(activeTool.name, args);
+      if (request !== runRequest.current) return;
       setOutput(res.text);
       setIsToolError(res.isError);
       setDurationMs(res.durationMs);
     } catch (err) {
+      if (request !== runRequest.current) return;
       setIsToolError(true);
       setOutput(err instanceof Error ? err.message : 'Tool execution failed');
     } finally {
-      setRunning(false);
+      if (request === runRequest.current) setRunning(false);
     }
   }
 
@@ -137,7 +155,7 @@ export function ToolCatalogView({ tools }: ToolCatalogViewProps) {
                 <button
                   key={tool.name}
                   type="button"
-                  onClick={() => selectTool(tool)}
+                  onClick={() => selectTool(tool.name)}
                   className={`block w-full px-4 py-3 text-left transition-colors ${
                     isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
                   }`}
@@ -200,7 +218,8 @@ export function ToolCatalogView({ tools }: ToolCatalogViewProps) {
                     const inputId = `tool-param-${activeTool.name}-${propName}`;
 
                     if (propType === 'boolean') {
-                      const checked = Boolean(formValues[propName]);
+                      const value = formValues[propName];
+                      const checked = typeof value === 'boolean' ? value : booleanDefault(propSchema);
                       return (
                         <div key={propName} className="sm:col-span-2">
                           <label htmlFor={inputId} className="inline-flex items-start gap-2.5 cursor-pointer">

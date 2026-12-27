@@ -353,6 +353,9 @@ func handleAnalyzeImpact(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	fmt.Fprintf(&out, "Risk level: %s\n", strings.ToUpper(report.RiskLevel))
 	fmt.Fprintf(&out, "Direct dependents: %d | Transitive dependents: %d | Affected tests: %d\n",
 		len(report.DirectDependents), len(report.TransitiveDependents), len(report.AffectedTests))
+	if note := indexer.DependencyNote(report.TargetFile); note != "" {
+		out.WriteString(note + "\n")
+	}
 
 	if len(report.ExportedSymbols) > 0 && report.TargetSymbol == "" {
 		out.WriteString("\nExported API surface:\n")
@@ -1171,8 +1174,7 @@ func handleGetProjectInfo(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 	if err != nil {
 		return errorResult("Invalid path: %v", err), nil
 	}
-	indicators := []string{"package.json", "go.mod", "Cargo.toml", "pyproject.toml", "requirements.txt", "Pipfile"}
-	found := getMonorepoDetector().DetectProject(absolute, indicators)
+	found := getMonorepoDetector().DetectProject(absolute, monorepo.Indicators)
 	if found == nil {
 		return textResult(fmt.Sprintf("No project found at: %s", absolute)), nil
 	}

@@ -36,7 +36,7 @@ var fallbackSkipped = map[string]bool{
 
 // discoverFiles lists indexable files under dir as slash-separated paths
 // relative to root. Inside a git repository it asks git, which applies
-// .gitignore exactly; otherwise it walks the tree.
+// .gitignore exactly; otherwise it walks the tree and applies .gitignore.
 func discoverFiles(root, dir string) ([]string, bool, error) {
 	files, ok := gitListFiles(root, dir)
 	if !ok {
@@ -107,13 +107,19 @@ func isGitWorkTree(root string) bool {
 // from the file watcher agree with it.
 func excluded(root string, gitRepo bool, rels []string) map[string]bool {
 	result := make(map[string]bool)
+	ignores := newIgnoreTree(root)
 	pending := make([]string, 0, len(rels))
 	for _, rel := range rels {
-		if skipPath(rel) || detectLanguage(rel) == "" {
+		// check-ignore rejects a whole batch containing a path beyond a link.
+		if skipPath(rel) || detectLanguage(rel) == "" || linkedParent(root, rel, nil) {
 			result[rel] = true
 			continue
 		}
 		if !gitRepo {
+			if ignores.excludes(rel, false) {
+				result[rel] = true
+				continue
+			}
 			parts := strings.Split(rel, "/")
 			for _, part := range parts[:len(parts)-1] {
 				if fallbackSkipped[part] {
@@ -149,6 +155,10 @@ func excluded(root string, gitRepo bool, rels []string) map[string]bool {
 
 func walkFiles(root, dir string) ([]string, error) {
 	files := make([]string, 0)
+	ignores := newIgnoreTree(root)
+	if scope, err := filepath.Rel(root, dir); err == nil && scope != "." && ignores.excludes(filepath.ToSlash(scope), true) {
+		return files, nil
+	}
 	err := filepath.WalkDir(dir, func(filePath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if filePath == dir {
@@ -162,8 +172,13 @@ func walkFiles(root, dir string) ([]string, error) {
 		}
 		if entry.IsDir() {
 			name := entry.Name()
-			if filePath != dir && (isHidden(name) || alwaysSkipped[name] || fallbackSkipped[name]) {
-				return filepath.SkipDir
+			if filePath != dir {
+				if isHidden(name) || alwaysSkipped[name] || fallbackSkipped[name] {
+					return filepath.SkipDir
+				}
+				if rel, err := filepath.Rel(root, filePath); err == nil && ignores.matches(filepath.ToSlash(rel), true) {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -178,7 +193,7 @@ func walkFiles(root, dir string) ([]string, error) {
 			return nil
 		}
 		slashRel := filepath.ToSlash(rel)
-		if skipPath(slashRel) {
+		if skipPath(slashRel) || ignores.matches(slashRel, false) {
 			return nil
 		}
 		files = append(files, slashRel)

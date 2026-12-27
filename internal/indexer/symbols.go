@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/kunalmalvi/repoquiver/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/parser"
 )
 
 // SymbolSearchOptions controls find_symbol queries.
@@ -420,12 +421,11 @@ func (i *Indexer) FindReferences(opts ReferenceOptions) ReferenceResult {
 		}
 
 		lines := strings.Split(strings.ReplaceAll(f.Content, "\r\n", "\n"), "\n")
-		inBlockComment := false
+		mask := codeMask{language: f.Language}
 		out := perFileHits{filePath: f.Path, priority: prio}
 		for lineIdx, rawLine := range lines {
 			lineNum := lineIdx + 1
-			cleaned, nextBlock := maskCommentsAndStrings(rawLine, f.Language, inBlockComment)
-			inBlockComment = nextBlock
+			cleaned := mask.line(rawLine)
 
 			if defLines[lineNum] {
 				out.defs = append(out.defs, ReferenceHit{
@@ -543,75 +543,163 @@ func classifyReference(cleanedLine string, col int, ident string) string {
 	return "reference"
 }
 
-// maskCommentsAndStrings replaces comment and string literal characters with
-// spaces while preserving column offsets so identifier scanning stays exact.
-func maskCommentsAndStrings(line, language string, inBlock bool) (string, bool) {
-	hashComment := language == "py" || language == "rb" || language == "graphql"
-	dashComment := language == "sql"
+// codeMask blanks comments and string literals line by line, keeping column
+// offsets, so identifier scanning sees only code. Code interpolated into JS
+// templates and Python f-strings stays visible.
+type codeMask struct {
+	language string
+	inBlock  bool
+	frames   []maskFrame // open strings and interpolations, innermost last
+}
+
+type maskFrame struct {
+	quote  string // closing delimiter of a string; "" for interpolated code
+	interp string // what opens interpolated code inside the string
+	raw    bool   // backslash does not escape
+	depth  int    // braces open inside interpolated code
+}
+
+func (m *codeMask) line(line string) string {
+	hashComment := m.language == "py" || m.language == "rb" || m.language == "graphql"
+	dashComment := m.language == "sql"
+	isJS := m.language == "js" || m.language == "ts"
 	buf := []byte(line)
-	var quote byte
-	escaped := false
-	for i := 0; i < len(buf); i++ {
-		if inBlock {
-			if buf[i] == '*' && i+1 < len(buf) && buf[i+1] == '/' {
-				buf[i] = ' '
-				buf[i+1] = ' '
-				i++
-				inBlock = false
-				continue
-			}
-			buf[i] = ' '
-			continue
-		}
-		if quote != 0 {
-			c := buf[i]
-			buf[i] = ' '
-			if escaped {
-				escaped = false
-				continue
-			}
-			if c == '\\' && quote != '`' {
-				escaped = true
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if !hashComment && !dashComment && buf[i] == '/' && i+1 < len(buf) {
-			if buf[i+1] == '/' {
-				for j := i; j < len(buf); j++ {
-					buf[j] = ' '
-				}
-				break
-			}
-			if buf[i+1] == '*' {
-				buf[i] = ' '
-				buf[i+1] = ' '
-				i++
-				inBlock = true
-				continue
-			}
-		}
-		if hashComment && buf[i] == '#' {
-			for j := i; j < len(buf); j++ {
-				buf[j] = ' '
-			}
-			break
-		}
-		if dashComment && buf[i] == '-' && i+1 < len(buf) && buf[i+1] == '-' {
-			for j := i; j < len(buf); j++ {
-				buf[j] = ' '
-			}
-			break
-		}
-		if buf[i] == '"' || buf[i] == '\'' || buf[i] == '`' {
-			quote = buf[i]
-			buf[i] = ' '
+	index := 0
+	blankTo := func(end int) {
+		for ; index < end && index < len(buf); index++ {
+			buf[index] = ' '
 		}
 	}
-	return string(buf), inBlock
+	for index < len(line) {
+		rest := line[index:]
+		if m.inBlock {
+			if strings.HasPrefix(rest, "*/") {
+				m.inBlock = false
+				blankTo(index + 2)
+			} else {
+				blankTo(index + 1)
+			}
+			continue
+		}
+		var top *maskFrame
+		if len(m.frames) > 0 {
+			top = &m.frames[len(m.frames)-1]
+		}
+		if top != nil && top.quote != "" {
+			switch {
+			case rest[0] == '\\' && !top.raw:
+				blankTo(index + 2)
+			case strings.HasPrefix(rest, top.quote):
+				blankTo(index + len(top.quote))
+				m.frames = m.frames[:len(m.frames)-1]
+			case top.interp == "{" && strings.HasPrefix(rest, "{{"):
+				blankTo(index + 2)
+			case top.interp != "" && strings.HasPrefix(rest, top.interp):
+				blankTo(index + len(top.interp))
+				m.frames = append(m.frames, maskFrame{})
+			default:
+				blankTo(index + 1)
+			}
+			continue
+		}
+		c := rest[0]
+		if top != nil && c == '{' {
+			top.depth++
+		}
+		if top != nil && c == '}' {
+			if top.depth == 0 {
+				blankTo(index + 1)
+				m.frames = m.frames[:len(m.frames)-1]
+				continue
+			}
+			top.depth--
+		}
+		cLike := !hashComment && !dashComment
+		if (cLike && strings.HasPrefix(rest, "//")) || (hashComment && c == '#') ||
+			(dashComment && strings.HasPrefix(rest, "--")) {
+			blankTo(len(line))
+			continue
+		}
+		if cLike && strings.HasPrefix(rest, "/*") {
+			m.inBlock = true
+			blankTo(index + 2)
+			continue
+		}
+		if isJS && c == '/' {
+			if end := parser.RegexLiteralEnd(line, index); end > 0 {
+				blankTo(end)
+				continue
+			}
+		}
+		if m.language == "rs" {
+			if size, closing, ok := parser.RustRawString(line, index); ok {
+				blankTo(index + size)
+				m.frames = append(m.frames, maskFrame{quote: closing, raw: true})
+				continue
+			}
+			if c == '\'' {
+				if end := parser.RustCharEnd(line, index); end > 0 {
+					blankTo(end)
+					continue
+				}
+				// A lifetime: blank its name too, it is not a symbol reference.
+				blankTo(index + 1)
+				for index < len(line) && isIdentChar(rune(line[index])) {
+					blankTo(index + 1)
+				}
+				continue
+			}
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			frame := m.openString(line, index)
+			blankTo(index + len(frame.quote))
+			m.frames = append(m.frames, frame)
+			continue
+		}
+		index++
+	}
+	m.endLine(line)
+	return string(buf)
+}
+
+func (m *codeMask) openString(line string, at int) maskFrame {
+	frame := maskFrame{quote: line[at : at+1]}
+	switch m.language {
+	case "py", "java", "kt", "swift", "cs":
+		triple := strings.Repeat(frame.quote, 3)
+		if strings.HasPrefix(line[at:], triple) && (m.language == "py" || frame.quote == `"`) {
+			frame.quote = triple
+		}
+		if m.language == "py" {
+			// f, rf, fr prefixes make the string interpolated.
+			for i := at - 1; i >= 0 && i >= at-2 && isIdentChar(rune(line[i])); i-- {
+				if line[i] == 'f' || line[i] == 'F' {
+					frame.interp = "{"
+				}
+			}
+		}
+	case "js", "ts":
+		if frame.quote == "`" {
+			frame.interp = "${"
+		}
+	case "go":
+		frame.raw = frame.quote == "`"
+	}
+	return frame
+}
+
+// endLine closes strings that cannot continue onto the next line.
+func (m *codeMask) endLine(line string) {
+	if strings.HasSuffix(line, `\`) {
+		return
+	}
+	for index, frame := range m.frames {
+		multiLine := len(frame.quote) == 3 || frame.quote == "`" || m.language == "rs"
+		if frame.quote != "" && !multiLine {
+			m.frames = m.frames[:index]
+			return
+		}
+	}
 }
 
 // ImpactOptions configures AnalyzeImpact.
@@ -625,7 +713,7 @@ type ImpactOptions struct {
 type ImpactReport struct {
 	TargetFile           string
 	TargetSymbol         string
-	RiskLevel            string // low, medium, high, critical
+	RiskLevel            string // low, medium, high, critical, unknown
 	DirectDependents     []string
 	TransitiveDependents []RelatedResult
 	AffectedTests        []string
@@ -727,6 +815,10 @@ func (i *Indexer) AnalyzeImpact(opts ImpactOptions) (ImpactReport, bool) {
 		report.RiskLevel = "medium"
 	default:
 		report.RiskLevel = "low"
+		if !resolvedLanguages[file.Language] {
+			// No dependents were looked for, so "low" would be a guess.
+			report.RiskLevel = "unknown"
+		}
 	}
 	return report, true
 }

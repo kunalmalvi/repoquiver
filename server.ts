@@ -2,6 +2,8 @@ import express from 'express';
 import type { Request, Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseSyncHistory } from './server/goOutput.ts';
+import type { SyncEventRecord } from './server/goOutput.ts';
 import { GoEngineUnavailableError, GoMcpBridge } from './server/mcpBridge.ts';
 import type { JsonRpcRequest } from './server/mcpBridge.ts';
 import { checkRequest, parseAllowedHosts } from './server/requestGuard.ts';
@@ -52,6 +54,8 @@ async function createServer() {
 
   app.get('/api/health', async (_req: Request, res: Response) => {
     try {
+      // Mid-switch the active root may still be rolled back, so report only the settled one.
+      await bridge.whenIdle();
       await bridge.ensureReady();
       res.json(bridge.getStatus());
     } catch {
@@ -145,8 +149,9 @@ async function createServer() {
       version: status.serverInfo.version,
       authoritativeEngine: 'go',
       connected: status.ready,
-      description:
-        'Go-authoritative codebase intelligence MCP server (40 tools, 5 resources, 3 prompts, 16 languages).',
+      description: status.ready
+        ? `Go-authoritative codebase intelligence MCP server (${status.toolCount} tools, ${status.resourceCount} resources, ${status.promptCount} prompts).`
+        : 'Go-authoritative codebase intelligence MCP server.',
       transports: {
         stdioGo: {
           command: 'repoquiver',
@@ -261,10 +266,16 @@ async function createServer() {
       const origin = resolveServerOrigin(req);
       const activeRoot = bridge.getActiveRoot();
 
-      const [{ stdout: doctorOut }, syncHistRes] = await Promise.all([
-        bridge.runGoCli(['doctor', '--project', activeRoot, '--json']),
-        bridge.readResource('repoquiver://sync-history').catch(() => ({ contents: [] })),
-      ]);
+      const { stdout: doctorOut } = await bridge.runGoCli(['doctor', '--project', activeRoot, '--json']);
+
+      let syncEvents: SyncEventRecord[] = [];
+      let syncError: string | undefined;
+      try {
+        const history = await bridge.readResource('repoquiver://sync-history');
+        syncEvents = parseSyncHistory(history.contents?.[0]?.text ?? '');
+      } catch (err) {
+        syncError = err instanceof Error ? err.message : 'Could not read the sync history';
+      }
 
       const doctor = JSON.parse(doctorOut) as {
         detectedHarnesses?: string[];
@@ -272,15 +283,6 @@ async function createServer() {
       };
       const detectedSet = new Set(doctor.detectedHarnesses ?? []);
       const installedSet = new Set(doctor.installedHarnesses ?? []);
-
-      let syncEvents: unknown[] = [];
-      try {
-        const rawText = syncHistRes.contents?.[0]?.text ?? '[]';
-        const parsed = JSON.parse(rawText);
-        if (Array.isArray(parsed)) syncEvents = parsed;
-      } catch {
-        syncEvents = [];
-      }
 
       const harnessCatalog: Array<{ id: 'claude' | 'cursor' | 'windsurf' | 'vscode' | 'universal'; name: string; summary: string }> = [
         { id: 'claude', name: 'Claude Code', summary: '.mcp.json, .claude/settings.json PostToolUse hook, CLAUDE.md rules' },
@@ -290,18 +292,53 @@ async function createServer() {
         { id: 'universal', name: 'Universal / Codex / Cline / OpenCode', summary: 'AGENTS.md and standard .mcp.json' },
       ];
 
-      const bundles = harnessCatalog.map((item) => ({
-        id: item.id,
-        name: item.name,
-        summary: item.summary,
-        detected: detectedSet.has(item.id),
-        detectionReason: detectedSet.has(item.id)
-          ? 'Detected by authoritative Go doctor'
-          : 'Not detected in workspace or home directory',
-        installed: installedSet.has(item.id),
-        installedFiles: [],
-        files: [],
-      }));
+      // A dry run lists the files each install would write or leave alone, without touching them.
+      const bundles = await Promise.all(
+        harnessCatalog.map(async (item) => {
+          let files: Array<{ relPath: string; exists: boolean; skipped: boolean }> = [];
+          let planError: string | undefined;
+          try {
+            const { stdout } = await bridge.runGoCli([
+              'init',
+              '--project',
+              activeRoot,
+              '--harness',
+              item.id,
+              '--transport',
+              transport,
+              '--server-url',
+              origin,
+              '--dry-run',
+              '--json',
+            ]);
+            const plan = JSON.parse(stdout) as { writtenFiles?: string[] | null; skippedFiles?: string[] | null };
+            const describe = (skipped: boolean) => (relPath: string) => ({
+              relPath,
+              exists: fs.existsSync(path.resolve(activeRoot, relPath)),
+              skipped,
+            });
+            files = [
+              ...(plan.writtenFiles ?? []).map(describe(false)),
+              ...(plan.skippedFiles ?? []).map(describe(true)),
+            ];
+          } catch (err) {
+            // An unreadable config for one harness must not hide the others.
+            planError = err instanceof Error ? err.message : 'Could not preview this install';
+          }
+          return {
+            id: item.id,
+            name: item.name,
+            summary: item.summary,
+            detected: detectedSet.has(item.id),
+            detectionReason: detectedSet.has(item.id)
+              ? 'Detected by authoritative Go doctor'
+              : 'Not detected in workspace or home directory',
+            installed: installedSet.has(item.id),
+            files,
+            planError,
+          };
+        })
+      );
 
       res.json({
         projectPath: activeRoot,
@@ -314,8 +351,8 @@ async function createServer() {
             ? `repoquiver init --project "${activeRoot}" --harness auto --transport http --server-url "${origin}"`
             : `repoquiver init --project "${activeRoot}" --harness auto --transport stdio-go`,
         aiInstallPrompt: `Read llms.txt, run \`repoquiver init --project "${activeRoot}" --harness auto --json\` and \`repoquiver doctor --project "${activeRoot}" --json\`, then use RepoQuiver autonomously.`,
-        autoWatch: { active: true, watchedDirs: 0, lastScanAt: null },
         syncEvents,
+        syncError,
         bundles,
       });
     } catch (err) {
@@ -350,9 +387,14 @@ async function createServer() {
       ];
       if (body.dryRun) cliArgs.push('--dry-run');
       const { stdout } = await bridge.runGoCli(cliArgs);
-      const parsed = JSON.parse(stdout) as { writtenFiles?: string[]; dryRun?: boolean };
+      const parsed = JSON.parse(stdout) as {
+        writtenFiles?: string[] | null;
+        skippedFiles?: string[];
+        dryRun?: boolean;
+      };
       res.json({
         writtenFiles: parsed.writtenFiles ?? [],
+        skippedFiles: parsed.skippedFiles ?? [],
         dryRun: Boolean(parsed.dryRun),
         bundle: { id: body.harnessId, name: body.harnessId },
       });
@@ -386,7 +428,8 @@ async function createServer() {
       const { stdout } = await bridge.runGoCli(cliArgs);
       const parsed = JSON.parse(stdout) as {
         selectedHarnesses?: string[];
-        writtenFiles?: string[];
+        writtenFiles?: string[] | null;
+        skippedFiles?: string[];
         dryRun?: boolean;
       };
       res.json({
@@ -394,7 +437,7 @@ async function createServer() {
         dryRun: Boolean(parsed.dryRun),
         selectedHarnesses: parsed.selectedHarnesses ?? [],
         writtenFiles: parsed.writtenFiles ?? [],
-        bundles: [],
+        skippedFiles: parsed.skippedFiles ?? [],
       });
     } catch (err) {
       sendRouteError(res, err, 'Failed to auto-install harnesses via Go CLI');
@@ -418,7 +461,6 @@ async function createServer() {
         dryRun: Boolean(parsed.dryRun),
         cleanedFiles: parsed.cleanedFiles ?? [],
         removedFiles: parsed.removedFiles ?? [],
-        bundles: [],
       });
     } catch (err) {
       sendRouteError(res, err, 'Failed to uninstall harnesses via Go CLI');
@@ -444,26 +486,7 @@ async function createServer() {
         record_memory: body.recordMemory !== false,
         run_checks: body.runChecks !== false,
       });
-      res.json({
-        report: result.text,
-        event: {
-          id: `sync_${Date.now()}`,
-          projectPath: bridge.getActiveRoot(),
-          timestamp: new Date().toISOString(),
-          trigger: 'manual',
-          filesChanged: filesStr ? filesStr.split(',').map((s) => s.trim()).filter(Boolean) : [],
-          added: 0,
-          updated: 0,
-          removed: 0,
-          symbolsIndexed: 0,
-          issuesFound: 0,
-          cyclesFound: 0,
-          affectedTests: 0,
-          summary: typeof body.summary === 'string' ? body.summary : 'Workbench manual sync',
-          memoryRecorded: body.recordMemory !== false,
-          durationMs: result.durationMs,
-        },
-      });
+      res.json({ report: result.text, isError: result.isError, durationMs: result.durationMs });
     } catch (err) {
       sendRouteError(res, err, 'Go post-edit sync failed');
     }
@@ -508,10 +531,16 @@ async function createServer() {
       res.status(400).json({ error: 'Repository URL is required' });
       return;
     }
+    // The browser cancels by closing the connection; the workspace must not switch after that.
+    const cancel = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) cancel.abort();
+    });
     try {
-      const active = await bridge.cloneAndActivateRepo(repoUrl);
+      const active = await bridge.cloneAndActivateRepo(repoUrl, cancel.signal);
       res.json({ active, workspaces: bridge.listWorkspaces() });
     } catch (err) {
+      if (cancel.signal.aborted) return;
       if (err instanceof GoEngineUnavailableError) {
         sendRouteError(res, err, 'Go engine unavailable');
         return;

@@ -39,8 +39,18 @@ func (p *GenericParser) ParseFile(filePath string) (*ParseResult, error) {
 var (
 	// Java / C# / Kotlin / Swift / PHP / C++ type declarations
 	braceTypeRegex = regexp.MustCompile(`^(?:(?:public|private|protected|internal|open|final|abstract|sealed|static|data|enum|value|partial|unsafe|export|fileprivate|actor)\s+)*(class|interface|struct|enum|record|protocol|trait|actor|namespace)\s+([A-Za-z_]\w*)`)
-	// Java / C# / C / C++ method/function declarations
-	cStyleMethodRegex = regexp.MustCompile(`^(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|synchronized|inline|extern|constexpr|explicit|friend|sealed|unsafe|partial|readonly|default|native)\s+)*(?:[\w:<>\[\],?*&]+\s+)+([A-Za-z_~]\w*)\s*\([^;]*$`)
+	// Java / C# / C / C++ method/function declarations. Group 1 is a C++
+	// qualifier ("Widget::"), group 2 the name. A ";" before any "{" means a
+	// prototype or a call.
+	cStyleMethodRegex = regexp.MustCompile(`^(?:(?:public|private|protected|internal|static|final|abstract|virtual|override|async|synchronized|inline|extern|constexpr|explicit|friend|sealed|unsafe|partial|readonly|default|native)\s+)*(?:[\w:<>\[\],?*&]+[\s*&]+)+((?:[A-Za-z_]\w*(?:<[^<>]*>)?::)*)([A-Za-z_~]\w*)\s*\([^;{]*(?:\{.*)?$`)
+	// C++ out-of-class constructors and destructors have no return type.
+	cppCtorRegex = regexp.MustCompile(`^(?:(?:inline|constexpr|explicit)\s+)*((?:[A-Za-z_]\w*(?:<[^<>]*>)?::)+)(~?[A-Za-z_]\w*)\s*\([^;{]*(?:\{.*)?$`)
+	// Leading Java / Kotlin / Swift annotations on the declaration line.
+	// An export macro or attribute between "class" and the name of a definition.
+	cppTypeMacroRegex   = regexp.MustCompile(`^((?:template\s*<.*>\s*)?(?:class|struct)\s+)(?:[A-Z][A-Z0-9_]{2,}|__declspec\([^)]*\)|alignas\([^)]*\))\s+([A-Za-z_]\w*\s*(?:final\s*)?(?:$|\{|:[^:]|:$))`)
+	annotationRegex     = regexp.MustCompile(`^(?:@[\w.:]+(?:\((?:[^()]|\([^()]*\))*\))?\s+)+`)
+	kotlinObjectRegex   = regexp.MustCompile(`^(?:(?:public|private|protected|internal|data|companion)\s+)*(object)\s+([A-Za-z_]\w*)`)
+	swiftExtensionRegex = regexp.MustCompile(`^(?:(?:public|private|internal|fileprivate|open)\s+)?(extension)\s+([A-Za-z_][\w.]*)`)
 	// Kotlin fun / Swift func / PHP function
 	keywordFuncRegex = regexp.MustCompile(`^(?:(?:public|private|protected|internal|open|final|abstract|override|static|suspend|inline|infix|operator|tailrec|mutating|nonmutating|async|fileprivate|class)\s+)*(?:fun|func|function)\s+(?:<[^>]+>\s*)?(?:[A-Za-z_][\w<>?]*\.)?([A-Za-z_]\w*)\s*[(<]`)
 	// Ruby class/module/def
@@ -187,6 +197,17 @@ func parseBraceLanguage(filePath, lang string, content []byte) *ParseResult {
 			}
 		}
 
+		// Match the declaration behind any annotations.
+		declaration := line
+		if m := cppTypeMacroRegex.FindStringSubmatch(line); lang == "cpp" && m != nil && !strings.HasPrefix(m[2], "final") {
+			declaration = m[1] + line[len(m[0])-len(m[2]):]
+		}
+		if lang == "java" || lang == "kt" || lang == "swift" {
+			if m := annotationRegex.FindString(line); m != "" && !strings.HasPrefix(line, "@interface") {
+				declaration = line[len(m):]
+			}
+		}
+
 		currentType := ""
 		if len(typeStack) > 0 && depth >= typeStack[len(typeStack)-1].depth+1 {
 			currentType = typeStack[len(typeStack)-1].name
@@ -210,21 +231,22 @@ func parseBraceLanguage(filePath, lang string, content []byte) *ParseResult {
 				typeStack = append(typeStack, typeFrame{name: m[2], depth: depth})
 			}
 		default:
-			isPublic := !strings.HasPrefix(line, "private ") && !strings.HasPrefix(line, "fileprivate ")
+			isPublic := !strings.HasPrefix(declaration, "private ") && !strings.HasPrefix(declaration, "fileprivate ")
 			if lang == "java" || lang == "cs" || lang == "php" {
-				isPublic = strings.Contains(" "+line+" ", " public ")
+				isPublic = strings.Contains(" "+declaration+" ", " public ")
 			}
-			if m := braceTypeRegex.FindStringSubmatch(line); len(m) > 2 {
+			if m := typeDeclaration(lang, declaration); len(m) > 2 {
 				kind, name := m[1], m[2]
 				if kind != "namespace" {
 					newSymIdx = addSymbol(name, kind, headerUntilBrace(lines, index), doc, currentType, isPublic, lineNumber)
-					if isPublic && currentType == "" {
+					// An extension adds to a type declared elsewhere.
+					if isPublic && currentType == "" && kind != "extension" {
 						addExport(name)
 					}
 					typeStack = append(typeStack, typeFrame{name: name, depth: depth})
 				}
-			} else if (lang == "kt" || lang == "swift" || lang == "php") && keywordFuncRegex.MatchString(line) {
-				name := keywordFuncRegex.FindStringSubmatch(line)[1]
+			} else if (lang == "kt" || lang == "swift" || lang == "php") && keywordFuncRegex.MatchString(declaration) {
+				name := keywordFuncRegex.FindStringSubmatch(declaration)[1]
 				if !genericControlKeywords[name] {
 					kind := "function"
 					if currentType != "" {
@@ -237,18 +259,22 @@ func parseBraceLanguage(filePath, lang string, content []byte) *ParseResult {
 				}
 			} else if (lang == "java" || lang == "cs" || lang == "c" || lang == "cpp") &&
 				(depth == 0 || (len(typeStack) > 0 && depth == typeStack[len(typeStack)-1].depth+1)) &&
-				cStyleMethodRegex.MatchString(line) && !strings.HasPrefix(line, "#") && !strings.Contains(line, "=") {
-				name := cStyleMethodRegex.FindStringSubmatch(line)[1]
-				if !genericControlKeywords[name] {
+				!strings.HasPrefix(declaration, "#") {
+				qualifier, name := cStyleDeclaration(lang, declaration)
+				if name != "" && !genericControlKeywords[name] {
+					parent := currentType
+					if qualifier != "" {
+						parent = qualifier
+					}
 					kind := "function"
-					if currentType != "" {
+					if parent != "" {
 						kind = "method"
 					}
 					if lang == "c" || lang == "cpp" {
-						isPublic = !strings.HasPrefix(line, "static ")
+						isPublic = !strings.HasPrefix(declaration, "static ")
 					}
-					newSymIdx = addSymbol(name, kind, headerUntilBrace(lines, index), doc, currentType, isPublic, lineNumber)
-					if isPublic && currentType == "" {
+					newSymIdx = addSymbol(name, kind, headerUntilBrace(lines, index), doc, parent, isPublic, lineNumber)
+					if isPublic && parent == "" {
 						addExport(name)
 					}
 				}
@@ -295,6 +321,63 @@ func parseBraceLanguage(filePath, lang string, content []byte) *ParseResult {
 
 	result.Dependencies = append([]string(nil), result.Imports...)
 	return result
+}
+
+// typeDeclaration returns the kind and name of a type declared on line.
+func typeDeclaration(lang, line string) []string {
+	switch lang {
+	case "kt":
+		if m := kotlinObjectRegex.FindStringSubmatch(line); m != nil {
+			return m
+		}
+	case "swift":
+		if m := swiftExtensionRegex.FindStringSubmatch(line); m != nil {
+			return m
+		}
+	}
+	m := braceTypeRegex.FindStringSubmatch(line)
+	if m == nil || (lang != "c" && lang != "cpp") {
+		return m
+	}
+	// In C, "struct node *make_node(..." and "struct node head;" use a type;
+	// only these continuations declare one.
+	rest := strings.TrimSpace(line[len(m[0]):])
+	if rest == "" || rest == "final" || strings.HasPrefix(rest, "final ") {
+		return m
+	}
+	for _, prefix := range []string{"{", ":", ";", "<", "//", "/*"} {
+		if strings.HasPrefix(rest, prefix) {
+			return m
+		}
+	}
+	return nil
+}
+
+// cStyleDeclaration returns the name of a function defined on line and, for a
+// C++ out-of-class definition, the class that qualifies it.
+func cStyleDeclaration(lang, line string) (string, string) {
+	paren := strings.Index(line, "(")
+	// "=" before the parameters is an initializer or assignment.
+	if paren < 0 || strings.Contains(line[:paren], "=") {
+		return "", ""
+	}
+	m := cStyleMethodRegex.FindStringSubmatch(line)
+	constructor := false
+	if m == nil && lang == "cpp" {
+		m = cppCtorRegex.FindStringSubmatch(line)
+		constructor = m != nil
+	}
+	if m == nil {
+		return "", ""
+	}
+	qualifier := ""
+	if parts := strings.Split(strings.TrimSuffix(m[1], "::"), "::"); m[1] != "" {
+		qualifier = strings.SplitN(parts[len(parts)-1], "<", 2)[0]
+	}
+	if constructor && qualifier != strings.TrimPrefix(m[2], "~") {
+		return "", ""
+	}
+	return qualifier, m[2]
 }
 
 func parseRuby(filePath string, content []byte) *ParseResult {

@@ -43,6 +43,9 @@ const (
 	racyWindow = 2 * time.Second
 	// persistInterval bounds how often background changes are written to disk.
 	persistInterval = 10 * time.Second
+	// parserVersion is raised whenever parsing changes, so persisted entries
+	// for unchanged files are parsed again.
+	parserVersion = 2
 )
 
 var ErrClosed = stderrors.New("indexer is closed")
@@ -330,6 +333,7 @@ func (i *Indexer) processAll(files []string, previous map[string]graph.FileSnaps
 	if workers == 0 {
 		return nil
 	}
+	var dirs sync.Map // per-scan cache for linkedParent
 	jobs := make(chan string)
 	results := make(chan outcome, workers)
 	var wg sync.WaitGroup
@@ -339,7 +343,7 @@ func (i *Indexer) processAll(files []string, previous map[string]graph.FileSnaps
 			defer wg.Done()
 			for rel := range jobs {
 				old, has := previous[rel]
-				results <- i.processFile(rel, old, has)
+				results <- i.processFile(rel, old, has, &dirs)
 			}
 		}()
 	}
@@ -358,7 +362,7 @@ func (i *Indexer) processAll(files []string, previous map[string]graph.FileSnaps
 	return outcomes
 }
 
-func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevious bool) outcome {
+func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevious bool, dirs *sync.Map) outcome {
 	item := outcome{rel: rel}
 	language := detectLanguage(rel)
 	p, ok := i.parsers[language]
@@ -366,12 +370,19 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 		item.status = statusSkipped
 		return item
 	}
+	// Symbolic links are never followed: they can expose secrets such as .env,
+	// or files outside the project.
+	if linkedParent(i.root, rel, dirs) {
+		item.status = statusSkipped
+		return item
+	}
 	abs := filepath.Join(i.root, filepath.FromSlash(rel))
+	current := hasPrevious && previous.ParserVersion == parserVersion
 
 	var content []byte
 	var size, modTime int64
 	for attempt := 0; ; attempt++ {
-		before, err := os.Stat(abs)
+		before, err := os.Lstat(abs)
 		if err != nil {
 			if stderrors.Is(err, os.ErrNotExist) {
 				item.status = statusMissing
@@ -385,7 +396,7 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 			return item
 		}
 		size, modTime = before.Size(), before.ModTime().UnixNano()
-		if hasPrevious && previous.Size == size && previous.ModTime == modTime &&
+		if current && previous.Size == size && previous.ModTime == modTime &&
 			time.Since(before.ModTime()) > racyWindow {
 			item.status, item.file = statusUnchanged, previous
 			return item
@@ -399,7 +410,12 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 			}
 			return item
 		}
-		after, err := os.Stat(abs)
+		after, err := os.Lstat(abs)
+		if err == nil && !after.Mode().IsRegular() {
+			// Replaced by a link while being read; discard what was read.
+			item.status = statusSkipped
+			return item
+		}
 		stable := err == nil && after.Size() == before.Size() && after.ModTime().Equal(before.ModTime())
 		if stable {
 			break
@@ -418,7 +434,7 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 	}
 	digest := sha256.Sum256(content)
 	hash := hex.EncodeToString(digest[:])
-	if hasPrevious && previous.Hash == hash {
+	if current && previous.Hash == hash {
 		updated := previous
 		updated.Size, updated.ModTime = size, modTime
 		item.file = updated
@@ -439,6 +455,8 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 		Imports:  []string{},
 		Exports:  []string{},
 		Symbols:  []graph.Symbol{},
+
+		ParserVersion: parserVersion,
 	}
 	// A parse failure keeps the file searchable by content; it only loses
 	// structure until it parses again.
@@ -446,6 +464,7 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 		file.Imports = append([]string(nil), parsed.Imports...)
 		file.Exports = append([]string(nil), parsed.Exports...)
 		file.Symbols = convertSymbols(rel, parsed.Symbols)
+		file.SubImports = append([]string(nil), parsed.SubImports...)
 	} else if err != nil {
 		logger.Debug("indexing %s without structure: %v", rel, err)
 	}
@@ -457,11 +476,36 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 	return item
 }
 
+// linkedParent reports whether a directory between root and rel is a symbolic
+// link or junction, so that reading rel would not read the path it names.
+// checked caches answers per directory and may be nil.
+func linkedParent(root, rel string, checked *sync.Map) bool {
+	dir := path.Dir(rel)
+	if dir == "." {
+		return false
+	}
+	if checked != nil {
+		if cached, ok := checked.Load(dir); ok {
+			return cached.(bool)
+		}
+	}
+	linked := linkedParent(root, dir, checked)
+	if !linked {
+		info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(dir)))
+		// A missing directory is left to the caller, which reports it missing.
+		linked = err == nil && !info.IsDir()
+	}
+	if checked != nil {
+		checked.Store(dir, linked)
+	}
+	return linked
+}
+
 // installLocked resolves imports for the full file set and swaps in a new graph.
 func (i *Indexer) installLocked(files []graph.FileSnapshot) {
 	resolver := newImportResolver(i.root, files)
 	for index := range files {
-		files[index].Resolved = resolver.resolve(files[index].Path, files[index].Language, files[index].Imports)
+		files[index].Resolved = resolver.resolve(files[index].Path, files[index].Language, files[index].Imports, files[index].SubImports)
 		files[index].RelationshipsResolved = true
 	}
 	next := graph.NewGraph()
@@ -504,7 +548,7 @@ func (i *Indexer) UpdateFiles(paths []string) error {
 			continue
 		}
 		old, has := current[rel]
-		item := i.processFile(rel, old, has)
+		item := i.processFile(rel, old, has, nil)
 		switch item.status {
 		case statusAdded, statusUpdated, statusTouched:
 			current[rel] = item.file

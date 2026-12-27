@@ -71,7 +71,17 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   (cd "${REPO_ROOT}" && go install ./cmd/repoquiver)
 fi
 
-BIN_PATH="$(go env GOPATH)/bin/repoquiver"
+# "go install" writes to GOBIN, or to bin/ under the first GOPATH entry.
+BIN_DIR="$(go env GOBIN)"
+if [[ -z "${BIN_DIR}" ]]; then
+  BIN_DIR="$(go env GOPATH)"
+  case "${BIN_DIR}" in
+    [A-Za-z]:*) BIN_DIR="${BIN_DIR%%;*}" ;; # Windows paths (Git Bash)
+    *) BIN_DIR="${BIN_DIR%%:*}" ;;
+  esac
+  BIN_DIR="${BIN_DIR}/bin"
+fi
+BIN_PATH="${BIN_DIR}/repoquiver"
 if [[ ! -x "${BIN_PATH}" ]] && command -v repoquiver >/dev/null 2>&1; then
   BIN_PATH="$(command -v repoquiver)"
 fi
@@ -83,9 +93,9 @@ if [[ ! -x "${BIN_PATH}" ]] && [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 if [[ "${ACTION}" == "uninstall" ]]; then
-  "${BIN_PATH}" uninstall --project "${PROJECT_DIR}" --harness "${HARNESS}" "${EXTRA_FLAGS[@]}"
+  "${BIN_PATH}" uninstall --project "${PROJECT_DIR}" --harness "${HARNESS}" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 else
-  "${BIN_PATH}" init --project "${PROJECT_DIR}" --harness "${HARNESS}" --transport stdio-go "${EXTRA_FLAGS[@]}"
+  "${BIN_PATH}" init --project "${PROJECT_DIR}" --harness "${HARNESS}" --transport stdio-go ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     "${BIN_PATH}" doctor --project "${PROJECT_DIR}"
   fi

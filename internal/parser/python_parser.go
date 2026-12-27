@@ -20,6 +20,66 @@ type pythonBlock struct {
 	symbolIndex int
 }
 
+// pythonScanner tracks the lexical state that spans lines: an open string,
+// open brackets, and a trailing backslash.
+type pythonScanner struct {
+	quote     string // delimiter of the open string, "" outside strings
+	depth     int
+	backslash bool
+}
+
+// continuing reports whether the next line belongs to the current statement.
+func (s *pythonScanner) continuing() bool {
+	return s.quote != "" || s.depth > 0 || s.backslash
+}
+
+// scan advances over one line and returns its length without any comment.
+func (s *pythonScanner) scan(line string) int {
+	end := len(line)
+scanning:
+	for index := 0; index < len(line); index++ {
+		c := line[index]
+		if s.quote != "" {
+			if c == '\\' {
+				index++
+			} else if strings.HasPrefix(line[index:], s.quote) {
+				index += len(s.quote) - 1
+				s.quote = ""
+			}
+			continue
+		}
+		switch c {
+		case '#':
+			end = index
+			break scanning
+		case '"', '\'':
+			s.quote = line[index : index+1]
+			if triple := strings.Repeat(s.quote, 3); strings.HasPrefix(line[index:], triple) {
+				s.quote = triple
+				index += 2
+			}
+		case '(', '[', '{':
+			s.depth++
+		case ')', ']', '}':
+			if s.depth > 0 {
+				s.depth--
+			}
+		}
+	}
+	continued := end == len(line) && strings.HasSuffix(line, `\`)
+	if len(s.quote) == 1 && !continued {
+		s.quote = "" // unterminated single-quoted string
+	}
+	s.backslash = continued && s.quote == ""
+	return end
+}
+
+// startsDefinition reports whether a trimmed line opens a class or function.
+func startsDefinition(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "class ") ||
+		strings.HasPrefix(trimmed, "async def ")
+}
+
 func (p *PythonParser) ParseFile(path string) (*ParseResult, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -47,6 +107,24 @@ func (p *PythonParser) ParseSource(path string, content []byte) (*ParseResult, e
 		if imported != "" && !seenImports[imported] {
 			seenImports[imported] = true
 			result.Imports = append(result.Imports, imported)
+		}
+	}
+	seenSubImports := make(map[string]bool)
+	// addName records one name from `from module import name`. Relative
+	// dot-only imports name modules; otherwise the name may be a submodule.
+	addName := func(module, clause string) {
+		name := strings.TrimSpace(strings.SplitN(clause, " as ", 2)[0])
+		name = strings.TrimSpace(strings.Trim(strings.TrimSuffix(name, `\`), "()"))
+		if module == "" || name == "" || name == "*" {
+			return
+		}
+		if strings.Trim(module, ".") == "" {
+			addImport(module + name)
+			return
+		}
+		if sub := module + "." + name; !seenSubImports[sub] {
+			seenSubImports[sub] = true
+			result.SubImports = append(result.SubImports, sub)
 		}
 	}
 	addExport := func(name string) {
@@ -77,12 +155,21 @@ func (p *PythonParser) ParseSource(path string, content []byte) (*ParseResult, e
 	}
 
 	lastCodeLine := 0
+	var scanner pythonScanner
 	inParenImport := false
 	parenImportModule := ""
 
 	for index, rawLine := range lines {
 		trimmed := strings.TrimSpace(rawLine)
 		lineNumber := index + 1
+		// A definition at column 0 cannot sit inside brackets, so recover from
+		// an unbalanced one rather than swallowing the rest of the file.
+		if scanner.quote == "" && scanner.depth > 0 && startsDefinition(rawLine) {
+			scanner = pythonScanner{}
+			inParenImport = false
+		}
+		continuation := scanner.continuing()
+		scanner.scan(rawLine)
 		if inParenImport {
 			clean := trimmed
 			if cut := strings.Index(clean, "#"); cut >= 0 {
@@ -90,17 +177,20 @@ func (p *PythonParser) ParseSource(path string, content []byte) (*ParseResult, e
 			}
 			closing := strings.Contains(clean, ")")
 			clean = strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(clean, ")")), ",")
-			if parenImportModule != "" && strings.Trim(parenImportModule, ".") == "" {
-				for _, part := range strings.Split(clean, ",") {
-					name := strings.TrimSpace(strings.SplitN(part, " as ", 2)[0])
-					if name != "" && name != "*" {
-						addImport(parenImportModule + name)
-					}
-				}
+			for _, part := range strings.Split(clean, ",") {
+				addName(parenImportModule, part)
 			}
 			if closing {
 				inParenImport = false
 				parenImportModule = ""
+			}
+			continue
+		}
+		// The inside of a string or bracket is part of the statement above: it
+		// cannot close a block or define a symbol.
+		if continuation {
+			if trimmed != "" {
+				lastCodeLine = lineNumber
 			}
 			continue
 		}
@@ -145,13 +235,9 @@ func (p *PythonParser) ParseSource(path string, content []byte) (*ParseResult, e
 					rhs = strings.TrimPrefix(rhs, "(")
 				}
 				rhs = strings.Trim(rhs, "()")
-				if module != "" && strings.Trim(module, ".") == "" {
-					for _, imported := range strings.Split(rhs, ",") {
-						name := strings.TrimSpace(strings.SplitN(imported, " as ", 2)[0])
-						if name != "" && name != "*" {
-							addImport(module + name)
-						}
-					}
+				rhs = strings.SplitN(rhs, "#", 2)[0]
+				for _, imported := range strings.Split(rhs, ",") {
+					addName(module, imported)
 				}
 			}
 		}
@@ -235,17 +321,18 @@ func pythonIndent(raw string) int {
 	return indent
 }
 
+// pythonHeaderSignature joins the lines of a def or class statement and
+// returns the index of its last line.
 func pythonHeaderSignature(lines []string, start int) (string, int) {
 	var parts []string
+	var scanner pythonScanner
 	end := start
-	for i := start; i < len(lines) && i < start+6; i++ {
+	for i := start; i < len(lines) && i < start+40; i++ {
 		t := strings.TrimSpace(lines[i])
-		if cut := strings.Index(t, "#"); cut >= 0 {
-			t = strings.TrimSpace(t[:cut])
-		}
-		parts = append(parts, t)
+		t = strings.TrimSpace(t[:scanner.scan(t)])
+		parts = append(parts, strings.TrimSuffix(t, `\`))
 		end = i
-		if strings.HasSuffix(t, ":") {
+		if !scanner.continuing() {
 			break
 		}
 	}

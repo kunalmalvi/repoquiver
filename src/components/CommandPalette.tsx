@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Compass, FileCode2, Search, Wrench, X } from 'lucide-react';
 import type { McpToolDefinition } from '../lib/mcpClient';
 import type { ParsedProjectFile } from '../utils/mcpParsers';
+import { useDialogFocus } from '../lib/useDialogFocus';
 
 export interface PaletteNavItem {
   id: string;
@@ -18,6 +19,7 @@ interface CommandPaletteProps {
   onSelectSection: (sectionId: string) => void;
   onSelectFile: (filePath: string) => void;
   onInspectImpact: (filePath: string) => void;
+  onSelectTool: (toolName: string) => void;
 }
 
 interface PaletteEntry {
@@ -28,6 +30,7 @@ interface PaletteEntry {
   badge?: string;
   filePath?: string;
   sectionId?: string;
+  toolName?: string;
 }
 
 function matchScore(haystack: string, query: string): number {
@@ -55,16 +58,18 @@ export function CommandPalette({
   onSelectSection,
   onSelectFile,
   onInspectImpact,
+  onSelectTool,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useDialogFocus<HTMLDivElement>(open, onClose);
 
   useEffect(() => {
     if (open) {
       setQuery('');
       setActiveIndex(0);
-      requestAnimationFrame(() => inputRef.current?.focus());
     }
   }, [open]);
 
@@ -121,7 +126,7 @@ export function CommandPalette({
             title: tool.name,
             subtitle: tool.description ?? 'MCP tool',
             badge: 'MCP Tool',
-            sectionId: 'catalog',
+            toolName: tool.name,
             score,
           });
         }
@@ -136,6 +141,10 @@ export function CommandPalette({
     setActiveIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    listRef.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [activeIndex, results]);
+
   if (!open) return null;
 
   function activate(entry: PaletteEntry, shiftKey = false) {
@@ -145,6 +154,8 @@ export function CommandPalette({
       } else {
         onSelectFile(entry.filePath);
       }
+    } else if (entry.toolName) {
+      onSelectTool(entry.toolName);
     } else if (entry.sectionId) {
       onSelectSection(entry.sectionId);
     }
@@ -152,10 +163,7 @@ export function CommandPalette({
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown') {
       e.preventDefault();
       setActiveIndex((prev) => (results.length > 0 ? (prev + 1) % results.length : 0));
     } else if (e.key === 'ArrowUp') {
@@ -163,7 +171,8 @@ export function CommandPalette({
       setActiveIndex((prev) =>
         results.length > 0 ? (prev - 1 + results.length) % results.length : 0
       );
-    } else if (e.key === 'Enter' && results[activeIndex]) {
+    } else if (e.key === 'Enter' && e.target === inputRef.current && results[activeIndex]) {
+      // Enter on a focused button must do what that button says.
       e.preventDefault();
       activate(results[activeIndex], e.shiftKey);
     }
@@ -171,6 +180,7 @@ export function CommandPalette({
 
   return (
     <div
+      ref={dialogRef}
       className="fixed inset-0 z-50 flex items-start justify-center bg-slate-900/40 px-4 pt-[12vh]"
       role="dialog"
       aria-modal="true"
@@ -191,6 +201,7 @@ export function CommandPalette({
           </label>
           <input
             ref={inputRef}
+            data-autofocus
             id="quick-jump-input"
             type="text"
             value={query}
@@ -208,7 +219,7 @@ export function CommandPalette({
           </button>
         </div>
 
-        <div className="max-h-80 overflow-y-auto divide-y divide-slate-100">
+        <div ref={listRef} className="max-h-80 overflow-y-auto divide-y divide-slate-100">
           {results.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-slate-500">
               No matching files, views, or tools for "{query}".
@@ -222,6 +233,7 @@ export function CommandPalette({
                 <button
                   key={entry.key}
                   type="button"
+                  data-active={selected}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={(e) => activate(entry, e.shiftKey)}
                   className={`flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors ${
