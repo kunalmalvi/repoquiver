@@ -22,6 +22,6 @@
 - Add `tsconfig.json` path-alias resolution (`paths` / `baseUrl`) in `internal/parser/js_parser.go`.
 
 ### v2.0.0 — Expanded Tier 1 AST & Optional Embeddings
-- Integrate optional Tree-sitter grammars for TypeScript, JavaScript, Python, and Rust to promote them from Tier 2 to Tier 1 AST accuracy.
+- Type-aware references (LSP) and Tree-sitter grammars for Java and C/C++. Tree-sitter parsing for TypeScript, JavaScript, Python, and Rust shipped in v1.7.0.
 - Add pluggable local embedding adapter interface for optional hybrid dense + BM25 search while keeping zero-dependency BM25 + concept expansion as the default.
 - Add `go test -bench=.` performance regression tracking in CI across small, medium, and monorepo fixtures.

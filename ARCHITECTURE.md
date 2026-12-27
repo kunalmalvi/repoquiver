@@ -19,7 +19,7 @@ The React/TypeScript web workbench (`server.ts`, `server/`, `src/`) is retained 
           |  cmd/repoquiver     |
           |  ├─ internal/mcp    |  40 tools · 5 live resources · 3 workflow prompts
           |  ├─ internal/indexer|  16-lang discovery, secret denylist, import graph, cycles
-          |  ├─ internal/parser |  Tier 1 Go AST · Tier 2 TS/JS/Py/Rust · Tier 3 generic
+          |  ├─ internal/parser |  Tier 1 Go AST · Tier 2 Tree-sitter TS/JS/Py/Rust · Tier 3 generic
           |  ├─ internal/graph  |  Directed import graph & personalized PageRank
           |  ├─ internal/search |  BM25 lexical search & concept expansion
           |  ├─ internal/context|  Token-budgeted (~chars/4) context packer
@@ -66,7 +66,7 @@ The React/TypeScript web workbench (`server.ts`, `server/`, `src/`) is retained 
 | Tier | Languages | Parser Implementation | Honest Limitations |
 |------|-----------|-----------------------|--------------------|
 | **Tier 1 (Compiler AST)** | Go (`.go`) | Standard library `go/parser` + `go/ast` | Syntax-level AST; does not run full `go/types` cross-package type inference |
-| **Tier 2 (Specialized Extractors)** | TypeScript, JavaScript, Python, Rust | Dedicated parsers (`js_parser.go`, `python_parser.go`, `rust_parser.go`) + `tsconfig.json` alias resolution | Structural/regex-driven; complex macros, dynamic imports, or metaprogramming may be missed |
+| **Tier 2 (Syntax Tree)** | TypeScript, JavaScript, Python, Rust | Tree-sitter grammars on the pure-Go `gotreesitter` runtime (`ast_*.go`) + `tsconfig.json` alias resolution | Syntax only, no type checking; line-based fallback for files with syntax errors |
 | **Tier 3 (Generic Heuristics)** | Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL | `generic_parser.go` regex/line rules | Best-effort symbol and import extraction; not compiler-grade |
 
 See [docs/engineering/language-support-matrix.md](docs/engineering/language-support-matrix.md) for the complete breakdown.

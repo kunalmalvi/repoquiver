@@ -37,6 +37,12 @@ func (p *RustParser) ParseFile(path string) (*ParseResult, error) {
 }
 
 func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, error) {
+	extract := func(t *syntaxTree) *ParseResult { return extractRust(t, path) }
+	return parseWithSyntax(path, content, extract, p.parseLines)
+}
+
+// parseLines is the line-based fallback for input the grammar cannot finish.
+func (p *RustParser) parseLines(path string, content []byte) (*ParseResult, error) {
 	result := &ParseResult{
 		File:     path,
 		Language: "rust",
@@ -396,8 +402,4 @@ func FindRustProjectRoot(path string) (string, error) {
 		return FindRustProjectRoot(parent)
 	}
 	return "", fmt.Errorf("no Rust project root found (no Cargo.toml)")
-}
-
-func ParseRustWithAST(path string) (*ParseResult, error) {
-	return nil, fmt.Errorf("AST parsing not implemented, using regex")
 }

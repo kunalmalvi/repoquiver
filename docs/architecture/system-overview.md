@@ -9,7 +9,7 @@ RepoQuiver is a single-binary, local-first codebase intelligence MCP server writ
 | `cmd/repoquiver` | CLI entrypoint (`serve`, `init`, `uninstall`, `sync`, `doctor`), flag/env/YAML config resolution, stdio MCP lifecycle |
 | `internal/mcp` | JSON-RPC 2.0 MCP server exposing 40 tools, 5 live resources, and 3 workflow prompts, plus path/secret guards and sync history |
 | `internal/indexer` | Workspace discovery, `.gitignore` & secret denylist filtering, parallel worker indexing, local import resolution, DFS import cycle detection |
-| `internal/parser` | Tier 1 Go compiler AST (`go/ast`), Tier 2 TS/JS/Python/Rust structural extractors, Tier 3 generic language extractors |
+| `internal/parser` | Tier 1 Go compiler AST (`go/ast`), Tier 2 TS/JS/Python/Rust Tree-sitter syntax trees, Tier 3 generic language extractors |
 | `internal/graph` | Directed dependency graph (`File -> Dependency`), reverse adjacency lookup, and iterative PageRank centrality |
 | `internal/smartsearch` | BM25 lexical search, weighted concept expansion (`semantic_search`), heuristic static pattern checks with `[REDACTED]` secret redaction |
 | `internal/context` | Token-budgeted (`~4 chars/token` heuristic) context packing across full file, symbol excerpt, and outline tiers |

@@ -13,7 +13,8 @@ Every capability listed below reflects **verified, implemented behavior** in the
 | **Indexing** | Embedded Persistent Storage | BadgerDB (`.repoquiver/`) | Proxied | Explicitly reports degraded memory-only mode if lock fails |
 | **Indexing** | Live Filesystem Watching | `fsnotify` (recursive, debounced, 16 languages) | Proxied | Bounded event queue + automatic rescan reconciliation on overflow |
 | **Parsing** | Go AST extraction | `go/parser` + `go/ast` (Tier 1) | Proxied | Exact AST signatures, doc comments, receivers, ranges in Go core |
-| **Parsing** | JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, SQL, Proto, GraphQL | Regex / brace-tracking (Tier 2–3) | Proxied | See `language-support-matrix.md` |
+| **Parsing** | JS/TS, Python, Rust | Tree-sitter (Tier 2) | Proxied | See `language-support-matrix.md` |
+| **Parsing** | Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, SQL, Proto, GraphQL | Regex / brace-tracking (Tier 3) | Proxied | See `language-support-matrix.md` |
 | **Graph** | Local import resolution & PageRank repo map | Implemented | Proxied | Transitive dependency & dependent traversal |
 | **Graph** | Circular import cycle detection | Implemented (`FindImportCycles`) | Proxied | Included in `repoquiver://audit` and `sync_after_edit` |
 | **Search** | BM25 lexical + identifier + glob + RE2 regex | Implemented | Proxied | Enclosing symbol tagged on matched lines |
@@ -26,7 +27,7 @@ Every capability listed below reflects **verified, implemented behavior** in the
 
 ## Roadmap / Explicitly Not Yet Implemented
 
-- **Tree-sitter / LSP Tier 1 parsers** for TypeScript, Python, Rust, and Java (planned for v2.0 in Go core).
+- **Type-aware (LSP) analysis** and syntax trees for Java (planned).
 - **Optional local vector-embedding search adapter** behind an opt-in interface (currently `semantic_search` is zero-dependency concept-expanded lexical search).
 - **Exact model-specific BPE tokenizers** (currently fast zero-dependency `chars/4` approximation).
 - **Native Go HTTP transport flag (`--http`)** directly inside `cmd/repoquiver` without the optional Node bridge.

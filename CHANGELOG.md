@@ -4,6 +4,20 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-27
+
+### Changed
+- JavaScript, TypeScript, Python and Rust are parsed from Tree-sitter syntax trees (pure-Go `gotreesitter`, so binaries remain CGO-free). Line-based parsing remains as the fallback for files with syntax errors.
+- `find_references` uses the same trees to skip comments and string literals.
+- Existing indexes are re-parsed once after upgrading.
+
+### Added
+- Rust items inside macros such as `cfg_rt! { ... }`, `macro_rules!` definitions and associated types.
+- `.pyi` stub files.
+
+### Fixed
+- Local variables inside loops and conditionals, and names from minified bundles, are no longer listed as symbols.
+
 ## [1.6.0] - 2026-12-27
 
 ### Security

@@ -221,7 +221,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion
   | repoquiver --project /path/to/your/repo
 ```
 
-Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.6.0"}` and **40** registered tools, **5** live resources, and **3** workflow prompts.
+Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.7.0"}` and **40** registered tools, **5** live resources, and **3** workflow prompts.
 
 ---
 

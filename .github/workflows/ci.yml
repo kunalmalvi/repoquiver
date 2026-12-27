@@ -64,7 +64,10 @@ jobs:
           if [ "${RUNNER_OS:-}" = "Windows" ]; then
             BIN=./repoquiver.exe
           fi
-          go build -o "$BIN" ./cmd/repoquiver
+          # Release builds embed only these grammars.
+          TAGS="grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust"
+          go test -count=1 -tags "$TAGS" ./internal/parser/
+          go build -tags "$TAGS" -o "$BIN" ./cmd/repoquiver
           "$BIN" --version
           test "$("$BIN" --list-tools | wc -l | tr -d ' \r')" = "40"
           "$BIN" doctor --project . --json >/dev/null

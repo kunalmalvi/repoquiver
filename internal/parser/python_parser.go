@@ -89,6 +89,12 @@ func (p *PythonParser) ParseFile(path string) (*ParseResult, error) {
 }
 
 func (p *PythonParser) ParseSource(path string, content []byte) (*ParseResult, error) {
+	extract := func(t *syntaxTree) *ParseResult { return extractPython(t, path) }
+	return parseWithSyntax(path, content, extract, p.parseLines)
+}
+
+// parseLines is the line-based fallback for input the grammar cannot finish.
+func (p *PythonParser) parseLines(path string, content []byte) (*ParseResult, error) {
 	result := &ParseResult{
 		File:     path,
 		Language: "python",
@@ -377,7 +383,7 @@ func pythonDocstring(lines []string, start int) string {
 }
 
 func (p *PythonParser) SupportedExtensions() []string {
-	return []string{".py"}
+	return []string{".py", ".pyi"}
 }
 
 func isPythonConstant(name string) bool {

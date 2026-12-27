@@ -78,6 +78,12 @@ type FileSnapshot struct {
 	// SubImports lists names that may be modules rather than symbols, such as
 	// "app.models" for `from app import models`. They link only on an exact match.
 	SubImports []string `json:"sub_imports,omitempty"`
+	// Lexed reports that NonCode holds the positions of all comments and
+	// literal text, as start and end byte offsets in pairs.
+	Lexed   bool     `json:"lexed,omitempty"`
+	NonCode []uint32 `json:"non_code,omitempty"`
+	// Degraded marks an entry to be parsed again by the next process.
+	Degraded bool `json:"degraded,omitempty"`
 	// ParserVersion records which parser produced this entry, so a persisted
 	// index is parsed again after the parsers change.
 	ParserVersion int `json:"parser_version,omitempty"`
@@ -153,6 +159,9 @@ func (g *Graph) addFileNodeLocked(file FileSnapshot) {
 			"mod_time":       file.ModTime,
 			"sub_imports":    append([]string(nil), file.SubImports...),
 			"parser_version": file.ParserVersion,
+			"lexed":          file.Lexed,
+			"degraded":       file.Degraded,
+			"non_code":       append([]uint32(nil), file.NonCode...),
 		},
 	}
 	g.nodes[nodeID] = node
@@ -386,6 +395,9 @@ func fileSnapshotFromNode(node *Node, resolved []string, relationshipsResolved b
 	file.ModTime, _ = node.Metadata["mod_time"].(int64)
 	file.SubImports, _ = node.Metadata["sub_imports"].([]string)
 	file.ParserVersion, _ = node.Metadata["parser_version"].(int)
+	file.Lexed, _ = node.Metadata["lexed"].(bool)
+	file.Degraded, _ = node.Metadata["degraded"].(bool)
+	file.NonCode, _ = node.Metadata["non_code"].([]uint32)
 	return file
 }
 
@@ -399,6 +411,8 @@ func cloneNode(node *Node) *Node {
 		switch typed := value.(type) {
 		case []string:
 			clone.Metadata[key] = append([]string(nil), typed...)
+		case []uint32:
+			clone.Metadata[key] = append([]uint32(nil), typed...)
 		case []Symbol:
 			clone.Metadata[key] = append([]Symbol(nil), typed...)
 		default:
