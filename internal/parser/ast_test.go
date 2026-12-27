@@ -1,0 +1,210 @@
+package parser
+
+import (
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// describe renders symbols as kind:Parent.name:start-end in source order.
+func describe(t *testing.T, path, source string) (string, *ParseResult) {
+	t.Helper()
+	result, err := ForLanguage(DetectLanguage(path)).ParseSource(path, []byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ParseError != "" {
+		t.Fatalf("unexpected parse error: %s", result.ParseError)
+	}
+	out := []string{}
+	for _, s := range result.Symbols {
+		name := s.Name
+		if s.Parent != "" {
+			name = s.Parent + "." + name
+		}
+		out = append(out, s.Type+":"+name)
+	}
+	return strings.Join(out, " "), result
+}
+
+func sorted(values []string) []string {
+	out := append([]string(nil), values...)
+	sort.Strings(out)
+	return out
+}
+
+func TestSyntaxTreeIsUsedForEveryGrammar(t *testing.T) {
+	for _, path := range []string{"a.js", "a.jsx", "a.ts", "a.tsx", "a.py", "a.rs"} {
+		parsed := parseSyntax(path, []byte("\n"))
+		if parsed == nil {
+			t.Fatalf("%s: no syntax tree", path)
+		}
+		parsed.release()
+	}
+}
+
+func TestTypeScriptSyntax(t *testing.T) {
+	source := `import def, { a as b } from "./x";
+export * from "./z";
+export { q, r as s } from './q';
+const fs = require("fs");
+/** Doc for A. */
+export default abstract class A<T extends Map<string, number>> {
+  private cache = new Map();
+  handle = async (e: Event): Promise<void> => { await import("./lazy"); };
+  static #secret(): void {}
+  abstract run(): void;
+}
+export interface I { m(): void }
+export type U = "a" | "b";
+export enum E { A, B }
+export const fn = async <T,>(x: T): Promise<T> => x;
+export namespace N { export function inner() {} }
+module.exports.extra = 1;
+const text = "function notReal() {}";
+function outer() { const local = 1; const nested = () => local; }
+`
+	got, result := describe(t, "a.ts", source)
+	want := "variable:fs class:A method:A.handle method:A.#secret method:A.run interface:I type:U type:E " +
+		"function:fn function:inner export:extra variable:text function:outer function:nested"
+	if got != want {
+		t.Fatalf("symbols\ngot  %s\nwant %s", got, want)
+	}
+	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{"./lazy", "./q", "./x", "./z", "fs"}) {
+		t.Fatalf("imports %v", imports)
+	}
+	if exports := sorted(result.Exports); !reflect.DeepEqual(exports, []string{"A", "E", "I", "U", "extra", "fn", "inner", "q", "s"}) {
+		t.Fatalf("exports %v", exports)
+	}
+	class := result.Symbols[1]
+	if class.Doc != "Doc for A." || !class.Exported || class.Location.Line != 6 || class.Location.EndLine != 11 {
+		t.Fatalf("class metadata %+v", class)
+	}
+	if result.Symbols[3].Exported {
+		t.Fatal("a #private method must not be exported")
+	}
+}
+
+func TestTSXSyntax(t *testing.T) {
+	source := `export function View({ items }: Props) {
+  return <ul>{items.map(i => <li key={i}>it's {i}</li>)}</ul>;
+}
+export const Other = () => <View items={[]} />;
+`
+	got, _ := describe(t, "v.tsx", source)
+	if want := "function:View function:Other"; got != want {
+		t.Fatalf("got %s want %s", got, want)
+	}
+}
+
+func TestPythonSyntax(t *testing.T) {
+	source := `import os, sys as system
+from . import models
+from ..pkg import a as b, c
+MAX: int = 3
+
+@decorator(1)
+class Repo(Base):
+    """Repo doc."""
+    LIMIT = 2
+
+    async def save(self, item) -> None:
+        def inner():
+            pass
+
+    if True:
+        def conditional(self): pass
+
+try:
+    def guarded():
+        pass
+except ImportError:
+    pass
+`
+	got, result := describe(t, "m.py", source)
+	want := "constant:MAX class:Repo async_method:Repo.save function:inner method:Repo.conditional function:guarded"
+	if got != want {
+		t.Fatalf("symbols\ngot  %s\nwant %s", got, want)
+	}
+	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{"..pkg", ".", ".models", "os", "sys"}) {
+		t.Fatalf("imports %v", imports)
+	}
+	if subs := sorted(result.SubImports); !reflect.DeepEqual(subs, []string{"..pkg.a", "..pkg.c"}) {
+		t.Fatalf("sub imports %v", subs)
+	}
+	if exports := sorted(result.Exports); !reflect.DeepEqual(exports, []string{"MAX", "Repo", "guarded"}) {
+		t.Fatalf("exports %v", exports)
+	}
+	if repo := result.Symbols[1]; repo.Doc != "Repo doc." || repo.Location.Line != 7 || repo.Location.EndLine != 16 {
+		t.Fatalf("class metadata %+v", repo)
+	}
+}
+
+func TestRustSyntax(t *testing.T) {
+	source := `use crate::a::{self, b::c, d as e};
+mod other;
+pub(crate) mod inline { use super::*; pub fn x() {} }
+/// Doc.
+#[derive(Debug)]
+pub struct S<'a> { f: &'a str }
+pub enum E { A }
+pub trait T { fn req(&self); }
+impl<'a> T for S<'a> { fn req(&self) {} }
+impl S<'_> { pub const C: u8 = 1; pub async unsafe fn go() {} }
+macro_rules! m { () => {} }
+extern "C" { fn ext(); }
+`
+	got, result := describe(t, "l.rs", source)
+	want := "function:x struct:S enum:E trait:T method:T.req method:S.req constant:S.C method:S.go macro:m function:ext"
+	if got != want {
+		t.Fatalf("symbols\ngot  %s\nwant %s", got, want)
+	}
+	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{"crate::a", "crate::a::b::c", "crate::a::d", "mod:other", "self::*"}) {
+		t.Fatalf("imports %v", imports)
+	}
+	if s := result.Symbols[1]; s.Doc != "Doc." || !s.Exported || s.Signature != "pub struct S<'a>" {
+		t.Fatalf("struct metadata %+v", s)
+	}
+}
+
+func TestSyntaxErrorsStillYieldSymbols(t *testing.T) {
+	result, err := NewPythonParser().ParseSource("m.py", []byte("def broken(:\n    pass\n\ndef fine():\n    pass\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ParseError == "" {
+		t.Fatal("expected the syntax error to be reported")
+	}
+	if !strings.Contains(symbolNames(result), "fine") {
+		t.Fatalf("symbols %v", result.Symbols)
+	}
+}
+
+func TestCodeOnlyKeepsOnlyCode(t *testing.T) {
+	cases := map[string]string{
+		"a.ts": "const a = `x ${used(1)} y`; // used\nconst b = 'used'; const r = /used/;\n",
+		"a.py": "a = f\"x {used(1)} y\"  # used\nb = \"\"\"\nused\n\"\"\"\n",
+		"a.rs": "fn f<'used>() { let a = \"used\"; /* used */ used(1); }\n",
+	}
+	for path, source := range cases {
+		code, ok := CodeOnly(path, []byte(source))
+		if !ok {
+			t.Fatalf("%s: not parsed", path)
+		}
+		if len(code) != len(source) || strings.Count(code, "\n") != strings.Count(source, "\n") {
+			t.Fatalf("%s: positions moved", path)
+		}
+		if got := strings.Count(code, "used"); got != 1 {
+			t.Fatalf("%s: %d occurrences left in %q", path, got, code)
+		}
+	}
+}
+
+func symbolNames(result *ParseResult) string {
+	names := []string{}
+	for _, s := range result.Symbols {
+		names = append(names, s.Name)
+	}
+	return strings.Join(names, " ")
+}

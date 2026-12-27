@@ -8,9 +8,8 @@ import (
 	"strings"
 )
 
-// JSParser extracts structure from JavaScript and TypeScript with line-based
-// patterns. It handles ES modules, CommonJS, multi-line imports, exported and
-// local declarations, and class methods; it is not a full parser.
+// JSParser extracts ES module and CommonJS imports, exports, declarations, and
+// class methods from JavaScript and TypeScript.
 type JSParser struct{}
 
 func NewJSParser() *JSParser {
@@ -49,6 +48,12 @@ func (p *JSParser) ParseFile(path string) (*ParseResult, error) {
 }
 
 func (p *JSParser) ParseSource(path string, content []byte) (*ParseResult, error) {
+	extract := func(t *syntaxTree) *ParseResult { return extractJS(t, path) }
+	return parseWithSyntax(path, content, extract, p.parseLines)
+}
+
+// parseLines is the line-based fallback for input the grammar cannot finish.
+func (p *JSParser) parseLines(path string, content []byte) (*ParseResult, error) {
 	result := &ParseResult{
 		File:     path,
 		Language: detectJSType(path),

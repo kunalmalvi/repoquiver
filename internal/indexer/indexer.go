@@ -45,7 +45,7 @@ const (
 	persistInterval = 10 * time.Second
 	// parserVersion is raised whenever parsing changes, so persisted entries
 	// for unchanged files are parsed again.
-	parserVersion = 2
+	parserVersion = 3
 )
 
 var ErrClosed = stderrors.New("indexer is closed")
