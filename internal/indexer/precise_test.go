@@ -87,7 +87,8 @@ func TestNameMatchesStayWhenTheServerCannotAnswer(t *testing.T) {
 	} {
 		index.SetReferenceProvider(provider)
 		result := index.FindReferences(ReferenceOptions{Symbol: "A.Close"})
-		if got := places(result.References); got != "use.go:4 use.go:5 web.py:2" {
+		// By name alone, the other definition of Close shows up too.
+		if got := places(result.References); got != "b.go:5 use.go:4 use.go:5 web.py:2" {
 			t.Fatalf("%s: %s", name, got)
 		}
 		if len(result.Engines) != 0 || !strings.Contains(strings.Join(result.Notes, " "), name) {
