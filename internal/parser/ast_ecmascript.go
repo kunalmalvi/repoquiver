@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"bytes"
 	"strings"
 
 	ts "github.com/odvcencio/gotreesitter"
@@ -32,18 +33,33 @@ func extractJS(t *syntaxTree, path string) *ParseResult {
 
 // symbol records a declaration. outer is the statement that carries the doc
 // comment and `export` keyword, n the declaration itself.
-func (w jsWalker) symbol(name, kind, parent string, exported bool, outer, n, body *ts.Node) {
+func (w jsWalker) symbol(nameNode *ts.Node, kind, parent string, exported bool, outer, n, body *ts.Node) {
 	if outer == nil {
 		outer = n
 	}
 	w.addSymbol(Symbol{
-		Name:      name,
+		Name:      w.text(nameNode),
 		Type:      kind,
 		Parent:    parent,
 		Exported:  exported,
-		Signature: w.header(outer, body),
+		Signature: w.signature(outer, nameNode, body),
 		Doc:       leadingDocComment(w.lines, startLine(outer)-1, "//"),
-	}, n)
+	}, n, nameNode)
+}
+
+// signature starts on the line of the name, so decorators do not crowd out the
+// declaration.
+func (w jsWalker) signature(outer, name, body *ts.Node) string {
+	start, end := outer.StartByte(), outer.EndByte()
+	if name != nil {
+		if lineStart := uint32(bytes.LastIndexByte(w.src[:name.StartByte()], '\n') + 1); lineStart > start {
+			start = lineStart
+		}
+	}
+	if body != nil && body.StartByte() > start {
+		end = body.StartByte()
+	}
+	return normalizeSignature(string(w.src[start:end]))
 }
 
 func (w jsWalker) walkChildren(n *ts.Node, scope jsScope) {
@@ -68,25 +84,25 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 		w.export(n, scope)
 
 	case "function_declaration", "generator_function_declaration", "function_signature":
-		name := w.text(w.field(n, "name"))
+		name := w.field(n, "name")
 		body := w.field(n, "body")
 		w.symbol(name, "function", "", scope.exported, scope.outer, n, body)
 		if scope.exported {
-			w.addExport(name)
+			w.addExport(w.text(name))
 		}
 		w.walk(body, jsScope{local: true})
 
 	case "class_declaration", "abstract_class_declaration", "class":
-		name := w.text(w.field(n, "name"))
+		name := w.field(n, "name")
 		body := w.field(n, "body")
 		w.symbol(name, "class", "", scope.exported, scope.outer, n, body)
 		if scope.exported {
-			w.addExport(name)
+			w.addExport(w.text(name))
 		}
-		w.walkChildren(body, jsScope{class: name, local: scope.local})
+		w.walkChildren(body, jsScope{class: w.text(name), local: scope.local})
 
 	case "interface_declaration", "type_alias_declaration", "enum_declaration":
-		name := w.text(w.field(n, "name"))
+		name := w.field(n, "name")
 		kind := "type"
 		body := w.field(n, "body")
 		if w.kind(n) == "interface_declaration" {
@@ -94,7 +110,7 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 		}
 		w.symbol(name, kind, "", scope.exported, scope.outer, n, body)
 		if scope.exported {
-			w.addExport(name)
+			w.addExport(w.text(name))
 		}
 
 	case "lexical_declaration", "variable_declaration":
@@ -103,8 +119,8 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 	case "method_definition", "abstract_method_signature", "method_signature":
 		body := w.field(n, "body")
 		if scope.class != "" {
-			name := w.text(w.field(n, "name"))
-			w.symbol(name, "method", scope.class, !w.isPrivate(n, name), nil, n, body)
+			name := w.field(n, "name")
+			w.symbol(name, "method", scope.class, !w.isPrivate(n, w.text(name)), nil, n, body)
 		}
 		w.walk(body, jsScope{local: true})
 
@@ -115,7 +131,7 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 		}
 		value := w.field(n, "value")
 		if scope.class != "" && w.isFunctionValue(value) {
-			w.symbol(w.text(name), "method", scope.class, !w.isPrivate(n, w.text(name)), nil, n, w.field(value, "body"))
+			w.symbol(name, "method", scope.class, !w.isPrivate(n, w.text(name)), nil, n, w.field(value, "body"))
 		}
 		w.walk(value, jsScope{local: true})
 
@@ -201,7 +217,7 @@ func (w jsWalker) variables(n *ts.Node, scope jsScope) {
 			if len(declarators) > 1 {
 				at = d
 			}
-			w.symbol(w.text(name), kind, "", scope.exported, outer, at, body)
+			w.symbol(name, kind, "", scope.exported, outer, at, body)
 			if scope.exported {
 				w.addExport(w.text(name))
 			}
@@ -218,8 +234,8 @@ func (w jsWalker) commonJSExport(n *ts.Node, scope jsScope) {
 	if object := w.text(w.field(left, "object")); object != "exports" && object != "module.exports" {
 		return
 	}
-	name := w.text(w.field(left, "property"))
-	w.addExport(name)
+	name := w.field(left, "property")
+	w.addExport(w.text(name))
 	w.symbol(name, "export", "", true, scope.outer, n, w.field(w.field(n, "right"), "body"))
 }
 

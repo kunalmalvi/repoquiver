@@ -84,7 +84,7 @@ func (w rustWalker) declare(n *ts.Node, kind string, scope rustScope, useBody bo
 	exported := w.isPublic(n)
 	signature := strings.TrimSuffix(w.header(n, body), ";")
 	w.addSymbol(Symbol{Name: name, Type: kind, Parent: scope.parent, Exported: exported,
-		Signature: signature, Doc: leadingDocComment(w.lines, startLine(n)-1, "///", "//")}, n)
+		Signature: signature, Doc: leadingDocComment(w.lines, startLine(n)-1, "///", "//")}, n, w.field(n, "name"))
 	if exported && scope.parent == "" {
 		w.addExport(name)
 	}

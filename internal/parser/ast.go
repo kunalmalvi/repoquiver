@@ -180,11 +180,17 @@ func (b *builder) addExport(name string) {
 	}
 }
 
-func (b *builder) addSymbol(s Symbol, n *ts.Node) {
+// addSymbol records n. The line is that of its name, not of any decorator, so
+// reference search can recognize the definition.
+func (b *builder) addSymbol(s Symbol, n, name *ts.Node) {
 	if s.Name == "" {
 		return
 	}
-	s.Location = Location{File: b.result.File, Line: startLine(n), EndLine: endLine(n)}
+	line := startLine(n)
+	if name != nil {
+		line = startLine(name)
+	}
+	s.Location = Location{File: b.result.File, Line: line, EndLine: endLine(n)}
 	b.result.Symbols = append(b.result.Symbols, s)
 }
 

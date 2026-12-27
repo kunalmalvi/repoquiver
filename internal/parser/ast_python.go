@@ -43,7 +43,7 @@ func (w pyWalker) walk(n *ts.Node, scope pyScope) {
 		body := w.field(n, "body")
 		exported := !scope.local && !strings.HasPrefix(name, "_")
 		w.addSymbol(Symbol{Name: name, Type: "class", Parent: scope.class, Exported: exported,
-			Signature: w.header(n, body), Doc: w.docstring(body)}, n)
+			Signature: w.header(n, body), Doc: w.docstring(body)}, n, w.field(n, "name"))
 		if exported {
 			w.addExport(name)
 		}
@@ -60,7 +60,7 @@ func (w pyWalker) walk(n *ts.Node, scope pyScope) {
 		}
 		exported := !strings.HasPrefix(name, "_")
 		w.addSymbol(Symbol{Name: name, Type: kind, Parent: scope.class, Exported: exported,
-			Signature: w.header(n, body), Doc: w.docstring(body)}, n)
+			Signature: w.header(n, body), Doc: w.docstring(body)}, n, w.field(n, "name"))
 		if !scope.local && exported {
 			w.addExport(name)
 		}
@@ -69,7 +69,7 @@ func (w pyWalker) walk(n *ts.Node, scope pyScope) {
 		if left := w.field(n, "left"); !scope.local && w.kind(left) == "identifier" && isPythonConstant(w.text(left)) {
 			w.addExport(w.text(left))
 			w.addSymbol(Symbol{Name: w.text(left), Type: "constant", Exported: true,
-				Signature: normalizeSignature(w.text(n)), Doc: leadingDocComment(w.lines, startLine(n)-1, "#")}, n)
+				Signature: normalizeSignature(w.text(n)), Doc: leadingDocComment(w.lines, startLine(n)-1, "#")}, n, left)
 		}
 	default:
 		// if/try/with blocks do not open a scope in Python.

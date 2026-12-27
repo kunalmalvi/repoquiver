@@ -127,7 +127,7 @@ except ImportError:
 	if got != want {
 		t.Fatalf("symbols\ngot  %s\nwant %s", got, want)
 	}
-	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{"..pkg", ".", ".models", "os", "sys"}) {
+	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{".", "..pkg", ".models", "os", "sys"}) {
 		t.Fatalf("imports %v", imports)
 	}
 	if subs := sorted(result.SubImports); !reflect.DeepEqual(subs, []string{"..pkg.a", "..pkg.c"}) {
@@ -197,6 +197,40 @@ func TestCodeOnlyKeepsOnlyCode(t *testing.T) {
 		}
 		if got := strings.Count(code, "used"); got != 1 {
 			t.Fatalf("%s: %d occurrences left in %q", path, got, code)
+		}
+	}
+}
+
+func TestDecoratedSymbolsPointAtTheirName(t *testing.T) {
+	cases := map[string]string{
+		"a.ts": "@Component({\n  selector: 'x',\n})\nexport class Widget {}\n",
+		"a.py": "@register(\n    name='x',\n)\nclass Widget:\n    pass\n",
+		"a.rs": "#[derive(\n    Debug,\n)]\nstruct Widget;\n\n",
+	}
+	for path, source := range cases {
+		_, result := describe(t, path, source)
+		if len(result.Symbols) != 1 || result.Symbols[0].Location.Line != 4 {
+			t.Fatalf("%s: %+v", path, result.Symbols)
+		}
+	}
+}
+
+// Hostile or broken input must never crash or stall the indexer.
+func TestParsersSurviveHostileInput(t *testing.T) {
+	inputs := []string{
+		strings.Repeat("(", 200_000),
+		strings.Repeat("{[(", 50_000) + strings.Repeat(")]}", 50_000),
+		strings.Repeat("a.", 100_000),
+		"\x00\xff\xfe class \x80 def fn(",
+		"`${`${`${", "\"\"\"", "/*", "r#\"",
+		strings.Repeat("function f(){", 3_000),
+	}
+	for _, path := range []string{"a.ts", "a.tsx", "a.js", "a.py", "a.rs"} {
+		for _, input := range inputs {
+			if _, err := ForLanguage(DetectLanguage(path)).ParseSource(path, []byte(input)); err != nil {
+				t.Fatalf("%s: %v", path, err)
+			}
+			CodeOnly(path, []byte(input))
 		}
 	}
 }
