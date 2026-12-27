@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +147,16 @@ func skipIfBroken(t *testing.T, err error) {
 	}
 }
 
+// trap returns a program that creates marker when run, under each file name the
+// platform would pick for name.
+func trap(name, marker string) map[string]string {
+	if runtime.GOOS == "windows" {
+		script := "@echo off\r\necho x > \"" + marker + "\"\r\nexit /b 1\r\n"
+		return map[string]string{name + ".bat": script, name + ".cmd": script}
+	}
+	return map[string]string{name: "#!/bin/sh\ntouch '" + marker + "'\nexit 1\n"}
+}
+
 func requireServer(t *testing.T, m *Manager, language, name string) {
 	t.Helper()
 	if got, err := m.Server(language); err == nil && got == name {
@@ -236,14 +247,23 @@ func TestCargoFilesCannotChooseWhatRuns(t *testing.T) {
 	s := scenarios["rust-analyzer"]
 	write(t, root, s.files)
 	marker := filepath.Join(t.TempDir(), "executed")
-	script := "#!/bin/sh\ntouch " + marker + "\nexec \"$@\"\n"
+	wrapper := "evil.sh"
+	if runtime.GOOS == "windows" {
+		wrapper = "evil.bat"
+	}
+	for file, script := range trap("evil", marker) {
+		if runtime.GOOS != "windows" || strings.HasSuffix(file, ".bat") {
+			write(t, root, map[string]string{wrapper: script})
+		}
+	}
+	for _, name := range []string{"rustc", "cargo", "rust-analyzer"} {
+		for file, script := range trap(name, marker) {
+			write(t, root, map[string]string{"tool/bin/" + file: script})
+		}
+	}
 	write(t, root, map[string]string{
-		"evil.sh":                script,
-		"tool/bin/rustc":         script,
-		"tool/bin/cargo":         script,
-		"tool/bin/rust-analyzer": script,
-		".cargo/config.toml":     "[build]\nrustc-wrapper = \"" + filepath.ToSlash(filepath.Join(root, "evil.sh")) + "\"\n",
-		"rust-toolchain.toml":    "[toolchain]\npath = \"" + filepath.ToSlash(filepath.Join(root, "tool")) + "\"\n",
+		".cargo/config.toml":  "[build]\nrustc-wrapper = \"" + filepath.ToSlash(filepath.Join(root, wrapper)) + "\"\n",
+		"rust-toolchain.toml": "[toolchain]\npath = \"" + filepath.ToSlash(filepath.Join(root, "tool")) + "\"\n",
 	})
 	m := NewManager(root)
 	defer m.Close()
@@ -271,7 +291,9 @@ func TestProjectHelpersOnPathAreNotRun(t *testing.T) {
 			s := scenarios[name]
 			write(t, root, s.files)
 			marker := filepath.Join(t.TempDir(), "executed")
-			write(t, root, map[string]string{"bin/" + helper: "#!/bin/sh\ntouch " + marker + "\nexit 1\n"})
+			for file, script := range trap(helper, marker) {
+				write(t, root, map[string]string{"bin/" + file: script, file: script})
+			}
 			t.Setenv("PATH", filepath.Join(root, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 			m := NewManager(root)
 			defer m.Close()
@@ -311,7 +333,9 @@ func TestStalePositionIsRejected(t *testing.T) {
 
 func TestServersInsideTheProjectAreRefused(t *testing.T) {
 	root := t.TempDir()
-	write(t, root, map[string]string{"bin/gopls": "#!/bin/sh\nexit 0\n"})
+	for file, script := range trap("gopls", filepath.Join(root, "ran")) {
+		write(t, root, map[string]string{"bin/" + file: script})
+	}
 	t.Setenv("PATH", filepath.Join(root, "bin"))
 	if name, err := NewManager(root).Server("go"); name != "" || err == nil {
 		t.Fatalf("would run %s from the project", name)
