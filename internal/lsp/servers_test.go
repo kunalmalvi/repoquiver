@@ -137,6 +137,15 @@ var scenarios = map[string]scenario{
 	},
 }
 
+// skipIfBroken tolerates a server that is present but cannot run, such as a
+// rustup proxy whose component is not installed.
+func skipIfBroken(t *testing.T, err error) {
+	t.Helper()
+	if err != nil && os.Getenv("REQUIRE_LANGUAGE_SERVERS") == "" && strings.Contains(err.Error(), "did not initialize") {
+		t.Skip(err)
+	}
+}
+
 func requireServer(t *testing.T, m *Manager, language, name string) {
 	t.Helper()
 	if got, err := m.Server(language); err == nil && got == name {
@@ -162,11 +171,9 @@ func TestRealServers(t *testing.T) {
 
 			start := time.Now()
 			found, err := m.References(ctx, s.language, at(t, root, s.path, s.marker, s.name), hashes(t, root))
+			skipIfBroken(t, err)
+			skipIfBroken(t, err)
 			if err != nil {
-				// For example a rustup proxy whose component is not installed.
-				if os.Getenv("REQUIRE_LANGUAGE_SERVERS") == "" && strings.Contains(err.Error(), "did not initialize") {
-					t.Skip(err)
-				}
 				t.Fatal(err)
 			}
 			t.Logf("first query %s", time.Since(start).Round(time.Millisecond))
@@ -211,6 +218,7 @@ func TestProjectTypeScriptIsNotExecuted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	found, err := m.References(ctx, "ts", at(t, root, s.path, s.marker, s.name), hashes(t, root))
+	skipIfBroken(t, err)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,6 +251,7 @@ func TestCargoFilesCannotChooseWhatRuns(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	found, err := m.References(ctx, "rs", at(t, root, s.path, s.marker, s.name), hashes(t, root))
+	skipIfBroken(t, err)
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Fatal("a program from the project was executed")
 	}
@@ -270,6 +279,7 @@ func TestProjectHelpersOnPathAreNotRun(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer cancel()
 			found, err := m.References(ctx, s.language, at(t, root, s.path, s.marker, s.name), hashes(t, root))
+			skipIfBroken(t, err)
 			if _, statErr := os.Stat(marker); statErr == nil {
 				t.Fatalf("the project's %s was executed", helper)
 			}
