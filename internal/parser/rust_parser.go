@@ -15,15 +15,17 @@ func NewRustParser() *RustParser {
 }
 
 var (
+	rustUseStart    = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?use\s`)
 	rustUseRegex    = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);`)
 	rustModRegex    = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)`)
 	rustStructRegex = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?struct\s+(\w+)`)
 	rustEnumRegex   = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?enum\s+(\w+)`)
 	rustTraitRegex  = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait\s+(\w+)`)
 	rustTypeRegex   = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?type\s+(\w+)`)
-	rustImplRegex   = regexp.MustCompile(`^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z0-9_:<>]+\s+for\s+)?([A-Za-z0-9_]+)`)
-	rustFnRegex     = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+(\w+)`)
-	rustConstRegex  = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(\w+)`)
+	// rustImplRegex runs on a line whose generics have been stripped.
+	rustImplRegex  = regexp.MustCompile(`^(?:unsafe\s+)?impl\s+(?:!?[A-Za-z0-9_:]+\s+for\s+)?(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?(?:dyn\s+)?(?:[A-Za-z0-9_]+\s*::\s*)*([A-Za-z0-9_]+)`)
+	rustFnRegex    = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+(\w+)`)
+	rustConstRegex = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(\w+)`)
 )
 
 func (p *RustParser) ParseFile(path string) (*ParseResult, error) {
@@ -89,6 +91,7 @@ func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, err
 
 	depth := 0
 	implStack := []implFrame{}
+	inlineMods := []int{} // brace depth of each enclosing `mod x {`
 	openBlocks := []openBlock{}
 	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
 
@@ -99,13 +102,18 @@ func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, err
 		}
 		lineNumber := index + 1
 
-		if matches := rustUseRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
+		if matches := rustUseRegex.FindStringSubmatch(rustUseStatement(lines, index)); len(matches) > 1 {
 			for _, expanded := range expandRustUse(matches[1]) {
-				addImport(expanded)
+				addImport(outsideInlineMods(expanded, len(inlineMods)))
 			}
 		}
 		if matches := rustModRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
-			addImport("mod:" + matches[2])
+			// Only `mod x;` names another file; `mod x {` is inline.
+			if strings.HasPrefix(strings.TrimSpace(trimmed[len(matches[0]):]), ";") {
+				addImport("mod:" + matches[2])
+			} else {
+				inlineMods = append(inlineMods, depth)
+			}
 			if matches[1] != "" {
 				addExport(matches[2])
 			}
@@ -117,9 +125,13 @@ func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, err
 		}
 
 		newSymIdx := -1
+		implHeader := ""
+		if strings.HasPrefix(trimmed, "impl") || strings.HasPrefix(trimmed, "unsafe impl") {
+			implHeader = stripGenerics(trimmed)
+		}
 		switch {
-		case rustImplRegex.MatchString(trimmed):
-			matches := rustImplRegex.FindStringSubmatch(trimmed)
+		case rustImplRegex.MatchString(implHeader):
+			matches := rustImplRegex.FindStringSubmatch(implHeader)
 			implStack = append(implStack, implFrame{target: matches[1], depth: depth})
 		case rustStructRegex.MatchString(trimmed):
 			matches := rustStructRegex.FindStringSubmatch(trimmed)
@@ -170,7 +182,7 @@ func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, err
 		}
 
 		baseDepth := depth
-		opens, closes := countBraces(trimmed)
+		opens, closes := countRustBraces(trimmed)
 		if newSymIdx >= 0 && !strings.HasSuffix(trimmed, ";") {
 			if opens > closes {
 				openBlocks = append(openBlocks, openBlock{symbolIndex: newSymIdx, baseDepth: baseDepth, seenOpen: true})
@@ -200,6 +212,9 @@ func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, err
 		for len(implStack) > 0 && depth <= implStack[len(implStack)-1].depth && closes > 0 {
 			implStack = implStack[:len(implStack)-1]
 		}
+		for len(inlineMods) > 0 && depth <= inlineMods[len(inlineMods)-1] && closes > 0 {
+			inlineMods = inlineMods[:len(inlineMods)-1]
+		}
 	}
 	for _, block := range openBlocks {
 		if block.seenOpen {
@@ -211,28 +226,142 @@ func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, err
 	return result, nil
 }
 
-// expandRustUse turns `crate::a::{b, c}` into `crate::a::b`, `crate::a::c`.
+// rustUseStatement returns the line at index, joined with the following lines
+// when it starts a `use` declaration that has not reached its semicolon.
+func rustUseStatement(lines []string, index int) string {
+	statement := strings.TrimSpace(lines[index])
+	if !rustUseStart.MatchString(statement) {
+		return statement
+	}
+	statement = strings.TrimSpace(strings.SplitN(statement, "//", 2)[0])
+	for i := index + 1; i < len(lines) && i < index+200 && !strings.Contains(statement, ";"); i++ {
+		statement += " " + strings.TrimSpace(strings.SplitN(lines[i], "//", 2)[0])
+	}
+	return statement
+}
+
+// outsideInlineMods rewrites leading `super::` segments that only climb out of
+// inline modules (as in `mod tests { use super::*; }`) to `self::`.
+func outsideInlineMods(imported string, nesting int) string {
+	climbed := 0
+	for climbed < nesting && strings.HasPrefix(imported, "super::") {
+		imported = strings.TrimPrefix(imported, "super::")
+		climbed++
+	}
+	if climbed > 0 && !strings.HasPrefix(imported, "super::") {
+		return "self::" + imported
+	}
+	return imported
+}
+
+// expandRustUse turns `crate::a::{b, c::{d, e}}` into one path per leaf.
 func expandRustUse(expr string) []string {
 	expr = strings.TrimSpace(expr)
 	open := strings.Index(expr, "{")
-	close := strings.LastIndex(expr, "}")
-	if open < 0 || close <= open {
+	end := strings.LastIndex(expr, "}")
+	if open < 0 || end <= open {
 		return []string{strings.TrimSpace(strings.SplitN(expr, " as ", 2)[0])}
 	}
 	prefix := strings.TrimSpace(expr[:open])
-	inner := expr[open+1 : close]
+	inner := expr[open+1 : end]
 	var out []string
-	for _, part := range strings.Split(inner, ",") {
-		part = strings.TrimSpace(strings.SplitN(part, " as ", 2)[0])
-		if part == "" || part == "self" {
+	depth, start := 0, 0
+	for index := 0; index <= len(inner); index++ {
+		if index < len(inner) {
+			switch inner[index] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+			if inner[index] != ',' || depth != 0 {
+				continue
+			}
+		}
+		part := strings.TrimSpace(inner[start:index])
+		start = index + 1
+		switch {
+		case part == "": // trailing comma
+		case part == "self" || strings.HasPrefix(part, "self as "):
 			if clean := strings.TrimSuffix(prefix, "::"); clean != "" {
 				out = append(out, clean)
 			}
-			continue
+		default:
+			out = append(out, expandRustUse(prefix+part)...)
 		}
-		out = append(out, prefix+part)
 	}
 	return out
+}
+
+// stripGenerics replaces <...> groups, including nested ones, with a space so
+// `impl<T: Into<String>> Wrapper<T>` reads as `impl Wrapper`.
+func stripGenerics(line string) string {
+	var out strings.Builder
+	depth := 0
+	for index := 0; index < len(line); index++ {
+		switch c := line[index]; {
+		case c == '<':
+			depth++
+		case c == '>' && depth > 0 && line[index-1] != '-':
+			if depth--; depth == 0 {
+				out.WriteByte(' ')
+			}
+		case depth == 0:
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+// countRustBraces counts braces outside strings, char literals, and comments.
+// A lifetime such as 'a is not the start of a string.
+func countRustBraces(line string) (int, int) {
+	opens, closes := 0, 0
+	inString := false
+	for index := 0; index < len(line); index++ {
+		c := line[index]
+		if inString {
+			switch c {
+			case '\\':
+				index++
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		if size, closing, ok := RustRawString(line, index); ok {
+			end := strings.Index(line[index+size:], closing)
+			if end < 0 {
+				break
+			}
+			index += size + end + len(closing) - 1
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '\'':
+			if end := RustCharEnd(line, index); end > 0 {
+				index = end - 1
+			}
+		case '/':
+			if strings.HasPrefix(line[index:], "//") {
+				return opens, closes
+			}
+			if strings.HasPrefix(line[index:], "/*") {
+				end := strings.Index(line[index+2:], "*/")
+				if end < 0 {
+					return opens, closes
+				}
+				index += end + 3
+			}
+		case '{':
+			opens++
+		case '}':
+			closes++
+		}
+	}
+	return opens, closes
 }
 
 func rustHeaderSignature(lines []string, start int) string {

@@ -127,7 +127,7 @@ func (w *FileWatcher) run() {
 				continue
 			}
 			if event.Has(fsnotify.Create) {
-				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
+				if info, err := os.Lstat(event.Name); err == nil && info.IsDir() {
 					if err := w.addTree(event.Name); err != nil {
 						logger.Warn("failed to watch new directory %s: %v", event.Name, err)
 					}
@@ -180,16 +180,22 @@ func (w *FileWatcher) processBatch(batch map[string]fsnotify.Op) {
 	removed := make([]string, 0)
 
 	for filePath, op := range batch {
-		if op&(fsnotify.Remove|fsnotify.Rename) != 0 {
-			if _, err := os.Stat(filePath); os.IsNotExist(err) {
-				removed = append(removed, filePath)
-				continue
-			}
+		info, err := os.Lstat(filePath)
+		if op&(fsnotify.Remove|fsnotify.Rename) != 0 && os.IsNotExist(err) {
+			removed = append(removed, filePath)
+			continue
 		}
-		if op&(fsnotify.Create|fsnotify.Write) != 0 {
-			if info, err := os.Stat(filePath); err == nil && info.Mode().IsRegular() && isIndexable(filePath) {
-				changed = append(changed, filePath)
-			}
+		if err != nil {
+			continue
+		}
+		// Like the scanner, never follow links. A file that a link replaced
+		// must also leave the index.
+		if info.Mode()&os.ModeSymlink != 0 {
+			removed = append(removed, filePath)
+			continue
+		}
+		if op&(fsnotify.Create|fsnotify.Write) != 0 && info.Mode().IsRegular() && isIndexable(filePath) {
+			changed = append(changed, filePath)
 		}
 	}
 

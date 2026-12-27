@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/kunalmalvi/repoquiver/internal/parser"
 )
 
 type CodeConcept struct {
@@ -24,25 +26,25 @@ var Concepts = []CodeConcept{
 	{
 		Name:     "api",
 		Keywords: []string{"api", "rest", "http", "endpoint", "route", "handler", "controller", "request", "response"},
-		Patterns: []string{`.*Handler$`, `.*Controller$`, `.*Route$`, `.*Endpoint$`, `/api/`},
+		Patterns: []string{`.*Handler$`, `.*Controller$`, `.*Route$`, `.*Endpoint$`, `(^|/)api/`},
 		Category: "web",
 	},
 	{
 		Name:     "authentication",
 		Keywords: []string{"auth", "login", "jwt", "oauth", "session", "token", "password", "credential", "permission"},
-		Patterns: []string{`.*Auth.*`, `.*Middleware$`, `.*Guard$`},
+		Patterns: []string{`Auth($|[A-Z0-9_./-]|entication|orization|enticator|orizer)`, `.*Middleware$`, `.*Guard$`},
 		Category: "security",
 	},
 	{
 		Name:     "testing",
 		Keywords: []string{"test", "tests", "testing", "mock", "spec", "expect", "describe", "should", "unittest"},
-		Patterns: []string{`.*_test\..*`, `.*\.test\..*`, `.*\.spec\..*`, `test_.*`},
+		Patterns: []string{}, // test files are recognized by parser.IsTestPath
 		Category: "quality",
 	},
 	{
 		Name:     "config",
 		Keywords: []string{"config", "configuration", "setting", "settings", "env", "environment", "option", "flag"},
-		Patterns: []string{`.*config\..*`, `.*\.env.*`, `settings.*`},
+		Patterns: []string{`config\.[^/]*$`, `(^|/)\.env[^/]*$`, `(^|/)settings[^/]*`},
 		Category: "infrastructure",
 	},
 	{
@@ -108,7 +110,7 @@ var Concepts = []CodeConcept{
 	{
 		Name:     "cli",
 		Keywords: []string{"command", "subcommand", "flag", "argv", "stdin", "stdout", "terminal", "cobra", "clap"},
-		Patterns: []string{`^cmd/`, `.*cli.*`},
+		Patterns: []string{`^cmd/`, `(^|[/_.-])cli([/_.-]|$)`},
 		Category: "interface",
 	},
 	{
@@ -151,44 +153,74 @@ func NewSemanticSearch() *SemanticSearch {
 	return &SemanticSearch{concepts: Concepts}
 }
 
+// ambiguousPathWords appear in paths too casually to say what a file does:
+// src/client/ is usually front-end code, not networking.
+var ambiguousPathWords = map[string]bool{
+	"check": true, "client": true, "flag": true, "form": true, "info": true, "list": true,
+	"post": true, "put": true, "read": true, "state": true, "store": true, "table": true,
+}
+
+// minContentKeywords is how many distinct keywords the code itself must use
+// before a concept is reported without support from the path. Two common words
+// such as "hash" and "signature" prove nothing.
+const minContentKeywords = 3
+
+// conceptEvidence says why a concept was detected.
+type conceptEvidence struct {
+	name     string
+	fromPath bool
+	keywords []string // keywords found in identifiers and imports
+	score    int
+}
+
 // DetectConcepts returns the concepts a file is about, strongest first. A
-// keyword in the file path counts more than one in the content, and a concept
-// needs at least two distinct content keywords (or a path match) so a single
-// passing mention does not label the file.
+// concept needs a match in the file path, or several distinct keywords in the
+// code; comments and string literals are not counted.
 func (s *SemanticSearch) DetectConcepts(filePath, content string) []string {
-	pathWords := tokenSet(filePath)
-	contentCounts := wordCounts(content)
-	type scored struct {
-		name  string
-		score int
+	found := s.detect(filePath, content)
+	detected := make([]string, len(found))
+	for index, item := range found {
+		detected[index] = item.name
 	}
-	found := make([]scored, 0)
+	return detected
+}
+
+func (s *SemanticSearch) detect(filePath, content string) []conceptEvidence {
+	pathWords := tokenSet(filePath)
+	contentCounts := wordCounts(codeOnly(content))
+	found := make([]conceptEvidence, 0)
 	for _, concept := range s.concepts {
-		score := 0
-		distinct := 0
-		pathHit := false
-		for _, keyword := range concept.Keywords {
-			if keywordMatches(keyword, pathWords, filePath) {
-				pathHit = true
-				score += 10
+		item := conceptEvidence{name: concept.Name}
+		if concept.Name == "testing" {
+			if parser.IsTestPath(filePath) {
+				item.fromPath, item.score = true, 10
 			}
+		} else {
+			for _, keyword := range concept.Keywords {
+				if !ambiguousPathWords[keyword] && keywordMatches(keyword, pathWords, filePath) {
+					item.fromPath = true
+					item.score += 10
+				}
+			}
+		}
+		for _, keyword := range concept.Keywords {
 			if count := contentCounts[normalizeToken(strings.ToLower(keyword))]; count > 0 {
-				distinct++
+				item.keywords = append(item.keywords, keyword)
 				if count > 10 {
 					count = 10
 				}
-				score += count
+				item.score += count
 			}
 		}
 		for _, pattern := range concept.Patterns {
 			if ok, _ := regexp.MatchString(pattern, filePath); ok {
-				pathHit = true
-				score += 10
+				item.fromPath = true
+				item.score += 10
 				break
 			}
 		}
-		if pathHit || distinct >= 2 {
-			found = append(found, scored{name: concept.Name, score: score})
+		if item.fromPath || len(item.keywords) >= minContentKeywords {
+			found = append(found, item)
 		}
 	}
 	sort.SliceStable(found, func(i, j int) bool {
@@ -197,11 +229,23 @@ func (s *SemanticSearch) DetectConcepts(filePath, content string) []string {
 		}
 		return found[i].name < found[j].name
 	})
-	detected := make([]string, len(found))
-	for index, item := range found {
-		detected[index] = item.name
+	return found
+}
+
+var (
+	importLineRe   = regexp.MustCompile(`^\s*(import\b|from\b|use\b|using\b|#\s*include\b|require\b|([\w.]+\s+)?"[\w.-]+/[\w./-]+"\s*$|"[\w./-]+"\s*$)|\brequire\(`)
+	blockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/|""".*?"""|'''.*?'''`)
+)
+
+// codeOnly drops comments and string literals, keeping import lines whole.
+func codeOnly(content string) string {
+	lines := strings.Split(blockCommentRe.ReplaceAllString(content, " "), "\n")
+	for index, line := range lines {
+		if !importLineRe.MatchString(line) {
+			lines[index] = stripStringsAndComment(line)
+		}
 	}
-	return detected
+	return strings.Join(lines, "\n")
 }
 
 func wordCounts(text string) map[string]int {

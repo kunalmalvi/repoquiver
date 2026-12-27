@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { MessageSquarePlus, Minimize2, Plus, Send } from 'lucide-react';
 import { callMcpTool } from '../lib/mcpClient';
 import { CopyButton } from './CopyButton';
@@ -37,6 +37,9 @@ export function SessionsTokensView() {
   const [noteContent, setNoteContent] = useState('');
   const [sessionLoading, setSessionLoading] = useState(false);
   const [sessionError, setSessionError] = useState('');
+  // The latest selection, and the latest transcript request: older answers are dropped.
+  const selectedSession = useRef('');
+  const historyRequest = useRef(0);
 
   // Context optimizer state
   const [rawText, setRawText] = useState('');
@@ -46,32 +49,50 @@ export function SessionsTokensView() {
   const [optLoading, setOptLoading] = useState(false);
   const [optError, setOptError] = useState('');
 
-  const refreshSessions = useCallback(async (selectId?: string) => {
-    setSessionLoading(true);
-    setSessionError('');
+  const showSession = useCallback(async (id: string) => {
+    const request = ++historyRequest.current;
+    // Never leave another session's transcript under the new heading.
+    if (id !== selectedSession.current) setHistoryText(id ? 'Loading transcript...' : '');
+    selectedSession.current = id;
+    setActiveSessionId(id);
+    if (!id) return;
     try {
-      const res = await callMcpTool('list_sessions', { limit: 30 });
-      if (res.isError) {
-        setSessionError(res.text);
-        return;
-      }
-      const parsed = parseSessionList(res.text);
-      setSessions(parsed);
-      const nextId = selectId || activeSessionId || parsed[0]?.id || '';
-      if (nextId && parsed.some((s) => s.id === nextId)) {
-        setActiveSessionId(nextId);
-        const hist = await callMcpTool('get_conversation_history', { session_id: nextId });
-        setHistoryText(hist.text);
-      } else {
-        setActiveSessionId('');
-        setHistoryText('');
-      }
+      const hist = await callMcpTool('get_conversation_history', { session_id: id });
+      if (request === historyRequest.current) setHistoryText(hist.text);
     } catch (err) {
-      setSessionError(err instanceof Error ? err.message : 'Failed to load sessions');
-    } finally {
-      setSessionLoading(false);
+      if (request === historyRequest.current) {
+        setHistoryText('');
+        setSessionError(err instanceof Error ? err.message : 'Failed to read session');
+      }
     }
-  }, [activeSessionId]);
+  }, []);
+
+  const refreshSessions = useCallback(
+    async (selectId?: string) => {
+      const selectionAtStart = selectedSession.current;
+      setSessionLoading(true);
+      setSessionError('');
+      try {
+        const res = await callMcpTool('list_sessions', { limit: 30 });
+        if (res.isError) {
+          setSessionError(res.text);
+          return;
+        }
+        const parsed = parseSessionList(res.text);
+        setSessions(parsed);
+        // A session picked while the list was loading wins over the requested one.
+        const current = selectedSession.current;
+        const nextId =
+          current !== selectionAtStart ? current : selectId || current || parsed[0]?.id || '';
+        await showSession(parsed.some((s) => s.id === nextId) ? nextId : '');
+      } catch (err) {
+        setSessionError(err instanceof Error ? err.message : 'Failed to load sessions');
+      } finally {
+        setSessionLoading(false);
+      }
+    },
+    [showSession]
+  );
 
   useEffect(() => {
     void refreshSessions();
@@ -98,14 +119,8 @@ export function SessionsTokensView() {
   }
 
   async function handleSelectSession(id: string) {
-    setActiveSessionId(id);
     setSessionError('');
-    try {
-      const hist = await callMcpTool('get_conversation_history', { session_id: id });
-      setHistoryText(hist.text);
-    } catch (err) {
-      setSessionError(err instanceof Error ? err.message : 'Failed to read session');
-    }
+    await showSession(id);
   }
 
   async function handleAppendNote(e: React.FormEvent) {
@@ -131,7 +146,7 @@ export function SessionsTokensView() {
         return;
       }
       setNoteContent('');
-      await refreshSessions(activeSessionId);
+      await refreshSessions();
     } catch (err) {
       setSessionError(err instanceof Error ? err.message : 'Failed to save message');
     } finally {

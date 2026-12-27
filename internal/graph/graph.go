@@ -75,6 +75,12 @@ type FileSnapshot struct {
 	// RelationshipsResolved distinguishes a file with no local dependencies
 	// from a file whose imports have not been resolved yet.
 	RelationshipsResolved bool `json:"relationships_resolved,omitempty"`
+	// SubImports lists names that may be modules rather than symbols, such as
+	// "app.models" for `from app import models`. They link only on an exact match.
+	SubImports []string `json:"sub_imports,omitempty"`
+	// ParserVersion records which parser produced this entry, so a persisted
+	// index is parsed again after the parsers change.
+	ParserVersion int `json:"parser_version,omitempty"`
 }
 
 type Snapshot struct {
@@ -137,14 +143,16 @@ func (g *Graph) addFileNodeLocked(file FileSnapshot) {
 			File: file.Path,
 		},
 		Metadata: map[string]interface{}{
-			"language": file.Language,
-			"imports":  imports,
-			"exports":  exports,
-			"symbols":  symbols,
-			"content":  file.Content,
-			"hash":     file.Hash,
-			"size":     file.Size,
-			"mod_time": file.ModTime,
+			"language":       file.Language,
+			"imports":        imports,
+			"exports":        exports,
+			"symbols":        symbols,
+			"content":        file.Content,
+			"hash":           file.Hash,
+			"size":           file.Size,
+			"mod_time":       file.ModTime,
+			"sub_imports":    append([]string(nil), file.SubImports...),
+			"parser_version": file.ParserVersion,
 		},
 	}
 	g.nodes[nodeID] = node
@@ -376,6 +384,8 @@ func fileSnapshotFromNode(node *Node, resolved []string, relationshipsResolved b
 	file.Hash, _ = node.Metadata["hash"].(string)
 	file.Size, _ = node.Metadata["size"].(int64)
 	file.ModTime, _ = node.Metadata["mod_time"].(int64)
+	file.SubImports, _ = node.Metadata["sub_imports"].([]string)
+	file.ParserVersion, _ = node.Metadata["parser_version"].(int)
 	return file
 }
 

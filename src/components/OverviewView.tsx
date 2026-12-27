@@ -11,6 +11,7 @@ interface OverviewViewProps {
   repoMapLoading: boolean;
   repoMapError: string;
   projectFiles: ParsedProjectFile[];
+  graphTotals: { total: number; shown: number } | null;
   hotspots: ParsedHotspot[];
   loadingOverview: boolean;
   onRefreshRepoMap: (opts: { scope: string; maxTokens: number; maxFiles: number }) => void;
@@ -25,6 +26,7 @@ export function OverviewView({
   repoMapLoading,
   repoMapError,
   projectFiles,
+  graphTotals,
   hotspots,
   loadingOverview,
   onRefreshRepoMap,
@@ -72,7 +74,9 @@ export function OverviewView({
               {loadingOverview && projectFiles.length === 0 ? '—' : formatNumber(totalSymbols)}
             </p>
             <p className="mt-1 text-xs text-slate-500 truncate">
-              Functions, types, methods & exports
+              {graphTotals && graphTotals.shown < graphTotals.total
+                ? `First ${formatNumber(graphTotals.shown)} of ${formatNumber(graphTotals.total)} files only`
+                : 'Functions, types, methods & exports'}
             </p>
           </div>
 

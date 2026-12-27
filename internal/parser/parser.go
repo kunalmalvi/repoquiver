@@ -23,6 +23,9 @@ type ParseResult struct {
 	Exports      []string
 	Symbols      []Symbol
 	Dependencies []string
+	// SubImports lists names that may be modules rather than symbols, such as
+	// "app.models" for `from app import models`.
+	SubImports []string
 	// ParseError is set when the parser recovered from a syntax error and
 	// the result is partial.
 	ParseError string
@@ -195,4 +198,19 @@ func leadingDocComment(lines []string, lineIndex int, prefixes ...string) string
 		return cleanDocComment(strings.Join(lines[start:cursor+1], "\n"))
 	}
 	return ""
+}
+
+// ForLanguage returns the parser for a DetectLanguage key, or nil.
+func ForLanguage(language string) Parser {
+	switch language {
+	case "go":
+		return NewGoParser()
+	case "js", "ts":
+		return NewJSParser()
+	case "py":
+		return NewPythonParser()
+	case "rs":
+		return NewRustParser()
+	}
+	return AllGenericLanguages()[language]
 }

@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/kunalmalvi/repoquiver/internal/graph"
+	"github.com/kunalmalvi/repoquiver/internal/parser"
 )
 
 const (
@@ -210,7 +211,11 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 		for idx, e := range entries {
 			files[idx] = e.file
 		}
-		return globSearch(files, query, limit)
+		// Code such as map[string] or items[0] looks like a glob but matches no
+		// file; search for it as text instead.
+		if found := globSearch(files, query, limit); len(found) > 0 {
+			return found
+		}
 	}
 
 	terms, tokens := buildTerms(query, opts.ExtraTerms)
@@ -355,7 +360,7 @@ func (i *Indexer) Search(opts SearchOptions) []SearchResult {
 	}
 	for index := range results {
 		file := entries[byPath[results[index].FilePath]].file
-		lines, best := bestLines(file, terms, maxLines)
+		lines, best := bestLines(file, terms, exactQuery(query), maxLines)
 		results[index].Lines = lines
 		if results[index].Match == "" {
 			if best.Line > 0 {
@@ -666,9 +671,15 @@ func phraseBonus(file graph.FileSnapshot, lowerContent, phrase string, pairs []s
 	return bonus
 }
 
-// bestLines returns, in file order, the lines that contain the most query
-// weight (definition lines get a small boost), plus the single best line.
-func bestLines(file graph.FileSnapshot, terms []searchTerm, maxLines int) ([]LineMatch, LineMatch) {
+// exactQuery is the text a matching line is expected to quote verbatim.
+func exactQuery(query string) string {
+	return strings.ToLower(strings.TrimSpace(strings.TrimRight(query, " \t.?!,;:")))
+}
+
+// bestLines returns the lines that contain the most query weight (definition
+// lines get a small boost), plus the single best line. Lines quoting the exact
+// query come first; each group is in file order.
+func bestLines(file graph.FileSnapshot, terms []searchTerm, exact string, maxLines int) ([]LineMatch, LineMatch) {
 	definitions := make(map[int]bool, len(file.Symbols))
 	for _, symbol := range file.Symbols {
 		definitions[symbol.Location.Line] = true
@@ -677,6 +688,7 @@ func bestLines(file graph.FileSnapshot, terms []searchTerm, maxLines int) ([]Lin
 		line  int
 		score float64
 		text  string
+		exact bool
 	}
 	candidates := make([]candidate, 0)
 	for index, line := range strings.Split(file.Content, "\n") {
@@ -693,9 +705,13 @@ func bestLines(file graph.FileSnapshot, terms []searchTerm, maxLines int) ([]Lin
 		if definitions[index+1] {
 			score += 0.5
 		}
-		candidates = append(candidates, candidate{line: index + 1, score: score, text: snippet(line)})
+		candidates = append(candidates, candidate{line: index + 1, score: score, text: snippet(line),
+			exact: exact != "" && strings.Contains(lower, exact)})
 	}
 	sort.SliceStable(candidates, func(a, b int) bool {
+		if candidates[a].exact != candidates[b].exact {
+			return candidates[a].exact
+		}
 		if candidates[a].score != candidates[b].score {
 			return candidates[a].score > candidates[b].score
 		}
@@ -708,8 +724,13 @@ func bestLines(file graph.FileSnapshot, terms []searchTerm, maxLines int) ([]Lin
 	if len(candidates) > 0 {
 		best = LineMatch{Line: candidates[0].line, Text: candidates[0].text}
 	}
-	// Show the chosen lines in file order; it reads like the source.
-	sort.SliceStable(candidates, func(a, b int) bool { return candidates[a].line < candidates[b].line })
+	// Show exact matches first, then the rest, each in file order.
+	sort.SliceStable(candidates, func(a, b int) bool {
+		if candidates[a].exact != candidates[b].exact {
+			return candidates[a].exact
+		}
+		return candidates[a].line < candidates[b].line
+	})
 	lines := make([]LineMatch, len(candidates))
 	for index, item := range candidates {
 		lines[index] = LineMatch{Line: item.line, Text: item.text}
@@ -825,10 +846,19 @@ func buildTerms(query string, extra []WeightedTerm) ([]searchTerm, []string) {
 	return terms, tokens
 }
 
+// splitQuery keeps ".", "-", and "/" inside tokens (file.go, kebab-case, a/b)
+// but drops them at the ends, so "limiter." still finds "limiter".
 func splitQuery(query string) []string {
-	return strings.FieldsFunc(query, func(r rune) bool {
+	fields := strings.FieldsFunc(query, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.' && r != '-' && r != '/'
 	})
+	tokens := fields[:0]
+	for _, field := range fields {
+		if token := strings.Trim(field, ".-/"); token != "" {
+			tokens = append(tokens, token)
+		}
+	}
+	return tokens
 }
 
 // identifierParts splits camelCase, PascalCase, snake_case, and kebab-case.
@@ -920,12 +950,7 @@ func snippet(line string) string {
 }
 
 func isTestPath(filePath string) bool {
-	lower := strings.ToLower(filePath)
-	base := path.Base(lower)
-	return strings.HasSuffix(base, "_test.go") || strings.Contains(base, ".test.") ||
-		strings.Contains(base, ".spec.") || strings.HasPrefix(base, "test_") ||
-		strings.Contains(lower, "/tests/") || strings.HasPrefix(lower, "tests/") ||
-		strings.Contains(lower, "/__tests__/")
+	return parser.IsTestPath(filePath)
 }
 
 var stopWords = map[string]bool{

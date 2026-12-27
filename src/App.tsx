@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Compass,
   FileCode2,
@@ -24,6 +24,7 @@ import {
 } from './lib/mcpClient';
 import type { HealthResponse, McpToolDefinition, WorkspaceInfo } from './lib/mcpClient';
 import {
+  parseGraphTotals,
   parseHotspots,
   parseProjectFiles,
   parseTokenStats,
@@ -44,6 +45,11 @@ import { HarnessAutoView } from './components/HarnessAutoView';
 import { ToolCatalogView } from './components/ToolCatalogView';
 import { CommandPalette } from './components/CommandPalette';
 import { GoEngineUnavailableState } from './components/GoEngineUnavailableState';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { useDialogFocus } from './lib/useDialogFocus';
+
+/** The most files `get_project_graph` will list. */
+const PROJECT_FILE_LIMIT = 2000;
 
 type SectionId =
   | 'overview'
@@ -82,6 +88,7 @@ export default function App() {
   const [tools, setTools] = useState<McpToolDefinition[]>([]);
   const [stats, setStats] = useState<ParsedTokenStats | null>(null);
   const [projectFiles, setProjectFiles] = useState<ParsedProjectFile[]>([]);
+  const [graphTotals, setGraphTotals] = useState<{ total: number; shown: number } | null>(null);
   const [hotspots, setHotspots] = useState<ParsedHotspot[]>([]);
 
   const [repoMap, setRepoMap] = useState('');
@@ -92,6 +99,8 @@ export default function App() {
   const [reindexing, setReindexing] = useState(false);
   const [reindexMessage, setReindexMessage] = useState('');
   const [fatalError, setFatalError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [switching, setSwitching] = useState(false);
 
   // Live Git repository clone dialog state
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
@@ -109,9 +118,19 @@ export default function App() {
     file: '',
     symbol: '',
   });
+  // `seq` lets the same tool be picked from the palette twice in a row.
+  const [toolTarget, setToolTarget] = useState<{ name: string; seq: number } | null>(null);
+
+  // Responses belonging to a superseded request are dropped.
+  const loadSeqRef = useRef(0);
+  const mapSeqRef = useRef(0);
+  const workspaceEpochRef = useRef(0);
+  const loadedPathRef = useRef<string | null>(null);
+  const cloneAbortRef = useRef<AbortController | null>(null);
 
   const loadRepoMap = useCallback(
     async (opts: { scope: string; maxTokens: number; maxFiles: number }) => {
+      const seq = ++mapSeqRef.current;
       setRepoMapLoading(true);
       setRepoMapError('');
       try {
@@ -121,25 +140,49 @@ export default function App() {
         };
         if (opts.scope) args.scope = opts.scope;
         const res = await callMcpTool('get_repo_map', args);
+        if (seq !== mapSeqRef.current) return;
         if (res.isError) {
           setRepoMapError(res.text);
         } else {
           setRepoMap(res.text);
         }
       } catch (err) {
+        if (seq !== mapSeqRef.current) return;
         setRepoMapError(err instanceof Error ? err.message : 'Failed to load repository map');
       } finally {
-        setRepoMapLoading(false);
+        if (seq === mapSeqRef.current) setRepoMapLoading(false);
       }
     },
     []
   );
 
+  const clearRepoData = useCallback(() => {
+    setStats(null);
+    setProjectFiles([]);
+    setGraphTotals(null);
+    setHotspots([]);
+    setRepoMap('');
+    setRepoMapError('');
+    setReindexMessage('');
+    setImpactTarget({ file: '', symbol: '' });
+    setExplorerTarget({ file: '', line: undefined });
+    setToolTarget(null);
+  }, []);
+
   const loadWorkspaceData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    mapSeqRef.current += 1;
+    setRepoMapLoading(false);
     setLoadingOverview(true);
     setFatalError('');
+    setRepoMapError('');
     try {
       const healthRes = await fetchHealth();
+      if (seq !== loadSeqRef.current) return;
+      if (loadedPathRef.current !== null && loadedPathRef.current !== healthRes.projectPath) {
+        clearRepoData();
+      }
+      loadedPathRef.current = healthRes.projectPath;
       setHealth(healthRes);
       if (healthRes.workspaces) setWorkspaces(healthRes.workspaces);
 
@@ -147,6 +190,7 @@ export default function App() {
         setTools([]);
         setStats(null);
         setProjectFiles([]);
+        setGraphTotals(null);
         setHotspots([]);
         setRepoMap('');
         setFatalError(healthRes.error || 'Authoritative Go engine is unavailable.');
@@ -154,52 +198,49 @@ export default function App() {
       }
 
       const toolsRes = await fetchTools();
+      if (seq !== loadSeqRef.current) return;
       setTools(toolsRes);
 
       const [statsRes, graphRes, hotspotsRes, mapRes] = await Promise.all([
         callMcpTool('get_token_stats', {}),
-        callMcpTool('get_project_graph', { limit: 500 }),
+        callMcpTool('get_project_graph', { limit: PROJECT_FILE_LIMIT }),
         callMcpTool('get_code_hotspots', { days: 90, limit: 15 }),
         callMcpTool('get_repo_map', { max_tokens: 3000, max_files: 30 }),
       ]);
+      if (seq !== loadSeqRef.current) return;
 
-      if (!statsRes.isError) {
-        setStats(parseTokenStats(statsRes.text));
-      }
-      if (!graphRes.isError) {
+      setStats(statsRes.isError ? null : parseTokenStats(statsRes.text));
+      if (graphRes.isError) {
+        setProjectFiles([]);
+        setGraphTotals(null);
+        setFatalError(graphRes.text);
+      } else {
         const parsedFiles = parseProjectFiles(graphRes.text);
         setProjectFiles(parsedFiles);
+        setGraphTotals(parseGraphTotals(graphRes.text));
         const topFile =
           [...parsedFiles].sort((a, b) => b.usedBy - a.usedBy || b.symbols - a.symbols)[0]?.path ?? '';
-        setImpactTarget((prev) =>
-          prev.file && parsedFiles.some((f) => f.path === prev.file)
-            ? prev
-            : { file: topFile, symbol: '' }
-        );
-        setExplorerTarget((prev) =>
-          prev.file && parsedFiles.some((f) => f.path === prev.file)
-            ? prev
-            : { file: topFile, line: undefined }
-        );
+        // Targets are cleared when the repository changes. A chosen file that is not in the
+        // list stays chosen; the views report it rather than swapping in another one.
+        setImpactTarget((prev) => (prev.file ? prev : { file: topFile, symbol: '' }));
+        setExplorerTarget((prev) => (prev.file ? prev : { file: topFile, line: undefined }));
       }
-      if (!hotspotsRes.isError) {
-        setHotspots(parseHotspots(hotspotsRes.text));
-      } else {
-        setHotspots([]);
-      }
+      setHotspots(hotspotsRes.isError ? [] : parseHotspots(hotspotsRes.text));
       if (mapRes.isError) {
+        setRepoMap('');
         setRepoMapError(mapRes.text);
       } else {
         setRepoMap(mapRes.text);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setFatalError(
         err instanceof Error ? err.message : 'Could not connect to the RepoQuiver engine.'
       );
     } finally {
-      setLoadingOverview(false);
+      if (seq === loadSeqRef.current) setLoadingOverview(false);
     }
-  }, []);
+  }, [clearRepoData]);
 
   useEffect(() => {
     void loadWorkspaceData();
@@ -217,10 +258,12 @@ export default function App() {
   }, []);
 
   async function handleReindex() {
+    const epoch = workspaceEpochRef.current;
     setReindexing(true);
     setReindexMessage('');
     try {
       const res = await callMcpTool('index_project', {});
+      if (epoch !== workspaceEpochRef.current) return;
       if (res.isError) {
         setReindexMessage(res.text);
       } else {
@@ -229,50 +272,91 @@ export default function App() {
         await loadWorkspaceData();
       }
     } catch (err) {
+      if (epoch !== workspaceEpochRef.current) return;
       setReindexMessage(err instanceof Error ? err.message : 'Reindex failed');
     } finally {
       setReindexing(false);
     }
   }
 
+  /** Discards everything still in flight for the repository being left. */
+  function beginWorkspaceChange() {
+    workspaceEpochRef.current += 1;
+    loadSeqRef.current += 1;
+    mapSeqRef.current += 1;
+    setRepoMapLoading(false);
+    setReindexMessage('');
+    setNotice('');
+  }
+
   async function handleSwitchWorkspace(targetPath: string) {
     if (!targetPath || targetPath === health?.projectPath) return;
+    beginWorkspaceChange();
+    setSwitching(true);
     setLoadingOverview(true);
     setFatalError('');
+    let failure = '';
     try {
       const res = await switchWorkspaceDir(targetPath);
       setWorkspaces(res.workspaces);
-      setImpactTarget({ file: '', symbol: '' });
-      setExplorerTarget({ file: '', line: undefined });
-      await loadWorkspaceData();
     } catch (err) {
-      setFatalError(err instanceof Error ? err.message : 'Failed to switch workspace');
-      setLoadingOverview(false);
+      failure = err instanceof Error ? err.message : 'Failed to switch workspace';
     }
+    // Re-read health either way: after a failure the server has rolled back.
+    await loadWorkspaceData();
+    if (failure) setFatalError(failure);
+    setSwitching(false);
   }
 
   async function handleCloneRepo(e: React.FormEvent) {
     e.preventDefault();
+    if (cloneAbortRef.current) return;
     if (!cloneUrl.trim()) {
       setCloneError('Enter a public https:// Git repository URL.');
       return;
     }
+    const controller = new AbortController();
+    cloneAbortRef.current = controller;
     setCloning(true);
     setCloneError('');
     try {
-      const res = await cloneWorkspaceRepo(cloneUrl.trim());
+      const res = await cloneWorkspaceRepo(cloneUrl.trim(), controller.signal);
+      if (controller.signal.aborted) return;
+      // The server has switched; there is nothing left to cancel.
+      cloneAbortRef.current = null;
+      setCloning(false);
+      beginWorkspaceChange();
       setWorkspaces(res.workspaces);
+      setNotice(res.active.warning ?? '');
       setCloneUrl('');
       setCloneModalOpen(false);
-      setImpactTarget({ file: '', symbol: '' });
-      setExplorerTarget({ file: '', line: undefined });
       await loadWorkspaceData();
     } catch (err) {
+      if (controller.signal.aborted) return;
       setCloneError(err instanceof Error ? err.message : 'Failed to clone repository');
+      await loadWorkspaceData();
     } finally {
-      setCloning(false);
+      if (cloneAbortRef.current === controller) {
+        cloneAbortRef.current = null;
+        setCloning(false);
+      }
     }
   }
+
+  /** Closing the dialog cancels a clone in progress, so it cannot switch workspaces later. */
+  function closeCloneDialog() {
+    setCloneModalOpen(false);
+    const controller = cloneAbortRef.current;
+    if (!controller) return;
+    controller.abort();
+    cloneAbortRef.current = null;
+    setCloning(false);
+    // The server may have finished just before the cancel arrived; show where it actually is.
+    void loadWorkspaceData();
+  }
+
+  const cloneDialogRef = useDialogFocus<HTMLDivElement>(cloneModalOpen, closeCloneDialog);
+  const mobileNavRef = useDialogFocus<HTMLDivElement>(mobileNavOpen, () => setMobileNavOpen(false));
 
   function handleInspectImpact(filePath: string, symbol = '') {
     setImpactTarget({ file: filePath, symbol });
@@ -286,6 +370,7 @@ export default function App() {
     setMobileNavOpen(false);
   }
 
+  const viewKey = `${health?.projectPath ?? 'default'}:${section}`;
   const currentNav = NAV_ITEMS.find((item) => item.id === section) ?? NAV_ITEMS[0];
   const activeWorkspace = workspaces.find((w) => w.path === health?.projectPath);
   const projectLabel =
@@ -381,6 +466,7 @@ export default function App() {
               <select
                 id="workspace-select"
                 value={health?.projectPath ?? ''}
+                disabled={switching || cloning}
                 onChange={(e) => void handleSwitchWorkspace(e.target.value)}
                 className="h-8 w-full rounded-md border border-slate-200 bg-slate-50 px-2 font-mono text-xs text-slate-800 focus:border-blue-600 focus:outline-none"
               >
@@ -418,7 +504,13 @@ export default function App() {
 
       {/* Mobile Drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
+        <div
+          ref={mobileNavRef}
+          className="fixed inset-0 z-40 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
           <button
             type="button"
             aria-label="Close navigation menu"
@@ -437,6 +529,7 @@ export default function App() {
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
                 aria-label="Close navigation"
+                data-autofocus
                 className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
               >
                 <X className="h-4 w-4" />
@@ -493,6 +586,7 @@ export default function App() {
       {/* Clone Live Git Repository Modal */}
       {cloneModalOpen && (
         <div
+          ref={cloneDialogRef}
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
           role="dialog"
           aria-modal="true"
@@ -503,7 +597,7 @@ export default function App() {
               <h2 className="text-sm font-semibold text-slate-900">Analyze a Public Git Repository</h2>
               <button
                 type="button"
-                onClick={() => setCloneModalOpen(false)}
+                onClick={closeCloneDialog}
                 aria-label="Close clone dialog"
                 className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
@@ -520,6 +614,7 @@ export default function App() {
                 </label>
                 <input
                   id="clone-repo-url"
+                  data-autofocus
                   type="url"
                   required
                   value={cloneUrl}
@@ -538,7 +633,7 @@ export default function App() {
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setCloneModalOpen(false)}
+                  onClick={closeCloneDialog}
                   className="h-8 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
                 >
                   Cancel
@@ -620,6 +715,16 @@ export default function App() {
                 </div>
               )}
 
+              {notice && (
+                <div
+                  role="status"
+                  className="mb-6 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 break-words"
+                >
+                  {notice}
+                </div>
+              )}
+
+              <ErrorBoundary key={viewKey}>
               {section === 'overview' && (
             <OverviewView
               stats={stats}
@@ -628,6 +733,7 @@ export default function App() {
               repoMapLoading={repoMapLoading}
               repoMapError={repoMapError}
               projectFiles={projectFiles}
+              graphTotals={graphTotals}
               hotspots={hotspots}
               loadingOverview={loadingOverview}
               onRefreshRepoMap={(opts) => void loadRepoMap(opts)}
@@ -640,12 +746,15 @@ export default function App() {
             <HarnessAutoView
               workspaceKey={health?.projectPath ?? 'default'}
               toolCount={tools.length}
+              resourceCount={health?.resourceCount ?? 0}
+              promptCount={health?.promptCount ?? 0}
             />
           )}
 
           {section === 'explorer' && (
             <CodeExplorerView
               projectFiles={projectFiles}
+              graphTotals={graphTotals}
               initialFile={explorerTarget.file}
               initialLine={explorerTarget.line}
               onInspectImpact={(filePath, sym) => handleInspectImpact(filePath, sym)}
@@ -679,7 +788,8 @@ export default function App() {
 
           {section === 'sessions' && <SessionsTokensView />}
 
-              {section === 'catalog' && <ToolCatalogView tools={tools} />}
+              {section === 'catalog' && <ToolCatalogView tools={tools} target={toolTarget} />}
+              </ErrorBoundary>
             </>
           )}
         </main>
@@ -697,6 +807,11 @@ export default function App() {
         }}
         onSelectFile={(filePath) => handleOpenFile(filePath)}
         onInspectImpact={(filePath) => handleInspectImpact(filePath)}
+        onSelectTool={(name) => {
+          setToolTarget((prev) => ({ name, seq: (prev?.seq ?? 0) + 1 }));
+          setSection('catalog');
+          setMobileNavOpen(false);
+        }}
       />
     </div>
   );

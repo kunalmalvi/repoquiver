@@ -25,7 +25,7 @@ import (
 )
 
 // version is overridden at build time with -ldflags "-X main.version=...".
-var version = "1.5.0"
+var version = "1.6.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -187,6 +187,9 @@ func runInit(args []string) int {
 	fmt.Printf("  Transport: %s\n", res.Transport)
 	fmt.Printf("  Harnesses: %s\n", strings.Join(res.SelectedHarnesses, ", "))
 	fmt.Printf("  Files (%d): %s\n", len(res.WrittenFiles), strings.Join(res.WrittenFiles, ", "))
+	if len(res.SkippedFiles) > 0 {
+		fmt.Printf("  Left unchanged (edited or hand-written): %s\n", strings.Join(res.SkippedFiles, ", "))
+	}
 	return 0
 }
 

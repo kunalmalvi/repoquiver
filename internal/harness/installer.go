@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -45,6 +47,8 @@ type InstallResult struct {
 	DryRun            bool     `json:"dryRun"`
 	SelectedHarnesses []string `json:"selectedHarnesses"`
 	WrittenFiles      []string `json:"writtenFiles"`
+	// SkippedFiles exist but were edited or written by hand, so are left alone.
+	SkippedFiles []string `json:"skippedFiles,omitempty"`
 }
 
 // UninstallResult summarizes what Uninstall removed or cleaned.
@@ -57,7 +61,7 @@ type UninstallResult struct {
 
 type fileSpec struct {
 	relPath string
-	format  string // "json" or "markdown"
+	format  string // "json", "markdown", or "cursor"
 	content string
 }
 
@@ -193,39 +197,50 @@ func Install(opts Options) (*InstallResult, error) {
 	}
 
 	entry := buildServerEntry(transport, root, serverURL, binary)
+	changes, err := newChangeSet(root)
+	if err != nil {
+		return nil, err
+	}
 	writtenSeen := map[string]bool{}
-	var written []string
+	var written, skipped []string
 
+	// Plan every file first: nothing is written unless all of them can be.
 	for _, id := range selected {
 		specs := specsForHarness(id, entry, transport, root, serverURL, binary)
 		for _, spec := range specs {
-			absPath := filepath.Join(root, filepath.FromSlash(spec.relPath))
-			relCheck, err := filepath.Rel(root, absPath)
-			if err != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
-				return nil, fmt.Errorf("refusing to write outside project: %s", spec.relPath)
+			file, err := changes.open(spec.relPath)
+			if err != nil {
+				return nil, fmt.Errorf("%w (no files were changed)", err)
 			}
-			if !opts.DryRun {
-				if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-					return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(absPath), err)
-				}
-
-				nextContent := spec.content
-				if existing, err := os.ReadFile(absPath); err == nil {
-					if spec.format == "json" {
-						nextContent = mergeJSON(string(existing), spec.content, spec.relPath)
-					} else {
-						nextContent = mergeMarkedMarkdown(string(existing), spec.content)
-					}
-				}
-
-				if err := os.WriteFile(absPath, []byte(nextContent), 0o644); err != nil {
-					return nil, fmt.Errorf("write %s: %w", spec.relPath, err)
-				}
+			var next string
+			managed := true
+			switch spec.format {
+			case "json":
+				next, err = mergeJSON(file.content, spec.content, spec.relPath)
+			case "cursor":
+				next, managed, err = mergeCursorRule(file.content, spec.content)
+			default:
+				next, err = mergeMarkedMarkdown(file.content, spec.content)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w (no files were changed)", spec.relPath, err)
+			}
+			if !managed {
+				skipped = append(skipped, spec.relPath)
+				continue
+			}
+			if err := file.set(next); err != nil {
+				return nil, fmt.Errorf("%w (no files were changed)", err)
 			}
 			if !writtenSeen[spec.relPath] {
 				writtenSeen[spec.relPath] = true
 				written = append(written, spec.relPath)
 			}
+		}
+	}
+	if !opts.DryRun {
+		if err := changes.commit(); err != nil {
+			return nil, err
 		}
 	}
 
@@ -235,6 +250,7 @@ func Install(opts Options) (*InstallResult, error) {
 		DryRun:            opts.DryRun,
 		SelectedHarnesses: selected,
 		WrittenFiles:      written,
+		SkippedFiles:      skipped,
 	}, nil
 }
 
@@ -290,64 +306,57 @@ func Uninstall(opts Options) (*UninstallResult, error) {
 		return nil, fmt.Errorf("unsupported harness %q (use all, auto, claude, cursor, windsurf, vscode, or universal)", target)
 	}
 
+	changes, err := newChangeSet(root)
+	if err != nil {
+		return nil, err
+	}
+	type stripFunc func(content, rel string) (string, bool, bool, error)
+	plan := func(rel string, strip stripFunc) error {
+		file, err := changes.open(rel)
+		if err != nil || !file.present {
+			return err
+		}
+		updated, changed, empty, err := strip(file.content, rel)
+		if err != nil {
+			return fmt.Errorf("%s: %w", rel, err)
+		}
+		switch {
+		case !changed:
+			return nil
+		case empty:
+			return file.remove()
+		default:
+			return file.set(updated)
+		}
+	}
 	for _, rel := range jsonFiles {
-		absPath := filepath.Join(root, filepath.FromSlash(rel))
-		raw, err := os.ReadFile(absPath)
-		if err != nil {
-			continue
-		}
-		updated, changed, empty := stripRepoQuiverJSON(string(raw), rel)
-		if !changed {
-			continue
-		}
-		if empty {
-			if !opts.DryRun {
-				_ = os.Remove(absPath)
-			}
-			res.RemovedFiles = append(res.RemovedFiles, rel)
-		} else {
-			if !opts.DryRun {
-				if err := os.WriteFile(absPath, []byte(updated), 0o644); err != nil {
-					return nil, fmt.Errorf("write %s: %w", rel, err)
-				}
-			}
-			res.CleanedFiles = append(res.CleanedFiles, rel)
+		if err := plan(rel, stripRepoQuiverJSON); err != nil {
+			return nil, fmt.Errorf("%w (no files were changed)", err)
 		}
 	}
-
 	for _, rel := range markdownFiles {
-		absPath := filepath.Join(root, filepath.FromSlash(rel))
-		raw, err := os.ReadFile(absPath)
-		if err != nil {
-			continue
+		if err := plan(rel, func(content, _ string) (string, bool, bool, error) { return stripMarkedMarkdown(content) }); err != nil {
+			return nil, fmt.Errorf("%w (no files were changed)", err)
 		}
-		updated, changed, empty := stripMarkedMarkdown(string(raw))
-		if !changed {
-			continue
-		}
-		if empty {
-			if !opts.DryRun {
-				_ = os.Remove(absPath)
-			}
-			res.RemovedFiles = append(res.RemovedFiles, rel)
-		} else {
-			if !opts.DryRun {
-				if err := os.WriteFile(absPath, []byte(updated), 0o644); err != nil {
-					return nil, fmt.Errorf("write %s: %w", rel, err)
-				}
-			}
-			res.CleanedFiles = append(res.CleanedFiles, rel)
+	}
+	if removeCursorRule {
+		if err := plan(cursorRulePath, func(content, _ string) (string, bool, bool, error) { return stripCursorRule(content) }); err != nil {
+			return nil, fmt.Errorf("%w (no files were changed)", err)
 		}
 	}
 
-	if removeCursorRule {
-		cursorRuleRel := ".cursor/rules/repoquiver.mdc"
-		cursorRuleAbs := filepath.Join(root, filepath.FromSlash(cursorRuleRel))
-		if _, err := os.Stat(cursorRuleAbs); err == nil {
-			if !opts.DryRun {
-				_ = os.Remove(cursorRuleAbs)
-			}
-			res.RemovedFiles = append(res.RemovedFiles, cursorRuleRel)
+	if !opts.DryRun {
+		if err := changes.commit(); err != nil {
+			return nil, err
+		}
+	}
+	for _, file := range changes.files {
+		switch {
+		case !file.changed:
+		case !file.present && !file.linked:
+			res.RemovedFiles = append(res.RemovedFiles, file.rel)
+		default:
+			res.CleanedFiles = append(res.CleanedFiles, file.rel)
 		}
 	}
 
@@ -383,9 +392,9 @@ func markedMarkdown(body string) string {
 func specsForHarness(id string, entry map[string]any, transport, root, serverURL, binary string) []fileSpec {
 	switch id {
 	case "claude":
-		hookCmd := fmt.Sprintf(`%s sync --project %q --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true`, binary, root)
+		hookCmd := fmt.Sprintf(`%s sync --project %s --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true`, shellWord(binary), shellWord(root))
 		if transport == "http" {
-			hookCmd = fmt.Sprintf(`curl -fsS -X POST %q -H "Content-Type: application/json" -d '{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"}' >/dev/null 2>&1 || true`, serverURL+"/api/harness/sync")
+			hookCmd = fmt.Sprintf(`curl -fsS -X POST %s -H "Content-Type: application/json" -d '{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"}' >/dev/null 2>&1 || true`, shellWord(serverURL+"/api/harness/sync"))
 		}
 		return []fileSpec{
 			{
@@ -419,7 +428,6 @@ func specsForHarness(id string, entry map[string]any, transport, root, serverURL
 			},
 		}
 	case "cursor":
-		mdc := "---\ndescription: Autonomous RepoQuiver MCP codebase intelligence and mandatory post-edit sync\nglobs: \"**/*\"\nalwaysApply: true\n---\n\n" + AutonomousRules + "\n"
 		return []fileSpec{
 			{
 				relPath: ".cursor/mcp.json",
@@ -427,9 +435,9 @@ func specsForHarness(id string, entry map[string]any, transport, root, serverURL
 				content: mustJSON(map[string]any{"mcpServers": map[string]any{"repoquiver": entry}}),
 			},
 			{
-				relPath: ".cursor/rules/repoquiver.mdc",
-				format:  "markdown",
-				content: mdc,
+				relPath: cursorRulePath,
+				format:  "cursor",
+				content: cursorFrontmatter + "\n" + markedMarkdown(AutonomousRules),
 			},
 		}
 	case "windsurf":
@@ -474,15 +482,22 @@ func specsForHarness(id string, entry map[string]any, transport, root, serverURL
 	}
 }
 
-func mergeJSON(existingRaw, incomingRaw, relPath string) string {
-	existing := map[string]any{}
-	_ = json.Unmarshal([]byte(existingRaw), &existing)
-	incoming := map[string]any{}
-	_ = json.Unmarshal([]byte(incomingRaw), &incoming)
+func mergeJSON(existingRaw, incomingRaw, relPath string) (string, error) {
+	existing, err := parseJSONObject(existingRaw)
+	if err != nil {
+		return "", err
+	}
+	incoming, err := parseJSONObject(incomingRaw)
+	if err != nil {
+		return "", err
+	}
 
 	for _, key := range []string{"mcpServers", "servers"} {
 		if incMap, ok := incoming[key].(map[string]any); ok {
-			curMap, _ := existing[key].(map[string]any)
+			curMap, ok := existing[key].(map[string]any)
+			if !ok && existing[key] != nil {
+				return "", fmt.Errorf("%q is not a JSON object", key)
+			}
 			if curMap == nil {
 				curMap = map[string]any{}
 			}
@@ -495,38 +510,111 @@ func mergeJSON(existingRaw, incomingRaw, relPath string) string {
 
 	if relPath == ".claude/settings.json" {
 		if incHooks, ok := incoming["hooks"].(map[string]any); ok {
-			curHooks, _ := existing["hooks"].(map[string]any)
+			curHooks, ok := existing["hooks"].(map[string]any)
+			if !ok && existing["hooks"] != nil {
+				return "", fmt.Errorf("%q is not a JSON object", "hooks")
+			}
 			if curHooks == nil {
 				curHooks = map[string]any{}
 			}
-			curPost, _ := curHooks["PostToolUse"].([]any)
-			incPost, _ := incHooks["PostToolUse"].([]any)
-			filtered := make([]any, 0, len(curPost)+len(incPost))
-			for _, item := range curPost {
-				raw, _ := json.Marshal(item)
-				lower := strings.ToLower(string(raw))
-				if !strings.Contains(lower, "repoquiver") && !strings.Contains(lower, "/api/harness/sync") {
-					filtered = append(filtered, item)
-				}
+			curPost, ok := curHooks["PostToolUse"].([]any)
+			if !ok && curHooks["PostToolUse"] != nil {
+				return "", fmt.Errorf("%q is not a JSON array", "hooks.PostToolUse")
 			}
-			filtered = append(filtered, incPost...)
-			curHooks["PostToolUse"] = filtered
+			incPost, _ := incHooks["PostToolUse"].([]any)
+			kept, _ := removeGeneratedHooks(curPost)
+			curHooks["PostToolUse"] = append(kept, incPost...)
 			existing["hooks"] = curHooks
 		}
 	}
 
-	return mustJSON(existing)
+	return mustJSON(existing), nil
 }
 
-func mergeMarkedMarkdown(existingRaw, incomingRaw string) string {
-	if !strings.Contains(incomingRaw, markerStart) {
-		return incomingRaw
+const (
+	singleQuoted = `'(?:[^']|'\\'')*'`
+	doubleQuoted = `"(?:[^"\\]|\\.)*"`
+	// Earlier versions left the binary unquoted: its default name or a full path.
+	bareBinary = `(?:repoquiver|(?:/|[A-Za-z]:[\\/]|\\\\)[^;&|<>'"$\n` + "`" + `]*)`
+)
+
+// generatedHook matches only the commands this package writes or has written.
+// A user's own hook that merely mentions repoquiver does not match.
+var generatedHook = regexp.MustCompile(`^(?:` +
+	`(?:` + singleQuoted + `|` + bareBinary + `) sync --project (?:` + singleQuoted + `|` + doubleQuoted + `) --summary "PostToolUse auto-sync"` +
+	`|curl -fsS -X POST (?:` + singleQuoted + `|` + doubleQuoted + `) -H "Content-Type: application/json" -d '\{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"\}'` +
+	`) >/dev/null 2>&1 \|\| true$`)
+
+// removeGeneratedHooks drops our commands from a PostToolUse list. A group is
+// dropped only when that leaves it without any hook.
+func removeGeneratedHooks(groups []any) ([]any, bool) {
+	kept := make([]any, 0, len(groups))
+	removed := false
+	for _, item := range groups {
+		group, _ := item.(map[string]any)
+		hooks, _ := group["hooks"].([]any)
+		others := slices.DeleteFunc(slices.Clone(hooks), func(hook any) bool {
+			fields, _ := hook.(map[string]any)
+			command, _ := fields["command"].(string)
+			return generatedHook.MatchString(command)
+		})
+		if len(others) < len(hooks) {
+			removed = true
+			if len(others) == 0 {
+				continue
+			}
+			group["hooks"] = others
+		}
+		kept = append(kept, item)
 	}
-	startIdx := strings.Index(existingRaw, markerStart)
-	endIdx := strings.Index(existingRaw, markerEnd)
-	if startIdx != -1 && endIdx != -1 && endIdx > startIdx {
-		before := strings.TrimRight(existingRaw[:startIdx], " \t\r\n")
-		after := strings.TrimLeft(existingRaw[endIdx+len(markerEnd):], " \t\r\n")
+	return kept, removed
+}
+
+// shellWord single-quotes a value for the shell that runs hooks, so that
+// spaces and $() in a path stay literal. Windows paths get forward slashes,
+// which Git Bash accepts.
+func shellWord(value string) string {
+	return "'" + strings.ReplaceAll(filepath.ToSlash(value), "'", `'\''`) + "'"
+}
+
+type markerBlock struct{ start, end int }
+
+// markerBlocks finds the managed blocks. A marker counts only when it is alone
+// on its line, so prose that mentions one is left alone. A marker without its
+// partner is an error, because guessing where the block ends could delete text.
+func markerBlocks(content string) ([]markerBlock, error) {
+	var blocks []markerBlock
+	offset, start, startLine := 0, -1, 0
+	for number, line := range strings.SplitAfter(content, "\n") {
+		switch strings.TrimSpace(strings.TrimPrefix(line, "\ufeff")) {
+		case markerStart:
+			if start >= 0 {
+				return nil, fmt.Errorf("line %d: %s has no end marker", startLine, markerStart)
+			}
+			start, startLine = offset, number+1
+		case markerEnd:
+			if start < 0 {
+				return nil, fmt.Errorf("line %d: %s has no start marker", number+1, markerEnd)
+			}
+			blocks = append(blocks, markerBlock{start, offset + len(line)})
+			start = -1
+		}
+		offset += len(line)
+	}
+	if start >= 0 {
+		return nil, fmt.Errorf("line %d: %s has no end marker", startLine, markerStart)
+	}
+	return blocks, nil
+}
+
+func mergeMarkedMarkdown(existingRaw, incomingRaw string) (string, error) {
+	blocks, err := markerBlocks(existingRaw)
+	if err != nil {
+		return "", err
+	}
+	if len(blocks) > 0 {
+		before := strings.TrimRight(existingRaw[:blocks[0].start], " \t\r\n")
+		after := strings.TrimLeft(existingRaw[blocks[0].end:], " \t\r\n")
 		var parts []string
 		if before != "" {
 			parts = append(parts, before)
@@ -535,19 +623,27 @@ func mergeMarkedMarkdown(existingRaw, incomingRaw string) string {
 		if after != "" {
 			parts = append(parts, after)
 		}
-		return strings.Join(parts, "\n\n") + "\n"
+		return strings.TrimRight(strings.Join(parts, "\n\n"), "\r\n") + "\n", nil
 	}
 	trimmed := strings.TrimRight(existingRaw, " \t\r\n")
 	if trimmed == "" {
-		return incomingRaw
+		return incomingRaw, nil
 	}
-	return trimmed + "\n\n" + strings.TrimSpace(incomingRaw) + "\n"
+	return trimmed + "\n\n" + strings.TrimSpace(incomingRaw) + "\n", nil
 }
 
-func stripRepoQuiverJSON(existingRaw, relPath string) (string, bool, bool) {
-	existing := map[string]any{}
-	if err := json.Unmarshal([]byte(existingRaw), &existing); err != nil {
-		return existingRaw, false, false
+// stripRepoQuiverJSON returns the new content, whether it changed, and whether
+// nothing is left.
+func stripRepoQuiverJSON(existingRaw, relPath string) (string, bool, bool, error) {
+	existing, err := parseJSONObject(existingRaw)
+	if err != nil {
+		lower := strings.ToLower(existingRaw)
+		for _, mark := range []string{"repoquiver", "/api/harness/sync", "posttooluse auto-sync"} {
+			if strings.Contains(lower, mark) {
+				return "", false, false, err
+			}
+		}
+		return existingRaw, false, false, nil // nothing of ours to remove
 	}
 	changed := false
 	for _, key := range []string{"mcpServers", "servers"} {
@@ -566,57 +662,109 @@ func stripRepoQuiverJSON(existingRaw, relPath string) (string, bool, bool) {
 	if relPath == ".claude/settings.json" {
 		if curHooks, ok := existing["hooks"].(map[string]any); ok {
 			if curPost, ok := curHooks["PostToolUse"].([]any); ok {
-				filtered := make([]any, 0, len(curPost))
-				for _, item := range curPost {
-					raw, _ := json.Marshal(item)
-					lower := strings.ToLower(string(raw))
-					if strings.Contains(lower, "repoquiver") || strings.Contains(lower, "/api/harness/sync") {
-						changed = true
-						continue
-					}
-					filtered = append(filtered, item)
-				}
-				if changed {
-					if len(filtered) == 0 {
+				if kept, removed := removeGeneratedHooks(curPost); removed {
+					changed = true
+					if len(kept) == 0 {
 						delete(curHooks, "PostToolUse")
 					} else {
-						curHooks["PostToolUse"] = filtered
+						curHooks["PostToolUse"] = kept
 					}
 					if len(curHooks) == 0 {
 						delete(existing, "hooks")
-					} else {
-						existing["hooks"] = curHooks
 					}
 				}
 			}
 		}
 	}
 	if !changed {
-		return existingRaw, false, false
+		return existingRaw, false, false, nil
 	}
 	if len(existing) == 0 {
-		return "", true, true
+		return "", true, true, nil
 	}
-	return mustJSON(existing), true, false
+	return mustJSON(existing), true, false, nil
 }
 
-func stripMarkedMarkdown(existingRaw string) (string, bool, bool) {
-	startIdx := strings.Index(existingRaw, markerStart)
-	endIdx := strings.Index(existingRaw, markerEnd)
-	if startIdx == -1 || endIdx == -1 || endIdx < startIdx {
-		return existingRaw, false, false
+func stripMarkedMarkdown(existingRaw string) (string, bool, bool, error) {
+	blocks, err := markerBlocks(existingRaw)
+	if err != nil || len(blocks) == 0 {
+		return existingRaw, false, false, err
 	}
-	before := strings.TrimRight(existingRaw[:startIdx], " \t\r\n")
-	after := strings.TrimLeft(existingRaw[endIdx+len(markerEnd):], " \t\r\n")
 	var parts []string
-	if before != "" {
-		parts = append(parts, before)
+	previous := 0
+	for _, block := range blocks {
+		segment := strings.TrimRight(existingRaw[previous:block.start], " \t\r\n")
+		if previous > 0 {
+			segment = strings.TrimLeft(segment, " \t\r\n")
+		}
+		if segment != "" {
+			parts = append(parts, segment)
+		}
+		previous = block.end
 	}
-	if after != "" {
-		parts = append(parts, after)
+	if after := strings.TrimLeft(existingRaw[previous:], " \t\r\n"); after != "" {
+		parts = append(parts, strings.TrimRight(after, "\r\n"))
 	}
 	if len(parts) == 0 {
-		return "", true, true
+		return "", true, true, nil
 	}
-	return strings.Join(parts, "\n\n") + "\n", true, false
+	return strings.Join(parts, "\n\n") + "\n", true, false, nil
+}
+
+const (
+	cursorRulePath    = ".cursor/rules/repoquiver.mdc"
+	cursorFrontmatter = "---\ndescription: Autonomous RepoQuiver MCP codebase intelligence and mandatory post-edit sync\nglobs: \"**/*\"\nalwaysApply: true\n---\n"
+)
+
+// workbenchRules is the rule text the pre-Go web workbench wrote.
+const workbenchRules = `## RepoQuiver Autonomous Codebase Intelligence
+
+RepoQuiver is connected via MCP and auto-watches this repository. Operate it completely autonomously without asking the user to run, index, or update it:
+
+1. **Orient automatically**: On your first turn or when starting a new task, call ` + "`get_harness_brief()`" + ` (or read ` + "`repoquiver://brief`" + `) and ` + "`get_task_context(task, file_path)`" + ` instead of scanning files manually.
+2. **Navigate by symbols**: Use ` + "`find_symbol(query, include_body=true)`" + ` and ` + "`find_references(symbol)`" + ` for exact definitions and call sites.
+3. **Check blast radius before edits**: Before modifying shared or core files, call ` + "`analyze_impact(file_path, symbol)`" + ` to inspect dependents, callers, and affected tests.
+4. **Always sync & verify after edits**: Immediately after editing, creating, or deleting code files, ALWAYS call ` + "`sync_after_edit(files, summary)`" + ` automatically. It incrementally updates the symbol/import graph, checks for security regressions or circular imports, reports affected tests to run, and updates persistent project memory for future sessions. Fix any reported regressions before replying.`
+
+func normalizeText(text string) string {
+	return strings.TrimSpace(strings.ReplaceAll(strings.TrimPrefix(text, "\ufeff"), "\r\n", "\n"))
+}
+
+// isGeneratedCursorRule reports whether text is an unmarked rule exactly as an
+// earlier version wrote it, which makes it safe to replace or delete.
+func isGeneratedCursorRule(text string) bool {
+	for _, rules := range []string{AutonomousRules, workbenchRules} {
+		if normalizeText(text) == normalizeText(cursorFrontmatter+"\n"+rules) {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeCursorRule updates the rule file only where it is ours: inside the
+// markers, or the whole file when it is unedited. managed is false otherwise.
+func mergeCursorRule(existing, generated string) (next string, managed bool, err error) {
+	blocks, err := markerBlocks(existing)
+	switch {
+	case err != nil:
+		return "", false, err
+	case len(blocks) > 0:
+		next, err = mergeMarkedMarkdown(existing, markedMarkdown(AutonomousRules))
+		return next, true, err
+	case normalizeText(existing) == "" || isGeneratedCursorRule(existing):
+		return generated, true, nil
+	default:
+		return existing, false, nil
+	}
+}
+
+func stripCursorRule(existing string) (string, bool, bool, error) {
+	if isGeneratedCursorRule(existing) {
+		return "", true, true, nil
+	}
+	updated, changed, empty, err := stripMarkedMarkdown(existing)
+	if changed && normalizeText(updated) == normalizeText(cursorFrontmatter) {
+		return "", true, true, nil
+	}
+	return updated, changed, empty, err
 }

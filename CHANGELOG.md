@@ -4,6 +4,26 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-27
+
+### Security
+- Symlinks can no longer expose `.env` files or files outside the project to search, context or pattern tools.
+- `get_diff`, `review_changes` and `get_git_blame` no longer return the contents of secret files.
+- Git tools in a subdirectory project no longer read the rest of the parent repository.
+- Harness writes and the data directory refuse links that leave the project. Generated hook commands are shell-quoted.
+
+### Fixed
+- `repoquiver init` no longer erases configuration files it cannot parse, or deletes user hooks and text.
+- Concurrent processes no longer overwrite each other's session messages.
+- Search, `find_references`, symbol extraction and import resolution: many wrong or missing results across Python, TypeScript, Rust, Java and C/C++.
+- `get_task_context` stays within its token budget. `optimize_context` no longer deletes code.
+- Workbench: workspace switching, the Audit view, Code Explorer symbols and the sync journal work; placeholder data was removed.
+
+### Changed
+- Non-Git projects honor `.gitignore`.
+- `analyze_impact` reports `UNKNOWN` for languages without import resolution instead of `LOW`.
+- Existing indexes are re-parsed once after upgrading.
+
 ## [1.5.0] - 2026-12-27
 
 ### Security

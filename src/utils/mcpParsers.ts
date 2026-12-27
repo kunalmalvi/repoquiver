@@ -1,4 +1,4 @@
-import type { McpToolDefinition } from '../lib/mcpClient';
+import type { McpToolDefinition, ToolPropertySchema } from '../lib/mcpClient';
 
 export interface ParsedTokenStats {
   root: string;
@@ -291,6 +291,20 @@ export function parseProjectFiles(text: string): ParsedProjectFile[] {
     }
   }
   return files;
+}
+
+/** Reads the `get_project_graph` header, which says when the file list was cut at the limit. */
+export function parseGraphTotals(text: string): { total: number; shown: number } | null {
+  const m = text.split('\n', 1)[0].match(/: (\d+) files(?: \(showing (\d+);[^)]*\))?\s*$/);
+  if (!m) return null;
+  const total = Number(m[1]);
+  return { total, shown: m[2] ? Number(m[2]) : total };
+}
+
+/** The value the Go tool applies when a boolean is omitted; its schema states this in the description. */
+export function booleanDefault(schema: ToolPropertySchema): boolean {
+  if (typeof schema.default === 'boolean') return schema.default;
+  return /\(default:?\s*true\)/i.test(schema.description ?? '');
 }
 
 export function parseHotspots(text: string): ParsedHotspot[] {

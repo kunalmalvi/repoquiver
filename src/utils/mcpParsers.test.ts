@@ -8,6 +8,8 @@ import {
   parseHotspots,
   coerceToolArguments,
   getToolCategory,
+  parseGraphTotals,
+  booleanDefault,
 } from './mcpParsers';
 
 test('parseTokenStats extracts file counts, token totals, languages, and largest files', () => {
@@ -164,4 +166,21 @@ test('coerceToolArguments converts numbers and booleans and reports missing requ
 
   assert.equal(getToolCategory('analyze_impact'), 'Impact & Review');
   assert.equal(getToolCategory('get_repo_map'), 'Navigation & Graph');
+});
+
+test('parseGraphTotals reports when get_project_graph cut the file list', () => {
+  assert.deepEqual(parseGraphTotals('Project graph for /repo: 2500 files (showing 2000; raise limit or set scope)\n\nDirectories:'), {
+    total: 2500,
+    shown: 2000,
+  });
+  assert.deepEqual(parseGraphTotals('Project graph for /repo: 3 files\n'), { total: 3, shown: 3 });
+  assert.equal(parseGraphTotals('The index for /repo has no supported source files.'), null);
+});
+
+test('booleanDefault reflects the defaults the Go schema describes', () => {
+  const described = 'Persist summary into project memory (default true)';
+  assert.equal(booleanDefault({ type: 'boolean', description: described }), true);
+  assert.equal(booleanDefault({ type: 'boolean', description: 'Include bodies (default false)' }), false);
+  assert.equal(booleanDefault({ type: 'boolean', default: true }), true);
+  assert.equal(booleanDefault({ type: 'boolean' }), false);
 });

@@ -21,29 +21,54 @@ type Pattern struct {
 }
 
 var (
-	errorAssignmentRegex = regexp.MustCompile(`(?i)\b(err|error)\w*\s*:?=`)
+	errorAssignmentRegex = regexp.MustCompile(`(?i)\b((?:err|error)\w*)\s*:?=(?:[^=>]|$)`)
 	resourceOpenRegex    = regexp.MustCompile(`(?i)\b(os\.(Open|OpenFile|Create)|sql\.Open|net\.Dial|http\.Get)\s*\(`)
 	assignmentVarRegex   = regexp.MustCompile(`(?i)([a-z_][a-z0-9_]*)\s*,\s*[a-z_][a-z0-9_]*\s*:?=\s*`)
 	secretPlaceholderRe  = regexp.MustCompile(`(?i)(example|placeholder|changeme|dummy|sample|test[_-]?key|your[_-]|xxxx|0000000|1111111|<[^>]+>|\$\{)`)
 	magicNumberRe        = regexp.MustCompile(`\b([0-9]{3,}|0x[0-9A-Fa-f]{3,})\b`)
 	constDeclRe          = regexp.MustCompile(`(?i)^\s*(const|final|static\s+final|readonly|let\s+[A-Z0-9_]+\s*=|[A-Z][A-Z0-9_]{2,}\s*[:=])`)
+	exceptHeaderRe       = regexp.MustCompile(`^except\b[^:]*:\s*(#.*)?$`)
+
+	// sqlStructureRe requires the shape of a statement or condition, so that
+	// prose such as "failed to delete user" does not count as SQL.
+	sqlStructureRe = regexp.MustCompile("(?i)(" +
+		`\bSELECT\s+(DISTINCT\s+)?` + sqlColumn + `(\s*,\s*` + sqlColumn + `)*\s+FROM\b` +
+		`|\bSELECT\s*["']\s*\+[^\n]*\bFROM\b` +
+		`|\bINSERT\s+(OR\s+\w+\s+|IGNORE\s+)?INTO\s*[\w.\[\]]*\s*(\(|VALUES\b|SELECT\b|["'\x60]\s*\+|\$\{|\{|%[sv])` +
+		`|\bUPDATE\b[^\n]{0,80}?\bSET\s+[\w.\[\]"\x60]+\s*=` +
+		`|\bDELETE\s+FROM\s*([\w.\[\]"\x60]+\s+WHERE\b|["'\x60]\s*\+|\$\{|\{|%[sv])` +
+		`|(?-i:\bDELETE\s+FROM)\s+[\w.]+\s*["'\x60]\s*\+` +
+		`|\b(WHERE|AND|OR)\s+[\w.\[\]"\x60]+\s*(=|!=|<>|<=|>=|\s+LIKE\s)\s*['?$%{:]` +
+		`|\bWHERE\s+[\w.\[\]"\x60]+\s*(=|!=|<>|<=|>=|<|>|\s+LIKE\b|\s+IN\s*\()` +
+		`)`)
+	// sqlDynamicRe finds a value spliced into a string.
+	sqlDynamicRe = regexp.MustCompile("(?i)(" +
+		`["'\x60]\s*\+\s*[A-Za-z_$(]|[\w)\]]\s*\+\s*["'\x60]` +
+		`|\$\{|\bf["'][^\n]*\{|Sprintf\s*\([^\n]*%[+#]?[svdqx]|\.format\s*\(|["']\s*%\s*[\w(]|["']\s*\.\s*\$` +
+		`)`)
+
+	hardcodedSecretRe = regexp.MustCompile(
+		`(?i)(` +
+			`(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"][^'"\s]{16,}['"]` +
+			`|AKIA[0-9A-Z]{16}` +
+			`|gh[pousr]_[A-Za-z0-9]{20,}` +
+			`|xox[baprs]-[0-9A-Za-z-]{10,}` +
+			`|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----` +
+			`)`,
+	)
+	credentialNameRe = regexp.MustCompile(`(?i)(api[_-]?key|secret|passw(or)?d|token|private[_-]?key)\w*['"]?\s*(:=|=>|[=:])\s*['"]`)
 )
+
+// sqlColumn is one selected column, possibly a function call or a placeholder.
+const sqlColumn = `(\*|\$\{[^}]*\}|\{[^}]*\}|%[sv]|[\w.\[\]"\x60]+(\([^)]*\))?(\s+AS\s+\w+)?)`
 
 var Patterns = []*Pattern{
 	{
 		Name:        "HardcodedSecret",
 		Description: "Potential hardcoded secret, token, or private key detected",
-		Regex: regexp.MustCompile(
-			`(?i)(` +
-				`(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"][^'"\s]{16,}['"]` +
-				`|AKIA[0-9A-Z]{16}` +
-				`|gh[pousr]_[A-Za-z0-9]{20,}` +
-				`|xox[baprs]-[0-9A-Za-z-]{10,}` +
-				`|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----` +
-				`)`,
-		),
-		Severity: "warning",
-		Category: "security",
+		Regex:       hardcodedSecretRe,
+		Severity:    "warning",
+		Category:    "security",
 	},
 	{
 		Name:          "TODO",
@@ -85,17 +110,9 @@ var Patterns = []*Pattern{
 	{
 		Name:        "SQLInjection",
 		Description: "Potential SQL injection via string concatenation or formatting",
-		Regex: regexp.MustCompile(
-			`(?i)(` +
-				`(execute|query|exec|raw)\s*\(\s*['"][^'"]*['"]\s*\+` +
-				`|(execute|query|exec)\s*\(\s*['"]\s*\+.*(request|params|post|get)` +
-				`|fmt\.Sprintf\s*\(\s*["` + "`" + `][^\n]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^\n]*%[svdx]` +
-				`|f['"][^\n]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^\n]*\{` +
-				"|" + "`[^`]*\\b(SELECT|INSERT|UPDATE|DELETE)\\b[^`]*\\$\\{" +
-				`)`,
-		),
-		Severity: "warning",
-		Category: "security",
+		Regex:       sqlStructureRe, // and sqlDynamicRe
+		Severity:    "warning",
+		Category:    "security",
 	},
 	{
 		Name:        "CommandInjection",
@@ -188,20 +205,22 @@ func (d *PatternDetector) AnalyzeFile(content string) []PatternMatch {
 			if pattern.MatchStripped {
 				target = stripped
 			}
+			if pattern.MatchComments && !isCommentOnly {
+				target = trailingComment(line)
+			}
 			if !pattern.Regex.MatchString(target) {
 				continue
 			}
 			if pattern.Name == "HardcodedSecret" && secretPlaceholderRe.MatchString(line) {
 				continue
 			}
-			snippet := trimmed
-			if pattern.Name == "HardcodedSecret" {
-				snippet = redactSecretLine(trimmed)
+			if pattern.Name == "SQLInjection" && !sqlDynamicRe.MatchString(line) {
+				continue
 			}
 			matches = append(matches, PatternMatch{
 				Pattern:  pattern.Name,
 				Line:     lineNumber,
-				Content:  snippet,
+				Content:  safeSnippet(trimmed),
 				Severity: pattern.Severity,
 				Category: pattern.Category,
 			})
@@ -211,11 +230,20 @@ func (d *PatternDetector) AnalyzeFile(content string) []PatternMatch {
 			continue
 		}
 
+		if exceptHeaderRe.MatchString(trimmed) && onlyPassBody(lines, i) {
+			matches = append(matches, PatternMatch{
+				Pattern:  "EmptyCatch",
+				Line:     lineNumber,
+				Content:  safeSnippet(trimmed),
+				Severity: "warning",
+				Category: "quality",
+			})
+		}
 		if isErrorNotHandledNearby(lines, i) {
 			matches = append(matches, PatternMatch{
 				Pattern:  "ErrorNotReturned",
 				Line:     lineNumber,
-				Content:  trimmed,
+				Content:  safeSnippet(trimmed),
 				Severity: "warning",
 				Category: "quality",
 			})
@@ -224,7 +252,7 @@ func (d *PatternDetector) AnalyzeFile(content string) []PatternMatch {
 			matches = append(matches, PatternMatch{
 				Pattern:  "UnclosedResource",
 				Line:     lineNumber,
-				Content:  trimmed,
+				Content:  safeSnippet(trimmed),
 				Severity: "suggestion",
 				Category: "quality",
 			})
@@ -233,7 +261,7 @@ func (d *PatternDetector) AnalyzeFile(content string) []PatternMatch {
 			matches = append(matches, PatternMatch{
 				Pattern:  "MagicNumber",
 				Line:     lineNumber,
-				Content:  trimmed,
+				Content:  safeSnippet(trimmed),
 				Severity: "suggestion",
 				Category: "style",
 			})
@@ -420,7 +448,15 @@ func (d *PatternDetector) countFunctionLengths(content string) map[int]int {
 			if seenBrace && depth <= 0 {
 				break
 			}
+			// A declaration ending before any brace has no body to measure.
+			if !seenBrace && strings.HasSuffix(strings.TrimSpace(stripStringsAndComment(lines[end])), ";") {
+				break
+			}
 			end++
+		}
+		if !seenBrace {
+			index++
+			continue
 		}
 		if end >= len(lines) {
 			end = len(lines) - 1
@@ -453,24 +489,128 @@ func (d *PatternDetector) GetQualityIssues(matches []PatternMatch) []PatternMatc
 
 func isErrorNotHandledNearby(lines []string, index int) bool {
 	line := strings.TrimSpace(lines[index])
-	if !errorAssignmentRegex.MatchString(line) || strings.HasPrefix(line, "//") ||
-		strings.HasPrefix(line, "#") || strings.HasPrefix(line, "if ") ||
+	match := errorAssignmentRegex.FindStringSubmatch(stripStringsAndComment(line))
+	if match == nil || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "#") ||
+		strings.HasPrefix(line, "if ") || strings.HasPrefix(line, "return ") ||
 		strings.Contains(line, "; err != nil") || strings.Contains(line, "; err == nil") {
 		return false
 	}
-	end := index + 6
+	name := match[1]
+	// The value may span lines (a closure, or a call taking one), so look for
+	// the handling after the whole statement.
+	last := statementEnd(lines, index)
+	if last > index && usesName(lines[last], name) {
+		return false
+	}
+	end := last + 6
 	if end > len(lines) {
 		end = len(lines)
 	}
-	for _, following := range lines[index+1 : end] {
-		trimmed := strings.TrimSpace(following)
-		if strings.Contains(trimmed, "err != nil") || strings.Contains(trimmed, "err == nil") ||
-			strings.Contains(trimmed, "if err") || strings.Contains(trimmed, "return err") ||
-			strings.Contains(trimmed, "errors.Is(err") || strings.Contains(trimmed, "errors.As(err") {
+	for _, following := range lines[last+1 : end] {
+		if strings.TrimSpace(following) == "return" || usesName(following, name) {
 			return false
 		}
 	}
 	return true
+}
+
+// statementEnd returns the line on which the brackets opened at index close.
+func statementEnd(lines []string, index int) int {
+	depth := 0
+	for i := index; i < len(lines) && i < index+200; i++ {
+		for _, c := range stripStringsAndComment(lines[i]) {
+			switch c {
+			case '(', '{', '[':
+				depth++
+			case ')', '}', ']':
+				depth--
+			}
+		}
+		if depth <= 0 {
+			return i
+		}
+	}
+	return index
+}
+
+// usesName reports whether line reads the variable name, as opposed to only
+// assigning to it.
+func usesName(line, name string) bool {
+	code := stripStringsAndComment(line)
+	// f-string or template interpolation: {err}, ${err.message}, {err!r}.
+	if _, after, found := strings.Cut(line, "{"+name); found && after != "" && strings.IndexByte("}.!:", after[0]) >= 0 {
+		return true
+	}
+	isWord := func(c byte) bool {
+		return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	}
+	for offset := 0; ; {
+		at := strings.Index(code[offset:], name)
+		if at < 0 {
+			return false
+		}
+		start := offset + at
+		end := start + len(name)
+		offset = end
+		if (start > 0 && isWord(code[start-1])) || (end < len(code) && isWord(code[end])) {
+			continue
+		}
+		after := strings.TrimSpace(code[end:])
+		if strings.HasPrefix(after, ":=") || (strings.HasPrefix(after, "=") && !strings.HasPrefix(after, "==")) {
+			continue
+		}
+		return true
+	}
+}
+
+// onlyPassBody reports whether the block opened at index holds just "pass".
+func onlyPassBody(lines []string, index int) bool {
+	nextCode := func(from int) int {
+		for ; from < len(lines); from++ {
+			if t := strings.TrimSpace(lines[from]); t != "" && !strings.HasPrefix(t, "#") {
+				break
+			}
+		}
+		return from
+	}
+	body := nextCode(index + 1)
+	if body >= len(lines) {
+		return false
+	}
+	statement := strings.TrimSpace(strings.SplitN(lines[body], "#", 2)[0])
+	if statement != "pass" && statement != "..." {
+		return false
+	}
+	after := nextCode(body + 1)
+	return after >= len(lines) || indentation(lines[after]) <= indentation(lines[index])
+}
+
+// trailingComment returns the comment at the end of a line of code, or "".
+func trailingComment(line string) string {
+	var quote byte
+	for index := 0; index < len(line); index++ {
+		c := line[index]
+		if quote != 0 {
+			switch c {
+			case '\\':
+				index++
+			case quote:
+				quote = 0
+			}
+			continue
+		}
+		spaced := index == 0 || line[index-1] == ' ' || line[index-1] == '\t'
+		switch {
+		case c == '\'' && index > 0 && (line[index-1] == '<' || line[index-1] == '&'):
+			// Rust lifetime, not a string.
+		case c == '"' || c == '\'' || c == '`':
+			quote = c
+		case strings.HasPrefix(line[index:], "//") || strings.HasPrefix(line[index:], "/*"),
+			spaced && (c == '#' || strings.HasPrefix(line[index:], "-- ")):
+			return line[index:]
+		}
+	}
+	return ""
 }
 
 func isUnclosedResource(lines []string, index int) bool {
@@ -512,8 +652,10 @@ func isBraceFunction(trimmed string) bool {
 		strings.HasPrefix(trimmed, "pub fn ") || strings.HasPrefix(trimmed, "pub async fn ") {
 		return true
 	}
+	// "=" before "(" is a field initializer, not a method.
+	paren := strings.Index(trimmed, "(")
 	return (strings.HasPrefix(trimmed, "public ") || strings.HasPrefix(trimmed, "private ") ||
-		strings.HasPrefix(trimmed, "protected ")) && strings.Contains(trimmed, "(")
+		strings.HasPrefix(trimmed, "protected ")) && paren >= 0 && !strings.Contains(trimmed[:paren], "=")
 }
 
 func indentation(line string) int {
@@ -561,9 +703,22 @@ func stripStringsAndComment(line string) string {
 }
 
 var (
-	secretTokenRedactionRe  = regexp.MustCompile(`(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)`)
-	secretQuotedRedactionRe = regexp.MustCompile(`([=:]\s*)(['"])([^'"\s]{8,})(['"])`)
+	secretTokenRedactionRe  = regexp.MustCompile(`(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)`)
+	secretQuotedRedactionRe = regexp.MustCompile(`([=:]>?\s*)(['"])([^'"\s]{8,})(['"])`)
 )
+
+// safeSnippet is a source line as it may be echoed in a result: every match
+// quotes its line, whatever it was found for.
+func safeSnippet(line string) string {
+	if hardcodedSecretRe.MatchString(line) {
+		return redactSecretLine(line)
+	}
+	redacted := secretTokenRedactionRe.ReplaceAllString(line, "[REDACTED]")
+	if credentialNameRe.MatchString(line) {
+		redacted = secretQuotedRedactionRe.ReplaceAllString(redacted, "${1}${2}[REDACTED]${4}")
+	}
+	return redacted
+}
 
 // redactSecretLine masks literal credential values before returning static
 // analysis matches so raw secrets are never echoed through MCP responses.

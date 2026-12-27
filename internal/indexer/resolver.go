@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -22,12 +23,20 @@ type tsPathAlias struct {
 	targets []string
 }
 
+// tsConfig is the path mapping of one tsconfig.json or jsconfig.json, with its
+// extends chain applied. Directories are project-relative.
+type tsConfig struct {
+	baseURL string // "" when unset or the project root
+	aliases []tsPathAlias
+}
+
 // importResolver maps raw import strings to indexed files in the project.
 type importResolver struct {
 	root       string
 	goModules  []goModule
-	tsBaseURL  string
-	tsAliases  []tsPathAlias
+	tsConfigs  map[string]*tsConfig // by directory; nil when it has none
+	byName     map[string][]string  // base name -> paths, built on first use
+	pyRoots    []string             // directories holding top-level packages
 	files      map[string]struct{}
 	dirs       map[string][]string
 	rustCrates map[string]string // dir prefix -> crate src dir
@@ -39,6 +48,7 @@ func newImportResolver(root string, files []graph.FileSnapshot) *importResolver 
 		files:      make(map[string]struct{}, len(files)),
 		dirs:       make(map[string][]string),
 		rustCrates: make(map[string]string),
+		tsConfigs:  make(map[string]*tsConfig),
 	}
 	for _, file := range files {
 		resolver.files[file.Path] = struct{}{}
@@ -57,7 +67,7 @@ func newImportResolver(root string, files []graph.FileSnapshot) *importResolver 
 		sort.Strings(resolver.dirs[dir])
 	}
 	resolver.loadGoModules()
-	resolver.loadTSConfig()
+	resolver.findPyRoots()
 	return resolver
 }
 
@@ -119,57 +129,328 @@ func (r *importResolver) loadGoModules() {
 	})
 }
 
-// loadTSConfig parses compilerOptions.baseUrl and compilerOptions.paths from
-// tsconfig.json or jsconfig.json (tolerating JSONC comments and trailing commas).
-func (r *importResolver) loadTSConfig() {
+// tsConfigFor returns the config declared in dir, or nil.
+func (r *importResolver) tsConfigFor(dir string) *tsConfig {
+	if cfg, ok := r.tsConfigs[dir]; ok {
+		return cfg
+	}
+	var found *tsConfig
 	for _, name := range []string{"tsconfig.json", "jsconfig.json"} {
-		data, err := os.ReadFile(filepath.Join(r.root, name))
-		if err != nil {
+		options, ok := r.readTSOptions(path.Join(dir, name), 0)
+		if !ok {
 			continue
 		}
-		var cfg struct {
-			CompilerOptions struct {
-				BaseURL string              `json:"baseUrl"`
-				Paths   map[string][]string `json:"paths"`
-			} `json:"compilerOptions"`
+		found = &tsConfig{}
+		// paths are relative to baseUrl, else to the file that declares them.
+		base := options.pathsDir
+		if options.baseURL != nil {
+			base = *options.baseURL
+			if base != "." {
+				found.baseURL = base
+			}
 		}
-		if err := json.Unmarshal([]byte(stripJSONC(string(data))), &cfg); err != nil {
-			continue
-		}
-		base := strings.TrimPrefix(path.Clean(filepath.ToSlash(cfg.CompilerOptions.BaseURL)), "./")
-		if base == "." {
-			base = ""
-		}
-		r.tsBaseURL = base
-		for alias, targets := range cfg.CompilerOptions.Paths {
-			prefix := strings.TrimSuffix(alias, "*")
+		for alias, targets := range options.paths {
 			cleaned := make([]string, 0, len(targets))
-			for _, t := range targets {
-				t = strings.TrimSuffix(filepath.ToSlash(t), "*")
-				t = strings.TrimPrefix(t, "./")
-				if base != "" && !strings.HasPrefix(t, base+"/") && t != base {
-					t = path.Join(base, t)
+			for _, target := range targets {
+				target = strings.TrimPrefix(strings.TrimSuffix(filepath.ToSlash(target), "*"), "./")
+				// Tolerate targets that repeat baseUrl.
+				if base == "." || !strings.HasPrefix(target, base+"/") {
+					target = path.Join(base, target)
 				}
-				cleaned = append(cleaned, t)
+				cleaned = append(cleaned, path.Clean(target))
 			}
 			if len(cleaned) > 0 {
-				r.tsAliases = append(r.tsAliases, tsPathAlias{prefix: prefix, targets: cleaned})
+				found.aliases = append(found.aliases, tsPathAlias{prefix: strings.TrimSuffix(alias, "*"), targets: cleaned})
 			}
 		}
-		sort.Slice(r.tsAliases, func(i, j int) bool {
-			return len(r.tsAliases[i].prefix) > len(r.tsAliases[j].prefix)
+		sort.Slice(found.aliases, func(i, j int) bool {
+			return len(found.aliases[i].prefix) > len(found.aliases[j].prefix)
 		})
-		return
+		break
+	}
+	r.tsConfigs[dir] = found
+	return found
+}
+
+type tsOptions struct {
+	baseURL  *string
+	paths    map[string][]string
+	pathsDir string
+}
+
+// readTSOptions reads a config file (tolerating JSONC) and the relative files
+// it extends. Package presets in node_modules are not followed.
+func (r *importResolver) readTSOptions(rel string, depth int) (tsOptions, bool) {
+	var options tsOptions
+	if depth > 8 || rel == ".." || strings.HasPrefix(rel, "../") {
+		return options, false
+	}
+	data, err := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(rel)))
+	if err != nil {
+		return options, false
+	}
+	var cfg struct {
+		Extends         json.RawMessage `json:"extends"`
+		CompilerOptions struct {
+			BaseURL *string             `json:"baseUrl"`
+			Paths   map[string][]string `json:"paths"`
+		} `json:"compilerOptions"`
+	}
+	if err := json.Unmarshal([]byte(stripJSONC(string(data))), &cfg); err != nil {
+		return options, false
+	}
+	var parents []string
+	var single string
+	if json.Unmarshal(cfg.Extends, &single) == nil {
+		parents = []string{single}
+	} else {
+		_ = json.Unmarshal(cfg.Extends, &parents)
+	}
+	for _, parent := range parents {
+		if !strings.HasPrefix(parent, ".") {
+			continue
+		}
+		target := path.Join(path.Dir(rel), parent)
+		inherited, ok := r.readTSOptions(target, depth+1)
+		if !ok && path.Ext(target) != ".json" {
+			inherited, ok = r.readTSOptions(target+".json", depth+1)
+		}
+		if !ok {
+			continue
+		}
+		if inherited.baseURL != nil {
+			options.baseURL = inherited.baseURL
+		}
+		if inherited.paths != nil {
+			options.paths, options.pathsDir = inherited.paths, inherited.pathsDir
+		}
+	}
+	if own := cfg.CompilerOptions.BaseURL; own != nil {
+		base := path.Join(path.Dir(rel), filepath.ToSlash(*own))
+		options.baseURL = &base
+	}
+	if cfg.CompilerOptions.Paths != nil {
+		options.paths, options.pathsDir = cfg.CompilerOptions.Paths, path.Dir(rel)
+	}
+	return options, true
+}
+
+// tsAlias resolves a bare import with the nearest config that can, walking up
+// from the importing file.
+func (r *importResolver) tsAlias(from, imported string) []string {
+	for dir := path.Dir(from); ; dir = path.Dir(dir) {
+		if cfg := r.tsConfigFor(dir); cfg != nil {
+			for _, alias := range cfg.aliases {
+				if !strings.HasPrefix(imported, alias.prefix) {
+					continue
+				}
+				rest := strings.TrimPrefix(imported, alias.prefix)
+				for _, target := range alias.targets {
+					if found := r.jsCandidates(path.Join(target, rest)); len(found) > 0 {
+						return found
+					}
+				}
+			}
+			if cfg.baseURL != "" {
+				if found := r.jsCandidates(path.Join(cfg.baseURL, imported)); len(found) > 0 {
+					return found
+				}
+			}
+		}
+		if dir == "." {
+			return nil
+		}
 	}
 }
 
-func (r *importResolver) resolve(from, language string, imports []string) []string {
+// findPyRoots records the parents of top-level packages, such as "backend" for
+// backend/pkg/__init__.py, which absolute imports may be relative to.
+func (r *importResolver) findPyRoots() {
+	roots := make(map[string]bool)
+	for file := range r.files {
+		if path.Base(file) != "__init__.py" || path.Dir(file) == "." {
+			continue
+		}
+		if parent := path.Dir(path.Dir(file)); !r.isPackage(parent) {
+			roots[parent] = true
+		}
+	}
+	for root := range roots {
+		r.pyRoots = append(r.pyRoots, root)
+	}
+	sort.Strings(r.pyRoots)
+}
+
+func (r *importResolver) isPackage(dir string) bool {
+	_, ok := r.files[path.Join(dir, "__init__.py")]
+	return ok
+}
+
+// pyAbsolute finds a dotted module from the project root, src/, a directory
+// above the importer that is not itself a package, or any package root.
+func (r *importResolver) pyAbsolute(from, rel string, find func(string) []string) []string {
+	bases := []string{".", "src"}
+	for dir := path.Dir(from); dir != "."; dir = path.Dir(dir) {
+		if !r.isPackage(dir) {
+			bases = append(bases, dir)
+		}
+	}
+	// Single names (os, logging) are too ambiguous to search for elsewhere.
+	if strings.Contains(rel, "/") {
+		bases = append(bases, r.pyRoots...)
+	}
+	for _, base := range bases {
+		if found := find(path.Join(base, rel)); len(found) > 0 {
+			return found
+		}
+	}
+	return nil
+}
+
+// pyModule matches only a module file or package, never a plain directory.
+func (r *importResolver) pyModule(base string) []string {
+	if found := r.exact(base + ".py"); found != nil {
+		return found
+	}
+	return r.exact(path.Join(base, "__init__.py"))
+}
+
+// pySubImport links "package.name" when name turns out to be a module.
+func (r *importResolver) pySubImport(from, imported string) []string {
+	rest := strings.TrimLeft(imported, ".")
+	rel := strings.ReplaceAll(rest, ".", "/")
+	level := len(imported) - len(rest)
+	if level == 0 {
+		return r.pyAbsolute(from, rel, r.pyModule)
+	}
+	base := path.Dir(from)
+	for ; level > 1; level-- {
+		base = path.Dir(base)
+	}
+	return r.pyModule(path.Join(base, rel))
+}
+
+func (r *importResolver) exact(file string) []string {
+	file = path.Clean(strings.TrimPrefix(file, "/"))
+	if _, ok := r.files[file]; ok {
+		return []string{file}
+	}
+	return nil
+}
+
+// jvmBySuffix finds a class under any source root (core/src/main/java/...),
+// preferring the files closest to the importer.
+func (r *importResolver) jvmBySuffix(from, rel string) []string {
+	if !strings.Contains(rel, "/") {
+		return nil
+	}
+	if r.byName == nil {
+		r.byName = make(map[string][]string)
+		for file := range r.files {
+			r.byName[path.Base(file)] = append(r.byName[path.Base(file)], file)
+		}
+	}
+	var found []string
+	best := -1
+	for _, ext := range []string{".java", ".kt"} {
+		for _, file := range r.byName[path.Base(rel)+ext] {
+			if file != rel+ext && !strings.HasSuffix(file, "/"+rel+ext) {
+				continue
+			}
+			shared := 0
+			for shared < len(file) && shared < len(from) && file[shared] == from[shared] {
+				shared++
+			}
+			shared = strings.LastIndexByte(from[:shared], '/') + 1
+			if shared > best {
+				found, best = nil, shared
+			}
+			if shared == best {
+				found = append(found, file)
+			}
+		}
+	}
+	return found
+}
+
+// rustModuleDir is where the child modules of a Rust file live: beside it for
+// mod.rs and crate roots, otherwise in the directory named after it.
+func rustModuleDir(file string) string {
+	dir, base := path.Dir(file), path.Base(file)
+	switch parent := path.Base(dir); {
+	case base == "mod.rs" || base == "lib.rs" || base == "main.rs" || base == "build.rs",
+		parent == "bin" || parent == "tests" || parent == "examples" || parent == "benches":
+		return dir
+	}
+	return path.Join(dir, strings.TrimSuffix(base, ".rs"))
+}
+
+// rustModule returns the file defining the module at base, if any.
+func (r *importResolver) rustModule(base string) []string {
+	if found := r.exact(base + ".rs"); found != nil {
+		return found
+	}
+	return r.exact(path.Join(base, "mod.rs"))
+}
+
+// rustPath links every module along base/a/b, since the trailing segments of a
+// `use` path may name items rather than modules.
+func (r *importResolver) rustPath(base, imported string) []string {
+	parts := strings.Split(imported, "::")
+	var found []string
+	for length := len(parts); length > 0; length-- {
+		found = append(found, r.rustModule(path.Join(base, strings.Join(parts[:length], "/")))...)
+	}
+	return found
+}
+
+func (r *importResolver) rustImport(from, imported string) []string {
+	switch {
+	case strings.HasPrefix(imported, "mod:"):
+		name := strings.TrimPrefix(imported, "mod:")
+		if found := r.rustModule(path.Join(rustModuleDir(from), name)); found != nil {
+			return found
+		}
+		return r.rustModule(path.Join(path.Dir(from), name)) // custom crate root
+	case strings.HasPrefix(imported, "crate::"):
+		return r.rustPath(r.rustCrateSrc(from), strings.TrimPrefix(imported, "crate::"))
+	case strings.HasPrefix(imported, "self::"):
+		return r.rustPath(rustModuleDir(from), strings.TrimPrefix(imported, "self::"))
+	case strings.HasPrefix(imported, "super::"):
+		base := rustModuleDir(from)
+		for strings.HasPrefix(imported, "super::") {
+			base, imported = path.Dir(base), strings.TrimPrefix(imported, "super::")
+		}
+		if found := r.rustPath(base, imported); len(found) > 0 {
+			return found
+		}
+		// The name is an item of the parent module itself.
+		if base == r.rustCrateSrc(from) {
+			if found := r.exact(path.Join(base, "lib.rs")); found != nil {
+				return found
+			}
+			return r.exact(path.Join(base, "main.rs"))
+		}
+		return r.rustModule(base)
+	}
+	return nil
+}
+
+func (r *importResolver) resolve(from, language string, imports, subImports []string) []string {
 	resolved := make(map[string]bool)
-	for _, imported := range imports {
-		for _, candidate := range r.resolveOne(from, language, imported) {
+	add := func(candidates []string) {
+		for _, candidate := range candidates {
 			if candidate != from {
 				resolved[candidate] = true
 			}
+		}
+	}
+	for _, imported := range imports {
+		add(r.resolveOne(from, language, imported))
+	}
+	if language == "py" {
+		for _, imported := range subImports {
+			add(r.pySubImport(from, imported))
 		}
 	}
 	result := make([]string, 0, len(resolved))
@@ -212,15 +493,8 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 			return r.jsCandidates(path.Join(path.Dir(from), imported))
 		}
 		// Match tsconfig.json / jsconfig.json path aliases first.
-		for _, alias := range r.tsAliases {
-			if strings.HasPrefix(imported, alias.prefix) {
-				rest := strings.TrimPrefix(imported, alias.prefix)
-				for _, target := range alias.targets {
-					if found := r.jsCandidates(path.Join(target, rest)); len(found) > 0 {
-						return found
-					}
-				}
-			}
+		if found := r.tsAlias(from, imported); len(found) > 0 {
+			return found
 		}
 		// Fallback common aliases (@/ -> src/, ~/ -> src/).
 		if strings.HasPrefix(imported, "@/") {
@@ -231,11 +505,6 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 		}
 		if strings.HasPrefix(imported, "~/") {
 			return r.jsCandidates(path.Join("src", strings.TrimPrefix(imported, "~/")))
-		}
-		if r.tsBaseURL != "" {
-			if found := r.jsCandidates(path.Join(r.tsBaseURL, imported)); len(found) > 0 {
-				return found
-			}
 		}
 	case "py":
 		if strings.HasPrefix(imported, ".") {
@@ -256,39 +525,20 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 		if found := r.pyCandidates(rel); len(found) > 0 {
 			return found
 		}
-		return r.pyCandidates(path.Join("src", rel))
+		if found := r.pyCandidates(path.Join("src", rel)); len(found) > 0 {
+			return found
+		}
+		return r.pyAbsolute(from, rel, r.pyModule)
 	case "rs":
-		crateSrc := r.rustCrateSrc(from)
-		switch {
-		case strings.HasPrefix(imported, "crate::"):
-			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "crate::"), "::", "/")
-			parts := strings.Split(remainder, "/")
-			candidates := make([]string, 0)
-			for length := len(parts); length > 0; length-- {
-				base := path.Join(crateSrc, strings.Join(parts[:length], "/"))
-				candidates = append(candidates, r.candidates(base)...)
-				candidates = append(candidates, r.candidates(path.Join(base, "mod"))...)
-			}
-			return candidates
-		case strings.HasPrefix(imported, "self::"):
-			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "self::"), "::", "/")
-			return r.candidates(path.Join(path.Dir(from), remainder))
-		case strings.HasPrefix(imported, "super::"):
-			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "super::"), "::", "/")
-			return r.candidates(path.Join(path.Dir(path.Dir(from)), remainder))
-		case strings.HasPrefix(imported, "mod:"):
-			name := strings.TrimPrefix(imported, "mod:")
-			base := path.Join(path.Dir(from), name)
-			return append(r.candidates(base), r.candidates(path.Join(base, "mod"))...)
-		}
+		return r.rustImport(from, imported)
 	case "c", "cpp":
-		if found := r.candidates(path.Join(path.Dir(from), imported)); len(found) > 0 {
-			return found
+		// #include names a file. Guessing extensions or expanding directories
+		// would link <string> to a local string/ directory.
+		for _, base := range []string{path.Join(path.Dir(from), imported), imported, path.Join("include", imported)} {
+			if found := r.exact(base); found != nil {
+				return found
+			}
 		}
-		if found := r.candidates(imported); len(found) > 0 {
-			return found
-		}
-		return r.candidates(path.Join("include", imported))
 	case "rb":
 		if found := r.candidates(path.Join(path.Dir(from), imported)); len(found) > 0 {
 			return found
@@ -302,6 +552,11 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 					return found
 				}
 			}
+			if found := r.jvmBySuffix(from, rel); len(found) > 0 {
+				return found
+			}
+			// A static or nested-class import names a member of a class.
+			return r.jvmBySuffix(from, path.Dir(rel))
 		}
 	case "proto":
 		if found := r.candidates(imported); len(found) > 0 {
@@ -406,6 +661,23 @@ func (r *importResolver) filesInDir(dir, extension string) []string {
 		}
 	}
 	return result
+}
+
+// resolvedLanguages are the languages whose imports resolveOne can link.
+var resolvedLanguages = map[string]bool{
+	"go": true, "js": true, "ts": true, "py": true, "rs": true, "c": true,
+	"cpp": true, "rb": true, "java": true, "kt": true, "proto": true,
+}
+
+// DependencyNote explains why dependency results for a file are unavailable, or
+// returns "" when imports of its language are resolved.
+func DependencyNote(filePath string) string {
+	language := detectLanguage(filepath.ToSlash(filePath))
+	if language == "" || resolvedLanguages[language] {
+		return ""
+	}
+	return fmt.Sprintf("Dependency data unavailable: %s imports are not resolved, so dependents cannot be determined.",
+		LanguageName(language))
 }
 
 // stripJSONC strips // and /* */ comments and trailing commas so tsconfig.json

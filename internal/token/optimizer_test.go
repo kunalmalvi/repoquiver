@@ -56,3 +56,27 @@ func TestOptimizeContextPrefersPriority(t *testing.T) {
 		t.Fatalf("expected only the high-priority item, got %+v", kept)
 	}
 }
+
+func TestCompressKeepsCodeThatLooksLikeComments(t *testing.T) {
+	compressor := NewCodeCompressor()
+	source := "#include <x.h>\n#define N 4\n/**\n * doc\n */\nint f(int *out) {\n    *out = N;\n" +
+		"    int v = 1; /* starts here\n     * and ends here */\n    /* c */ *out += v;\n    /* open\n    */ *out += 1;\n    return 0;\n}\n# Heading\n* bullet\n"
+	high := compressor.Compress(source, "high")
+	for _, kept := range []string{"#include <x.h>", "#define N 4", "    *out = N;", "starts here", "     * and ends here */",
+		"/* c */ *out += v;", "    *out += 1;", "# Heading", "* bullet"} {
+		if !strings.Contains(high, kept) {
+			t.Errorf("high compression lost %q:\n%s", kept, high)
+		}
+	}
+	if strings.Contains(high, "doc") || strings.Contains(high, "/**") {
+		t.Errorf("block comment on its own lines should be removed:\n%s", high)
+	}
+	medium := compressor.Compress(source, "medium")
+	if !strings.Contains(medium, "/**\n * doc\n */") {
+		t.Errorf("medium compression must not break a block comment:\n%s", medium)
+	}
+	python := "import os\n# comment\ndef f():\n    s = \"\"\"\n# not a comment\n\"\"\"\n    return s\n"
+	if got := compressor.Compress(python, "high"); strings.Contains(got, "# comment") || !strings.Contains(got, "# not a comment") {
+		t.Errorf("python: %q", got)
+	}
+}

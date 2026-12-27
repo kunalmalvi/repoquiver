@@ -1,10 +1,15 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import dns from 'node:dns';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { promisify } from 'node:util';
+import { parseAuditReport, parseFileContext } from './goOutput.ts';
+import type { RepositoryAuditReport, SourceSymbol } from './goOutput.ts';
 
 const execFileAsync = promisify(execFile);
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -47,6 +52,8 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
   timer: NodeJS.Timeout;
+  /** The process the request was written to, so one child's exit never fails another's requests. */
+  child: ChildProcessWithoutNullStreams;
 }
 
 export interface WorkspaceEntry {
@@ -55,7 +62,29 @@ export interface WorkspaceEntry {
   path: string;
   source: 'local' | 'cloned';
   repoUrl?: string;
+  /** Set on a clone response when the existing clone could not be updated. */
+  warning?: string;
 }
+
+export interface BridgeDependencies {
+  lookup?: (hostname: string) => Promise<Array<{ address: string }>>;
+  runGit?: (
+    args: string[],
+    options: { cwd?: string; timeout: number; signal?: AbortSignal }
+  ) => Promise<{ stdout: string }>;
+}
+
+const defaultLookup: NonNullable<BridgeDependencies['lookup']> = (hostname) =>
+  dns.promises.lookup(hostname, { all: true });
+
+const defaultRunGit: NonNullable<BridgeDependencies['runGit']> = async (args, options) => {
+  const { stdout } = await execFileAsync('git', args, {
+    ...options,
+    maxBuffer: 10 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+  return { stdout: String(stdout) };
+};
 
 export interface EngineDiagnostics {
   binaryPath: string | null;
@@ -80,46 +109,48 @@ export class GoEngineUnavailableError extends Error {
   }
 }
 
-const SAFE_ENV_TEMPLATE_SUFFIXES = ['.example', '.sample', '.template', '.dist'];
+const SAFE_ENV_TEMPLATES = new Set(['.env.example', '.env.sample', '.env.template']);
 const SECRET_EXACT_NAMES = new Set([
-  '.env',
   '.npmrc',
   '.netrc',
   '.pypirc',
   '.pgpass',
+  '.dockercfg',
   '.htpasswd',
   'credentials.json',
   'secrets.json',
   'secrets.yaml',
   'secrets.yml',
+  'secrets.toml',
   'id_rsa',
   'id_dsa',
   'id_ecdsa',
   'id_ed25519',
 ]);
 const SECRET_EXTENSIONS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.keystore', '.kdbx']);
+/** Repository metadata and the index itself: remotes can embed tokens, the index holds file contents. */
+const PRIVATE_DIRECTORIES = new Set(['.git', '.repoquiver']);
 
 /**
- * Matches Go internal/indexer/discover.go IsSecretFile policy so the optional
- * local file viewer never exposes credentials or private keys.
+ * Covers everything Go internal/indexer/discover.go IsSecretFile rejects, so the
+ * optional local file viewer never exposes credentials or private keys.
  */
 export function isSecretFile(relPath: string): boolean {
-  const normalized = relPath.replace(/\\/g, '/').toLowerCase();
+  const normalized = relPath.trim().replace(/\\/g, '/').toLowerCase();
   const base = path.posix.basename(normalized);
   if (!base) return false;
+  if (normalized.split('/').some((segment) => PRIVATE_DIRECTORIES.has(segment))) return true;
+  if (SAFE_ENV_TEMPLATES.has(base)) return false;
+  if (base === '.env' || base.startsWith('.env.')) return true;
   if (SECRET_EXACT_NAMES.has(base)) return true;
-  if (base.startsWith('.env.')) {
-    return !SAFE_ENV_TEMPLATE_SUFFIXES.some((s) => base.endsWith(s));
-  }
+  if (base.startsWith('id_rsa.') || base.startsWith('id_ed25519.')) return true;
   if (base.startsWith('id_rsa') || base.startsWith('id_ed25519') || base.startsWith('id_ecdsa')) {
     return !base.endsWith('.pub');
   }
   if (base.startsWith('service-account') && base.endsWith('.json')) {
     return true;
   }
-  const ext = path.posix.extname(base);
-  if (SECRET_EXTENSIONS.has(ext)) return true;
-  return false;
+  return SECRET_EXTENSIONS.has(path.posix.extname(base));
 }
 
 /**
@@ -173,7 +204,7 @@ export function readConfinedSourceFile(
 }
 
 function isPrivateOrBlockedHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -213,39 +244,116 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
   return false;
 }
 
-export function validateGitRepoUrl(raw: string): { valid: boolean; normalized: string; slug: string; error?: string } {
+const PRIVATE_ADDRESSES = new net.BlockList();
+for (const [network, prefix] of [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
+] as const) {
+  PRIVATE_ADDRESSES.addSubnet(network, prefix, 'ipv4');
+}
+for (const [network, prefix] of [
+  ['::', 128],
+  ['::1', 128],
+  ['64:ff9b:1::', 48],
+  ['100::', 64],
+  ['fc00::', 7],
+  ['fe80::', 10],
+  ['fec0::', 10],
+  ['ff00::', 8],
+] as const) {
+  PRIVATE_ADDRESSES.addSubnet(network, prefix, 'ipv6');
+}
+
+/** True for loopback, private, link-local and reserved addresses, including IPv4-mapped forms. */
+export function isPrivateAddress(address: string): boolean {
+  const family = net.isIP(address);
+  if (family === 0) return true;
+  return PRIVATE_ADDRESSES.check(address, family === 4 ? 'ipv4' : 'ipv6');
+}
+
+/** A public-looking name can still point at an internal service, so check what it resolves to. */
+export async function assertPublicHost(
+  hostname: string,
+  lookup: NonNullable<BridgeDependencies['lookup']> = defaultLookup
+): Promise<void> {
+  let addresses: Array<{ address: string }>;
+  try {
+    addresses = await lookup(hostname);
+  } catch {
+    throw new Error(`Could not resolve repository host: ${hostname}`);
+  }
+  if (addresses.length === 0 || addresses.some((entry) => isPrivateAddress(entry.address))) {
+    throw new Error(`Public remote repository host is required: ${hostname} resolves to a private address.`);
+  }
+}
+
+/** Identity of a remote: two URLs naming the same repository on the same host compare equal. */
+function canonicalRepoUrl(raw: string): string {
+  try {
+    const url = new URL(raw.trim());
+    const repoPath = url.pathname.replace(/\/+$/, '').replace(/\.git$/, '');
+    const port = url.port ? `:${url.port}` : '';
+    return `${url.protocol}//${url.hostname.replace(/\.+$/, '')}${port}${repoPath}`;
+  } catch {
+    return raw.trim();
+  }
+}
+
+export function validateGitRepoUrl(raw: string): {
+  valid: boolean;
+  normalized: string;
+  slug: string;
+  host: string;
+  dirName: string;
+  error?: string;
+} {
+  const invalid = (error: string) => ({ valid: false, normalized: '', slug: '', host: '', dirName: '', error });
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { valid: false, normalized: '', slug: '', error: 'Repository URL is required.' };
+    return invalid('Repository URL is required.');
   }
   if (/[\r\n\0]/.test(trimmed)) {
-    return { valid: false, normalized: '', slug: '', error: 'Repository URL contains invalid characters.' };
+    return invalid('Repository URL contains invalid characters.');
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { valid: false, normalized: '', slug: '', error: 'Enter a valid https:// Git repository URL.' };
+    return invalid('Enter a valid https:// Git repository URL.');
   }
   if (parsed.protocol !== 'https:') {
-    return { valid: false, normalized: '', slug: '', error: 'Only https:// Git repository URLs are supported.' };
+    return invalid('Only https:// Git repository URLs are supported.');
   }
   if (parsed.username || parsed.password) {
-    return { valid: false, normalized: '', slug: '', error: 'Embedded credentials in repository URLs are not allowed.' };
+    return invalid('Embedded credentials in repository URLs are not allowed.');
   }
-  if (isPrivateOrBlockedHost(parsed.hostname)) {
-    return { valid: false, normalized: '', slug: '', error: 'Public remote repository host is required.' };
+  const host = parsed.hostname.replace(/\.+$/, '');
+  if (isPrivateOrBlockedHost(host)) {
+    return invalid('Public remote repository host is required.');
   }
   const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\.git$/, '');
   const parts = cleanPath.split('/').filter(Boolean);
   if (parts.length < 2) {
-    return { valid: false, normalized: '', slug: '', error: 'URL must include owner and repository name.' };
+    return invalid('URL must include owner and repository name.');
   }
   const slug = `${parts[parts.length - 2]}-${parts[parts.length - 1]}`
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .slice(0, 64);
-  return { valid: true, normalized: trimmed, slug };
+  const port = parsed.port ? `:${parsed.port}` : '';
+  const normalized = `https://${host}${port}${parsed.pathname.replace(/\/+$/, '')}`;
+  const urlHash = createHash('sha256').update(canonicalRepoUrl(normalized)).digest('hex').slice(0, 12);
+  const dirName = `${host.replace(/[^a-z0-9.-]+/g, '-').slice(0, 64)}-${slug}-${urlHash}`;
+  return { valid: true, normalized, slug, host, dirName };
 }
 
 export function findAvailableGoBinary(env: NodeJS.ProcessEnv = process.env): {
@@ -336,13 +444,21 @@ export class GoMcpBridge {
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
 
-  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.5.0' };
+  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.6.0' };
   private negotiatedProtocolVersion = '2024-11-05';
   private cachedTools: ToolSchemaDefinition[] = [];
   private cachedResourceCount = 0;
   private cachedPromptCount = 0;
 
-  constructor(initialRoot: string) {
+  /** Tail of the workspace-switch chain: switches run one at a time so a rollback cannot undo a later one. */
+  private switchQueue: Promise<unknown> = Promise.resolve();
+  private cloneQueue: Promise<unknown> = Promise.resolve();
+  private lookup: NonNullable<BridgeDependencies['lookup']>;
+  private runGit: NonNullable<BridgeDependencies['runGit']>;
+
+  constructor(initialRoot: string, dependencies: BridgeDependencies = {}) {
+    this.lookup = dependencies.lookup ?? defaultLookup;
+    this.runGit = dependencies.runGit ?? defaultRunGit;
     this.defaultRoot = path.resolve(initialRoot);
     this.activeRoot = this.defaultRoot;
     this.workspaces.set(this.defaultRoot, {
@@ -375,6 +491,10 @@ export class GoMcpBridge {
   }
 
   async ensureReady(): Promise<void> {
+    // The child counts as connected once spawned, so wait for an in-flight handshake first.
+    if (this.startPromise) {
+      return this.startPromise;
+    }
     if (this.isConnected()) {
       return;
     }
@@ -388,12 +508,11 @@ export class GoMcpBridge {
       throw this.createUnavailableError(this.lastError);
     }
 
-    if (!this.startPromise) {
-      this.startPromise = this.startGoProcess(binaryPath, this.activeRoot).finally(() => {
-        this.startPromise = null;
-      });
-    }
-    await this.startPromise;
+    const started: Promise<void> = this.startGoProcess(binaryPath, this.activeRoot).finally(() => {
+      if (this.startPromise === started) this.startPromise = null;
+    });
+    this.startPromise = started;
+    await started;
   }
 
   private async startGoProcess(binPath: string, rootDir: string): Promise<void> {
@@ -436,37 +555,28 @@ export class GoMcpBridge {
     });
 
     child.on('error', (err) => {
-      this.lastError = `Failed to launch Go binary (${binPath}): ${err.message}`;
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(this.createUnavailableError(this.lastError));
-      }
-      this.pending.clear();
-      if (this.proc === child) {
-        this.proc = null;
-        this.procRoot = '';
-      }
+      const message = `Failed to launch Go binary (${binPath}): ${err.message}`;
+      if (this.proc === child) this.forgetProcess(message);
+      this.failPending(child, message);
     });
 
     child.on('exit', (code, signal) => {
       const exitDetail = signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`;
-      this.lastError = `Authoritative Go MCP process exited (${exitDetail}).${stderrTail.trim() ? ` ${stderrTail.trim()}` : ''}`;
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(this.createUnavailableError(this.lastError));
-      }
-      this.pending.clear();
-      if (this.proc === child) {
-        this.proc = null;
-        this.procRoot = '';
-      }
+      const message = `Authoritative Go MCP process exited (${exitDetail}).${stderrTail.trim() ? ` ${stderrTail.trim()}` : ''}`;
+      if (this.proc === child) this.forgetProcess(message);
+      this.failPending(child, message);
+    });
+
+    // Writing to a child that has gone away raises EPIPE, which crashes the server if unhandled.
+    child.stdin.on('error', (err) => {
+      this.failPending(child, `Could not write to the Go MCP process: ${err.message}`);
     });
 
     try {
       const initRes = (await this.sendRpc('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'repoquiver-workbench', version: '1.5.0' },
+        clientInfo: { name: 'repoquiver-workbench', version: '1.6.0' },
       })) as { protocolVersion?: string; serverInfo?: { name?: string; version?: string } };
 
       if (initRes?.protocolVersion) {
@@ -475,9 +585,10 @@ export class GoMcpBridge {
       if (initRes?.serverInfo?.name) {
         this.serverInfo = {
           name: initRes.serverInfo.name,
-          version: initRes.serverInfo.version || '1.5.0',
+          version: initRes.serverInfo.version || '1.6.0',
         };
       }
+      if (this.proc !== child) throw new Error('Superseded by a workspace switch.');
       this.sendNotification('notifications/initialized', {});
 
       const [toolsRes, resourcesRes, promptsRes] = await Promise.all([
@@ -486,15 +597,33 @@ export class GoMcpBridge {
         this.sendRpc('prompts/list', {}).catch(() => ({ prompts: [] })) as Promise<{ prompts?: unknown[] }>,
       ]);
 
+      if (this.proc !== child) throw new Error('Superseded by a workspace switch.');
       this.cachedTools = Array.isArray(toolsRes?.tools) ? toolsRes.tools : [];
       this.cachedResourceCount = Array.isArray(resourcesRes?.resources) ? resourcesRes.resources.length : 0;
       this.cachedPromptCount = Array.isArray(promptsRes?.prompts) ? promptsRes.prompts.length : 0;
       this.lastError = '';
     } catch (err) {
-      this.stopGoProcess();
+      const superseded = this.proc !== null && this.proc !== child;
+      if (this.proc === child) this.stopGoProcess();
+      else child.kill('SIGTERM');
       const msg = err instanceof Error ? err.message : 'Failed to initialize authoritative Go MCP engine';
-      this.lastError = msg;
+      if (!superseded) this.lastError = msg;
       throw this.createUnavailableError(msg);
+    }
+  }
+
+  private forgetProcess(reason: string): void {
+    this.lastError = reason;
+    this.proc = null;
+    this.procRoot = '';
+  }
+
+  private failPending(child: ChildProcessWithoutNullStreams, reason: string): void {
+    for (const [id, entry] of this.pending) {
+      if (entry.child !== child) continue;
+      this.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(this.createUnavailableError(reason));
     }
   }
 
@@ -504,7 +633,8 @@ export class GoMcpBridge {
   }
 
   private sendRpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
-    if (!this.proc || this.proc.killed) {
+    const child = this.proc;
+    if (!child || child.killed) {
       return Promise.reject(this.createUnavailableError(this.lastError || 'Go MCP process is not running.'));
     }
     const id = this.nextId++;
@@ -514,8 +644,8 @@ export class GoMcpBridge {
         this.pending.delete(id);
         reject(new Error(`Go MCP request "${method}" timed out after ${REQUEST_TIMEOUT_MS}ms`));
       }, REQUEST_TIMEOUT_MS);
-      this.pending.set(id, { resolve, reject, timer });
-      this.proc!.stdin.write(`${payload}\n`, (err) => {
+      this.pending.set(id, { resolve, reject, timer, child });
+      child.stdin.write(`${payload}\n`, (err) => {
         if (err) {
           this.pending.delete(id);
           clearTimeout(timer);
@@ -526,11 +656,12 @@ export class GoMcpBridge {
   }
 
   private stopGoProcess(): void {
-    if (this.proc && !this.proc.killed) {
-      this.proc.kill('SIGTERM');
-    }
+    const child = this.proc;
     this.proc = null;
     this.procRoot = '';
+    if (!child) return;
+    this.failPending(child, 'The Go MCP process was stopped (workspace switch or shutdown).');
+    if (!child.killed) child.kill('SIGTERM');
   }
 
   async listTools(): Promise<ToolSchemaDefinition[]> {
@@ -647,150 +778,162 @@ export class GoMcpBridge {
     tokens: number;
     lineCount: number;
     content: string;
-    symbols: Array<{
-      name: string;
-      qualifiedName: string;
-      kind: string;
-      exported: boolean;
-      line: number;
-      endLine: number;
-      signature: string;
-      doc: string;
-    }>;
+    /** False when the Go index has no entry for the file, so the lists below are unknown, not empty. */
+    indexed: boolean;
+    contextNote?: string;
+    symbols: SourceSymbol[];
     imports: string[];
+    exports: string[];
     dependents: string[];
   }> {
     await this.ensureReady();
     const raw = readConfinedSourceFile(this.activeRoot, relPath);
     const ctxRes = await this.callTool('get_file_context', { file_path: raw.path, context_type: 'all' });
-
-    const imports: string[] = [];
-    const dependents: string[] = [];
-    let language = path.extname(raw.path).replace(/^\./, '').toUpperCase() || 'Text';
-    let section = '';
-
-    if (!ctxRes.isError && ctxRes.text) {
-      for (const line of ctxRes.text.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        const langMatch = trimmed.match(/^Language:\s*([^|]+)/i);
-        if (langMatch) language = langMatch[1].trim();
-        if (/^Local dependencies|^Dependencies:/i.test(trimmed)) {
-          section = 'imports';
-          continue;
-        }
-        if (/^Used by|^Dependents:/i.test(trimmed)) {
-          section = 'dependents';
-          continue;
-        }
-        if (/^(Symbols|Exports|Recent commits|Imports):/i.test(trimmed)) {
-          section = '';
-          continue;
-        }
-        const bullet = trimmed.match(/^[-*]\s+([^\s(]+)/);
-        if (bullet) {
-          if (section === 'imports') imports.push(bullet[1]);
-          if (section === 'dependents') dependents.push(bullet[1]);
-        }
-      }
-    }
+    const context = parseFileContext(ctxRes.isError ? '' : ctxRes.text);
 
     return {
       path: raw.path,
-      language,
+      language: context.language || path.extname(raw.path).replace(/^\./, '').toUpperCase() || 'Text',
       tokens: Math.max(1, Math.ceil(raw.sizeBytes / 4)),
       lineCount: raw.lineCount,
       content: raw.content,
-      symbols: [],
-      imports,
-      dependents,
+      indexed: !ctxRes.isError,
+      contextNote: ctxRes.isError ? ctxRes.text : undefined,
+      symbols: context.symbols,
+      imports: context.imports,
+      exports: context.exports,
+      dependents: context.dependents,
     };
   }
 
-  async getAuditReport(): Promise<Record<string, unknown>> {
+  async getAuditReport(): Promise<RepositoryAuditReport> {
     const res = await this.readResource('repoquiver://audit');
-    const text = res.contents?.[0]?.text ?? '';
-    try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      return parsed;
-    } catch {
-      return {
-        scannedFiles: 0,
-        durationMs: 0,
-        findings: [],
-        countsBySeverity: { error: 0, warning: 0, info: 0 },
-        complexityHotspots: [],
-        circularDependencies: [],
-        orphanFiles: [],
-        directories: [],
-        rawText: text,
-      };
-    }
+    return parseAuditReport(res.contents?.[0]?.text ?? '');
   }
 
-  async switchWorkspace(targetPath: string): Promise<WorkspaceEntry> {
+  /** Resolves once no workspace switch is in progress, so status reflects the final root. */
+  async whenIdle(): Promise<void> {
+    await this.switchQueue;
+  }
+
+  switchWorkspace(targetPath: string): Promise<WorkspaceEntry> {
+    return this.enqueueSwitch(() => this.performSwitch(targetPath));
+  }
+
+  private enqueueSwitch(task: () => Promise<WorkspaceEntry>): Promise<WorkspaceEntry> {
+    const run = this.switchQueue.then(task);
+    this.switchQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private activateRoot(root: string): void {
+    this.activeRoot = root;
+    this.stopGoProcess();
+    this.startPromise = null;
+  }
+
+  private async performSwitch(
+    targetPath: string,
+    signal?: AbortSignal,
+    newEntry?: WorkspaceEntry
+  ): Promise<WorkspaceEntry> {
+    signal?.throwIfAborted();
     const resolved = path.resolve(targetPath);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
       throw new Error(`Directory not found: ${targetPath}`);
     }
-    const allowedBases = [this.defaultRoot, WORKSPACES_ROOT];
-    const isAllowed = allowedBases.some((base) => resolved === base || resolved.startsWith(base + path.sep));
+    // Compare real paths: a symlink inside an allowed directory must not lead out of it.
+    const realTarget = fs.realpathSync(resolved);
+    const isAllowed = [this.defaultRoot, WORKSPACES_ROOT]
+      .filter((base) => fs.existsSync(base))
+      .map((base) => fs.realpathSync(base))
+      .some((base) => realTarget === base || realTarget.startsWith(base + path.sep));
     if (!isAllowed) {
       throw new Error('Workspace path must be within the current project or cloned repositories.');
     }
 
-    this.activeRoot = resolved;
-    this.stopGoProcess();
-    let entry = this.workspaces.get(resolved);
-    if (!entry) {
-      entry = {
+    const previousRoot = this.activeRoot;
+    this.activateRoot(resolved);
+    try {
+      await this.ensureReady();
+      signal?.throwIfAborted();
+    } catch (err) {
+      this.activateRoot(previousRoot);
+      await this.ensureReady().catch(() => undefined);
+      throw err;
+    }
+
+    const entry = newEntry ??
+      this.workspaces.get(resolved) ?? {
         id: resolved,
         name: path.basename(resolved) || resolved,
         path: resolved,
-        source: 'local',
+        source: 'local' as const,
       };
-      this.workspaces.set(resolved, entry);
-    }
-    await this.ensureReady();
+    this.workspaces.set(resolved, entry);
     return entry;
   }
 
-  async cloneAndActivateRepo(repoUrl: string): Promise<WorkspaceEntry> {
+  async cloneAndActivateRepo(repoUrl: string, signal?: AbortSignal): Promise<WorkspaceEntry> {
     const check = validateGitRepoUrl(repoUrl);
     if (!check.valid) {
       throw new Error(check.error || 'Invalid repository URL');
     }
+    await assertPublicHost(check.host, this.lookup);
 
-    fs.mkdirSync(WORKSPACES_ROOT, { recursive: true });
-    const targetDir = path.join(WORKSPACES_ROOT, check.slug);
+    const targetDir = path.join(WORKSPACES_ROOT, check.dirName);
+    // Git operations run one at a time so two requests never write the same directory.
+    const fetched = this.cloneQueue.then(() => this.fetchClone(check.normalized, targetDir, signal));
+    this.cloneQueue = fetched.catch(() => undefined);
+    const warning = await fetched;
 
-    if (fs.existsSync(path.join(targetDir, '.git'))) {
-      await execFileAsync('git', ['pull', '--ff-only'], {
-        cwd: targetDir,
-        timeout: 45_000,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      }).catch(() => {
-        // Keep existing clone if offline or detached
-      });
-    } else {
-      if (fs.existsSync(targetDir)) {
-        fs.rmSync(targetDir, { recursive: true, force: true });
-      }
-      await execFileAsync('git', ['clone', '--depth', '50', '--', check.normalized, targetDir], {
-        timeout: 60_000,
-        maxBuffer: 10 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      });
-    }
-
+    const nameTaken = this.listWorkspaces().some((w) => w.name === check.slug && w.path !== targetDir);
     const entry: WorkspaceEntry = {
       id: targetDir,
-      name: check.slug,
+      name: nameTaken ? `${check.slug} (${check.host})` : check.slug,
       path: targetDir,
       source: 'cloned',
       repoUrl: check.normalized,
     };
-    this.workspaces.set(targetDir, entry);
-    return this.switchWorkspace(targetDir);
+    const active = await this.enqueueSwitch(() => this.performSwitch(targetDir, signal, entry));
+    return warning ? { ...active, warning } : active;
+  }
+
+  /** Clones or updates `targetDir`. Returns a warning when an existing clone could not be updated. */
+  private async fetchClone(url: string, targetDir: string, signal?: AbortSignal): Promise<string | undefined> {
+    signal?.throwIfAborted();
+    fs.mkdirSync(WORKSPACES_ROOT, { recursive: true });
+
+    if (fs.existsSync(path.join(targetDir, '.git'))) {
+      const { stdout } = await this.runGit(['config', '--get', 'remote.origin.url'], {
+        cwd: targetDir,
+        timeout: 10_000,
+        signal,
+      });
+      const origin = stdout.trim();
+      if (canonicalRepoUrl(origin) !== canonicalRepoUrl(url)) {
+        throw new Error(
+          `The existing clone at ${targetDir} has a different origin than ${url}. Remove that directory and retry.`
+        );
+      }
+      try {
+        await this.runGit(['pull', '--ff-only'], { cwd: targetDir, timeout: 45_000, signal });
+      } catch (err) {
+        signal?.throwIfAborted();
+        const detail = err instanceof Error ? err.message.trim() : String(err);
+        return `Could not update the existing clone, so the previously cloned copy is shown. ${detail}`;
+      }
+      return undefined;
+    }
+
+    fs.rmSync(targetDir, { recursive: true, force: true });
+    try {
+      await this.runGit(['clone', '--depth', '50', '--', url, targetDir], { timeout: 60_000, signal });
+    } catch (err) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      throw err;
+    }
+    return undefined;
   }
 
   getStatus() {

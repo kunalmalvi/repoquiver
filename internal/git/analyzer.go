@@ -8,16 +8,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/kunalmalvi/repoquiver/internal/indexer"
 )
 
 const (
 	gitTimeout        = 30 * time.Second
 	maxGitOutputBytes = 16 << 20
-	commitFormat      = "%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"
+	// maxPathArgBytes keeps one command line under the Windows 32k limit.
+	maxPathArgBytes = 24 << 10
+	commitFormat    = "%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e"
 )
 
 type Commit struct {
@@ -50,13 +55,30 @@ type RepoInfo struct {
 
 type GitAnalyzer struct {
 	repoPath string
+	// prefix is the project's path below the repository root ("sub/dir/"), or
+	// empty at the root. Output is limited to it so that a project inside a
+	// larger repository never reports the files around it.
+	prefix string
 }
 
 func NewGitAnalyzer(repoPath string) (*GitAnalyzer, error) {
 	if _, err := runGitCommand(repoPath, "rev-parse", "--git-dir"); err != nil {
 		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
-	return &GitAnalyzer{repoPath: repoPath}, nil
+	prefix, err := runGitCommandRaw(repoPath, "rev-parse", "--show-prefix")
+	if err != nil {
+		return nil, fmt.Errorf("locate project in repository: %w", err)
+	}
+	return &GitAnalyzer{repoPath: repoPath, prefix: strings.TrimRight(prefix, "\r\n")}, nil
+}
+
+// scoped limits a history command to the project when it is a subdirectory.
+// At the root it adds nothing, which keeps merge commits in the log.
+func (g *GitAnalyzer) scoped(args ...string) []string {
+	if g.prefix == "" {
+		return args
+	}
+	return append(args, "--", ".")
 }
 
 func (g *GitAnalyzer) GetRepoInfo() (*RepoInfo, error) {
@@ -101,7 +123,7 @@ func (g *GitAnalyzer) GetRepoInfo() (*RepoInfo, error) {
 
 func (g *GitAnalyzer) GetCommits(limit int) ([]Commit, error) {
 	limit = normalizeLimit(limit)
-	output, err := runGitCommand(g.repoPath, "log", "--format="+commitFormat, "-n", strconv.Itoa(limit))
+	output, err := runGitCommand(g.repoPath, g.scoped("log", "--format="+commitFormat, "-n", strconv.Itoa(limit))...)
 	if err != nil {
 		return nil, err
 	}
@@ -133,9 +155,9 @@ func (g *GitAnalyzer) GetChangedFiles(commitHash string) ([]FileChange, error) {
 	var output string
 	if len(strings.Fields(parents)) > 2 {
 		// Merge commit: report what it brought in relative to its first parent.
-		output, err = runGitCommand(g.repoPath, "diff", "--name-status", "-z", "--no-renames", resolved+"^1", resolved, "--")
+		output, err = runGitCommand(g.repoPath, "diff", "--name-status", "-z", "--no-renames", "--relative", resolved+"^1", resolved, "--")
 	} else {
-		output, err = runGitCommand(g.repoPath, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", resolved, "--")
+		output, err = runGitCommand(g.repoPath, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", "--relative", resolved, "--")
 	}
 	if err != nil {
 		return nil, err
@@ -149,20 +171,19 @@ const WorkingTree = "WORKTREE"
 // GetDiff returns a unified diff. With no refs it shows the last commit. A
 // "to" of WORKTREE (or "working") diffs "from" (default HEAD) against the
 // working tree, including staged and unstaged changes. Paths limit the diff
-// to files or directories relative to the project.
+// to files or directories relative to the project. Secret files are left out.
 func (g *GitAnalyzer) GetDiff(from, to string, paths ...string) (string, error) {
 	from = strings.TrimSpace(from)
 	to = strings.TrimSpace(to)
 	pathArgs := make([]string, 0, len(paths)+1)
 	pathArgs = append(pathArgs, "--")
 	for _, p := range paths {
-		safe, err := safeRepoPath(p)
+		safe, err := visiblePath(p)
 		if err != nil {
 			return "", err
 		}
 		pathArgs = append(pathArgs, safe)
 	}
-	diffArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}
 
 	if strings.EqualFold(to, WorkingTree) || strings.EqualFold(to, "working") {
 		if from == "" {
@@ -172,12 +193,9 @@ func (g *GitAnalyzer) GetDiff(from, to string, paths ...string) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		return runGitCommand(g.repoPath, append(append(diffArgs, resolvedFrom), pathArgs...)...)
+		return g.diffVisible([]string{resolvedFrom}, pathArgs)
 	}
 
-	if from == "" && to == "" {
-		to = "HEAD"
-	}
 	if to == "" {
 		to = "HEAD"
 	}
@@ -185,24 +203,65 @@ func (g *GitAnalyzer) GetDiff(from, to string, paths ...string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	if from == "" {
-		parent, parentErr := g.resolveCommit(resolvedTo + "^")
-		if parentErr != nil {
-			// Root commit: show it against the empty tree.
-			args := append([]string{"show", "--format=", "--patch", "--no-ext-diff", "--no-color", resolvedTo}, pathArgs...)
-			return runGitCommand(g.repoPath, args...)
+	var resolvedFrom string
+	if from != "" {
+		if resolvedFrom, err = g.resolveCommit(from); err != nil {
+			return "", err
 		}
-		from = parent
+	} else if resolvedFrom, err = g.resolveCommit(resolvedTo + "^"); err != nil {
+		// Root commit: show it against the empty tree.
+		if resolvedFrom, err = runGitCommand(g.repoPath, "hash-object", "-t", "tree", "--stdin"); err != nil {
+			return "", err
+		}
 	}
-	resolvedFrom, err := g.resolveCommit(from)
+	return g.diffVisible([]string{resolvedFrom, resolvedTo}, pathArgs)
+}
+
+// diffVisible lists the changed files, drops the secret ones, and diffs the
+// rest by name.
+func (g *GitAnalyzer) diffVisible(revs, pathArgs []string) (string, error) {
+	base := []string{"--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--relative", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"}
+	listArgs := slices.Concat(base, []string{"--name-only", "-z", "--no-renames"}, revs, pathArgs)
+	listed, err := runGitCommandRaw(g.repoPath, listArgs...)
 	if err != nil {
 		return "", err
 	}
-	return runGitCommand(g.repoPath, append(append(diffArgs, resolvedFrom, resolvedTo), pathArgs...)...)
+	var files, secrets []string
+	for _, file := range strings.Split(listed, "\x00") {
+		switch {
+		case file == "":
+		case indexer.IsSecretFile(file):
+			secrets = append(secrets, file)
+		default:
+			files = append(files, file)
+		}
+	}
+	// A pathspec also matches everything below it, so a name that changed
+	// between file and directory must not pull a secret file back in.
+	files = slices.DeleteFunc(files, func(file string) bool {
+		return slices.ContainsFunc(secrets, func(secret string) bool { return strings.HasPrefix(secret, file+"/") })
+	})
+
+	var out strings.Builder
+	for len(files) > 0 && out.Len() < maxGitOutputBytes {
+		count, size := 1, len(files[0])
+		for count < len(files) && size+len(files[count]) < maxPathArgBytes {
+			size += len(files[count]) + 1
+			count++
+		}
+		patch, err := runGitCommandRaw(g.repoPath, slices.Concat(base, revs, []string{"--"}, files[:count])...)
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(patch)
+		files = files[count:]
+	}
+	return strings.TrimSpace(out.String()), nil
 }
 
 func (g *GitAnalyzer) GetCurrentChanges() (string, error) {
-	return runGitCommand(g.repoPath, "status", "--short")
+	return runGitCommand(g.repoPath, "-c", "status.relativePaths=true", "status", "--short", "--", ".")
 }
 
 // RepoStatus summarizes the active branch and working-tree file changes.
@@ -217,14 +276,16 @@ type RepoStatus struct {
 // GetStatus parses `git status --porcelain=v1 -b` into structured branch and
 // file status lists normalized to forward slashes.
 func (g *GitAnalyzer) GetStatus() (*RepoStatus, error) {
-	output, err := runGitCommandRaw(g.repoPath, "status", "--porcelain=v1", "-b", "--untracked-files=all")
+	output, err := runGitCommandRaw(g.repoPath, "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all", "--", ".")
 	if err != nil {
 		return nil, err
 	}
-	return parsePorcelainStatus(output), nil
+	return parsePorcelainStatus(output, g.prefix), nil
 }
 
-func parsePorcelainStatus(output string) *RepoStatus {
+// parsePorcelainStatus reads `status --porcelain=v1 -z` output, whose names are
+// unquoted and relative to the repository root.
+func parsePorcelainStatus(output, prefix string) *RepoStatus {
 	status := &RepoStatus{
 		Modified:  []string{},
 		Added:     []string{},
@@ -236,10 +297,9 @@ func parsePorcelainStatus(output string) *RepoStatus {
 	seenDel := make(map[string]bool)
 	seenUnt := make(map[string]bool)
 
-	for _, line := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
-		if line == "" {
-			continue
-		}
+	entries := strings.Split(output, "\x00")
+	for i := 0; i < len(entries); i++ {
+		line := entries[i]
 		if strings.HasPrefix(line, "## ") {
 			header := strings.TrimSpace(strings.TrimPrefix(line, "## "))
 			if strings.HasPrefix(header, "No commits yet on ") {
@@ -261,15 +321,13 @@ func parsePorcelainStatus(output string) *RepoStatus {
 		}
 		x := line[0]
 		y := line[1]
-		rawPath := strings.TrimSpace(line[3:])
-		if rawPath == "" {
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			i++ // the next entry is the original name
+		}
+		filePath, inProject := strings.CutPrefix(line[3:], prefix)
+		if !inProject || filePath == "" {
 			continue
 		}
-		if idx := strings.Index(rawPath, " -> "); idx >= 0 {
-			rawPath = rawPath[idx+4:]
-		}
-		rawPath = strings.Trim(rawPath, "\"")
-		filePath := filepath.ToSlash(rawPath)
 
 		if x == '?' && y == '?' {
 			if !seenUnt[filePath] {
@@ -303,11 +361,11 @@ func parsePorcelainStatus(output string) *RepoStatus {
 }
 
 func (g *GitAnalyzer) GetStagedChanges() (string, error) {
-	return runGitCommand(g.repoPath, "diff", "--cached", "--stat")
+	return runGitCommand(g.repoPath, "diff", "--cached", "--stat", "--relative")
 }
 
 func (g *GitAnalyzer) GetBlame(filePath string) (string, error) {
-	filePath, err := safeRepoPath(filePath)
+	filePath, err := visiblePath(filePath)
 	if err != nil {
 		return "", err
 	}
@@ -327,7 +385,7 @@ type BlameLine struct {
 // GetBlameLines returns structured per-line blame for a file (optionally bounded
 // to [startLine, endLine] 1-based inclusive).
 func (g *GitAnalyzer) GetBlameLines(filePath string, startLine, endLine int) ([]BlameLine, error) {
-	filePath, err := safeRepoPath(filePath)
+	filePath, err := visiblePath(filePath)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +489,7 @@ func (g *GitAnalyzer) GetCoChangedFiles(filePath string, commitWindow, limit int
 	}
 
 	// Single git log invocation for those commits using --no-walk.
-	args := append([]string{"log", "--no-walk", "--name-only", "--format=COMMIT:%H"}, hashes...)
+	args := append([]string{"log", "--no-walk", "--name-only", "--relative", "--format=COMMIT:%H"}, hashes...)
 	out, err := runGitCommand(g.repoPath, args...)
 	if err != nil {
 		return nil, err
@@ -517,7 +575,7 @@ func (g *GitAnalyzer) GetFileChurn(days, limit int) ([]FileChurn, error) {
 		limit = 20
 	}
 	since := fmt.Sprintf("--since=%d.days.ago", days)
-	output, err := runGitCommand(g.repoPath, "log", "--numstat", "--format=COMMIT:%H", since)
+	output, err := runGitCommand(g.repoPath, g.scoped("log", "--numstat", "--relative", "--format=COMMIT:%H", since)...)
 	if err != nil {
 		return nil, err
 	}
@@ -618,8 +676,12 @@ func parseDiffHunks(diffText string) []FileDiffHunks {
 			cur = &FileDiffHunks{Status: "modified"}
 			// Parse "diff --git a/foo b/bar"
 			rest := strings.TrimPrefix(line, "diff --git ")
-			if idx := strings.LastIndex(rest, " b/"); idx >= 0 {
-				cur.Path = filepath.ToSlash(strings.TrimSpace(rest[idx+3:]))
+			idx := strings.LastIndex(rest, ` "b/`)
+			if idx < 0 {
+				idx = strings.LastIndex(rest, " b/")
+			}
+			if idx >= 0 {
+				cur.Path = strings.TrimPrefix(gitPath(rest[idx+1:]), "b/")
 			}
 			continue
 		}
@@ -633,9 +695,9 @@ func parseDiffHunks(diffText string) []FileDiffHunks {
 			cur.Status = "deleted"
 		case strings.HasPrefix(line, "rename to "):
 			cur.Status = "renamed"
-			cur.Path = filepath.ToSlash(strings.TrimSpace(strings.TrimPrefix(line, "rename to ")))
-		case strings.HasPrefix(line, "+++ b/"):
-			cur.Path = filepath.ToSlash(strings.TrimSpace(strings.TrimPrefix(line, "+++ b/")))
+			cur.Path = gitPath(strings.TrimPrefix(line, "rename to "))
+		case strings.HasPrefix(line, "+++ b/"), strings.HasPrefix(line, `+++ "b/`):
+			cur.Path = strings.TrimPrefix(gitPath(line[4:]), "b/")
 		case strings.HasPrefix(line, "@@ "):
 			// Example: @@ -10,4 +12,7 @@ func foo()
 			if r, ok := parseHunkHeader(line); ok {
@@ -649,6 +711,18 @@ func parseDiffHunks(diffText string) []FileDiffHunks {
 	}
 	flush()
 	return files
+}
+
+// gitPath undoes the C-style quoting git keeps, even with core.quotePath off,
+// for names containing quotes, backslashes or control characters.
+func gitPath(name string) string {
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, `"`) {
+		if unquoted, err := strconv.Unquote(name); err == nil {
+			return unquoted
+		}
+	}
+	return name
 }
 
 func parseHunkHeader(line string) (LineRange, bool) {
@@ -685,7 +759,7 @@ func parseHunkHeader(line string) (LineRange, bool) {
 }
 
 func (g *GitAnalyzer) GetContributors() (map[string]int, error) {
-	output, err := runGitCommand(g.repoPath, "log", "--format=%an%x1f%ae")
+	output, err := runGitCommand(g.repoPath, g.scoped("log", "--format=%an%x1f%ae")...)
 	if err != nil {
 		return nil, err
 	}
@@ -711,7 +785,7 @@ func (g *GitAnalyzer) SearchCommits(query string, limit int) ([]Commit, error) {
 		return nil, fmt.Errorf("search query is required")
 	}
 	limit = normalizeLimit(limit)
-	output, err := runGitCommand(g.repoPath, "log", "--all", "-i", "--grep="+query, "--format="+commitFormat, "-n", strconv.Itoa(limit))
+	output, err := runGitCommand(g.repoPath, g.scoped("log", "--all", "-i", "--grep="+query, "--format="+commitFormat, "-n", strconv.Itoa(limit))...)
 	if err != nil {
 		return nil, err
 	}
@@ -726,7 +800,7 @@ func (g *GitAnalyzer) GetRecentChanges(days int) ([]Commit, error) {
 		days = 3650
 	}
 	since := fmt.Sprintf("--since=%d.days.ago", days)
-	output, err := runGitCommand(g.repoPath, "log", "--format="+commitFormat, since)
+	output, err := runGitCommand(g.repoPath, g.scoped("log", "--format="+commitFormat, since)...)
 	if err != nil {
 		return nil, err
 	}
@@ -855,6 +929,19 @@ func safeRepoPath(filePath string) (string, error) {
 	return filepath.ToSlash(cleaned), nil
 }
 
+// visiblePath is safeRepoPath for commands that print file contents, which
+// must never include secret files.
+func visiblePath(filePath string) (string, error) {
+	safe, err := safeRepoPath(filePath)
+	if err != nil {
+		return "", err
+	}
+	if indexer.IsSecretFile(safe) {
+		return "", fmt.Errorf("access denied for sensitive credential/secret file: %s", safe)
+	}
+	return safe, nil
+}
+
 func normalizeLimit(limit int) int {
 	if limit <= 0 {
 		return 10
@@ -877,9 +964,14 @@ func runGitCommandRaw(dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "git", args...)
+	// core.quotePath=false reports non-ASCII names as they are instead of as
+	// octal escapes. "diff" ignores GIT_OPTIONAL_LOCKS when it refreshes the
+	// index, so that is turned off separately.
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotePath=false", "-c", "diff.autoRefreshIndex=false"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	// GIT_OPTIONAL_LOCKS stops read commands such as status from rewriting the
+	// index, which could make the user's own git command fail on the lock.
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdoutPipe, err := cmd.StdoutPipe()

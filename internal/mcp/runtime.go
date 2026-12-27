@@ -279,7 +279,16 @@ func readProjectFile(filePath string) (string, string, string, error) {
 	if err != nil {
 		return "", "", "", err
 	}
-	if indexer.IsSecretFile(relative) {
+	// Check the link target too: conf.txt may point at .env.
+	base, err := filepath.EvalSymlinks(CurrentConfig().ProjectPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	target, err := filepath.Rel(base, absolute)
+	if err != nil {
+		return "", "", "", err
+	}
+	if indexer.IsSecretFile(relative) || indexer.IsSecretFile(filepath.ToSlash(target)) {
 		return "", "", "", fmt.Errorf("access denied for sensitive credential/secret file: %s", relative)
 	}
 	info, err := os.Stat(absolute)

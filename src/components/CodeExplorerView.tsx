@@ -8,6 +8,7 @@ import { CopyButton } from './CopyButton';
 
 interface CodeExplorerViewProps {
   projectFiles: ParsedProjectFile[];
+  graphTotals?: { total: number; shown: number } | null;
   initialFile?: string;
   initialLine?: number;
   onInspectImpact: (filePath: string, symbol?: string) => void;
@@ -20,6 +21,7 @@ function shortFileLabel(p: string): string {
 
 export function CodeExplorerView({
   projectFiles,
+  graphTotals = null,
   initialFile = '',
   initialLine,
   onInspectImpact,
@@ -39,24 +41,23 @@ export function CodeExplorerView({
 
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const codeContainerRef = useRef<HTMLDivElement | null>(null);
+  // Analysis and history answers for a previously selected file are dropped.
+  const analysisRequest = useRef(0);
+  const gitRequest = useRef(0);
 
   const defaultFile = useMemo(() => {
-    if (initialFile && projectFiles.some((f) => f.path === initialFile)) return initialFile;
     const ranked = [...projectFiles].sort((a, b) => b.usedBy - a.usedBy || b.symbols - a.symbols);
     return ranked[0]?.path ?? '';
-  }, [initialFile, projectFiles]);
+  }, [projectFiles]);
+
+  // A requested file is shown even when it is not listed; never swap in another one.
+  useEffect(() => {
+    if (initialFile) setSelectedPath(initialFile);
+  }, [initialFile, initialLine]);
 
   useEffect(() => {
-    if (!selectedPath || !projectFiles.some((f) => f.path === selectedPath)) {
-      if (defaultFile) setSelectedPath(defaultFile);
-    }
-  }, [defaultFile, projectFiles, selectedPath]);
-
-  useEffect(() => {
-    if (initialFile && projectFiles.some((f) => f.path === initialFile)) {
-      setSelectedPath(initialFile);
-    }
-  }, [initialFile, projectFiles]);
+    if (!selectedPath && !initialFile && defaultFile) setSelectedPath(defaultFile);
+  }, [selectedPath, initialFile, defaultFile]);
 
   useEffect(() => {
     if (!selectedPath) {
@@ -67,8 +68,13 @@ export function CodeExplorerView({
     setLoadingFile(true);
     setFileError('');
     setActiveLine(null);
+    setFileData(null);
+    analysisRequest.current += 1;
+    gitRequest.current += 1;
     setAnalysisText('');
+    setAnalysisLoading(false);
     setGitHistoryText('');
+    setGitLoading(false);
     setInspectorTab('symbols');
 
     void fetchSourceFile(selectedPath)
@@ -109,6 +115,7 @@ export function CodeExplorerView({
     if (!selectedPath) return;
     setInspectorTab('analysis');
     if (analysisText) return;
+    const request = ++analysisRequest.current;
     setAnalysisLoading(true);
     try {
       const res = await callMcpTool('analyze_code', {
@@ -116,11 +123,13 @@ export function CodeExplorerView({
         include_patterns: true,
         include_summary: true,
       });
+      if (request !== analysisRequest.current) return;
       setAnalysisText(res.text);
     } catch (err) {
+      if (request !== analysisRequest.current) return;
       setAnalysisText(err instanceof Error ? err.message : 'Static analysis failed');
     } finally {
-      setAnalysisLoading(false);
+      if (request === analysisRequest.current) setAnalysisLoading(false);
     }
   }
 
@@ -128,17 +137,20 @@ export function CodeExplorerView({
     if (!selectedPath) return;
     setInspectorTab('git');
     if (gitHistoryText) return;
+    const request = ++gitRequest.current;
     setGitLoading(true);
     try {
       const res = await callMcpTool('get_file_history', {
         file_path: selectedPath,
         limit: 15,
       });
+      if (request !== gitRequest.current) return;
       setGitHistoryText(res.text);
     } catch (err) {
+      if (request !== gitRequest.current) return;
       setGitHistoryText(err instanceof Error ? err.message : 'Git history lookup failed');
     } finally {
-      setGitLoading(false);
+      if (request === gitRequest.current) setGitLoading(false);
     }
   }
 
@@ -192,6 +204,13 @@ export function CodeExplorerView({
             />
           </div>
         </div>
+
+        {graphTotals && graphTotals.shown < graphTotals.total && (
+          <p role="status" className="border-b border-amber-200 bg-amber-50 px-3.5 py-2 text-[11px] text-amber-800">
+            Listing {formatNumber(graphTotals.shown)} of {formatNumber(graphTotals.total)} indexed files. The
+            filter searches only the listed ones.
+          </p>
+        )}
 
         <div className="max-h-[720px] divide-y divide-slate-100 overflow-y-auto">
           {filteredFiles.length === 0 ? (
@@ -249,7 +268,13 @@ export function CodeExplorerView({
                       {fileData?.path || selectedPath || 'Select a file'}
                     </h2>
                   </div>
-                  {fileData && (
+                  {fileData && !fileData.indexed && (
+                    <p role="status" className="mt-0.5 text-[11px] text-amber-700">
+                      {fileData.language} · {formatNumber(fileData.lineCount)} lines · Not indexed
+                      {fileData.contextNote ? `: ${fileData.contextNote}` : ''}
+                    </p>
+                  )}
+                  {fileData && fileData.indexed && (
                     <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
                       {fileData.language} · {formatNumber(fileData.lineCount)} lines · ~
                       {formatNumber(fileData.tokens)} tokens · {fileData.symbols.length} symbols ·{' '}
@@ -284,7 +309,7 @@ export function CodeExplorerView({
                     <svg
                       viewBox={`0 0 760 ${svgHeight}`}
                       className="w-full min-w-[540px]"
-                      role="img"
+                      role="group"
                       aria-label={`Dependency graph for ${fileData.path}`}
                     >
                       {/* Edges from imports to center */}
@@ -326,7 +351,9 @@ export function CodeExplorerView({
                             tabIndex={0}
                             aria-label={`Open dependency ${imp}`}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') setSelectedPath(imp);
+                              if (e.key !== 'Enter' && e.key !== ' ') return;
+                              e.preventDefault();
+                              setSelectedPath(imp);
                             }}
                           >
                             <rect
@@ -386,7 +413,9 @@ export function CodeExplorerView({
                             tabIndex={0}
                             aria-label={`Open dependent ${dep}`}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') setSelectedPath(dep);
+                              if (e.key !== 'Enter' && e.key !== ' ') return;
+                              e.preventDefault();
+                              setSelectedPath(dep);
                             }}
                           >
                             <rect
@@ -417,7 +446,9 @@ export function CodeExplorerView({
                 <div className="px-5 py-3 text-xs text-slate-500">
                   {loadingFile
                     ? 'Loading dependency neighborhood...'
-                    : 'No local import connections detected for this standalone file.'}
+                    : fileData && !fileData.indexed
+                      ? 'This file is not indexed, so its dependencies are unknown.'
+                      : 'No local import connections detected for this standalone file.'}
                 </div>
               )}
             </section>
@@ -541,7 +572,9 @@ export function CodeExplorerView({
                       </div>
                     ) : (
                       <p className="px-4 py-8 text-center text-xs text-slate-500">
-                        No symbols extracted for this file.
+                        {fileData && !fileData.indexed
+                          ? 'This file is not indexed, so its symbols are unknown.'
+                          : 'No symbols extracted for this file.'}
                       </p>
                     )
                   ) : inspectorTab === 'analysis' ? (
