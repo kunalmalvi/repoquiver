@@ -28,7 +28,7 @@ bun run build    # Vite production bundle
 ## Engineering & Security Standards
 
 1. **Go-First Implementation**: Implement new intelligence, parser, graph, search, MCP tool/resource/prompt, and security features in Go (`internal/`, `cmd/repoquiver`) first. Do not build competing standalone intelligence features exclusively in TypeScript.
-2. **Honest Disclosures**: Keep documentation and tool outputs accurate regarding parser tiers (Tier 1 Go AST vs Tier 2/3 structural/regex), concept-expanded lexical search (not vector embeddings), approximate `~4 chars/token` estimates, and heuristic static checks.
+2. **Honest Disclosures**: Keep documentation and tool outputs accurate regarding parser tiers (Tier 1 Go AST vs Tier 2 Tree-sitter syntax trees vs Tier 3 patterns), concept-expanded lexical search (not vector embeddings), approximate `~4 chars/token` estimates, and heuristic static checks.
 3. **Security Invariants**: Preserve workspace path + symlink confinement, secret file denylisting (`IsSecretFile` / `isSecretFile`), `[REDACTED]` redaction of hardcoded secret findings, SSRF URL validation, and non-destructive/reversible harness `init` & `uninstall`.
 4. **No Mock Data**: All tools, CLI commands, and workbench views must operate on real indexed workspace files and real git/analysis outputs.
 

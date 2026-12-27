@@ -39,7 +39,7 @@ func grammarFor(path string) *ts.Language {
 		return typescript.Language()
 	case ".tsx":
 		return tsx.Language()
-	case ".py":
+	case ".py", ".pyi":
 		return python.Language()
 	case ".rs":
 		return rust.Language()

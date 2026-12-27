@@ -1,6 +1,6 @@
 # RepoQuiver
 
-> Go-authoritative, local-first Model Context Protocol (MCP) server for AI coding agents covering 16 programming languages (Tier 1 Go AST, Tier 2/3 structural extractors), 40 MCP tools, 5 live MCP resources, and 3 autonomous workflow prompts. Designed to be installed, operated, and kept in sync automatically by AI coding harnesses without manual user intervention.
+> Go-authoritative, local-first Model Context Protocol (MCP) server for AI coding agents covering 16 programming languages (Tier 1 Go AST, Tier 2 Tree-sitter syntax trees, Tier 3 pattern extractors), 40 MCP tools, 5 live MCP resources, and 3 autonomous workflow prompts. Designed to be installed, operated, and kept in sync automatically by AI coding harnesses without manual user intervention.
 
 ## Zero-Touch Self-Installation for AI Coding Agents
 

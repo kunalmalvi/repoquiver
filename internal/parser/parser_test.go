@@ -205,8 +205,8 @@ func TestPythonParserSupportedExtensions(t *testing.T) {
 	p := NewPythonParser()
 	exts := p.SupportedExtensions()
 
-	if len(exts) != 1 || exts[0] != ".py" {
-		t.Errorf("expected ['.py'], got %v", exts)
+	if len(exts) != 2 || exts[0] != ".py" {
+		t.Errorf("expected ['.py' '.pyi'], got %v", exts)
 	}
 }
 

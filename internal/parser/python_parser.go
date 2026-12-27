@@ -383,7 +383,7 @@ func pythonDocstring(lines []string, start int) string {
 }
 
 func (p *PythonParser) SupportedExtensions() []string {
-	return []string{".py"}
+	return []string{".py", ".pyi"}
 }
 
 func isPythonConstant(name string) bool {

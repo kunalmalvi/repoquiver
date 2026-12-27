@@ -53,6 +53,7 @@ jobs:
               -o "release-artifacts/${BIN_NAME}" \
               ./cmd/repoquiver
           done
+          cp LICENSE THIRD_PARTY_NOTICES.md release-artifacts/
           (cd release-artifacts && sha256sum repoquiver-* > checksums.txt)
           cat release-artifacts/checksums.txt
 
@@ -68,3 +69,5 @@ jobs:
           files: |
             release-artifacts/repoquiver-*
             release-artifacts/checksums.txt
+            release-artifacts/LICENSE
+            release-artifacts/THIRD_PARTY_NOTICES.md

@@ -62,6 +62,7 @@ func DetectLanguage(filePath string) string {
 		".mts":     "ts",
 		".cts":     "ts",
 		".py":      "py",
+		".pyi":     "py",
 		".rs":      "rs",
 		".java":    "java",
 		".c":       "c",
