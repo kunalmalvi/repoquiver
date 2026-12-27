@@ -1,7 +1,7 @@
 # Build, Release & Deployment Guide
 
 This guide covers building, testing, and packaging RepoQuiver:
-- **Go 1.23+ Authoritative MCP Server & CLI** (`cmd/repoquiver/`, `internal/`) — zero Node.js dependency
+- **Go 1.26+ Authoritative MCP Server & CLI** (`cmd/repoquiver/`, `internal/`) — zero Node.js dependency
 - **Optional Thin React/TypeScript Workbench** (`server.ts`, `server/mcpBridge.ts`, `src/`) — standardized on Bun (`bun.lock`) and backed strictly by the Go binary
 
 ---
@@ -35,13 +35,15 @@ bun run dev
 NODE_ENV=production bun run start
 ```
 
+The server listens on `127.0.0.1` and accepts only loopback `Host` headers. Behind a proxy or in a container, set `HOST` (for example `0.0.0.0`) and `ALLOWED_HOSTS` (comma-separated public hostnames). There is no built-in authentication.
+
 ---
 
 ## 2. Go Native Binary
 
 ### Prerequisites
 
-- **Go 1.23+** (`go version`)
+- **Go 1.26+** (`go version`)
 - **Git** (optional; used by `make` and release scripts for version stamping)
 
 The Go server has zero CGO dependencies and cross-compiles cleanly from any OS.

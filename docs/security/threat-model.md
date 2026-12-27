@@ -25,5 +25,5 @@ RepoQuiver executes locally inside a developer workstation or CI environment wit
 
 ## Residual Risks & Operational Guidance
 
-- The optional React workbench (`npm run dev` / `server.ts`) is designed for **local single-user use on `localhost:3000`** and does not implement multi-tenant authentication. Do not expose port 3000 directly to untrusted public networks.
+- The optional React workbench (`bun run dev` / `server.ts`) is designed for **local single-user use** and has no authentication. It listens on `127.0.0.1` and checks `Host` and `Origin` headers (`server/requestGuard.ts`). Anyone who can reach it after `HOST` is widened has full access; `Host` checks do not authenticate non-browser clients.
 - Static analysis rules (`analyze_code`, `detect_patterns`, `sync_after_edit`) are **heuristic checks** and do not replace dedicated SAST, secret-scanning pre-commit hooks, or dependency auditing tools.

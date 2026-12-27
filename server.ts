@@ -4,14 +4,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { GoEngineUnavailableError, GoMcpBridge } from './server/mcpBridge.ts';
 import type { JsonRpcRequest } from './server/mcpBridge.ts';
+import { checkRequest, parseAllowedHosts } from './server/requestGuard.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const PROJECT_PATH = process.env.PROJECT_PATH || process.cwd();
+// Loopback by default: the workbench has no authentication.
+const HOST = process.env.HOST || '127.0.0.1';
+const ALLOWED_HOSTS = parseAllowedHosts(process.env.ALLOWED_HOSTS);
 
 const bridge = new GoMcpBridge(PROJECT_PATH);
 
 function resolveServerOrigin(req: Request): string {
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'http';
+  const forwardedProto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim();
+  const proto = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : req.protocol || 'http';
   const host = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() || req.get('host') || `localhost:${PORT}`;
   return `${proto}://${host}`;
 }
@@ -35,6 +40,14 @@ function sendRouteError(res: Response, err: unknown, fallbackMessage: string) {
 
 async function createServer() {
   const app = express();
+  app.use((req, res, next) => {
+    const rejection = checkRequest(req, ALLOWED_HOSTS);
+    if (rejection) {
+      res.status(403).json({ error: rejection });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', async (_req: Request, res: Response) => {
@@ -525,7 +538,7 @@ async function createServer() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, HOST, () => {
     console.log(`RepoQuiver optional workbench listening on http://localhost:${PORT}`);
     void bridge.ensureReady().catch((err) => {
       console.warn('Authoritative Go engine not connected yet:', err instanceof Error ? err.message : err);
