@@ -78,6 +78,11 @@ impl<'a> Source<'a> {
 
     /// The normalized source between two offsets.
     pub fn snippet(&self, start: usize, end: usize) -> String {
+        self.prefixed_snippet("", start, end)
+    }
+
+    /// `snippet` with a keyword in front, counted against the length limit.
+    pub fn prefixed_snippet(&self, prefix: &str, start: usize, end: usize) -> String {
         let mut end = end
             .min(self.text.len())
             .min(start.saturating_add(MAX_SIGNATURE_BYTES));
@@ -85,7 +90,8 @@ impl<'a> Source<'a> {
             end -= 1;
         }
         let text = self.slice(start, end);
-        normalize_signature(text.strip_prefix('\u{feff}').unwrap_or(text))
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        normalize_signature(&format!("{prefix}{text}"))
     }
 
     /// The normalized text of the line the node starts on. A very long line is

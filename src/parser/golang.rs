@@ -211,10 +211,7 @@ fn type_spec(source: &Source, node: Node, doc: String, out: &mut Builder) {
         Some("interface_type") => ("interface", format!("type {name} interface")),
         _ => (
             "type",
-            format!(
-                "type {}",
-                source.snippet(node.start_byte(), node.end_byte())
-            ),
+            source.prefixed_snippet("type ", node.start_byte(), node.end_byte()),
         ),
     };
     let exported = is_exported(name);
@@ -230,10 +227,8 @@ fn type_spec(source: &Source, node: Node, doc: String, out: &mut Builder) {
 
 /// One symbol per exported name of a constant or variable spec.
 fn values(source: &Source, spec: Node, kind: &str, keyword: &str, doc: String, out: &mut Builder) {
-    let signature = format!(
-        "{keyword} {}",
-        source.snippet(spec.start_byte(), spec.end_byte())
-    );
+    let signature =
+        source.prefixed_snippet(&format!("{keyword} "), spec.start_byte(), spec.end_byte());
     let mut cursor = spec.walk();
     let names: Vec<Node> = spec.children_by_field_name("name", &mut cursor).collect();
     for node in names {

@@ -10,9 +10,12 @@
 mod audit;
 mod discover;
 mod gitignore;
+mod precise;
 mod repomap;
 mod resolver;
 mod scan;
+mod search;
+mod symbols;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +41,12 @@ use crate::{log_info, log_warn};
 pub use discover::is_secret_file;
 pub use repomap::{RepoMapEntry, RepoMapOptions, RepoMapResult};
 pub use resolver::{dependency_note, dependents_unknown, language_resolved};
+pub use search::{LineMatch, SearchOptions, SearchResult, WeightedTerm};
+pub use symbols::{
+    enclosing_symbol, extract_symbol_body, symbols_touching_lines, ImpactOptions, ImpactReport,
+    ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch, SymbolSearchOptions,
+    MAX_SYMBOL_BODY_LINES,
+};
 
 /// The largest source file that is indexed. Larger files are almost always
 /// generated or vendored.
@@ -220,6 +229,7 @@ pub struct Indexer {
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
     rank_cache: Derived<Vec<RepoMapEntry>>,
+    search_cache: Derived<search::SearchCache>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
     flusher: Mutex<Option<Flusher>>,
@@ -294,6 +304,7 @@ impl Indexer {
             retried: Mutex::default(),
             facts: Mutex::default(),
             rank_cache: Derived::default(),
+            search_cache: Derived::default(),
             cycle_cache: Mutex::default(),
             precise: RwLock::new(None),
             flusher: Mutex::new(flusher),

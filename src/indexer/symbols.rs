@@ -1,0 +1,766 @@
+//! Symbol definitions, references to them, and the blast radius of a change.
+
+#[cfg(test)]
+mod tests;
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::precise::{FileHits, NameSearch};
+use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
+use super::{
+    dependents_unknown, in_scope, normalize_language_filter, parallel_map, Indexer, RelatedResult,
+};
+use crate::git::LineRange;
+use crate::model::{FileSnapshot, Symbol};
+use crate::parser::{blank_spans, is_test_path};
+use crate::util;
+
+/// The most lines of a symbol's body that [`Indexer::find_symbols`] returns.
+pub const MAX_SYMBOL_BODY_LINES: usize = 120;
+
+const DEFAULT_SYMBOL_LIMIT: usize = 20;
+const MAX_SYMBOL_LIMIT: usize = 100;
+const DEFAULT_REFERENCE_LIMIT: usize = 60;
+const MAX_REFERENCE_LIMIT: usize = 300;
+const DEFAULT_IMPACT_DEPTH: usize = 3;
+const MAX_IMPACT_DEPTH: usize = 6;
+
+/// What [`Indexer::find_symbols`] looks for.
+#[derive(Clone, Debug, Default)]
+pub struct SymbolSearchOptions {
+    /// A name, or `Parent.name` / `Parent::name`.
+    pub query: String,
+    /// "function", "method", "struct", "type", "constant", ...
+    pub kind: String,
+    /// A directory or file to search in.
+    pub scope: String,
+    pub language: String,
+    pub exported_only: bool,
+    pub include_body: bool,
+    /// 0 means 20; at most 100.
+    pub limit: usize,
+}
+
+/// One matched definition.
+#[derive(Clone, Debug, Default)]
+pub struct SymbolMatch {
+    pub file_path: String,
+    pub language: String,
+    pub symbol: Symbol,
+    pub score: f64,
+    /// The source lines, when the options asked for them.
+    pub body: String,
+    /// Whether the body was cut at [`MAX_SYMBOL_BODY_LINES`].
+    pub truncated: bool,
+}
+
+/// What [`Indexer::find_references`] looks for.
+#[derive(Clone, Debug, Default)]
+pub struct ReferenceOptions {
+    /// A name, or `Parent.name` / `Parent::name` to pick one definition.
+    pub symbol: String,
+    /// The defining file: disambiguates the name and ranks its importers first.
+    pub file_path: String,
+    pub scope: String,
+    pub include_tests: bool,
+    /// 0 means 60; at most 300.
+    pub limit: usize,
+    /// When language servers must have answered; they never get more than a
+    /// minute. A server not asked by then, or still busy, leaves its files
+    /// matched by name, with a note.
+    pub deadline: Option<Instant>,
+    /// Do not ask language servers.
+    pub names_only: bool,
+}
+
+/// One occurrence of a symbol.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReferenceHit {
+    pub file_path: String,
+    pub line: usize,
+    /// 1-based byte column.
+    pub column: usize,
+    /// "definition", "call", "import", or "reference".
+    pub kind: &'static str,
+    /// The symbol the occurrence is in, such as the caller.
+    pub enclosing_symbol: String,
+    pub text: String,
+    pub is_test: bool,
+    /// The definition used, when a server tells them apart.
+    pub target: String,
+}
+
+/// The definitions of a symbol and its uses across the project.
+#[derive(Clone, Debug, Default)]
+pub struct ReferenceResult {
+    pub symbol: String,
+    pub definitions: Vec<ReferenceHit>,
+    pub references: Vec<ReferenceHit>,
+    pub test_refs: Vec<ReferenceHit>,
+    pub total_files: usize,
+    pub total_hits: usize,
+    pub truncated: bool,
+    /// The language servers that answered.
+    pub engines: Vec<String>,
+    /// Why a server's answer is missing.
+    pub notes: Vec<String>,
+    /// Name matches in a server's language that it did not report, up to the
+    /// limit; `unconfirmed_total` counts them all.
+    pub unconfirmed: Vec<ReferenceHit>,
+    pub unconfirmed_total: usize,
+}
+
+/// What [`Indexer::analyze_impact`] analyzes.
+#[derive(Clone, Debug, Default)]
+pub struct ImpactOptions {
+    pub file_path: String,
+    /// Narrows the caller analysis to one symbol.
+    pub symbol: String,
+    /// Transitive dependent hops; 0 means 3, at most 6.
+    pub depth: usize,
+    /// As [`ReferenceOptions::deadline`].
+    pub deadline: Option<Instant>,
+}
+
+/// The blast radius of changing a file or symbol.
+#[derive(Clone, Debug, Default)]
+pub struct ImpactReport {
+    pub target_file: String,
+    pub target_symbol: String,
+    /// "low", "medium", "high", "critical", or "unknown".
+    pub risk_level: &'static str,
+    pub direct_dependents: Vec<String>,
+    pub transitive_dependents: Vec<RelatedResult>,
+    pub affected_tests: Vec<String>,
+    pub symbol_references: Option<ReferenceResult>,
+    pub exported_symbols: Vec<Symbol>,
+}
+
+impl Indexer {
+    /// Searches all symbol definitions by name, qualified name, or identifier
+    /// parts, best first.
+    pub fn find_symbols(&self, options: &SymbolSearchOptions) -> Vec<SymbolMatch> {
+        let query = options.query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let limit = match options.limit {
+            0 => DEFAULT_SYMBOL_LIMIT,
+            limit => limit.min(MAX_SYMBOL_LIMIT),
+        };
+        let Some(scope) = self.resolve_scope(&options.scope) else {
+            return Vec::new();
+        };
+        let language = normalize_language_filter(&options.language);
+        let kind = options.kind.trim().to_lowercase();
+        let (parent, name) = split_qualified(query);
+        let parent = parent.to_lowercase();
+        let wanted = NameQuery::new(name);
+
+        let snapshot = self.snapshot();
+        let mut matches: Vec<(f64, &FileSnapshot, &Symbol)> = Vec::new();
+        for file in &snapshot.files {
+            if !in_scope(&file.path, &scope) || (!language.is_empty() && file.language != language)
+            {
+                continue;
+            }
+            let test_penalty = if is_test_path(&file.path) { 0.85 } else { 1.0 };
+            for symbol in &file.symbols {
+                if (options.exported_only && !symbol.exported)
+                    || (!kind.is_empty() && !matches_kind(&symbol.kind, &kind))
+                {
+                    continue;
+                }
+                let lower_parent = symbol.parent.to_lowercase();
+                if !parent.is_empty()
+                    && (lower_parent.is_empty()
+                        || (!lower_parent.contains(&parent)
+                            && squash(&lower_parent) != squash(&parent)))
+                {
+                    continue;
+                }
+                let mut score = wanted.score(symbol);
+                if score <= 0.0 {
+                    continue;
+                }
+                if !parent.is_empty() && lower_parent == parent {
+                    score += 40.0;
+                }
+                if symbol.exported {
+                    score += 3.0;
+                }
+                matches.push((score * test_penalty, file, symbol));
+            }
+        }
+        matches.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.path.cmp(&b.1.path))
+                .then_with(|| a.2.location.line.cmp(&b.2.location.line))
+        });
+        matches.truncate(limit);
+        matches
+            .into_iter()
+            .map(|(score, file, symbol)| {
+                let (body, truncated) = if options.include_body {
+                    extract_symbol_body(&file.content, symbol, MAX_SYMBOL_BODY_LINES)
+                } else {
+                    Default::default()
+                };
+                SymbolMatch {
+                    file_path: file.path.clone(),
+                    language: file.language.clone(),
+                    symbol: symbol.clone(),
+                    score,
+                    body,
+                    truncated,
+                }
+            })
+            .collect()
+    }
+
+    /// Finds the whole-word occurrences of a symbol in code (not comments or
+    /// literals), tells definitions, calls, and imports apart, and names the
+    /// enclosing caller of each. Language servers refine the result when a
+    /// reference provider is set.
+    pub fn find_references(&self, options: &ReferenceOptions) -> ReferenceResult {
+        self.find_references_batch(std::slice::from_ref(options))
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// [`Indexer::find_references`] for several symbols at once, with results
+    /// in the order of the requests. Each language server works through its
+    /// queries while the others work through theirs, so one deadline can cover
+    /// them all:
+    ///
+    /// ```no_run
+    /// # use std::time::{Duration, Instant};
+    /// # use repoquiver::indexer::{Indexer, ReferenceOptions};
+    /// # fn callers(index: &Indexer, changed: &[(String, String)]) {
+    /// let deadline = Some(Instant::now() + Duration::from_secs(20));
+    /// let requests: Vec<ReferenceOptions> = changed
+    ///     .iter()
+    ///     .map(|(qualified_name, file)| ReferenceOptions {
+    ///         symbol: qualified_name.clone(),
+    ///         file_path: file.clone(),
+    ///         include_tests: true,
+    ///         limit: 15,
+    ///         deadline,
+    ///         ..Default::default()
+    ///     })
+    ///     .collect();
+    /// for result in index.find_references_batch(&requests) {
+    ///     // Type-aware when `result.engines` is not empty.
+    ///     let callers = result.references.len();
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// Earlier requests are asked first, so list the most important first.
+    /// Where `engines` is empty, or `notes` says a server did not answer, the
+    /// hits are name matches; `unconfirmed` holds those a server did not
+    /// report. Servers are not asked about a name with more than 8
+    /// definitions, so pass `file_path` and a qualified name. Waiting for a
+    /// query another thread is running on the same server is not bounded by
+    /// the deadline.
+    pub fn find_references_batch(&self, requests: &[ReferenceOptions]) -> Vec<ReferenceResult> {
+        let snapshot = self.snapshot();
+        let files = &snapshot.files;
+        let mut searches: Vec<NameSearch> = requests
+            .iter()
+            .map(|options| self.name_search(files, options))
+            .collect();
+        self.refine(files, &mut searches);
+        searches.into_iter().map(summarize).collect()
+    }
+
+    /// The matches of one request by name alone. An unusable request (no name,
+    /// or a scope outside the project) has no `name` and finds nothing.
+    fn name_search(&self, files: &[Arc<FileSnapshot>], options: &ReferenceOptions) -> NameSearch {
+        let symbol = options.symbol.trim();
+        let mut search = NameSearch {
+            symbol: symbol.to_string(),
+            include_tests: options.include_tests,
+            limit: match options.limit {
+                0 => DEFAULT_REFERENCE_LIMIT,
+                limit => limit.min(MAX_REFERENCE_LIMIT),
+            },
+            deadline: options.deadline,
+            names_only: options.names_only,
+            ..NameSearch::default()
+        };
+        let Some(scope) = self.resolve_scope(&options.scope) else {
+            return search;
+        };
+        // "Indexer.search" searches for "search", defined in Indexer.
+        let (parent, name) = split_qualified(symbol);
+        if name.is_empty() {
+            return search;
+        }
+        if !options.file_path.trim().is_empty() {
+            search.def_file = self
+                .resolve_path(&options.file_path)
+                .ok()
+                .filter(|rel| rel != ".")
+                .unwrap_or_default();
+        }
+        search.name = name.to_string();
+        search.parent = parent.to_string();
+        search.scope = scope;
+
+        let defines = |s: &Symbol| s.name == name && (parent.is_empty() || s.parent == parent);
+        // The defining files and their importers are listed first.
+        let definers: HashSet<&str> = if search.def_file.is_empty() {
+            files
+                .iter()
+                .filter(|f| f.symbols.iter().any(defines))
+                .map(|f| f.path.as_str())
+                .collect()
+        } else {
+            HashSet::from([search.def_file.as_str()])
+        };
+        let buckets = parallel_map(files, |file| {
+            let is_test = is_test_path(&file.path);
+            if !in_scope(&file.path, &search.scope)
+                || (is_test && !options.include_tests)
+                || !file.content.contains(name)
+            {
+                return FileHits::default();
+            }
+            let priority = if definers.contains(file.path.as_str()) {
+                4
+            } else if file
+                .resolved_imports
+                .iter()
+                .any(|d| definers.contains(d.as_str()))
+            {
+                3
+            } else if !is_test {
+                2
+            } else {
+                1
+            };
+            let definition_lines: HashSet<usize> = file
+                .symbols
+                .iter()
+                .filter(|s| defines(s))
+                .map(|s| s.location.line)
+                .collect();
+            let mut hits = FileHits {
+                file_path: file.path.clone(),
+                priority,
+                ..FileHits::default()
+            };
+            scan_lines(file, name, &definition_lines, &mut hits);
+            hits
+        });
+        search.buckets = buckets;
+        search
+    }
+
+    /// The blast radius of modifying a file or symbol: direct and transitive
+    /// dependents, affected test files, and the symbol's callers. `None` when
+    /// the file is not indexed.
+    pub fn analyze_impact(&self, options: &ImpactOptions) -> Option<ImpactReport> {
+        let file = self.get_file_info(&options.file_path)?;
+        let depth = match options.depth {
+            0 => DEFAULT_IMPACT_DEPTH,
+            depth => depth.min(MAX_IMPACT_DEPTH),
+        };
+        let mut report = ImpactReport {
+            target_file: file.path.clone(),
+            target_symbol: options.symbol.trim().to_string(),
+            exported_symbols: file
+                .symbols
+                .iter()
+                .filter(|s| s.exported)
+                .cloned()
+                .collect(),
+            ..ImpactReport::default()
+        };
+
+        let dependents = self.get_related(&file.path, depth, "dependents");
+        let has_dependents = !dependents.is_empty();
+        let mut tests = BTreeSet::new();
+        for dependent in dependents {
+            if is_test_path(&dependent.file_path) {
+                tests.insert(dependent.file_path);
+            } else if dependent.distance == 1 {
+                report.direct_dependents.push(dependent.file_path);
+            } else {
+                report.transitive_dependents.push(dependent);
+            }
+        }
+        report.direct_dependents.sort();
+
+        // Tests that need no import, such as Go's in the same package.
+        let directory = util::dir(&file.path);
+        let name = util::base(&file.path);
+        let stem = name.strip_suffix(util::ext(name)).unwrap_or(name);
+        let lower_stem = stem.to_lowercase();
+        for candidate in &self.snapshot().files {
+            if !is_test_path(&candidate.path) {
+                continue;
+            }
+            let named_after = util::base(&candidate.path)
+                .to_lowercase()
+                .contains(&lower_stem);
+            let related = if util::dir(&candidate.path) == directory {
+                file.language == "go" || named_after
+            } else {
+                named_after && stem.len() >= 4
+            };
+            if related {
+                tests.insert(candidate.path.clone());
+            }
+        }
+
+        if !report.target_symbol.is_empty() {
+            let references = self.find_references(&ReferenceOptions {
+                symbol: report.target_symbol.clone(),
+                file_path: file.path.clone(),
+                include_tests: true,
+                limit: MAX_REFERENCE_LIMIT,
+                deadline: options.deadline,
+                ..ReferenceOptions::default()
+            });
+            // Unconfirmed matches still count: missing a test is worse than
+            // running one too many.
+            let unconfirmed = references.unconfirmed.iter().filter(|h| h.is_test);
+            for hit in references.test_refs.iter().chain(unconfirmed) {
+                tests.insert(hit.file_path.clone());
+            }
+            report.symbol_references = Some(references);
+        }
+        report.affected_tests = tests.into_iter().collect();
+
+        let direct = report.direct_dependents.len();
+        let mut blast = direct * 2 + report.transitive_dependents.len();
+        if let Some(references) = &report.symbol_references {
+            blast += references.references.len() + references.unconfirmed_total;
+        }
+        report.risk_level = if blast >= 25 || direct >= 10 {
+            "critical"
+        } else if blast >= 10 || direct >= 5 {
+            "high"
+        } else if blast >= 3 || direct >= 2 {
+            "medium"
+        } else if dependents_unknown(&file, has_dependents) {
+            // No dependents could be looked for, so "low" would be a guess.
+            "unknown"
+        } else {
+            "low"
+        };
+        Some(report)
+    }
+}
+
+/// Splits `Parent::name` or `Parent.name` at the last separator.
+fn split_qualified(query: &str) -> (&str, &str) {
+    match query.rsplit_once("::").or_else(|| query.rsplit_once('.')) {
+        Some((parent, name)) => (parent.trim(), name.trim()),
+        None => ("", query),
+    }
+}
+
+/// The name part of a symbol query, prepared for scoring.
+struct NameQuery<'a> {
+    raw: &'a str,
+    lower: String,
+    squashed: String,
+    parts: Vec<String>,
+}
+
+impl<'a> NameQuery<'a> {
+    fn new(raw: &'a str) -> Self {
+        NameQuery {
+            raw,
+            lower: raw.to_lowercase(),
+            squashed: squash(raw),
+            parts: identifier_parts(raw),
+        }
+    }
+
+    /// How well a symbol's name matches, 0 for not at all.
+    fn score(&self, symbol: &Symbol) -> f64 {
+        let name = symbol.name.to_lowercase();
+        let extra = || name.len() as f64 - self.lower.len() as f64;
+        if symbol.name == self.raw {
+            return 100.0;
+        }
+        if name == self.lower {
+            return 92.0;
+        }
+        if symbol.qualified_name().to_lowercase() == self.lower {
+            return 90.0;
+        }
+        if name.starts_with(&self.lower) {
+            return 75.0 - extra() * 0.2;
+        }
+        if !self.squashed.is_empty() && squash(&symbol.name) == self.squashed {
+            return 70.0;
+        }
+        if name.contains(&self.lower) {
+            return 55.0 - extra() * 0.15;
+        }
+        if self.parts.is_empty() {
+            return 0.0;
+        }
+        let mut known = HashSet::new();
+        for part in identifier_parts(&symbol.qualified_name()) {
+            known.insert(stem(&part));
+            known.insert(part);
+        }
+        let matched = self
+            .parts
+            .iter()
+            .filter(|p| known.contains(*p) || known.contains(&stem(p)))
+            .count();
+        let share = matched as f64 / self.parts.len() as f64;
+        if matched == self.parts.len() {
+            50.0 - name.len() as f64 * 0.1
+        } else if matched > 0 && self.parts.len() > 1 && share >= 0.6 {
+            30.0 * matched as f64 / self.parts.len() as f64
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Whether a symbol kind answers to a lower-case kind filter.
+fn matches_kind(kind: &str, filter: &str) -> bool {
+    let kind = kind.to_lowercase();
+    if kind == filter {
+        return true;
+    }
+    let kind = kind.as_str();
+    match filter {
+        "func" | "function" => {
+            matches!(
+                kind,
+                "function" | "async_function" | "method" | "async_method"
+            )
+        }
+        "method" => matches!(kind, "method" | "async_method"),
+        "type" => matches!(
+            kind,
+            "type" | "struct" | "interface" | "class" | "enum" | "trait" | "record" | "protocol"
+        ),
+        "const" | "constant" => kind == "constant",
+        "var" | "variable" => kind == "variable",
+        _ => kind.contains(filter),
+    }
+}
+
+/// The source lines of a symbol, at most `max_lines` of them (0 for all), and
+/// whether that limit cut it.
+pub fn extract_symbol_body(content: &str, symbol: &Symbol, max_lines: usize) -> (String, bool) {
+    let content = content.replace("\r\n", "\n");
+    let lines: Vec<&str> = content.split('\n').collect();
+    let Some(start) = symbol.location.line.checked_sub(1) else {
+        return Default::default();
+    };
+    if start >= lines.len() {
+        return Default::default();
+    }
+    let mut end = symbol
+        .location
+        .end_line
+        .saturating_sub(1)
+        .clamp(start, lines.len() - 1);
+    let truncated = max_lines > 0 && end - start + 1 > max_lines;
+    if truncated {
+        end = start + max_lines - 1;
+    }
+    (lines[start..=end].join("\n"), truncated)
+}
+
+/// The first and last line of a symbol.
+fn line_span(symbol: &Symbol) -> (usize, usize) {
+    let start = symbol.location.line;
+    (start, symbol.location.end_line.max(start))
+}
+
+/// The tightest symbol containing a 1-based line, such as a method rather than
+/// its class.
+pub fn enclosing_symbol(file: &FileSnapshot, line: usize) -> Option<&Symbol> {
+    file.symbols
+        .iter()
+        .filter(|s| {
+            let (start, end) = line_span(s);
+            (start..=end).contains(&line)
+        })
+        .min_by_key(|s| {
+            let (start, end) = line_span(s);
+            end - start
+        })
+}
+
+/// Every symbol whose lines overlap one of the changed ranges, in file order.
+pub fn symbols_touching_lines<'a>(file: &'a FileSnapshot, ranges: &[LineRange]) -> Vec<&'a Symbol> {
+    file.symbols
+        .iter()
+        .filter(|s| {
+            let (start, end) = line_span(s);
+            ranges.iter().any(|r| start <= r.end && end >= r.start)
+        })
+        .collect()
+}
+
+/// A file's text with CRLF endings normalized, and the same text with comments
+/// and literals blanked. Without the parser's spans everything counts as code.
+pub(super) struct CodeText<'a> {
+    raw: Cow<'a, str>,
+    blanked: Option<String>,
+}
+
+impl<'a> CodeText<'a> {
+    pub(super) fn new(file: &'a FileSnapshot) -> Self {
+        let raw = if file.content.contains("\r\n") {
+            Cow::Owned(file.content.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(file.content.as_str())
+        };
+        let blanked = file.lexed.then(|| blank_spans(&raw, &file.non_code));
+        CodeText { raw, blanked }
+    }
+
+    pub(super) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub(super) fn code(&self) -> &str {
+        self.blanked.as_deref().unwrap_or(&self.raw)
+    }
+}
+
+/// Sorts the occurrences of `name` in a file into definitions, usages, and test
+/// usages.
+fn scan_lines(
+    file: &FileSnapshot,
+    name: &str,
+    definition_lines: &HashSet<usize>,
+    hits: &mut FileHits,
+) {
+    let is_test = is_test_path(&file.path);
+    let text = CodeText::new(file);
+    let lines = text.raw().split('\n').zip(text.code().split('\n'));
+    for (index, (raw, code)) in lines.enumerate() {
+        let line = index + 1;
+        let mut hit = ReferenceHit {
+            file_path: file.path.clone(),
+            line,
+            is_test,
+            ..ReferenceHit::default()
+        };
+        if definition_lines.contains(&line) {
+            hit.column = raw.find(name).map_or(0, |at| at + 1);
+            hit.kind = "definition";
+            hit.text = snippet(raw);
+            hits.defs.push(hit);
+            continue;
+        }
+        let Some(column) = find_identifier(code, name) else {
+            continue;
+        };
+        hit.column = column + 1;
+        hit.kind = classify_reference(code, column, name);
+        hit.enclosing_symbol = enclosing_symbol(file, line)
+            .map(Symbol::qualified_name)
+            .unwrap_or_default();
+        hit.text = snippet(raw);
+        if is_test {
+            hits.tests.push(hit);
+        } else {
+            hits.refs.push(hit);
+        }
+    }
+}
+
+/// Orders the files of a search and applies its limits.
+fn summarize(search: NameSearch) -> ReferenceResult {
+    let limit = search.limit;
+    let mut result = ReferenceResult {
+        symbol: search.symbol,
+        engines: search.engines,
+        notes: search.notes,
+        ..ReferenceResult::default()
+    };
+    let mut buckets = search.buckets;
+    buckets.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+    });
+    for bucket in buckets {
+        result.unconfirmed_total += bucket.unconfirmed.len();
+        let room = limit - result.unconfirmed.len();
+        result
+            .unconfirmed
+            .extend(bucket.unconfirmed.into_iter().take(room));
+        let hits = bucket.defs.len() + bucket.refs.len() + bucket.tests.len();
+        if hits == 0 {
+            continue;
+        }
+        result.total_files += 1;
+        result.total_hits += hits;
+        result.definitions.extend(bucket.defs);
+        for hit in bucket.refs {
+            if result.references.len() < limit {
+                result.references.push(hit);
+            } else {
+                result.truncated = true;
+            }
+        }
+        for hit in bucket.tests {
+            if result.test_refs.len() < limit / 2 + 10 {
+                result.test_refs.push(hit);
+            } else {
+                result.truncated = true;
+            }
+        }
+    }
+    result
+}
+
+/// The byte offset of the first whole-word occurrence of `name`.
+pub(super) fn find_identifier(line: &str, name: &str) -> Option<usize> {
+    // Bytes are classified one at a time, as they always have been.
+    let word = |b: u8| is_letter_or_digit(char::from(b)) || b == b'_';
+    let bytes = line.as_bytes();
+    let step = name.chars().next()?.len_utf8();
+    let mut offset = 0;
+    loop {
+        let at = offset + line.get(offset..)?.find(name)?;
+        let left = at == 0 || !word(bytes[at - 1]);
+        if left && bytes.get(at + name.len()).is_none_or(|&b| !word(b)) {
+            return Some(at);
+        }
+        offset = at + step;
+    }
+}
+
+/// Whether an occurrence at byte `column` of a line of code is an import, a
+/// call, or another reference.
+pub(super) fn classify_reference(code: &str, column: usize, name: &str) -> &'static str {
+    let trimmed = code.trim();
+    let imports = ["import ", "from ", "use ", "using "];
+    if imports.iter().any(|word| trimmed.starts_with(word)) {
+        return "import";
+    }
+    let after = code
+        .as_bytes()
+        .get(column + name.len()..)
+        .unwrap_or_default();
+    let spaces = after.iter().take_while(|&&b| matches!(b, b' ' | b'\t'));
+    let rest = &after[spaces.count()..];
+    match rest.first() {
+        Some(b'(') => "call",
+        // A generic call such as foo<T>(x) or foo[T](x).
+        Some(b'[' | b'<') if rest.contains(&b'(') => "call",
+        _ => "reference",
+    }
+}

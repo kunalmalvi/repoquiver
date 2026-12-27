@@ -1,1 +1,774 @@
-//! To be ported from internal/watcher.
+//! Keeps the index current while the server runs. Every query also rescans on
+//! demand, so watching is an optimization: whatever cannot be watched is
+//! logged and skipped.
+
+use std::collections::BTreeMap;
+use std::fmt::Display;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use crossbeam_channel::{at, bounded, never, select, Receiver, Sender, TrySendError};
+use notify::event::{EventKind, ModifyKind, RenameMode};
+use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
+use walkdir::WalkDir;
+
+use crate::indexer::{is_secret_file, Indexer};
+use crate::util::{base, ext, to_slash};
+use crate::{log_info, log_warn};
+
+/// How long the tree must be quiet before changes are indexed.
+const DEBOUNCE: Duration = Duration::from_millis(300);
+/// Pending paths that are indexed without waiting for quiet.
+const MAX_PENDING_EVENTS: usize = 4096;
+/// Undelivered events held before further ones count as lost, as in the
+/// kernel's own queue.
+const QUEUE_CAPACITY: usize = 16384;
+/// Parsing recurses, so the threads that index need more than the default.
+const STACK_SIZE: usize = 16 << 20;
+
+/// What last happened to a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Created,
+    Written,
+    /// Deleted or renamed away.
+    Removed,
+}
+
+/// Watches a project tree and feeds changes to its indexer.
+pub struct FileWatcher {
+    indexer: Arc<Indexer>,
+    events: Receiver<notify::Result<Event>>,
+    /// Set when an event did not fit the queue.
+    lost: Arc<AtomicBool>,
+    state: Mutex<State>,
+}
+
+enum State {
+    Ready(RecommendedWatcher),
+    Running {
+        stop: Sender<()>,
+        thread: JoinHandle<()>,
+    },
+    Closed,
+}
+
+impl FileWatcher {
+    /// Fails when the system cannot provide a watcher, for example when the
+    /// limit on inotify instances is reached.
+    pub fn new(indexer: Arc<Indexer>) -> Result<Self> {
+        let (sender, events) = bounded(QUEUE_CAPACITY);
+        let lost = Arc::new(AtomicBool::new(false));
+        let overflowed = lost.clone();
+        let watcher = RecommendedWatcher::new(
+            move |message: notify::Result<Event>| {
+                // The indexer's own reads are reported too; drop them early.
+                if matches!(&message, Ok(event) if !is_change(&event.kind)) {
+                    return;
+                }
+                if let Err(TrySendError::Full(_)) = sender.try_send(message) {
+                    overflowed.store(true, Ordering::SeqCst);
+                }
+            },
+            Config::default(),
+        )?;
+        Ok(Self {
+            indexer,
+            events,
+            lost,
+            state: Mutex::new(State::Ready(watcher)),
+        })
+    }
+
+    /// Watches the tree under `root` on a background thread. Starting twice
+    /// does nothing.
+    pub fn start(&self, root: impl AsRef<Path>) -> Result<()> {
+        let root = crate::config::absolute(root.as_ref())?;
+        let mut state = self.lock();
+        let mut watcher = match std::mem::replace(&mut *state, State::Closed) {
+            State::Ready(watcher) => watcher,
+            State::Closed => bail!("file already closed"),
+            running => {
+                *state = running;
+                return Ok(());
+            }
+        };
+        if let Err(error) = add_tree(&mut watcher, &root, &root) {
+            *state = State::Ready(watcher);
+            return Err(error);
+        }
+
+        let (stop, stopped) = bounded(0);
+        let events = self.events.clone();
+        let lost = self.lost.clone();
+        let event_loop = EventLoop {
+            indexer: self.indexer.clone(),
+            root: root.clone(),
+            watcher,
+            pending: BTreeMap::new(),
+            recovering: Arc::default(),
+        };
+        let thread = thread::Builder::new()
+            .name("file-watcher".to_string())
+            .stack_size(STACK_SIZE)
+            .spawn(move || event_loop.run(&events, &stopped, &lost))?;
+        *state = State::Running { stop, thread };
+        log_info!("file watcher started for {}", root.display());
+        Ok(())
+    }
+
+    /// Applies one event immediately, without debouncing or ignore rules.
+    pub fn on_change(&self, event: &Event) {
+        if let Some((path, change)) = change_of(event) {
+            process_batch(
+                &self.indexer,
+                &BTreeMap::from([(path.to_path_buf(), change)]),
+            );
+        }
+    }
+
+    /// Stops watching and waits for any indexing in progress. Changes still
+    /// waiting for quiet are dropped. Later calls do nothing.
+    pub fn close(&self) -> Result<()> {
+        let previous = std::mem::replace(&mut *self.lock(), State::Closed);
+        if let State::Running { stop, thread } = previous {
+            drop(stop);
+            if thread.join().is_err() {
+                bail!("file watcher thread panicked");
+            }
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for FileWatcher {
+    fn drop(&mut self) {
+        if let Err(error) = self.close() {
+            log_warn!("{error}");
+        }
+    }
+}
+
+struct EventLoop {
+    indexer: Arc<Indexer>,
+    root: PathBuf,
+    watcher: RecommendedWatcher,
+    pending: BTreeMap<PathBuf, Change>,
+    /// Set while a rescan is waiting to start.
+    recovering: Arc<AtomicBool>,
+}
+
+impl EventLoop {
+    /// Runs until the sender of `stopped` is dropped.
+    fn run(
+        mut self,
+        events: &Receiver<notify::Result<Event>>,
+        stopped: &Receiver<()>,
+        lost: &AtomicBool,
+    ) {
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let timer = deadline.map_or_else(never, at);
+            select! {
+                recv(stopped) -> _ => return,
+                recv(events) -> message => {
+                    let Ok(message) = message else { return };
+                    if self.accept(message) {
+                        if self.pending.len() >= MAX_PENDING_EVENTS {
+                            self.flush();
+                            deadline = None;
+                        } else {
+                            deadline = Some(Instant::now() + DEBOUNCE);
+                        }
+                    }
+                }
+                recv(timer) -> _ => {
+                    self.flush();
+                    deadline = None;
+                }
+            }
+            if lost.swap(false, Ordering::SeqCst) {
+                self.recover(&"event queue overflow");
+            }
+        }
+    }
+
+    /// Notes the change an event reports; false when there is nothing to index.
+    fn accept(&mut self, message: notify::Result<Event>) -> bool {
+        let event = match message {
+            Ok(event) if !event.need_rescan() => event,
+            Ok(_) => {
+                self.recover(&"event queue overflow");
+                return false;
+            }
+            Err(error) => {
+                self.recover(&error);
+                return false;
+            }
+        };
+        let Some((path, change)) = change_of(&event) else {
+            return false;
+        };
+        if should_ignore(&self.root, path) || is_editor_temp_file(path) {
+            return false;
+        }
+        if change == Change::Created && path.symlink_metadata().is_ok_and(|info| info.is_dir()) {
+            if let Err(error) = add_tree(&mut self.watcher, &self.root, path) {
+                log_warn!("failed to watch new directory {}: {error}", path.display());
+            }
+            // Files may have appeared before their directory was watched.
+            for entry in WalkDir::new(path)
+                .follow_root_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if entry.file_type().is_file()
+                    && is_indexable(entry.path())
+                    && !is_editor_temp_file(entry.path())
+                {
+                    self.pending.insert(entry.into_path(), Change::Created);
+                }
+            }
+        }
+        self.pending.insert(path.to_path_buf(), change);
+        true
+    }
+
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            process_batch(&self.indexer, &std::mem::take(&mut self.pending));
+        }
+    }
+
+    /// Rescans in the background after events were lost. Losses reported
+    /// before that scan starts share it.
+    fn recover(&self, reason: &dyn Display) {
+        log_warn!("file watcher error (scheduling recovery reconciliation): {reason}");
+        if self.recovering.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let indexer = self.indexer.clone();
+        let recovering = self.recovering.clone();
+        let rescan = move || {
+            recovering.store(false, Ordering::SeqCst);
+            if let Err(error) = indexer.ensure_fresh(Some(Duration::ZERO)) {
+                log_warn!("watcher recovery scan failed: {error}");
+            }
+        };
+        let spawned = thread::Builder::new()
+            .name("watch-recovery".to_string())
+            .stack_size(STACK_SIZE)
+            .spawn(rescan);
+        if let Err(error) = spawned {
+            self.recovering.store(false, Ordering::SeqCst);
+            log_warn!("watcher recovery scan failed: {error}");
+        }
+    }
+}
+
+/// Opening, closing, and permission changes leave the content alone.
+fn is_change(kind: &EventKind) -> bool {
+    !matches!(
+        kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
+    )
+}
+
+fn change_of(event: &Event) -> Option<(&Path, Change)> {
+    let path = event.paths.first()?.as_path();
+    let change = match event.kind {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
+            Change::Created
+        }
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
+            Change::Removed
+        }
+        // Both halves of this rename have been reported already.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => return None,
+        // Some platforms do not say which way a rename went.
+        EventKind::Modify(ModifyKind::Name(_)) => match path.symlink_metadata() {
+            Ok(_) => Change::Created,
+            Err(_) => Change::Removed,
+        },
+        ref kind if !is_change(kind) => return None,
+        _ => Change::Written,
+    };
+    Some((path, change))
+}
+
+fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    for (path, &change) in batch {
+        match path.symlink_metadata() {
+            Err(error) => {
+                if change == Change::Removed && error.kind() == ErrorKind::NotFound {
+                    removed.push(path);
+                }
+            }
+            // Like the scanner, never follow links. A file that a link replaced
+            // must also leave the index.
+            Ok(info) if info.file_type().is_symlink() => removed.push(path),
+            Ok(info) => {
+                if change != Change::Removed && info.is_file() && is_indexable(path) {
+                    changed.push(path);
+                }
+            }
+        }
+    }
+    if !removed.is_empty() {
+        if let Err(error) = indexer.remove_files(&removed) {
+            log_warn!("failed to remove deleted paths from index: {error}");
+        }
+    }
+    if !changed.is_empty() {
+        if let Err(error) = indexer.update_files(&changed) {
+            log_warn!("failed to update index: {error}");
+        }
+    }
+}
+
+/// Watches `dir` and its subdirectories. Failing to watch a subdirectory (for
+/// example when the OS watch limit is reached) is logged and skipped; queries
+/// still rescan the project, so the index stays correct.
+fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<()> {
+    let mut warned = false;
+    let mut walk = WalkDir::new(dir).follow_root_links(false).into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.path() == Some(dir) => return Err(error.into()),
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        if should_ignore(root, entry.path()) {
+            walk.skip_current_dir();
+            continue;
+        }
+        if let Err(error) = watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
+            if entry.path() == root {
+                return Err(error.into());
+            }
+            if !warned {
+                log_warn!("not watching some directories ({error}); changes there are picked up on the next query");
+                warned = true;
+            }
+            walk.skip_current_dir();
+        }
+    }
+    Ok(())
+}
+
+/// Whether a path is outside the project, hidden, a dependency directory, or
+/// a secret. Only the part below `root` counts.
+fn should_ignore(root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return true;
+    };
+    if relative.as_os_str().is_empty() {
+        return false;
+    }
+    // Hidden directories include .git and the server's own data directory, and
+    // ".." starts with a dot too.
+    let skipped = relative.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        name.starts_with('.') || matches!(&*name, "node_modules" | "vendor" | "__pycache__")
+    });
+    skipped || is_secret_file(&to_slash(relative))
+}
+
+fn is_editor_temp_file(path: &Path) -> bool {
+    let slashed = to_slash(path);
+    let name = base(&slashed);
+    let lower = name.to_lowercase();
+    ["~", ".swp", ".swo", ".swn", ".tmp", ".bak"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+        || name.starts_with(".#")
+        || name.starts_with('#') && name.ends_with('#')
+}
+
+fn is_indexable(path: &Path) -> bool {
+    matches!(
+        ext(&to_slash(path)).to_lowercase().as_str(),
+        ".go"
+            | ".js"
+            | ".jsx"
+            | ".ts"
+            | ".tsx"
+            | ".mjs"
+            | ".cjs"
+            | ".mts"
+            | ".cts"
+            | ".py"
+            | ".rs"
+            | ".java"
+            | ".c"
+            | ".h"
+            | ".cpp"
+            | ".cc"
+            | ".cxx"
+            | ".hpp"
+            | ".hh"
+            | ".cs"
+            | ".rb"
+            | ".php"
+            | ".kt"
+            | ".kts"
+            | ".swift"
+            | ".proto"
+            | ".graphql"
+            | ".gql"
+            | ".sql"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use notify::event::{CreateKind, DataChange, Flag, MetadataKind, RemoveKind};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::storage::MemoryStorage;
+
+    fn project(files: &[(&str, &str)]) -> (TempDir, Arc<Indexer>) {
+        let root = tempfile::tempdir().expect("temp dir");
+        for (name, content) in files {
+            write(root.path(), name, content);
+        }
+        let indexer = Arc::new(Indexer::new(
+            root.path(),
+            2,
+            Box::new(MemoryStorage::default()),
+        ));
+        indexer.index("").expect("index");
+        (root, indexer)
+    }
+
+    fn write(root: &Path, name: &str, content: &str) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, content).expect("write");
+    }
+
+    fn indexed(indexer: &Indexer, name: &str) -> bool {
+        indexer.get_file_info(name).is_some()
+    }
+
+    fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn started(root: &Path, indexer: &Arc<Indexer>) -> FileWatcher {
+        let watcher = FileWatcher::new(indexer.clone()).expect("watcher");
+        watcher.start(root).expect("start");
+        watcher
+    }
+
+    #[test]
+    fn keeps_the_index_current() {
+        let (root, indexer) = project(&[("main.go", "package main\n")]);
+        let _watcher = started(root.path(), &indexer);
+
+        write(
+            root.path(),
+            "pkg/new.go",
+            "package pkg\n\nfunc Fresh() {}\n",
+        );
+        wait_for("a file in a new directory", || {
+            indexed(&indexer, "pkg/new.go")
+        });
+
+        write(
+            root.path(),
+            "main.go",
+            "package main\n\nfunc Changed() {}\n",
+        );
+        wait_for("a modification", || {
+            indexer
+                .get_file_info("main.go")
+                .is_some_and(|f| f.content.contains("Changed"))
+        });
+
+        fs::remove_file(root.path().join("pkg/new.go")).expect("remove");
+        wait_for("a deletion", || !indexed(&indexer, "pkg/new.go"));
+    }
+
+    #[test]
+    fn follows_renamed_new_and_removed_directories() {
+        let (root, indexer) = project(&[("pkg/sub/a.go", "package sub\n")]);
+        let outside = tempfile::tempdir().expect("temp dir");
+        write(outside.path(), "in/deep/moved.go", "package deep\n");
+        let _watcher = started(root.path(), &indexer);
+
+        fs::rename(root.path().join("pkg"), root.path().join("lib")).expect("rename");
+        wait_for("a renamed directory", || {
+            indexed(&indexer, "lib/sub/a.go") && !indexed(&indexer, "pkg/sub/a.go")
+        });
+        write(root.path(), "lib/sub/b.go", "package sub\n");
+        wait_for("a file in the renamed directory", || {
+            indexed(&indexer, "lib/sub/b.go")
+        });
+
+        fs::rename(outside.path().join("in"), root.path().join("in")).expect("move in");
+        wait_for("a tree moved in", || indexed(&indexer, "in/deep/moved.go"));
+
+        write(root.path(), "x/y/z/c.go", "package z\n");
+        wait_for("nested new directories", || indexed(&indexer, "x/y/z/c.go"));
+
+        fs::rename(root.path().join("in"), outside.path().join("out")).expect("move out");
+        wait_for("a tree moved out", || {
+            !indexed(&indexer, "in/deep/moved.go")
+        });
+        fs::remove_dir_all(root.path().join("lib")).expect("remove");
+        wait_for("a removed directory", || {
+            !indexed(&indexer, "lib/sub/a.go") && !indexed(&indexer, "lib/sub/b.go")
+        });
+    }
+
+    #[test]
+    fn indexes_more_files_than_one_batch_holds() {
+        let (root, indexer) = project(&[]);
+        let _watcher = started(root.path(), &indexer);
+        let count = MAX_PENDING_EVENTS + 200;
+        for i in 0..count {
+            write(root.path(), &format!("many/f{i}.go"), "package many\n");
+        }
+        wait_for("all files", || indexer.node_count() == count);
+    }
+
+    #[test]
+    fn ignore_rules_are_relative_to_root() {
+        let root = Path::new("/home/build/app");
+        assert!(!should_ignore(
+            root,
+            Path::new("/home/build/app/src/main.go")
+        ));
+        assert!(!should_ignore(root, root));
+        let root = Path::new("/repo");
+        for ignored in [
+            ".git/HEAD",
+            ".repoquiver/index/x",
+            ".ai-codebase-brain/index/x",
+            ".ai-coder-context/index/x",
+            "node_modules/a/b.js",
+            "a/vendor/b.go",
+            "__pycache__/x.py",
+            "src/.hidden.go",
+            "config/secrets.json",
+        ] {
+            assert!(should_ignore(root, &root.join(ignored)), "{ignored}");
+        }
+        assert!(should_ignore(root, Path::new("/elsewhere/file.go")));
+        assert!(should_ignore(root, Path::new("/repo/../elsewhere.go")));
+    }
+
+    #[test]
+    fn recognizes_editor_temp_and_indexable_files() {
+        for name in ["a.go~", "a.SWP", "a.tmp", "a.bak", ".#a.go", "#a.go#"] {
+            assert!(is_editor_temp_file(Path::new(name)), "{name}");
+        }
+        assert!(!is_editor_temp_file(Path::new("#a.go")));
+        assert!(is_indexable(Path::new("x/A.GO")));
+        assert!(is_indexable(Path::new("q.graphql")));
+        assert!(!is_indexable(Path::new("x/readme.md")));
+        assert!(!is_indexable(Path::new("x.go/file")));
+    }
+
+    #[test]
+    fn maps_events_to_changes() {
+        let change = |kind| {
+            change_of(&Event::new(kind).add_path(PathBuf::from("/nowhere/a.go"))).map(|(_, c)| c)
+        };
+        assert_eq!(
+            change(EventKind::Create(CreateKind::File)),
+            Some(Change::Created)
+        );
+        assert_eq!(
+            change(EventKind::Modify(ModifyKind::Data(DataChange::Any))),
+            Some(Change::Written)
+        );
+        assert_eq!(
+            change(EventKind::Remove(RemoveKind::Folder)),
+            Some(Change::Removed)
+        );
+        for (mode, want) in [
+            (RenameMode::From, Some(Change::Removed)),
+            (RenameMode::To, Some(Change::Created)),
+            (RenameMode::Both, None),
+            (RenameMode::Any, Some(Change::Removed)),
+        ] {
+            assert_eq!(change(EventKind::Modify(ModifyKind::Name(mode))), want);
+        }
+        assert_eq!(
+            change(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
+            None
+        );
+        assert_eq!(
+            change(EventKind::Access(notify::event::AccessKind::Any)),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_index_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().expect("temp dir");
+        write(outside.path(), "outside.go", "package outside\n");
+        let outside = outside.path().join("outside.go");
+        let (root, indexer) = project(&[
+            ("swap.go", "package main\n"),
+            (".env", "TOKEN=x\n"),
+            ("normal.go", "package main\n"),
+        ]);
+        let watcher = FileWatcher::new(indexer.clone()).expect("watcher");
+        let created = |path: &Path| {
+            watcher.on_change(
+                &Event::new(EventKind::Create(CreateKind::File)).add_path(path.to_path_buf()),
+            );
+        };
+
+        for (name, target) in [
+            ("env.go", root.path().join(".env")),
+            ("out.go", outside.clone()),
+        ] {
+            let link = root.path().join(name);
+            symlink(target, &link).expect("symlink");
+            created(&link);
+            assert!(!indexed(&indexer, name), "{name} must not be indexed");
+        }
+
+        // An indexed file replaced by a link leaves the index.
+        let swapped = root.path().join("swap.go");
+        assert!(indexed(&indexer, "swap.go"));
+        fs::remove_file(&swapped).expect("remove");
+        symlink(&outside, &swapped).expect("symlink");
+        created(&swapped);
+        assert!(!indexed(&indexer, "swap.go"));
+        assert!(indexed(&indexer, "normal.go"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_watch_through_directory_links() {
+        let outside = tempfile::tempdir().expect("temp dir");
+        let (root, indexer) = project(&[]);
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).expect("symlink");
+        let _watcher = started(root.path(), &indexer);
+        write(outside.path(), "secret.go", "package secret\n");
+        write(root.path(), "sentinel.go", "package main\n");
+        wait_for("the sentinel", || indexed(&indexer, "sentinel.go"));
+        assert_eq!(indexer.node_count(), 1);
+    }
+
+    #[test]
+    fn skips_ignored_and_temporary_files() {
+        let (root, indexer) = project(&[]);
+        let _watcher = started(root.path(), &indexer);
+        write(root.path(), "node_modules/a.js", "let a\n");
+        write(root.path(), ".hidden/b.go", "package b\n");
+        write(root.path(), "c.go~", "package c\n");
+        write(root.path(), "sentinel.go", "package main\n");
+        wait_for("the sentinel", || indexed(&indexer, "sentinel.go"));
+        assert_eq!(indexer.node_count(), 1);
+    }
+
+    #[test]
+    fn rescans_after_lost_events() {
+        let (root, indexer) = project(&[]);
+        write(root.path(), "missed.go", "package main\n");
+        let mut event_loop = EventLoop {
+            indexer: indexer.clone(),
+            root: root.path().to_path_buf(),
+            watcher: RecommendedWatcher::new(|_| {}, Config::default()).expect("watcher"),
+            pending: BTreeMap::new(),
+            recovering: Arc::default(),
+        };
+        let overflow = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        assert!(!event_loop.accept(Ok(overflow)));
+        wait_for("the rescan", || indexed(&indexer, "missed.go"));
+
+        write(root.path(), "failed.go", "package main\n");
+        assert!(!event_loop.accept(Err(notify::Error::generic("read failed"))));
+        wait_for("the second rescan", || indexed(&indexer, "failed.go"));
+    }
+
+    #[test]
+    fn starts_once_and_closes_for_good() {
+        let (root, indexer) = project(&[]);
+        let watcher = started(root.path(), &indexer);
+        watcher.start(root.path()).expect("second start");
+        watcher.close().expect("close");
+        watcher.close().expect("second close");
+        let error = watcher.start(root.path()).expect_err("closed");
+        assert_eq!(error.to_string(), "file already closed");
+
+        // Changes after closing are left to the next query.
+        write(root.path(), "late.go", "package main\n");
+        thread::sleep(DEBOUNCE * 2);
+        assert!(!indexed(&indexer, "late.go"));
+    }
+
+    #[test]
+    fn a_missing_root_is_an_error_and_can_be_retried() {
+        let (root, indexer) = project(&[]);
+        let watcher = FileWatcher::new(indexer).expect("watcher");
+        assert!(watcher.start(root.path().join("missing")).is_err());
+        watcher.start(root.path()).expect("start");
+    }
+
+    /// A watcher that runs out of watches, like inotify at its limit.
+    struct Limited {
+        remaining: usize,
+    }
+
+    impl Watcher for Limited {
+        fn new<F: notify::EventHandler>(_: F, _: Config) -> notify::Result<Self> {
+            Ok(Self { remaining: 0 })
+        }
+
+        fn watch(&mut self, _: &Path, _: RecursiveMode) -> notify::Result<()> {
+            self.remaining = self
+                .remaining
+                .checked_sub(1)
+                .ok_or_else(|| notify::Error::new(notify::ErrorKind::MaxFilesWatch))?;
+            Ok(())
+        }
+
+        fn unwatch(&mut self, _: &Path) -> notify::Result<()> {
+            Ok(())
+        }
+
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[test]
+    fn a_watch_limit_skips_directories_but_fails_only_for_the_root() {
+        let (root, _) = project(&[("a/x.go", "package a\n"), ("b/y.go", "package b\n")]);
+        let mut limited = Limited { remaining: 2 };
+        add_tree(&mut limited, root.path(), root.path()).expect("partly watched");
+        let mut exhausted = Limited { remaining: 0 };
+        assert!(add_tree(&mut exhausted, root.path(), root.path()).is_err());
+    }
+}
