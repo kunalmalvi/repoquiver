@@ -25,9 +25,9 @@ type serverSpec struct {
 	// languages are the parser keys this server understands.
 	languages []string
 	// quiet is how long the server must report no work before it is asked.
-	quiet      time.Duration
-	needStatus bool // wait for experimental/serverStatus to be quiescent
-	prepare    func(m *Manager) (launch, error)
+	quiet   time.Duration
+	need    readiness
+	prepare func(m *Manager) (launch, error)
 }
 
 func nothing(string) any { return nil }
@@ -59,7 +59,7 @@ var servers = []serverSpec{
 			"disableAutomaticTypingAcquisition": true,
 		}}, nil
 	}},
-	{name: "pyright", languages: []string{"py"}, quiet: time.Second, prepare: func(m *Manager) (launch, error) {
+	{name: "pyright", languages: []string{"py"}, quiet: time.Second, need: whenScanned, prepare: func(m *Manager) (launch, error) {
 		path, err := m.resolve("pyright-langserver")
 		if err != nil {
 			return launch{}, err
@@ -81,7 +81,7 @@ var servers = []serverSpec{
 			return nil
 		}}, nil
 	}},
-	{name: "rust-analyzer", languages: []string{"rs"}, quiet: time.Second, needStatus: true, prepare: func(m *Manager) (launch, error) {
+	{name: "rust-analyzer", languages: []string{"rs"}, quiet: time.Second, need: whenStatus, prepare: func(m *Manager) (launch, error) {
 		path, err := m.resolve("rust-analyzer")
 		if err != nil {
 			return launch{}, err

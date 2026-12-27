@@ -332,7 +332,7 @@ Served by `server.ts` (default `http://localhost:3000`; bridges to Go core when 
 | `GET /mcp` | Human- and machine-readable HTTP MCP endpoint summary |
 | `GET /.well-known/mcp.json` | Standard MCP discovery manifest (transports, CLI auto-install commands, capabilities) |
 | `GET /llms.txt` | Machine-readable AI agent self-install and operating specification |
-| `GET /api/health` | Readiness, active workspace, engine mode (`go-mcp` / `native-engine`), `engineModeLabel`, version (`1.8.1`), tool/resource/prompt counts (`40/5/3`), auto-watch status |
+| `GET /api/health` | Readiness, active workspace, engine mode (`go-mcp` / `native-engine`), `engineModeLabel`, version (`1.8.2`), tool/resource/prompt counts (`40/5/3`), auto-watch status |
 | `GET /api/tools` | JSON Schema catalog of all 40 MCP tools |
 | `POST /api/tools/:name` | Execute any tool (`{ "arguments": { ... } }`) |
 | `GET /api/file?path=...` | Read a workspace-confined, non-secret source file with extracted symbols and dependency edges |

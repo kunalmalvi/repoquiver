@@ -136,7 +136,7 @@ func (m *Manager) References(ctx context.Context, language string, at Position, 
 		_ = c.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
 	}()
 
-	if err := c.settle(ctx, spec.quiet, spec.needStatus); err != nil {
+	if err := c.settle(ctx, spec.quiet, spec.need); err != nil {
 		return nil, err
 	}
 	params := map[string]any{

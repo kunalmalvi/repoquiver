@@ -444,7 +444,7 @@ export class GoMcpBridge {
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
 
-  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.8.1' };
+  private serverInfo: { name: string; version: string } = { name: 'RepoQuiver', version: '1.8.2' };
   private negotiatedProtocolVersion = '2024-11-05';
   private cachedTools: ToolSchemaDefinition[] = [];
   private cachedResourceCount = 0;
@@ -578,7 +578,7 @@ export class GoMcpBridge {
       const initRes = (await this.sendRpc('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'repoquiver-workbench', version: '1.8.1' },
+        clientInfo: { name: 'repoquiver-workbench', version: '1.8.2' },
       })) as { protocolVersion?: string; serverInfo?: { name?: string; version?: string } };
 
       if (initRes?.protocolVersion) {
@@ -587,7 +587,7 @@ export class GoMcpBridge {
       if (initRes?.serverInfo?.name) {
         this.serverInfo = {
           name: initRes.serverInfo.name,
-          version: initRes.serverInfo.version || '1.8.1',
+          version: initRes.serverInfo.version || '1.8.2',
         };
       }
       if (this.proc !== child) throw new Error('Superseded by a workspace switch.');

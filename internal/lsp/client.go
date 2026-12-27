@@ -47,6 +47,8 @@ type client struct {
 	quietSince   time.Time
 	quiescent    bool // last experimental/serverStatus
 	statusSeen   bool
+	scanned      bool // the server said it has listed the project's files
+	born         time.Time
 	configure    func(section string) any
 	rootURI      string
 	knownContent map[string]string // project-relative path to content hash
@@ -67,7 +69,7 @@ func startClient(cmd *exec.Cmd, rootURI string, configure func(string) any) (*cl
 	}
 	c := &client{
 		cmd: cmd, stdin: stdin, done: make(chan struct{}), rootURI: rootURI, configure: configure,
-		pending: map[int]chan message{}, busy: map[string]bool{}, quietSince: time.Now(),
+		pending: map[int]chan message{}, busy: map[string]bool{}, quietSince: time.Now(), born: time.Now(),
 	}
 	go c.read(bufio.NewReader(stdout))
 	return c, nil
@@ -171,6 +173,15 @@ func (c *client) notified(m message) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch m.Method {
+	case "window/logMessage":
+		var params struct {
+			Message string `json:"message"`
+		}
+		// Pyright: "Found 3 source files" or "No source files found."
+		if json.Unmarshal(m.Params, &params) == nil && strings.Contains(params.Message, "source file") &&
+			(strings.HasPrefix(params.Message, "Found ") || strings.HasPrefix(params.Message, "No ")) {
+			c.scanned, c.quietSince = true, time.Now()
+		}
 	case "$/progress":
 		var params struct {
 			Token json.RawMessage `json:"token"`
@@ -199,15 +210,31 @@ func (c *client) notified(m message) {
 	}
 }
 
-// settle waits until the server has reported no work for quiet. Servers that
-// report a status must also say they are quiescent.
-func (c *client) settle(ctx context.Context, quiet time.Duration, needStatus bool) error {
+// readiness is what a server must report, besides being quiet, before it can
+// answer for the whole project.
+type readiness int
+
+const (
+	whenQuiet   readiness = iota
+	whenStatus            // experimental/serverStatus says quiescent
+	whenScanned           // the file list has been announced
+)
+
+// scanWait is how long to wait for that announcement before going ahead.
+var scanWait = 30 * time.Second
+
+// settle waits until the server has reported no work for quiet and whatever
+// else need asks for.
+func (c *client) settle(ctx context.Context, quiet time.Duration, need readiness) error {
 	start := time.Now()
 	for {
 		c.mu.Lock()
 		idle := len(c.busy) == 0 && time.Since(c.quietSince) >= quiet && time.Since(start) >= quiet
-		if needStatus {
+		switch need {
+		case whenStatus:
 			idle = idle && c.statusSeen && c.quiescent
+		case whenScanned:
+			idle = idle && (c.scanned || time.Since(c.born) >= scanWait)
 		}
 		c.mu.Unlock()
 		if idle {
