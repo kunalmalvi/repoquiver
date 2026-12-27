@@ -42,6 +42,8 @@ func (w jsWalker) collectImports(n *ts.Node) {
 		w.addImport(w.stringValue(source))
 	case "export_statement":
 		w.addImport(w.stringValue(w.field(n, "source")))
+	case "import_type": // `import('./x').T` in a type
+		w.addImport(w.stringValue(w.child(n, "string")))
 	case "call_expression":
 		function := w.field(n, "function")
 		if w.text(function) == "require" || w.kind(function) == "import" {
