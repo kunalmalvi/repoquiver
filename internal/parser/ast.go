@@ -102,9 +102,12 @@ func (t *syntaxTree) named(n *ts.Node) []*ts.Node {
 	if n == nil {
 		return nil
 	}
-	out := make([]*ts.Node, 0, n.NamedChildCount())
-	for i := 0; i < n.NamedChildCount(); i++ {
-		out = append(out, n.NamedChild(i))
+	// NamedChild(i) rescans the siblings, which is quadratic on wide nodes.
+	var out []*ts.Node
+	for _, c := range n.Children() {
+		if c.IsNamed() {
+			out = append(out, c)
+		}
 	}
 	return out
 }
@@ -114,8 +117,8 @@ func (t *syntaxTree) child(n *ts.Node, kind string) *ts.Node {
 	if n == nil {
 		return nil
 	}
-	for i := 0; i < n.ChildCount(); i++ {
-		if c := n.Child(i); t.kind(c) == kind {
+	for _, c := range n.Children() {
+		if t.kind(c) == kind {
 			return c
 		}
 	}
@@ -139,7 +142,19 @@ func (t *syntaxTree) header(n, body *ts.Node) string {
 	if body != nil && body.StartByte() > n.StartByte() {
 		end = body.StartByte()
 	}
-	return normalizeSignature(string(t.src[n.StartByte():end]))
+	return t.snippet(n.StartByte(), end)
+}
+
+// maxSignatureBytes bounds the text read for one signature; it is far above
+// what normalizeSignature keeps.
+const maxSignatureBytes = 2048
+
+// snippet is the normalized source between two offsets.
+func (t *syntaxTree) snippet(start, end uint32) string {
+	if end-start > maxSignatureBytes {
+		end = start + maxSignatureBytes
+	}
+	return normalizeSignature(strings.TrimPrefix(string(t.src[start:end]), "\ufeff"))
 }
 
 // builder collects a ParseResult without duplicate imports or exports.
@@ -200,7 +215,11 @@ func parseWithSyntax(path string, content []byte, extract func(*syntaxTree) *Par
 	byLines func(string, []byte) (*ParseResult, error)) (*ParseResult, error) {
 	t := parseSyntax(path, content)
 	if t == nil {
-		return byLines(path, content)
+		result, err := byLines(path, content)
+		if result != nil {
+			result.Degraded = grammarFor(path) != nil
+		}
+		return result, err
 	}
 	defer t.release()
 	result := extract(t)
@@ -235,8 +254,8 @@ func (t *syntaxTree) nonCodeSpans() []uint32 {
 			spans = append(spans, n.StartByte(), n.EndByte())
 			return
 		}
-		for i := 0; i < n.ChildCount(); i++ {
-			visit(n.Child(i))
+		for _, c := range n.Children() {
+			visit(c)
 		}
 	}
 	visit(t.root)

@@ -22,6 +22,12 @@ func extractPython(t *syntaxTree, path string) *ParseResult {
 	return w.result
 }
 
+// signature is the def or class statement without comments.
+func (w pyWalker) signature(n *ts.Node) string {
+	header, _ := pythonHeaderSignature(w.lines, startLine(n)-1)
+	return normalizeSignature(strings.TrimPrefix(header, "\ufeff"))
+}
+
 func (w pyWalker) walkChildren(n *ts.Node, scope pyScope) {
 	for _, c := range w.named(n) {
 		w.walk(c, scope)
@@ -43,7 +49,7 @@ func (w pyWalker) walk(n *ts.Node, scope pyScope) {
 		body := w.field(n, "body")
 		exported := !scope.local && !strings.HasPrefix(name, "_")
 		w.addSymbol(Symbol{Name: name, Type: "class", Parent: scope.class, Exported: exported,
-			Signature: w.header(n, body), Doc: w.docstring(body)}, n, w.field(n, "name"))
+			Signature: w.signature(n), Doc: w.docstring(body)}, n, w.field(n, "name"))
 		if exported {
 			w.addExport(name)
 		}
@@ -60,7 +66,7 @@ func (w pyWalker) walk(n *ts.Node, scope pyScope) {
 		}
 		exported := !strings.HasPrefix(name, "_")
 		w.addSymbol(Symbol{Name: name, Type: kind, Parent: scope.class, Exported: exported,
-			Signature: w.header(n, body), Doc: w.docstring(body)}, n, w.field(n, "name"))
+			Signature: w.signature(n), Doc: w.docstring(body)}, n, w.field(n, "name"))
 		if !scope.local && exported {
 			w.addExport(name)
 		}
@@ -69,7 +75,7 @@ func (w pyWalker) walk(n *ts.Node, scope pyScope) {
 		if left := w.field(n, "left"); !scope.local && w.kind(left) == "identifier" && isPythonConstant(w.text(left)) {
 			w.addExport(w.text(left))
 			w.addSymbol(Symbol{Name: w.text(left), Type: "constant", Exported: true,
-				Signature: normalizeSignature(w.text(n)), Doc: leadingDocComment(w.lines, startLine(n)-1, "#")}, n, left)
+				Signature: w.snippet(n.StartByte(), n.EndByte()), Doc: leadingDocComment(w.lines, startLine(n)-1, "#")}, n, left)
 		}
 	default:
 		// if/try/with blocks do not open a scope in Python.
@@ -89,12 +95,8 @@ func (w pyWalker) fromImport(n *ts.Node) {
 	moduleNode := w.field(n, "module_name")
 	module := strings.Join(strings.Fields(w.text(moduleNode)), "")
 	w.addImport(module)
-	for i := 0; i < n.ChildCount(); i++ {
-		if n.FieldNameForChild(i, w.lang) != "name" {
-			continue
-		}
-		c := n.Child(i)
-		if !c.IsNamed() {
+	for i, c := range n.Children() {
+		if n.FieldNameForChild(i, w.lang) != "name" || !c.IsNamed() {
 			continue
 		}
 		name := w.importedName(c)

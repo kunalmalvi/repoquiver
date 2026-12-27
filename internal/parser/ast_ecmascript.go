@@ -7,9 +7,52 @@ import (
 	ts "github.com/odvcencio/gotreesitter"
 )
 
-// isMinified reports a generated bundle: sizeable, with very long lines.
-func isMinified(src []byte, lines int) bool {
-	return len(src) > 4096 && len(src)/lines > 400
+// A line this long holding this many declarations is generated code.
+const (
+	bundleLineBytes   = 500
+	bundleLineSymbols = 5
+)
+
+// dropBundled removes the meaningless names of minified code without touching
+// the rest of the file.
+func dropBundled(symbols []Symbol, lines []string) []Symbol {
+	perLine := map[int]int{}
+	for _, s := range symbols {
+		perLine[s.Location.Line]++
+	}
+	kept := []Symbol{}
+	for _, s := range symbols {
+		line := s.Location.Line
+		if perLine[line] <= bundleLineSymbols || line > len(lines) || len(lines[line-1]) <= bundleLineBytes {
+			kept = append(kept, s)
+		}
+	}
+	return kept
+}
+
+// collectImports finds imports wherever they appear: statements, `require` in
+// an `extends` clause, or `import()` in a type.
+func (w jsWalker) collectImports(n *ts.Node) {
+	switch w.kind(n) {
+	case "import_statement":
+		source := w.field(n, "source")
+		if source == nil {
+			source = w.field(w.child(n, "import_require_clause"), "source")
+		}
+		w.addImport(w.stringValue(source))
+	case "export_statement":
+		w.addImport(w.stringValue(w.field(n, "source")))
+	case "call_expression":
+		function := w.field(n, "function")
+		if w.text(function) == "require" || w.kind(function) == "import" {
+			if args := w.named(w.field(n, "arguments")); len(args) > 0 {
+				w.addImport(w.stringValue(args[0]))
+			}
+		}
+	}
+	for _, c := range n.Children() {
+		w.collectImports(c)
+	}
 }
 
 type jsScope struct {
@@ -27,10 +70,8 @@ type jsWalker struct {
 func extractJS(t *syntaxTree, path string) *ParseResult {
 	w := jsWalker{t, newBuilder(path, detectJSType(path))}
 	w.walk(t.root, jsScope{})
-	// Names in minified bundles are meaningless and would drown real ones.
-	if isMinified(t.src, len(t.lines)) {
-		w.result.Symbols = []Symbol{}
-	}
+	w.collectImports(t.root)
+	w.result.Symbols = dropBundled(w.result.Symbols, t.lines)
 	// Mark symbols exported later via `export { name }` or `export default name`.
 	for i := range w.result.Symbols {
 		if s := &w.result.Symbols[i]; s.Parent == "" && w.exports[s.Name] {
@@ -60,7 +101,7 @@ func (w jsWalker) symbol(nameNode *ts.Node, kind, parent string, exported bool, 
 // declaration.
 func (w jsWalker) signature(outer, name, body *ts.Node) string {
 	start, end := outer.StartByte(), outer.EndByte()
-	if name != nil {
+	if name != nil && w.kind(outer) != "variable_declarator" {
 		if lineStart := uint32(bytes.LastIndexByte(w.src[:name.StartByte()], '\n') + 1); lineStart > start {
 			start = lineStart
 		}
@@ -68,7 +109,7 @@ func (w jsWalker) signature(outer, name, body *ts.Node) string {
 	if body != nil && body.StartByte() > start {
 		end = body.StartByte()
 	}
-	return normalizeSignature(string(w.src[start:end]))
+	return w.snippet(start, end)
 }
 
 func (w jsWalker) walkChildren(n *ts.Node, scope jsScope) {
@@ -82,13 +123,6 @@ func inner(scope jsScope) jsScope { return jsScope{local: scope.local} }
 
 func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 	switch w.kind(n) {
-	case "import_statement":
-		source := w.field(n, "source")
-		if source == nil {
-			source = w.field(w.child(n, "import_require_clause"), "source")
-		}
-		w.addImport(w.stringValue(source))
-
 	case "export_statement":
 		w.export(n, scope)
 
@@ -152,12 +186,6 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 		w.walkChildren(n, inner(scope))
 
 	case "call_expression":
-		function := w.field(n, "function")
-		if name := w.text(function); name == "require" || w.kind(function) == "import" {
-			if args := w.named(w.field(n, "arguments")); len(args) > 0 {
-				w.addImport(w.stringValue(args[0]))
-			}
-		}
 		w.walkChildren(n, inner(scope))
 
 	case "for_statement", "for_in_statement", "while_statement", "do_statement",
@@ -177,8 +205,6 @@ func (w jsWalker) walk(n *ts.Node, scope jsScope) {
 }
 
 func (w jsWalker) export(n *ts.Node, scope jsScope) {
-	source := w.field(n, "source")
-	w.addImport(w.stringValue(source))
 	if clause := w.child(n, "export_clause"); clause != nil {
 		for _, spec := range w.named(clause) {
 			name := w.field(spec, "alias")
@@ -229,7 +255,8 @@ func (w jsWalker) variables(n *ts.Node, scope jsScope) {
 			}
 			at := n
 			if len(declarators) > 1 {
-				at = d
+				// One statement per signature would repeat it for every name.
+				at, outer = d, d
 			}
 			w.symbol(name, kind, "", scope.exported, outer, at, body)
 			if scope.exported {

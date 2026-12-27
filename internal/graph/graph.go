@@ -82,6 +82,8 @@ type FileSnapshot struct {
 	// literal text, as start and end byte offsets in pairs.
 	Lexed   bool     `json:"lexed,omitempty"`
 	NonCode []uint32 `json:"non_code,omitempty"`
+	// Degraded marks an entry to be parsed again by the next process.
+	Degraded bool `json:"degraded,omitempty"`
 	// ParserVersion records which parser produced this entry, so a persisted
 	// index is parsed again after the parsers change.
 	ParserVersion int `json:"parser_version,omitempty"`
@@ -158,6 +160,7 @@ func (g *Graph) addFileNodeLocked(file FileSnapshot) {
 			"sub_imports":    append([]string(nil), file.SubImports...),
 			"parser_version": file.ParserVersion,
 			"lexed":          file.Lexed,
+			"degraded":       file.Degraded,
 			"non_code":       append([]uint32(nil), file.NonCode...),
 		},
 	}
@@ -393,6 +396,7 @@ func fileSnapshotFromNode(node *Node, resolved []string, relationshipsResolved b
 	file.SubImports, _ = node.Metadata["sub_imports"].([]string)
 	file.ParserVersion, _ = node.Metadata["parser_version"].(int)
 	file.Lexed, _ = node.Metadata["lexed"].(bool)
+	file.Degraded, _ = node.Metadata["degraded"].(bool)
 	file.NonCode, _ = node.Metadata["non_code"].([]uint32)
 	return file
 }

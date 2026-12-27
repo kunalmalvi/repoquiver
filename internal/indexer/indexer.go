@@ -122,6 +122,7 @@ type Indexer struct {
 
 	closed    atomic.Bool
 	closeOnce sync.Once
+	retried   sync.Map // files whose degraded parse was already repeated
 	closeErr  error
 	stop      chan struct{}
 	done      chan struct{}
@@ -378,6 +379,11 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 	}
 	abs := filepath.Join(i.root, filepath.FromSlash(rel))
 	current := hasPrevious && previous.ParserVersion == parserVersion
+	if current && previous.Degraded {
+		// The parser gave up last time; try once more in this process.
+		_, retried := i.retried.Load(rel)
+		current = retried
+	}
 
 	var content []byte
 	var size, modTime int64
@@ -466,6 +472,9 @@ func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevio
 		file.Symbols = convertSymbols(rel, parsed.Symbols)
 		file.SubImports = append([]string(nil), parsed.SubImports...)
 		file.Lexed, file.NonCode = parsed.Lexed, parsed.NonCode
+		if file.Degraded = parsed.Degraded; file.Degraded {
+			i.retried.Store(rel, true)
+		}
 	} else if err != nil {
 		logger.Debug("indexing %s without structure: %v", rel, err)
 	}

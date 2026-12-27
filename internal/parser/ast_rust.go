@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"regexp"
 	"strings"
 
 	ts "github.com/odvcencio/gotreesitter"
@@ -85,29 +86,62 @@ func (w rustWalker) walk(n *ts.Node, scope rustScope) {
 	}
 }
 
+// itemKeyword marks macro bodies that may declare something.
+var itemKeyword = regexp.MustCompile(`\b(?:fn|struct|enum|trait|impl|mod|use|const|static|type|union)\s`)
+
 // macroItems reads declarations wrapped in an item-level macro, such as
-// `cfg_rt! { pub fn spawn() {} }`. Bodies that are not plain Rust are ignored.
+// `cfg_rt! { pub fn spawn() {} }`.
 func (w rustWalker) macroItems(n *ts.Node, scope rustScope) {
 	body := w.child(n, "token_tree")
 	if scope.local || scope.macros >= maxMacroDepth || body == nil {
 		return
 	}
 	text := w.text(body)
-	if len(text) < 2 || text[0] != '{' || text[len(text)-1] != '}' {
+	if len(text) < 2 || text[0] != '{' || text[len(text)-1] != '}' || !itemKeyword.MatchString(text) {
 		return
 	}
-	// Leading newlines keep line numbers the same as in the file.
-	padded := strings.Repeat("\n", int(body.StartPoint().Row)) + " " + text[1:len(text)-1]
-	t := parseSyntax(w.result.File, []byte(padded))
-	if t == nil {
-		return
+	source := []byte(text[1 : len(text)-1])
+	found := newBuilder(w.result.File, "rust")
+	if t := parseSyntax(w.result.File, source); t != nil && !t.root.HasError() {
+		inner := scope
+		inner.macros++
+		rustWalker{t, found}.walk(t.root, inner)
+		t.release()
+	} else {
+		if t != nil {
+			t.release()
+		}
+		// Not plain Rust, as in cfg_if! or bitflags!: read it line by line.
+		result, err := (&RustParser{}).parseLines(w.result.File, source)
+		if err != nil {
+			return
+		}
+		found.result = result
+		for i := range found.result.Symbols {
+			if found.result.Symbols[i].Parent == "" {
+				found.result.Symbols[i].Parent = scope.parent
+			}
+		}
 	}
-	defer t.release()
-	if t.root.HasError() {
-		return
+	w.merge(found.result, int(body.StartPoint().Row))
+}
+
+// merge adds what was read from a macro body that starts after rows lines.
+func (w rustWalker) merge(found *ParseResult, rows int) {
+	for _, s := range found.Symbols {
+		if s.Name == "ref" { // lazy_static!'s `static ref NAME`
+			continue
+		}
+		s.Location.Line += rows
+		s.Location.EndLine += rows
+		w.result.Symbols = append(w.result.Symbols, s)
 	}
-	scope.macros++
-	rustWalker{t, w.builder}.walk(t.root, scope)
+	for _, name := range found.Imports {
+		w.addImport(name)
+	}
+	for _, name := range found.Exports {
+		w.addExport(name)
+	}
 }
 
 // declare records an item and returns its name. Items without a parent that

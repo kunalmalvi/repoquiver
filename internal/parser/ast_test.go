@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 // describe renders symbols as kind:Parent.name:start-end in source order.
@@ -275,6 +276,89 @@ func TestJSBlockLocalsAndMinifiedBundles(t *testing.T) {
 	got, result := describe(t, "v.min.js", minified)
 	if got != "" || len(result.Imports) != 1 {
 		t.Fatalf("minified: %d symbols, imports %v", len(result.Symbols), result.Imports)
+	}
+	// One long literal does not make a module minified.
+	withData := "export const ICON = 'data:" + strings.Repeat("A", 8000) + "';\nexport function use() {}\n"
+	got, _ = describe(t, "i.ts", withData)
+	if want := "variable:ICON function:use"; got != want {
+		t.Fatalf("got %s want %s", got, want)
+	}
+}
+
+func TestImportsAreFoundAnywhere(t *testing.T) {
+	source := "class A extends require('./base') {}\ntype T = import('./types').T;\nfunction f(x: import('./param').P) {}\n"
+	_, result := describe(t, "a.ts", source)
+	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{"./base", "./param", "./types"}) {
+		t.Fatalf("imports %v", imports)
+	}
+}
+
+func TestRustMacroBodiesThatAreNotPlainRust(t *testing.T) {
+	source := `cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        mod unix;
+    } else {
+        mod windows;
+    }
+}
+
+bitflags! {
+    pub struct Flags: u32 {
+        const A = 1;
+    }
+}
+`
+	_, result := describe(t, "l.rs", source)
+	if imports := sorted(result.Imports); !reflect.DeepEqual(imports, []string{"mod:unix", "mod:windows"}) {
+		t.Fatalf("imports %v", imports)
+	}
+	if !strings.Contains(symbolNames(result), "Flags") {
+		t.Fatalf("symbols %v", result.Symbols)
+	}
+	for _, s := range result.Symbols {
+		if s.Name == "Flags" && s.Location.Line != 10 {
+			t.Fatalf("line %d", s.Location.Line)
+		}
+	}
+}
+
+func TestCommentsStayOutOfPythonSignatures(t *testing.T) {
+	_, result := describe(t, "m.py", "def f(a,  # first\n      b):  # done\n    pass\n")
+	if got := result.Symbols[0].Signature; strings.Contains(got, "#") {
+		t.Fatalf("signature %q", got)
+	}
+}
+
+func TestWindowsLineEndingsAndByteOrderMark(t *testing.T) {
+	source := "\ufeffexport function first() {\r\n  return 'first'; // first\r\n}\r\n"
+	_, result := describe(t, "a.ts", source)
+	s := result.Symbols[0]
+	if s.Location.Line != 1 || s.Location.EndLine != 3 || strings.Contains(s.Signature, "\ufeff") {
+		t.Fatalf("symbol %+v", s)
+	}
+	code := BlankSpans(strings.ReplaceAll(source, "\r\n", "\n"), result.NonCode)
+	if strings.Count(code, "first") != 1 {
+		t.Fatalf("code %q", code)
+	}
+}
+
+// Wide files must take linear time: these took over ten seconds when child
+// lookup or signatures were quadratic.
+func TestWideFilesParseQuickly(t *testing.T) {
+	cases := map[string]string{
+		"a.js": "export const list = [" + strings.Repeat("1,", 60_000) + "];\n",
+		"b.ts": "const " + strings.Repeat("a = 1, ", 20_000) + "z = 2;\n",
+		"c.py": "VALUES = [" + strings.Repeat("1,", 60_000) + "]\n",
+		"d.rs": strings.Repeat("m! { fn f() {} }\n", 10_000),
+	}
+	for path, source := range cases {
+		start := time.Now()
+		if _, err := ForLanguage(DetectLanguage(path)).ParseSource(path, []byte(source)); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 8*time.Second {
+			t.Errorf("%s took %s", path, took)
+		}
 	}
 }
 
