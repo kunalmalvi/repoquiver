@@ -264,5 +264,5 @@ func (m *Manager) globalTSServer(server string) (string, error) {
 			return real, nil
 		}
 	}
-	return "", errors.New("TypeScript is not installed outside the project (npm install -g typescript)")
+	return "", errors.New("TypeScript 5 is not installed outside the project (npm install -g typescript@5; version 7 has no tsserver)")
 }

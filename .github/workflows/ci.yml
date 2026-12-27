@@ -98,8 +98,12 @@ jobs:
           "$(go env GOPATH)/bin/govulncheck" ./...
 
   type-aware:
-    name: type-aware references (real language servers)
-    runs-on: ubuntu-latest
+    name: type-aware references (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -116,13 +120,17 @@ jobs:
           GOTOOLCHAIN=auto go install golang.org/x/tools/gopls@v0.25.0
           npm install -g typescript@5.9 typescript-language-server@4 pyright@1
           rustup component add rust-analyzer
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+        shell: bash
 
       - name: Test against the real servers
         env:
           REQUIRE_LANGUAGE_SERVERS: '1'
+        shell: bash
         run: |
-          export PATH="$(go env GOPATH)/bin:$PATH"
-          go test -race -count=1 -v ./internal/lsp/
+          RACE=""
+          if [ "$RUNNER_OS" = "Linux" ]; then RACE="-race"; fi
+          go test $RACE -count=1 -v ./internal/lsp/
           go test -count=1 -v -run TypeAware ./internal/mcp/ ./internal/indexer/
 
   workbench:

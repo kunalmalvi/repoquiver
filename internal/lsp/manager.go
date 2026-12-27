@@ -50,6 +50,11 @@ type Manager struct {
 
 // NewManager serves the project at root.
 func NewManager(root string) *Manager {
+	// Servers match files against canonical paths. On Windows this also expands
+	// short names such as RUNNER~1, which gopls does not match to the module.
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
 	return &Manager{root: root, clients: map[string]*client{}, failed: map[string]error{}}
 }
 
