@@ -247,8 +247,8 @@ func Run() {}
     );
     assert_eq!(
         describe(&result),
-        "struct:Store type:Id interface:Reader constant:Max constant:Next variable:Default \
-         method:Store.Save function:helper function:Run"
+        "struct:Store type:Id interface:Reader method:Reader.Read constant:Max constant:Next \
+         variable:Default method:Store.Save function:helper function:Run"
     );
     let store = symbol_named(&result, "Store");
     assert_eq!(store.signature, "type Store struct");
@@ -1962,4 +1962,54 @@ fn long_lines_are_not_reread_per_declaration() {
         let took = started.elapsed();
         assert!(took < Duration::from_secs(8), "{path} took {took:?}");
     }
+}
+
+#[test]
+fn go_interface_methods_are_symbols() {
+    let source = "package s\n\ntype Store interface {\n\t// Save writes.\n\tSave(id string) error\n\tio.Closer\n}\n\ntype hidden interface{ load() }\n";
+    let result = clean("s.go", source);
+    assert_eq!(
+        describe(&result),
+        "interface:Store method:Store.Save interface:hidden method:hidden.load"
+    );
+    let save = symbol_named(&result, "Store.Save");
+    assert_eq!(save.signature, "Save(id string) error");
+    assert_eq!(save.doc, "Save writes.");
+    assert_eq!(save.location.line, 5);
+    assert!(save.exported && !symbol_named(&result, "hidden.load").exported);
+    assert_eq!(result.exports, ["Store"]);
+}
+
+#[test]
+fn c_typedef_names_and_macros_are_symbols() {
+    let source = "#ifndef LIST_H\n#define LIST_H\n\n// The list capacity.\n#define LIMIT 10\n#define MAX(a, b) \\\n    ((a) > (b) ? (a) : (b))\n\ntypedef struct node {\n    int v;\n} node_t, *node_p;\ntypedef struct node alias_t;\ntypedef struct same { int v; } same;\ntypedef struct opaque opaque;\ntypedef enum color { RED } color_t;\ntypedef union { int i; float f; } number_t;\ntypedef unsigned long word_t;\ntypedef struct { int x; } point_t;\n#endif\n";
+    let result = clean("list.h", source);
+    assert_eq!(
+        describe(&result),
+        "constant:LIMIT macro:MAX struct:node struct:node_t struct:node_p type:alias_t \
+         struct:same type:opaque enum:color enum:color_t type:number_t type:word_t \
+         struct:point_t"
+    );
+    let limit = symbol_named(&result, "LIMIT");
+    assert_eq!(limit.signature, "#define LIMIT 10");
+    assert_eq!(limit.doc, "The list capacity.");
+    assert_eq!((limit.location.line, limit.location.end_line), (5, 5));
+    assert!(limit.exported);
+    let max = symbol_named(&result, "MAX");
+    assert_eq!(max.signature, "#define MAX(a, b)");
+    assert_eq!((max.location.line, max.location.end_line), (6, 7));
+    assert_eq!(
+        symbol_named(&result, "node_t").signature,
+        "typedef struct node node_t"
+    );
+    assert_eq!(symbol_named(&result, "node_t").location.line, 11);
+    assert_eq!(
+        symbol_named(&result, "word_t").signature,
+        "typedef unsigned long word_t"
+    );
+    for name in ["LIMIT", "MAX", "node_t", "color_t", "word_t"] {
+        assert!(result.exports.iter().any(|e| e == name), "{name}");
+    }
+    let local = parse("a.c", "#define SIZE 4\n");
+    assert!(!symbol_named(&local, "SIZE").exported && local.exports.is_empty());
 }

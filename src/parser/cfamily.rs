@@ -8,7 +8,9 @@ use tree_sitter::Node;
 
 use super::declaration::Declaration;
 use super::sql::in_spans;
-use super::tree::{child_of_kind, children, field, named, preorder, Builder, Source};
+use super::tree::{
+    child_of_kind, children, end_line, field, named, preorder, start_line, symbol, Builder, Source,
+};
 
 const COMMENTS: &[&str] = &["///", "//"];
 
@@ -269,6 +271,8 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, header: bool, out
         class: "",
         standalone: true,
     };
+    let before = out.result.symbols.len();
+    let mut typedefs = Vec::new();
     preorder(root, top, |node, scope, next| {
         let mut inner = Scope {
             standalone: false,
@@ -277,6 +281,10 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, header: bool, out
         match node.kind() {
             // Read by `includes`.
             "preproc_include" => return,
+            "preproc_def" | "preproc_function_def" => {
+                macro_definition(source, node, header, out);
+                return;
+            }
             "friend_declaration" => return,
             "function_definition" => function(source, node, scope.class, out),
             "declaration" | "field_declaration" if header && scope.standalone => {
@@ -297,6 +305,7 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, header: bool, out
             }
             "type_definition" => {
                 anonymous_typedef(source, node, scope.class, out);
+                typedefs.push((node, scope.class));
                 function_typedef(source, node, scope.class, out);
             }
             "translation_unit"
@@ -318,6 +327,14 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, header: bool, out
         }
         next.extend(named(node).into_iter().map(|c| (c, inner)));
     });
+    if typedefs.is_empty() {
+        return;
+    }
+    // After the walk, so that a name follows the type it is another name for.
+    for (node, class) in typedefs {
+        typedef_names(source, node, class, out);
+    }
+    out.result.symbols[before..].sort_by_key(|s| s.location.line);
 }
 
 /// The identifier of a possibly qualified or specialized type name.
@@ -383,6 +400,92 @@ fn anonymous_typedef(source: &Source, node: Node, parent: &str, out: &mut Builde
         comments: COMMENTS,
     };
     found.emit(source, parent.is_empty(), out);
+}
+
+/// The other names a `typedef` declares, such as `node_t` in
+/// `typedef struct node { … } node_t;` or `node_p` in `typedef node_t *node_p;`.
+fn typedef_names(source: &Source, node: Node, parent: &str, out: &mut Builder) {
+    let Some(specifier) = field(node, "type") else {
+        return;
+    };
+    let tag = field(specifier, "name").map(|n| source.of(n));
+    let body = field(specifier, "body");
+    let kind = match specifier.kind() {
+        "struct_specifier" if body.is_some() => "struct",
+        "enum_specifier" if body.is_some() => "enum",
+        _ => "type",
+    };
+    let mut cursor = node.walk();
+    let declarators: Vec<Node> = node
+        .children_by_field_name("declarator", &mut cursor)
+        .collect();
+    for (at, declarator) in declarators.into_iter().enumerate() {
+        let mut name_node = declarator;
+        while matches!(name_node.kind(), "pointer_declarator" | "array_declarator") {
+            let Some(inner) = field(name_node, "declarator") else {
+                break;
+            };
+            name_node = inner;
+        }
+        if name_node.kind() != "type_identifier" {
+            continue;
+        }
+        let name = source.of(name_node);
+        // Already listed, under its tag or by `anonymous_typedef`.
+        let tagged = body.is_some() && tag == Some(name);
+        let anonymous = at == 0
+            && body.is_some()
+            && tag.is_none()
+            && declarator.kind() == "type_identifier"
+            && matches!(kind, "struct" | "enum");
+        if tagged || anonymous {
+            continue;
+        }
+        let signature = match (body, specifier.child(0)) {
+            (Some(_), Some(keyword)) => {
+                let tag = tag.map(|t| format!(" {t}")).unwrap_or_default();
+                format!("typedef {}{tag} {name}", source.of(keyword))
+            }
+            _ => {
+                let mut text = source.snippet(node.start_byte(), node.end_byte());
+                text.truncate(text.trim_end_matches(';').len());
+                text
+            }
+        };
+        if parent.is_empty() {
+            out.add_export(name);
+        }
+        let doc = source.doc_comment(start_line(node) - 1, COMMENTS);
+        let entry = symbol(name, kind, Some(parent), true, signature, doc);
+        out.push(entry, start_line(name_node), end_line(node));
+    }
+}
+
+/// `#define NAME value` and `#define NAME(args) body`. A macro without a value
+/// is a flag or an include guard and is not listed.
+fn macro_definition(source: &Source, node: Node, header: bool, out: &mut Builder) {
+    let (Some(name_node), value) = (field(node, "name"), field(node, "value")) else {
+        return;
+    };
+    let kind = if node.kind() == "preproc_function_def" {
+        "macro"
+    } else if value.is_some() {
+        "constant"
+    } else {
+        return;
+    };
+    let name = source.of(name_node);
+    let text = source.of(node);
+    let first_line = text.find('\n').unwrap_or(text.len());
+    let mut signature = source.snippet(node.start_byte(), node.start_byte() + first_line);
+    signature.truncate(signature.trim_end_matches(['\\', ' ']).len());
+    // A header's macros are part of its interface.
+    if header {
+        out.add_export(name);
+    }
+    let doc = source.doc_comment(start_line(node) - 1, COMMENTS);
+    let entry = symbol(name, kind, None, header, signature, doc);
+    out.push(entry, start_line(node), end_line(node));
 }
 
 /// `typedef int handler_t(int);` declares a function type under that name.
