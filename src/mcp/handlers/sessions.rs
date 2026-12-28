@@ -18,6 +18,47 @@ pub(super) fn minutes(time: &DateTime<FixedOffset>) -> impl std::fmt::Display + 
     time.format("%Y-%m-%d %H:%M")
 }
 
+/// Added to what a session tool says when nothing it did outlives the server.
+fn unsaved(runtime: &Runtime) -> String {
+    runtime
+        .sessions
+        .persist_reason()
+        .map_or_else(String::new, |reason| {
+            format!("\nWarning: sessions are NOT saved to disk and are lost when the server stops ({reason}).")
+        })
+}
+
+/// Why there is no session `id` to show.
+fn not_found(runtime: &Runtime, id: &str) -> ToolResult {
+    ToolResult::error(match runtime.sessions.load_error(id) {
+        Some(why) => format!("Session {id} cannot be loaded: {why}"),
+        None => format!("Session not found: {id}"),
+    })
+}
+
+/// The stored sessions that could not be read, so that they are not mistaken
+/// for lost ones.
+fn unreadable(runtime: &Runtime) -> String {
+    const SHOWN: usize = 5;
+    let errors = runtime.sessions.unreadable_sessions();
+    let mut out = String::new();
+    if errors.is_empty() {
+        return out;
+    }
+    let _ = write!(
+        out,
+        "\n{} stored session files cannot be read:",
+        errors.len()
+    );
+    for error in errors.iter().take(SHOWN) {
+        let _ = write!(out, "\n- {error}");
+    }
+    if errors.len() > SHOWN {
+        let _ = write!(out, "\n... {} more", errors.len() - SHOWN);
+    }
+    out
+}
+
 fn required<'a>(args: &'a Args, field: &str) -> Result<&'a str, ToolResult> {
     args::require(args, &[field]).map_err(ToolResult::error)?;
     Ok(args::string(args, field, ""))
@@ -37,10 +78,11 @@ pub(crate) fn create_session(runtime: &Runtime, args: &Args) -> ToolResult {
         }
     }
     ToolResult::text(format!(
-        "Created session: {}\nProject: {}\nCreated at: {}",
+        "Created session: {}\nProject: {}\nCreated at: {}{}",
         created.id,
         created.project_id,
-        rfc3339(&created.created_at)
+        rfc3339(&created.created_at),
+        unsaved(runtime)
     ))
 }
 
@@ -50,7 +92,7 @@ pub(crate) fn get_session(runtime: &Runtime, args: &Args) -> ToolResult {
         Err(reply) => return reply,
     };
     let Some(session) = runtime.sessions.get_session(id) else {
-        return ToolResult::error(format!("Session not found: {id}"));
+        return not_found(runtime, id);
     };
     let mut out = format!(
         "Session: {}\nProject: {}\nMessages: {}\nCreated: {}\nUpdated: {}",
@@ -74,8 +116,11 @@ pub(crate) fn get_session(runtime: &Runtime, args: &Args) -> ToolResult {
 pub(crate) fn list_sessions(runtime: &Runtime, args: &Args) -> ToolResult {
     let limit = args::bounded(args, "limit", 20, 1, 500);
     let all = runtime.sessions.list_sessions();
+    let notes = unreadable(runtime) + &unsaved(runtime);
     if all.is_empty() {
-        return ToolResult::text("No sessions yet. Use create_session to start one.");
+        return ToolResult::text(format!(
+            "No sessions yet. Use create_session to start one.{notes}"
+        ));
     }
     let mut out = format!("{} sessions (most recent first):\n\n", all.len());
     for session in all.iter().take(limit) {
@@ -98,6 +143,7 @@ pub(crate) fn list_sessions(runtime: &Runtime, args: &Args) -> ToolResult {
             all.len() - limit
         );
     }
+    out.push_str(&notes);
     ToolResult::text(out)
 }
 
@@ -109,7 +155,10 @@ pub(crate) fn add_message(runtime: &Runtime, args: &Args) -> ToolResult {
     let role = args::string(args, "role", "").to_lowercase();
     let content = args::raw(args, "content");
     match runtime.sessions.add_message(id, &role, content) {
-        Ok(()) => ToolResult::text(format!("Added {role} message to session {id}")),
+        Ok(()) => ToolResult::text(format!(
+            "Added {role} message to session {id}{}",
+            unsaved(runtime)
+        )),
         Err(e) => ToolResult::error(format!("Failed to add message: {e:#}")),
     }
 }
@@ -120,7 +169,7 @@ pub(crate) fn get_conversation_history(runtime: &Runtime, args: &Args) -> ToolRe
         Err(reply) => return reply,
     };
     let Some(session) = runtime.sessions.get_session(id) else {
-        return ToolResult::error(format!("Session not found: {id}"));
+        return not_found(runtime, id);
     };
     let messages = session.messages;
     if messages.is_empty() {

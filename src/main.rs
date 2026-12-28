@@ -667,6 +667,7 @@ fn doctor(args: &[String]) -> i32 {
     } else {
         format!("degraded memory-only ({})", status.persist_reason)
     };
+    let unsaved_sessions = runtime.unsaved_sessions().map(str::to_string);
     let enabled = load_config("").is_ok_and(|c| c.lsp);
     let (ready, missing) = lsp::Manager::new(&project).available();
     let (tools, resources, prompts) = (
@@ -694,6 +695,7 @@ fn doctor(args: &[String]) -> i32 {
             "indexedFiles": files,
             "storagePersistent": status.persistent,
             "storageMode": storage,
+            "sessionsPersistent": unsaved_sessions.is_none(),
             "importCycles": cycles,
             "toolCount": tools,
             "resourceCount": resources,
@@ -714,6 +716,11 @@ fn doctor(args: &[String]) -> i32 {
     out(format_args!("  Runtime:            {platform}"));
     out(format_args!("  Project:            {project}"));
     out(format_args!("  Storage:            {storage}"));
+    if let Some(reason) = &unsaved_sessions {
+        out(format_args!(
+            "  Sessions:           NOT saved, kept in memory only ({reason})"
+        ));
+    }
     out(format_args!("  Git:                {git}"));
     out(format_args!(
         "  Indexed files:      {files} (import cycles: {cycles})"

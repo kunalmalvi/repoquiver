@@ -78,8 +78,10 @@ impl Runtime {
             indexer.set_reference_provider(servers.clone());
             servers
         });
-        let sessions = SessionManager::new(&config.project_path)
-            .map_err(|e| anyhow!("failed to initialize sessions: {e:#}"))?;
+        let sessions = SessionManager::open(&config.project_path);
+        if let Some(reason) = sessions.persist_reason() {
+            log_warn!("sessions are kept in memory and will not be saved: {reason}");
+        }
 
         let history = match &config.history_dir {
             Some(dir) => Ok(dir.clone()),
@@ -239,6 +241,11 @@ impl Runtime {
 
     fn syncs(&self) -> MutexGuard<'_, Vec<SyncEvent>> {
         self.syncs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why session memory does not outlive this process, if it does not.
+    pub fn unsaved_sessions(&self) -> Option<&str> {
+        self.sessions.persist_reason()
     }
 
     pub(super) fn record_sync(&self, event: SyncEvent) {

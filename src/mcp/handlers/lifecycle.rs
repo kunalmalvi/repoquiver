@@ -15,6 +15,7 @@ use crate::mcp::runtime::{detect_language, SyncEvent};
 use crate::mcp::{Runtime, ToolResult};
 use crate::model::FileSnapshot;
 use crate::parser::{detect_language as source_language, is_test_path};
+use crate::session::SessionFull;
 
 /// What a sync found in the touched files.
 #[derive(Default)]
@@ -159,8 +160,15 @@ fn remember(runtime: &Runtime, summary: &str, note: &str) {
         .into_iter()
         .find(|s| s.project_id == path)
         .or_else(|| runtime.sessions.create_session(&path).ok());
-    if let Some(session) = session {
-        let _ = runtime.sessions.add_message(&session.id, "assistant", note);
+    let Some(session) = session else {
+        return;
+    };
+    let added = runtime.sessions.add_message(&session.id, "assistant", note);
+    // A full session takes no more notes: carry on in a new one.
+    if added.is_err_and(|e| e.is::<SessionFull>()) {
+        if let Ok(next) = runtime.sessions.create_session(&path) {
+            let _ = runtime.sessions.add_message(&next.id, "assistant", note);
+        }
     }
 }
 
@@ -255,7 +263,17 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         }
     }
     if record_memory {
-        let _ = writeln!(out, "\nAutonomous memory updated: {summary}");
+        match runtime.sessions.persist_reason() {
+            None => {
+                let _ = writeln!(out, "\nAutonomous memory updated: {summary}");
+            }
+            Some(reason) => {
+                let _ = writeln!(
+                    out,
+                    "\nSession memory is NOT saved to disk ({reason}): {summary}"
+                );
+            }
+        }
     }
     ToolResult::text(out)
 }
@@ -281,6 +299,9 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
         index.node_count(),
         runtime.config.watch
     );
+    if let Some(reason) = runtime.sessions.persist_reason() {
+        let _ = writeln!(out, "Sessions: NOT saved, kept in memory only ({reason})");
+    }
     let recorded = runtime
         .projects
         .as_ref()
@@ -317,5 +338,33 @@ pub(crate) fn get_harness_brief(runtime: &Runtime, args: &Args) -> ToolResult {
     match brief_text(runtime, max_tokens) {
         Ok(text) => ToolResult::text(text),
         Err(e) => ToolResult::error(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn syncs_are_still_recorded_once_the_session_is_full() {
+        let project = tempfile::tempdir().unwrap();
+        let history = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::new(&Config {
+            project_path: project.path().to_path_buf(),
+            history_dir: Some(history.path().to_path_buf()),
+            watch: false,
+            ..Config::default()
+        })
+        .unwrap();
+        runtime.sessions.set_limit(2048);
+        let path = runtime.indexer.root().to_string_lossy().into_owned();
+        // Each note fits an empty session, and two do not.
+        for i in 0..3 {
+            remember(&runtime, "work", &format!("note {i} {}", "x".repeat(1200)));
+        }
+        let sessions = runtime.sessions.list_sessions_by_project(&path);
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions.iter().all(|s| s.messages.len() == 1));
     }
 }
