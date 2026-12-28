@@ -367,8 +367,11 @@ fn parses_hunks_for_every_status() {
         ]
     );
     assert_eq!(files[0].ranges, [LineRange { start: 1, end: 2 }]);
-    assert_eq!(files[1].ranges, [LineRange { start: 1, end: 1 }]);
+    assert_eq!(files[1].ranges, [LineRange { start: 1, end: 0 }]);
+    assert_eq!(files[1].removed, [LineRange { start: 1, end: 1 }]);
+    assert_eq!(files[2].old_path, "old");
     assert_eq!(files[3].ranges, [LineRange { start: 3, end: 3 }]);
+    assert_eq!(files[3].old_path, "q\"x");
 }
 
 #[test]
@@ -505,7 +508,7 @@ fn a_project_in_a_subdirectory_sees_only_itself() {
     let hunks = analyzer.get_changed_hunks("", "").unwrap();
     assert_eq!(
         hunks.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
-        ["main.go"]
+        ["main.go", "new file.go"]
     );
     let commits = analyzer.get_commits(10).unwrap();
     assert_eq!(
@@ -632,6 +635,8 @@ fn read_everything(analyzer: &GitAnalyzer, file: &str) {
     let _ = analyzer.get_diff("", "", &[]);
     let _ = analyzer.get_diff("HEAD", WORKING_TREE, &[]);
     let _ = analyzer.get_changed_hunks("", "");
+    let _ = analyzer.get_changes("HEAD~1", "HEAD");
+    let _ = analyzer.get_file_at("HEAD", file);
     let _ = analyzer.get_changed_files("HEAD");
     let _ = analyzer.get_commits(10);
     let _ = analyzer.get_file_history(file, 10);
@@ -897,4 +902,274 @@ fn a_work_tree_elsewhere_is_refused() {
     git(&["config", "core.worktree", other.to_str().unwrap()]);
     let error = GitAnalyzer::new(&project).err().expect("refused");
     assert!(error.to_string().contains("work tree"), "{error}");
+}
+
+#[test]
+fn hunks_name_the_changed_lines_without_context() {
+    let spans = |diff: &str| {
+        let pair = |r: &LineRange| (r.start, r.end);
+        let file = parse_diff_hunks(&format!("diff --git a/f b/f\n{diff}")).remove(0);
+        (
+            file.ranges.iter().map(pair).collect::<Vec<_>>(),
+            file.removed.iter().map(pair).collect::<Vec<_>>(),
+        )
+    };
+    // A replaced line and, apart from it, a removed one.
+    assert_eq!(
+        spans("@@ -1,7 +1,6 @@\n a\n-b\n+B\n c\n d\n e\n-f\n g\n"),
+        (vec![(2, 2), (6, 5)], vec![(2, 2), (6, 6)])
+    );
+    // Without context, an empty side names the line before.
+    assert_eq!(spans("@@ -6 +5,0 @@ e\n-f\n"), (vec![(6, 5)], vec![(6, 6)]));
+    // Text that looks like a header is still a changed line.
+    assert_eq!(
+        spans("@@ -1,2 +1,2 @@\n--- a comment\n+++ b/not-a-path\n x\n"),
+        (vec![(1, 1)], vec![(1, 1)])
+    );
+    assert_eq!(
+        parse_diff_hunks("diff --git a/f b/f\n@@ -1 +1 @@\n-x\n+++ b/y\n")[0].path,
+        "f"
+    );
+    // Gaining the final newline does not change the last line.
+    let end = "@@ -1,2 +1,3 @@\n a\n-b\n\\ No newline at end of file\n+b\n+c\n";
+    assert_eq!(spans(end), (vec![(3, 3)], vec![]));
+    let only = "@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n";
+    assert_eq!(spans(only), (vec![], vec![]));
+    // CRLF output parses like LF.
+    assert_eq!(
+        spans("@@ -1,2 +1,2 @@\r\n a\r\n-b\r\n+c\r\n"),
+        (vec![(2, 2)], vec![(2, 2)])
+    );
+}
+
+#[test]
+fn review_includes_untracked_files_but_no_secret_ignored_binary_or_large_content() {
+    let repo = Repo::new();
+    repo.write(".gitignore", "ignored.txt\n");
+    repo.write("app/main.py", "x = 1\n");
+    repo.write("untracked-later.txt", "kept\n");
+    repo.commit("root");
+    repo.write("app/new.py", "a\nb\nc");
+    repo.write("app/sp ace é.py", "a\r\nb\r\n");
+    repo.write("outside.py", "a\n");
+    for name in [
+        "app/.env",
+        "app/server.key",
+        "app/id_rsa",
+        "app/ignored.txt",
+        "app/node_modules/m/index.js",
+        "app/.venv/x.py",
+    ] {
+        repo.write(name, "SECRET\n");
+    }
+    fs::write(repo.root().join("app/blob.bin"), b"\0\x01\x02").unwrap();
+    repo.write("app/big.txt", &"x\n".repeat(600_000));
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("o.py"), "SECRET\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(outside.path().join("o.py"), repo.root().join("app/link.py")).unwrap();
+        symlink(".env", repo.root().join("app/conf.py")).unwrap();
+        symlink(outside.path(), repo.root().join("app/linked")).unwrap();
+    }
+
+    let analyzer = GitAnalyzer::new(repo.root().join("app")).unwrap();
+    let changes = analyzer.get_changes("", "").unwrap();
+    let found: Vec<(&str, &str, usize)> = changes
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.additions))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("big.txt", "added", 0),
+            ("new.py", "added", 3),
+            ("sp ace é.py", "added", 2),
+        ]
+    );
+    assert_eq!(changes.files[1].ranges, [LineRange { start: 1, end: 3 }]);
+    assert!(
+        changes.notes[0].starts_with("big.txt is larger than"),
+        "{:?}",
+        changes.notes
+    );
+    // Only the working tree has untracked files.
+    assert!(analyzer
+        .get_changed_hunks("HEAD", "HEAD")
+        .unwrap()
+        .is_empty());
+    assert!(analyzer.get_diff("", WORKING_TREE, &[]).unwrap().is_empty());
+
+    // Taken out of the index but left on disk: one entry, not two.
+    repo.git(&["rm", "-q", "--cached", "untracked-later.txt"]);
+    let files = repo.analyzer().get_changed_hunks("", "").unwrap();
+    let kept: Vec<&str> = files
+        .iter()
+        .filter(|f| f.path == "untracked-later.txt")
+        .map(|f| f.status.as_str())
+        .collect();
+    assert_eq!(kept, ["modified"]);
+}
+
+#[test]
+fn review_limits_the_untracked_files_it_reads() {
+    let repo = Repo::new();
+    repo.write("a.txt", "a\n");
+    repo.commit("root");
+    for number in 0..MAX_UNTRACKED_FILES + 3 {
+        repo.write(&format!("n{number:04}.txt"), "n\n");
+    }
+    let changes = repo.analyzer().get_changes("", "").unwrap();
+    assert_eq!(changes.files.len(), MAX_UNTRACKED_FILES);
+    assert_eq!(
+        changes.notes,
+        ["3 more untracked file(s) were not reviewed (limit 200)"]
+    );
+}
+
+#[test]
+fn review_compares_from_the_merge_base_and_get_diff_does_not() {
+    let repo = Repo::new();
+    repo.write("base.txt", "base\n");
+    let root = repo.commit("root");
+    repo.git(&["checkout", "-q", "-b", "feature"]);
+    repo.write("feature.txt", "feature\n");
+    repo.commit("feature work");
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("main_only.txt", "main\n");
+    repo.commit("main work");
+
+    let analyzer = repo.analyzer();
+    let paths = |from: &str, to: &str| {
+        let changes = analyzer.get_changes(from, to).unwrap();
+        let paths: Vec<String> = changes.files.iter().map(|f| f.path.clone()).collect();
+        (changes.base, paths)
+    };
+    assert_eq!(
+        paths("main", "feature"),
+        (root.clone(), vec!["feature.txt".into()])
+    );
+    // Against the working tree too: what the other branch added is not "deleted".
+    repo.git(&["checkout", "-q", "feature"]);
+    repo.write("base.txt", "base\nmore\n");
+    let (base, changed) = paths("main", WORKING_TREE);
+    assert_eq!(base, root);
+    assert_eq!(changed, ["base.txt", "feature.txt"]);
+    let diff = analyzer.get_diff("main", "feature", &[]).unwrap();
+    assert!(
+        diff.contains("deleted file mode") && diff.contains("main_only.txt"),
+        "{diff}"
+    );
+
+    // Histories with nothing in common are compared directly.
+    repo.git(&["checkout", "-q", "-f", "--orphan", "other"]);
+    repo.commit("unrelated");
+    let changes = analyzer.get_changes("main", "other").unwrap();
+    assert!(changes.notes[0].starts_with("no merge base"), "{changes:?}");
+    assert_eq!(
+        analyzer
+            .get_changes("--output=x", "HEAD")
+            .unwrap_err()
+            .to_string(),
+        "invalid commit reference: --output=x"
+    );
+}
+
+#[test]
+fn renames_are_reported_and_churn_follows_them() {
+    let repo = Repo::new();
+    repo.write("app/old.js", "a\nb\n");
+    repo.commit("add");
+    repo.git(&["mv", "app/old.js", "app/new.js"]);
+    repo.commit("rename");
+    repo.write("app/new.js", "a\nb\nc\n");
+    repo.commit("edit");
+
+    for root in [repo.root().to_path_buf(), repo.root().join("app")] {
+        let analyzer = GitAnalyzer::new(&root).unwrap();
+        let name = |file: &str| {
+            if root.ends_with("app") {
+                file.to_string()
+            } else {
+                format!("app/{file}")
+            }
+        };
+        let changes = analyzer.get_changed_files("HEAD~1").unwrap();
+        assert_eq!(
+            (changes.len(), changes[0].kind.as_str(), &changes[0].file),
+            (1, "renamed", &name("new.js"))
+        );
+        assert_eq!(
+            analyzer.get_file_churn(30, 10).unwrap(),
+            [FileChurn {
+                path: name("new.js"),
+                commits: 3,
+                additions: 3,
+                deletions: 0
+            }]
+        );
+    }
+
+    repo.git(&["mv", "app/new.js", "app/last.js"]);
+    let analyzer = repo.analyzer();
+    let files = analyzer.get_changed_hunks("", "").unwrap();
+    assert_eq!(
+        (
+            files[0].status.as_str(),
+            files[0].old_path.as_str(),
+            files[0].path.as_str()
+        ),
+        ("renamed", "app/new.js", "app/last.js")
+    );
+    let status = analyzer.get_status().unwrap();
+    assert_eq!(status.modified, ["app/last.js"]);
+    assert_eq!(status.renamed_from, ["app/new.js"]);
+}
+
+#[test]
+fn old_versions_of_secret_files_are_refused() {
+    let repo = Repo::new();
+    repo.write(".env", "TOKEN=secret\n");
+    repo.write("app/a.txt", "one\n");
+    repo.commit("root");
+    let analyzer = GitAnalyzer::new(repo.root().join("app")).unwrap();
+    assert_eq!(analyzer.get_file_at("HEAD", "a.txt").unwrap(), b"one\n");
+    for path in [".env", "../.env", "/etc/passwd", "-x"] {
+        assert!(analyzer.get_file_at("HEAD", path).is_err(), "{path}");
+    }
+    assert!(analyzer.get_file_at("--textconv", "a.txt").is_err());
+    assert!(repo.analyzer().get_file_at("HEAD", ".env").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn renames_in_a_partial_clone_are_listed_without_fetching() {
+    let tools = tempfile::tempdir().unwrap();
+    let server = Repo::new();
+    server.write("old.txt", "a\nb\nc\nd\ne\nf\ng\n");
+    server.commit("first");
+    server.git(&["mv", "old.txt", "new.txt"]);
+    server.write("new.txt", "a\nb\nc\nd\ne\nf\ng\nh\n");
+    server.commit("second");
+    server.write("other.txt", "x\n");
+    server.commit("third");
+    server.git(&["config", "uploadpack.allowFilter", "true"]);
+    let clone = tools.path().join("clone");
+    let source = format!("file://{}", server.root().display());
+    let target = clone.to_str().unwrap();
+    server.git(&["clone", "-q", "--filter=blob:none", &source, target]);
+
+    // Telling whether the file was renamed would need the old contents.
+    let changes = GitAnalyzer::new(&clone)
+        .unwrap()
+        .get_changed_files("HEAD~1")
+        .unwrap();
+    let kinds: Vec<&str> = changes.iter().map(|c| c.kind.as_str()).collect();
+    // A git that can tell without them may call it a rename.
+    assert!(
+        kinds == ["added", "deleted"] || kinds == ["renamed"],
+        "{kinds:?}"
+    );
 }

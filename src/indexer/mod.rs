@@ -8,6 +8,7 @@
 //! demand instead of trusting a stale snapshot.
 
 mod audit;
+mod changes;
 mod discover;
 mod gitignore;
 mod precise;
@@ -38,9 +39,12 @@ use crate::model::FileSnapshot;
 use crate::storage::{self, Storage};
 use crate::{log_info, log_warn};
 
+pub use changes::{parse_version, BrokenImport, RemovedSymbol};
 pub use discover::is_secret_file;
+pub(crate) use discover::never_read;
 pub use repomap::{RepoMapEntry, RepoMapOptions, RepoMapResult};
 pub use resolver::{dependency_note, dependents_unknown, language_resolved};
+pub(crate) use scan::is_binary;
 pub use search::{LineMatch, SearchOptions, SearchResult, WeightedTerm};
 pub use symbols::{
     enclosing_symbol, extract_symbol_body, symbols_touching_lines, ImpactOptions, ImpactReport,

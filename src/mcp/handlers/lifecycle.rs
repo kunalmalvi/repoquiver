@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 
-use super::truncate;
-use crate::indexer::{format_duration, ImpactOptions, RepoMapOptions};
+use super::{describe_removed, truncate};
+use crate::git::LineRange;
+use crate::indexer::{format_duration, parse_version, ImpactOptions, RepoMapOptions};
 use crate::mcp::args::{self, Args};
 use crate::mcp::runtime::{detect_language, SyncEvent};
 use crate::mcp::{Runtime, ToolResult};
+use crate::model::FileSnapshot;
+use crate::parser::{detect_language as source_language, is_test_path};
 
 /// What a sync found in the touched files.
 #[derive(Default)]
@@ -35,13 +38,86 @@ fn touched_files(runtime: &Runtime, list: &str) -> Vec<String> {
             touched.extend(status.modified);
             touched.extend(status.added);
             touched.extend(status.untracked);
+            touched.extend(status.deleted);
+            touched.extend(status.renamed_from);
         }
     }
     touched.into_iter().collect()
 }
 
+/// Reports what deleting touched files broke: imports that now point at
+/// nothing, and code that still names what the files defined.
+fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
+    let root = runtime.indexer.root();
+    let deleted: Vec<FileSnapshot> = touched
+        .iter()
+        .filter(|path| !source_language(path).is_empty())
+        .filter(|path| root.join(path).symlink_metadata().is_err())
+        .filter_map(|path| {
+            // The last committed text, where there is one.
+            let git = runtime.git.as_ref();
+            let content = git.and_then(|git| git.get_file_at("HEAD", path).ok());
+            parse_version(path, &content.unwrap_or_default())
+        })
+        .collect();
+    let broken_imports = runtime.indexer.broken_imports(&deleted);
+    let whole = [LineRange {
+        start: 1,
+        end: usize::MAX,
+    }];
+    // Within a package no import breaks, but calls into the file still do.
+    for file in &deleted {
+        let index = &runtime.indexer;
+        if index.get_file_info(&file.path).is_some() {
+            continue;
+        }
+        let importers: Vec<&str> = broken_imports
+            .iter()
+            .filter(|b| b.target == file.path)
+            .map(|b| b.importer.as_str())
+            .collect();
+        for mut removed in index.removed_symbols(file, None, &whole, &importers) {
+            // An importer is already reported for its import.
+            removed
+                .uses
+                .retain(|(path, _)| !importers.contains(&path.as_str()));
+            if removed.uses.is_empty() {
+                continue;
+            }
+            checks.findings.push(format!(
+                "[warning/removed-symbol] {} {}",
+                file.path,
+                describe_removed(&removed)
+            ));
+            for (path, _) in removed.uses {
+                if is_test_path(&path) {
+                    checks.tests.insert(path);
+                } else {
+                    checks.dependents.insert(path);
+                }
+            }
+        }
+    }
+    for broken in &broken_imports {
+        let place = match broken.line {
+            0 => broken.importer.clone(),
+            line => format!("{}:{line}", broken.importer),
+        };
+        checks.findings.push(format!(
+            "[warning/broken-import] {place} imports {}, which no longer exists",
+            broken.target
+        ));
+        if is_test_path(&broken.importer) {
+            checks.tests.insert(broken.importer.clone());
+        } else {
+            checks.dependents.insert(broken.importer.clone());
+        }
+    }
+}
+
 fn check(runtime: &Runtime, touched: &[String]) -> Checks {
     let mut checks = Checks::default();
+    check_deleted(runtime, touched, &mut checks);
     for relative in touched {
         let Ok((absolute, _, content)) = runtime.read_file(relative) else {
             continue;

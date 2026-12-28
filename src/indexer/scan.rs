@@ -450,7 +450,7 @@ fn decode(bytes: Vec<u8>) -> String {
     })
 }
 
-fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
+pub(super) fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
     symbols
         .into_iter()
         .map(|mut symbol| {
@@ -461,7 +461,7 @@ fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
         .collect()
 }
 
-fn is_binary(content: &[u8]) -> bool {
+pub(crate) fn is_binary(content: &[u8]) -> bool {
     content[..content.len().min(8000)].contains(&0)
 }
 

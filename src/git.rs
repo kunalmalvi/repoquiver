@@ -1,7 +1,7 @@
 //! Read-only access to the project's git history and working tree, by running
 //! the `git` program.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Local, TimeZone};
 
+use crate::indexer::{is_binary, never_read, MAX_FILE_SIZE};
 use crate::util;
 
 mod harden;
@@ -22,6 +23,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
 /// Keeps one command line under the Windows 32k limit.
 const MAX_PATH_ARG_BYTES: usize = 24 << 10;
+/// The most untracked files a review reads.
+const MAX_UNTRACKED_FILES: usize = 200;
 const COMMIT_FORMAT: &str = "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e";
 
 /// The special "to" value that diffs against uncommitted files.
@@ -69,6 +72,8 @@ pub struct RepoStatus {
     pub added: Vec<String>,
     pub deleted: Vec<String>,
     pub untracked: Vec<String>,
+    /// The former names of renamed files.
+    pub renamed_from: Vec<String>,
 }
 
 /// Who last changed one line.
@@ -100,22 +105,38 @@ pub struct FileChurn {
     pub deletions: usize,
 }
 
-/// A 1-based inclusive line span.
+/// A 1-based inclusive line span. It is empty, with `end == start - 1`, where
+/// lines were only removed and `start` is the line that now follows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LineRange {
     pub start: usize,
     pub end: usize,
 }
 
-/// The changed line ranges of one file in a diff.
+/// The changed lines of one file in a diff.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileDiffHunks {
     pub path: String,
+    /// The path before the change, which differs from `path` for a rename.
+    pub old_path: String,
     /// "added", "modified", "deleted" or "renamed".
     pub status: String,
     pub additions: usize,
     pub deletions: usize,
+    /// The added or changed lines of the new version, without context.
     pub ranges: Vec<LineRange>,
+    /// The removed or replaced lines of the old version.
+    pub removed: Vec<LineRange>,
+}
+
+/// What a review compares.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeSet {
+    /// The commit (or empty tree) that holds the old versions.
+    pub base: String,
+    pub files: Vec<FileDiffHunks>,
+    /// What the comparison had to leave out or approximate.
+    pub notes: Vec<String>,
 }
 
 pub struct GitAnalyzer {
@@ -217,34 +238,41 @@ impl GitAnalyzer {
     pub fn get_changed_files(&self, commit_hash: &str) -> Result<Vec<FileChange>> {
         let commit = self.resolve_commit(commit_hash)?;
         let parents = self.run(&["rev-list", "--parents", "-n", "1", &commit])?;
-        let output = if parents.split_whitespace().count() > 2 {
-            // A merge commit: report what it brought in relative to its first parent.
-            let first_parent = format!("{commit}^1");
-            self.run(&[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--name-status",
-                "-z",
-                "--no-renames",
-                "--relative",
-                &first_parent,
-                &commit,
-                "--",
-            ])?
-        } else {
-            self.run(&[
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-status",
-                "-r",
-                "-z",
-                "--relative",
-                &commit,
-                "--",
-            ])?
+        let merge = parents.split_whitespace().count() > 2;
+        let first_parent = format!("{commit}^1");
+        let list = |renames: &str| {
+            if merge {
+                // A merge commit: report what it brought in relative to its
+                // first parent.
+                self.run(&[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-status",
+                    "-z",
+                    renames,
+                    "--relative",
+                    &first_parent,
+                    &commit,
+                    "--",
+                ])
+            } else {
+                self.run(&[
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--name-status",
+                    "-r",
+                    "-z",
+                    renames,
+                    "--relative",
+                    &commit,
+                    "--",
+                ])
+            }
         };
+        // Finding renames reads contents, which a partial clone may not have.
+        let output = list("-M").or_else(|_| list("--no-renames"))?;
         Ok(parse_name_status(&output))
     }
 
@@ -261,7 +289,7 @@ impl GitAnalyzer {
             path_args.push(visible_path(path)?);
         }
 
-        if to.eq_ignore_ascii_case(WORKING_TREE) || to.eq_ignore_ascii_case("working") {
+        if is_working_tree(to) {
             let from = if from.is_empty() { "HEAD" } else { from };
             let from = self.resolve_commit(from)?;
             return self.diff_visible(&[from], &path_args);
@@ -271,14 +299,10 @@ impl GitAnalyzer {
             to = "HEAD";
         }
         let to = self.resolve_commit(to)?;
-        let from = if !from.is_empty() {
-            self.resolve_commit(from)?
+        let from = if from.is_empty() {
+            self.parent_of(&to)?
         } else {
-            match self.resolve_commit(&format!("{to}^")) {
-                Ok(parent) => parent,
-                // The root commit: show it against the empty tree.
-                Err(_) => self.run(&["hash-object", "-t", "tree", "--stdin"])?,
-            }
+            self.resolve_commit(from)?
         };
         self.diff_visible(&[from, to], &path_args)
     }
@@ -511,28 +535,44 @@ impl GitAnalyzer {
             "--no-ext-diff",
             "--no-textconv",
             "--numstat",
+            "-z",
+            "-M",
             "--relative",
             "--format=COMMIT:%H",
             &since,
         ])?;
 
         let mut by_file: BTreeMap<String, FileChurn> = BTreeMap::new();
-        for line in output.split('\n') {
-            if line.is_empty() || line.starts_with("COMMIT:") {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('\t').collect();
-            let [added, deleted, path, ..] = parts[..] else {
-                continue;
+        // Former names and what each file is called now. The log is newest
+        // first, so a rename is seen before the changes made under the old name.
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        let mut fields = output.split('\0');
+        while let Some(field) = fields.next() {
+            let mut parts = field.trim_start_matches('\n').splitn(3, '\t');
+            let (Some(added), Some(deleted), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue; // a commit
+            };
+            let current = |renamed: &HashMap<String, String>, name: &str| {
+                renamed.get(name).map_or(name, String::as_str).to_string()
+            };
+            let path = if path.is_empty() {
+                // A rename: the two names follow.
+                let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                    break;
+                };
+                let new = current(&renamed, &native_to_slash(new));
+                renamed.insert(native_to_slash(old), new.clone());
+                new
+            } else {
+                current(&renamed, &native_to_slash(path))
             };
             // Binary files show "-" instead of counts.
-            let (Ok(added), Ok(deleted)) = (
-                added.trim().parse::<usize>(),
-                deleted.trim().parse::<usize>(),
-            ) else {
+            let (Ok(added), Ok(deleted)) = (added.parse::<usize>(), deleted.parse::<usize>())
+            else {
                 continue;
             };
-            let path = native_to_slash(path.trim());
             if path.is_empty() {
                 continue;
             }
@@ -543,6 +583,17 @@ impl GitAnalyzer {
             entry.commits += 1;
             entry.additions = entry.additions.saturating_add(added);
             entry.deletions = entry.deletions.saturating_add(deleted);
+        }
+        // A parallel branch may have changed the old name "after" the rename.
+        for (old, new) in &renamed {
+            if old == new || self.repo_path.join(old).exists() || !by_file.contains_key(new) {
+                continue;
+            }
+            if let (Some(before), Some(entry)) = (by_file.remove(old), by_file.get_mut(new)) {
+                entry.commits += before.commits;
+                entry.additions = entry.additions.saturating_add(before.additions);
+                entry.deletions = entry.deletions.saturating_add(before.deletions);
+            }
         }
 
         let score = |f: &FileChurn| {
@@ -557,16 +608,139 @@ impl GitAnalyzer {
         Ok(files)
     }
 
-    /// The changed line ranges per file, with the refs of
-    /// [`GitAnalyzer::get_diff`]. With both empty it compares the working tree
-    /// with HEAD.
-    pub fn get_changed_hunks(&self, from: &str, to: &str) -> Result<Vec<FileDiffHunks>> {
-        let (from, to) = if from.trim().is_empty() && to.trim().is_empty() {
-            ("HEAD", WORKING_TREE)
+    /// What a review looks at, with the refs of [`GitAnalyzer::get_diff`].
+    /// With both empty it compares the working tree with HEAD. Unlike
+    /// `get_diff` it compares from the merge base, like "from...to", so that
+    /// what only `from` has gained since is not shown as removed. The working
+    /// tree includes its untracked files.
+    pub fn get_changes(&self, from: &str, to: &str) -> Result<ChangeSet> {
+        let (from, to) = (from.trim(), to.trim());
+        let working = is_working_tree(to) || (from.is_empty() && to.is_empty());
+        let mut changes = ChangeSet::default();
+        let revs = if working {
+            let from = self.resolve_commit(if from.is_empty() { "HEAD" } else { from })?;
+            changes.base = match self.resolve_commit("HEAD") {
+                Ok(head) => self.merge_base(from, &head, &mut changes.notes),
+                Err(_) => from,
+            };
+            vec![changes.base.clone()]
         } else {
-            (from, to)
+            let to = self.resolve_commit(if to.is_empty() { "HEAD" } else { to })?;
+            changes.base = if from.is_empty() {
+                self.parent_of(&to)?
+            } else {
+                self.merge_base(self.resolve_commit(from)?, &to, &mut changes.notes)
+            };
+            vec![changes.base.clone(), to]
         };
-        Ok(parse_diff_hunks(&self.get_diff(from, to, &[])?))
+        changes.files = parse_diff_hunks(&self.diff_visible(&revs, &["--".to_string()])?);
+        if working {
+            self.add_untracked(&mut changes)?;
+        }
+        Ok(changes)
+    }
+
+    /// The files of [`GitAnalyzer::get_changes`].
+    pub fn get_changed_hunks(&self, from: &str, to: &str) -> Result<Vec<FileDiffHunks>> {
+        Ok(self.get_changes(from, to)?.files)
+    }
+
+    /// The first parent of `commit`, or the empty tree for a root commit.
+    fn parent_of(&self, commit: &str) -> Result<String> {
+        match self.resolve_commit(&format!("{commit}^")) {
+            Ok(parent) => Ok(parent),
+            Err(_) => self.run(&["hash-object", "-t", "tree", "--stdin"]),
+        }
+    }
+
+    /// The commit both sides last shared, or `from` where none is found.
+    fn merge_base(&self, from: String, to: &str, notes: &mut Vec<String>) -> String {
+        match self.run(&["merge-base", &from, to]) {
+            Ok(base) if !base.is_empty() => base,
+            _ => {
+                notes.push(
+                    "no merge base found (unrelated or shallow history); compared directly".into(),
+                );
+                from
+            }
+        }
+    }
+
+    /// Adds the files that are neither tracked nor ignored, with all their
+    /// lines new. Only what the index would read is read.
+    fn add_untracked(&self, changes: &mut ChangeSet) -> Result<()> {
+        let listed = run_git_raw(
+            &self.repo_path,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
+        let (mut taken, mut omitted) = (0, 0_usize);
+        // A name ending in "/" is a repository of its own.
+        for name in listed
+            .split(|&b| b == 0)
+            .filter(|name| !name.is_empty() && !name.ends_with(b"/"))
+        {
+            let path = lossy(name.to_vec());
+            let full = self.repo_path.join(os_arg(name));
+            if never_read(&self.repo_path, &path)
+                || !full.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            {
+                continue;
+            }
+            if taken == MAX_UNTRACKED_FILES {
+                omitted += 1;
+                continue;
+            }
+            let lines = match util::read_within(&self.repo_path, &full, MAX_FILE_SIZE) {
+                Ok(data) if is_binary(&data) => continue,
+                Ok(data) => {
+                    let unterminated = !data.is_empty() && !data.ends_with(b"\n");
+                    data.iter().filter(|&&b| b == b'\n').count() + usize::from(unterminated)
+                }
+                Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                    changes.notes.push(format!(
+                        "{path} is larger than {MAX_FILE_SIZE} bytes and was not read"
+                    ));
+                    0
+                }
+                Err(_) => continue,
+            };
+            taken += 1;
+            let ranges = match lines {
+                0 => Vec::new(),
+                end => vec![LineRange { start: 1, end }],
+            };
+            // "git rm --cached" leaves a file both deleted and untracked.
+            if let Some(file) = changes.files.iter_mut().find(|file| file.path == path) {
+                file.status = "modified".into();
+                file.additions = lines;
+                file.ranges = ranges;
+                continue;
+            }
+            changes.files.push(FileDiffHunks {
+                old_path: path.clone(),
+                path,
+                status: "added".into(),
+                additions: lines,
+                ranges,
+                ..FileDiffHunks::default()
+            });
+        }
+        if omitted > 0 {
+            changes.notes.push(format!(
+                "{omitted} more untracked file(s) were not reviewed (limit {MAX_UNTRACKED_FILES})"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A project file as `commit` has it. Secret files are refused.
+    pub fn get_file_at(&self, commit: &str, file_path: &str) -> Result<Vec<u8>> {
+        if !valid_revision(commit) {
+            bail!("invalid commit reference: {commit}");
+        }
+        let file_path = visible_path(file_path)?;
+        let object = format!("{commit}:./{file_path}");
+        run_git_raw(&self.repo_path, ["cat-file", "blob", &object])
     }
 
     /// Commits per author name.
@@ -679,7 +853,11 @@ fn parse_porcelain_status(output: &str, prefix: &str) -> RepoStatus {
             continue;
         };
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            entries.next(); // the original name
+            let original = entries.next();
+            if x == b'R' || y == b'R' {
+                let original = original.and_then(|path| path.strip_prefix(prefix));
+                status.renamed_from.extend(original.map(str::to_string));
+            }
         }
         let Some(path) = line.get(3..).and_then(|path| path.strip_prefix(prefix)) else {
             continue;
@@ -807,7 +985,14 @@ fn parse_blame_porcelain(output: &str) -> Vec<BlameLine> {
 fn parse_diff_hunks(diff: &str) -> Vec<FileDiffHunks> {
     let mut files: Vec<FileDiffHunks> = Vec::new();
     let mut current: Option<FileDiffHunks> = None;
-    for line in diff.replace("\r\n", "\n").split('\n') {
+    let mut hunk = Hunk::default();
+    let diff = diff.replace("\r\n", "\n");
+    for line in diff.split('\n') {
+        if let Some(file) = current.as_mut() {
+            if hunk.take(line, file) {
+                continue;
+            }
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             files.extend(current.take().filter(|file| !file.path.is_empty()));
             let mut file = FileDiffHunks {
@@ -828,22 +1013,109 @@ fn parse_diff_hunks(diff: &str) -> Vec<FileDiffHunks> {
             file.status = "added".into();
         } else if line.starts_with("deleted file mode") {
             file.status = "deleted".into();
+        } else if let Some(name) = line.strip_prefix("rename from ") {
+            file.old_path = git_path(name);
         } else if let Some(name) = line.strip_prefix("rename to ") {
             file.status = "renamed".into();
             file.path = git_path(name);
         } else if line.starts_with("+++ b/") || line.starts_with("+++ \"b/") {
             file.path = strip_b(git_path(&line[4..]));
         } else if line.starts_with("@@ ") {
-            // For example "@@ -10,4 +12,7 @@ func foo()".
-            file.ranges.extend(parse_hunk_header(line));
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            file.additions += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            file.deletions += 1;
+            hunk = parse_hunk_header(line).unwrap_or_default();
         }
     }
+    if let Some(file) = current.as_mut() {
+        hunk.record(file);
+    }
     files.extend(current.filter(|file| !file.path.is_empty()));
+    for file in &mut files {
+        if file.old_path.is_empty() {
+            file.old_path.clone_from(&file.path);
+        }
+    }
     files
+}
+
+/// The position inside one hunk, and the run of removed and added lines that is
+/// not recorded yet.
+#[derive(Default)]
+struct Hunk<'a> {
+    /// The next line of each version.
+    old_line: usize,
+    new_line: usize,
+    /// The lines of each version still to come.
+    old_left: usize,
+    new_left: usize,
+    removed: Vec<&'a str>,
+    added: Vec<&'a str>,
+    /// The last removed line had no newline.
+    unterminated: bool,
+}
+
+impl<'a> Hunk<'a> {
+    /// Reads a line of the hunk's body, or records what is left and returns
+    /// false when `line` is not part of it.
+    fn take(&mut self, line: &'a str, file: &mut FileDiffHunks) -> bool {
+        match line.as_bytes().first() {
+            // "\ No newline at end of file"
+            Some(b'\\') => {
+                self.unterminated |= self.added.is_empty() && !self.removed.is_empty();
+            }
+            Some(b'-') if self.old_left > 0 => {
+                if !self.added.is_empty() {
+                    self.record(file);
+                }
+                self.removed.push(&line[1..]);
+                self.old_line += 1;
+                self.old_left -= 1;
+                file.deletions += 1;
+            }
+            Some(b'+') if self.new_left > 0 => {
+                self.added.push(&line[1..]);
+                self.new_line += 1;
+                self.new_left -= 1;
+                file.additions += 1;
+            }
+            // Blank context has no space with "diff.suppressBlankEmpty".
+            Some(b' ') | None if self.old_left > 0 && self.new_left > 0 => {
+                self.record(file);
+                self.old_line += 1;
+                self.new_line += 1;
+                self.old_left -= 1;
+                self.new_left -= 1;
+            }
+            _ => {
+                self.record(file);
+                (self.old_left, self.new_left) = (0, 0);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record(&mut self, file: &mut FileDiffHunks) {
+        if self.removed.is_empty() && self.added.is_empty() {
+            return;
+        }
+        // Gaining a final newline rewrites the last line without changing it.
+        let same = usize::from(self.unterminated && self.removed.last() == self.added.first());
+        let removed = self.removed.len().saturating_sub(same);
+        if removed > 0 {
+            let start = self.old_line - self.removed.len();
+            let end = start + removed - 1;
+            file.removed.push(LineRange { start, end });
+        }
+        let added = self.added.len().saturating_sub(same);
+        if removed > 0 || added > 0 {
+            // With nothing added this is the empty span where lines were removed.
+            let start = self.new_line - added;
+            let end = self.new_line - 1;
+            file.ranges.push(LineRange { start, end });
+        }
+        self.removed.clear();
+        self.added.clear();
+        self.unterminated = false;
+    }
 }
 
 fn strip_b(path: String) -> String {
@@ -906,19 +1178,34 @@ fn unquote(text: &str) -> Option<String> {
     Some(lossy(out))
 }
 
-fn parse_hunk_header(line: &str) -> Option<LineRange> {
-    let rest = &line[line.find('+')? + 1..];
-    let rest = rest.split([' ', '@']).next().unwrap_or(rest);
-    let (start, count) = match rest.split_once(',') {
-        Some((start, count)) => (start, count.parse::<i64>().ok()?),
-        None => (rest, 1),
+/// The state at the start of a hunk such as "@@ -10,4 +12,7 @@ func foo()".
+fn parse_hunk_header<'a>(line: &str) -> Option<Hunk<'a>> {
+    let mut sides = line.split_whitespace().skip(1);
+    let mut side = |sign: char| {
+        let text = sides.next()?.strip_prefix(sign)?;
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        let (start, count) = (start.parse::<usize>().ok()?, count.parse::<usize>().ok()?);
+        // An empty side names the line before the change.
+        let next = if count == 0 {
+            start.saturating_add(1)
+        } else {
+            start.max(1)
+        };
+        Some((next, count))
     };
-    let start = usize::try_from(start.parse::<i64>().ok()?.max(1)).ok()?;
-    let extra = usize::try_from(count.saturating_sub(1).max(0)).ok()?;
-    Some(LineRange {
-        start,
-        end: start.saturating_add(extra),
+    let (old_line, old_left) = side('-')?;
+    let (new_line, new_left) = side('+')?;
+    Some(Hunk {
+        old_line,
+        new_line,
+        old_left,
+        new_left,
+        ..Hunk::default()
     })
+}
+
+fn is_working_tree(to: &str) -> bool {
+    to.eq_ignore_ascii_case(WORKING_TREE) || to.eq_ignore_ascii_case("working")
 }
 
 fn valid_revision(revision: &str) -> bool {
