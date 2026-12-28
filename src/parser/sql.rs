@@ -241,7 +241,7 @@ impl<'a> Tokens<'a> {
                 .chain(text.match_indices('\n').map(|(at, _)| at + 1))
                 .collect(),
         };
-        let mut spans = spans.chunks_exact(2).peekable();
+        let mut spans = spans.as_chunks::<2>().0.iter().peekable();
         let mut at = 0;
         while at < bytes.len() {
             if let Some(span) = spans.next_if(|span| span[0] as usize <= at) {
