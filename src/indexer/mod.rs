@@ -247,7 +247,7 @@ pub struct Indexer {
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
-    rank_cache: Derived<Vec<RepoMapEntry>>,
+    rank_cache: Derived<Vec<repomap::Ranked>>,
     search_cache: Derived<search::SearchCache>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
