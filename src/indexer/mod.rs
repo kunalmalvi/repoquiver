@@ -45,11 +45,14 @@ pub(crate) use discover::never_read;
 pub use repomap::{RepoMapEntry, RepoMapOptions, RepoMapResult};
 pub use resolver::{dependency_note, dependents_unknown, language_resolved};
 pub(crate) use scan::is_binary;
-pub use search::{LineMatch, SearchOptions, SearchResult, WeightedTerm};
+pub use search::{
+    limit_query, LineMatch, SearchOptions, SearchResult, WeightedTerm, MAX_DISTINCT_QUERY_WORDS,
+    MAX_QUERY_WORDS,
+};
 pub use symbols::{
     enclosing_symbol, extract_symbol_body, symbols_touching_lines, ImpactOptions, ImpactReport,
     ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch, SymbolSearchOptions,
-    MAX_SYMBOL_BODY_LINES,
+    MAX_SYMBOL_BODY_LINES, MAX_SYMBOL_QUERY_BYTES,
 };
 
 /// The largest source file that is indexed. Larger files are almost always

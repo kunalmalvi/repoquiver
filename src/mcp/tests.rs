@@ -1025,3 +1025,32 @@ fn a_removed_definition_with_very_many_uses_keeps_every_file() {
         ],
     );
 }
+
+#[test]
+fn long_free_text_is_shortened_and_the_reply_says_so() {
+    let project = Project::sample();
+    let words: String = (0..12_000).map(|i| format!("err{i} ")).collect();
+    let task = format!("save record {words}");
+    for (tool, argument) in [
+        ("search_codebase", "query"),
+        ("semantic_search", "query"),
+        ("get_task_context", "task"),
+    ] {
+        let reply = project.ok(tool, json!({ argument: task }));
+        contains_all(&reply, &["the query was long", "store/store.go"]);
+        assert!(reply.len() < 5_000, "{tool}: {}", reply.len());
+        lacks(
+            &project.ok(tool, json!({argument: "save record"})),
+            &["the query was long"],
+        );
+    }
+    let name = "Save_".repeat(20_000);
+    contains_all(
+        &project.ok("find_symbol", json!({ "query": name })),
+        &["only its first 256 bytes"],
+    );
+    lacks(
+        &project.ok("find_symbol", json!({"query": "Save"})),
+        &["bytes"],
+    );
+}

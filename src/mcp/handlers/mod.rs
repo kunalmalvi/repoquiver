@@ -8,8 +8,10 @@ pub(super) mod projects;
 pub(super) mod review;
 pub(super) mod sessions;
 
+use std::borrow::Cow;
+
 use super::{Runtime, ToolResult};
-use crate::indexer::RemovedSymbol;
+use crate::indexer::{limit_query, RemovedSymbol, MAX_DISTINCT_QUERY_WORDS, MAX_QUERY_WORDS};
 
 /// Keeps unrelated same-named matches from crowding out confirmed ones.
 const MAX_UNCONFIRMED_SHOWN: usize = 25;
@@ -21,6 +23,22 @@ fn truncate(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
         text.into()
     } else {
         format!("{head}...").into()
+    }
+}
+
+/// How much of a shortened query a reply repeats.
+const SHORTENED_QUERY_SHOWN: usize = 200;
+
+/// A query as ranked search reads it, how to name it in the reply, and the note
+/// saying that part of it was left out, or "".
+fn limited_query(query: &str) -> (Cow<'_, str>, String, String) {
+    match limit_query(query) {
+        Cow::Borrowed(whole) => (whole.into(), whole.to_string(), String::new()),
+        Cow::Owned(part) => {
+            let shown = truncate(&part, SHORTENED_QUERY_SHOWN).into_owned();
+            let note = format!("Note: the query was long and has been shortened: at most {MAX_QUERY_WORDS} words, {MAX_DISTINCT_QUERY_WORDS} of them different (common ones aside), are searched for.\n");
+            (part.into(), shown, note)
+        }
     }
 }
 

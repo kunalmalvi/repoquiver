@@ -28,6 +28,9 @@ use crate::util;
 /// The most lines of a symbol's body that [`Indexer::find_symbols`] returns.
 pub const MAX_SYMBOL_BODY_LINES: usize = 120;
 
+/// Longer symbol queries are cut: no name is that long, and each is compared
+/// with every symbol.
+pub const MAX_SYMBOL_QUERY_BYTES: usize = 256;
 const DEFAULT_SYMBOL_LIMIT: usize = 20;
 const MAX_SYMBOL_LIMIT: usize = 100;
 const DEFAULT_REFERENCE_LIMIT: usize = 60;
@@ -46,7 +49,8 @@ const REFERENCE_BATCH: usize = 256;
 /// What [`Indexer::find_symbols`] looks for.
 #[derive(Clone, Debug, Default)]
 pub struct SymbolSearchOptions {
-    /// A name, or `Parent.name` / `Parent::name`.
+    /// A name, or `Parent.name` / `Parent::name`; at most
+    /// [`MAX_SYMBOL_QUERY_BYTES`] of it are read.
     pub query: String,
     /// "function", "method", "struct", "type", "constant", ...
     pub kind: String,
@@ -171,7 +175,7 @@ impl Indexer {
     /// Searches all symbol definitions by name, qualified name, or identifier
     /// parts, best first.
     pub fn find_symbols(&self, options: &SymbolSearchOptions) -> Vec<SymbolMatch> {
-        let query = options.query.trim();
+        let query = util::take_bytes(options.query.trim(), MAX_SYMBOL_QUERY_BYTES);
         if query.is_empty() {
             return Vec::new();
         }

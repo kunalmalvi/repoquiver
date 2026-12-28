@@ -13,7 +13,7 @@ use std::sync::Arc;
 use chrono::SecondsFormat;
 
 use super::navigation::{format_results, line_range};
-use super::truncate;
+use super::{limited_query, truncate};
 use crate::indexer::{SearchOptions, WeightedTerm};
 use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
@@ -216,7 +216,8 @@ pub(crate) fn semantic_search(runtime: &Runtime, args: &Args) -> ToolResult {
             return ToolResult::error(format!("Invalid file path: {e}"));
         }
     }
-    let concepts = SemanticSearch::new().search_by_concept(query);
+    let (query, shown, note) = limited_query(query);
+    let concepts = SemanticSearch::new().search_by_concept(&query);
     let results = index.search(&SearchOptions {
         query: query.to_string(),
         scope: scope.to_string(),
@@ -224,7 +225,10 @@ pub(crate) fn semantic_search(runtime: &Runtime, args: &Args) -> ToolResult {
         extra_terms: concept_terms(&concepts),
         ..SearchOptions::default()
     });
-    let mut title = format!("Concept-expanded lexical search for {}", quote(query));
+    let mut title = format!(
+        "{note}Concept-expanded lexical search for {}",
+        quote(&shown)
+    );
     if !concepts.is_empty() {
         let shown = &concepts[..concepts.len().min(2)];
         let _ = write!(title, " (lexicon concepts: {})", shown.join(", "));
