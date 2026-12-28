@@ -315,3 +315,23 @@ fn unchanged_files_are_not_prepared_again() {
         .collect();
     assert_eq!(kept, ["lib/util.go", "main.go", "web/auth.ts"]);
 }
+
+#[test]
+fn content_is_lower_cased_as_str_does_it() {
+    for content in [
+        "Plain ASCII Only",
+        "Copyright © Émile — “quoted” é 日本",
+        "ÉTAT Ärger İstanbul",
+        "ΟΔΟΣ ΣΟΦΙΑ Σ",
+        "",
+    ] {
+        let prepared = PreparedFile::new(&Arc::new(FileSnapshot {
+            content: content.to_string(),
+            ..FileSnapshot::default()
+        }));
+        let mut text = "left over".to_string();
+        prepared.lower_into(&mut text);
+        assert_eq!(text, content.to_lowercase(), "{content:?}");
+        assert_eq!(prepared.lowered_len, text.len(), "{content:?}");
+    }
+}

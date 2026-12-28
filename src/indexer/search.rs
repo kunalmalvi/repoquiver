@@ -89,7 +89,7 @@ pub struct SearchResult {
 
 /// What ranking needs of every indexed file. Entries of unchanged files are
 /// kept when the index changes. It holds no lower-cased copy of the content,
-/// which would be as large as the sources; see [`lower_into`].
+/// which would be as large as the sources.
 pub(super) struct SearchCache {
     /// In path order.
     files: Vec<Arc<PreparedFile>>,
@@ -124,6 +124,9 @@ struct PreparedFile {
     lower_path: String,
     /// The length of the lower-cased content.
     lowered_len: usize,
+    /// Whether lower-casing the content changes ASCII letters only, as it does
+    /// for nearly every source file, including most with other characters.
+    ascii_case: bool,
     /// The lower-cased symbol names, each followed by its squashed form where
     /// that differs.
     names: String,
@@ -162,14 +165,19 @@ impl PreparedFile {
             })
             .collect();
         names.shrink_to_fit();
+        let ascii_case = file
+            .content
+            .chars()
+            .all(|c| c.is_ascii() || c.to_lowercase().eq([c]));
         PreparedFile {
             file: file.clone(),
             lower_path: file.path.to_lowercase(),
-            lowered_len: if file.content.is_ascii() {
+            lowered_len: if ascii_case {
                 file.content.len()
             } else {
                 file.content.to_lowercase().len()
             },
+            ascii_case,
             names,
             symbols,
             squashed_name: squash(util::base(&file.path)),
@@ -189,15 +197,17 @@ impl PreparedFile {
     }
 }
 
-/// Puts `content.to_lowercase()` into `text`, whose buffer is reused from file
-/// to file.
-fn lower_into(content: &str, text: &mut String) {
-    if content.is_ascii() {
-        text.clear();
-        text.push_str(content);
-        text.make_ascii_lowercase();
-    } else {
-        *text = content.to_lowercase();
+impl PreparedFile {
+    /// Puts the lower-cased content into `text`, whose buffer is reused from
+    /// file to file.
+    fn lower_into(&self, text: &mut String) {
+        if self.ascii_case {
+            text.clear();
+            text.push_str(&self.file.content);
+            text.make_ascii_lowercase();
+        } else {
+            *text = self.file.content.to_lowercase();
+        }
     }
 }
 
@@ -336,7 +346,7 @@ fn ranked<'a>(
     let matches: Vec<FileMatch> = files
         .par_iter()
         .map_init(String::new, |text, file| {
-            lower_into(&file.file.content, text);
+            file.lower_into(text);
             FileMatch {
                 terms: terms
                     .iter()
