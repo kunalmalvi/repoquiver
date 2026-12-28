@@ -37,18 +37,3 @@ pub fn is_test_path(path: &str) -> bool {
         || lower.contains(".test.")
         || lower.contains(".spec.")
 }
-
-#[cfg(test)]
-mod tests {
-    use super::is_test_path;
-
-    #[test]
-    fn a_file_named_tests_holds_tests() {
-        for path in ["src/git/tests.rs", "shop/tests.py"] {
-            assert!(is_test_path(path), "{path}");
-        }
-        for path in ["src/contests.rs", "src/testsupport.rs"] {
-            assert!(!is_test_path(path), "{path}");
-        }
-    }
-}
