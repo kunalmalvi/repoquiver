@@ -345,7 +345,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         if !include_analysis {
             continue;
         }
-        for m in PatternDetector::new().analyze_file(&file.content) {
+        for m in PatternDetector::new().analyze_source(&file.path, &file.content) {
             if (m.category == "security" || m.severity == "warning")
                 && change.is_changed_line(m.line)
             {

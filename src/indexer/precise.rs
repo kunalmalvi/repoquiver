@@ -7,11 +7,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::search::snippet;
-use super::symbols::{classify_reference, enclosing_symbol, find_identifier, CodeText};
+use super::symbols::{classify_reference, declared_column, enclosing_symbol, CodeText};
 use super::{in_scope, Indexer, ReferenceHit};
 use crate::lsp::{Position, ReferenceProvider};
 use crate::model::{FileSnapshot, Symbol};
-use crate::parser::is_test_path;
+use crate::parser::{is_component, is_test_path};
 use crate::util;
 
 /// Covers a server loading a project for the first time.
@@ -139,6 +139,10 @@ impl Indexer {
             }
             let deadline = search.deadline.map_or(limit, |d| d.min(limit));
             for definition in &definitions {
+                // No server reads Vue or Svelte files.
+                if is_component(&definition.file.path) {
+                    continue;
+                }
                 let language = &definition.file.language;
                 let Some(server) = servers.name(language, &mut search.notes) else {
                     continue;
@@ -341,6 +345,8 @@ fn apply(
             } else {
                 String::new()
             },
+            by_name: false,
+            alias: String::new(),
         };
         let bucket = &mut search.buckets[index];
         if bucket.file_path.is_empty() {
@@ -388,30 +394,6 @@ fn definitions_of<'a>(files: &'a [Arc<FileSnapshot>], search: &NameSearch) -> Ve
         }
     }
     found
-}
-
-/// The declared name on a definition line. In `func (e *Error) Error()` that is
-/// the one followed by a parameter list, not the receiver type.
-fn declared_column(line: &str, name: &str) -> Option<usize> {
-    let mut first = None;
-    let mut generic = None;
-    let mut from = 0;
-    while from < line.len() {
-        let Some(found) = find_identifier(&line[from..], name) else {
-            break;
-        };
-        let at = from + found;
-        from = at + name.len();
-        first.get_or_insert(at);
-        let rest = line[from..].trim_start_matches([' ', '\t']);
-        if rest.starts_with('(') {
-            return Some(at);
-        }
-        if generic.is_none() && rest.starts_with(['[', '<']) {
-            generic = Some(at);
-        }
-    }
-    generic.or(first)
 }
 
 #[cfg(test)]

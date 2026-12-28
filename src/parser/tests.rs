@@ -247,8 +247,8 @@ func Run() {}
     );
     assert_eq!(
         describe(&result),
-        "struct:Store type:Id interface:Reader constant:Max constant:Next variable:Default \
-         method:Store.Save function:helper function:Run"
+        "struct:Store type:Id interface:Reader method:Reader.Read constant:Max constant:Next \
+         variable:Default method:Store.Save function:helper function:Run"
     );
     let store = symbol_named(&result, "Store");
     assert_eq!(store.signature, "type Store struct");
@@ -1961,5 +1961,104 @@ fn long_lines_are_not_reread_per_declaration() {
         parse(path, &source);
         let took = started.elapsed();
         assert!(took < Duration::from_secs(8), "{path} took {took:?}");
+    }
+}
+
+#[test]
+fn go_interface_methods_are_symbols() {
+    let source = "package s\n\ntype Store interface {\n\t// Save writes.\n\tSave(id string) error\n\tio.Closer\n}\n\ntype hidden interface{ load() }\n";
+    let result = clean("s.go", source);
+    assert_eq!(
+        describe(&result),
+        "interface:Store method:Store.Save interface:hidden method:hidden.load"
+    );
+    let save = symbol_named(&result, "Store.Save");
+    assert_eq!(save.signature, "Save(id string) error");
+    assert_eq!(save.doc, "Save writes.");
+    assert_eq!(save.location.line, 5);
+    assert!(save.exported && !symbol_named(&result, "hidden.load").exported);
+    assert_eq!(result.exports, ["Store"]);
+}
+
+#[test]
+fn c_typedef_names_and_macros_are_symbols() {
+    let source = "#ifndef LIST_H\n#define LIST_H\n\n// The list capacity.\n#define LIMIT 10\n#define MAX(a, b) \\\n    ((a) > (b) ? (a) : (b))\n\ntypedef struct node {\n    int v;\n} node_t, *node_p;\ntypedef struct node alias_t;\ntypedef struct same { int v; } same;\ntypedef struct opaque opaque;\ntypedef enum color { RED } color_t;\ntypedef union { int i; float f; } number_t;\ntypedef unsigned long word_t;\ntypedef struct { int x; } point_t;\n#endif\n";
+    let result = clean("list.h", source);
+    assert_eq!(
+        describe(&result),
+        "constant:LIMIT macro:MAX struct:node struct:node_t struct:node_p type:alias_t \
+         struct:same type:opaque enum:color enum:color_t type:number_t type:word_t \
+         struct:point_t"
+    );
+    let limit = symbol_named(&result, "LIMIT");
+    assert_eq!(limit.signature, "#define LIMIT 10");
+    assert_eq!(limit.doc, "The list capacity.");
+    assert_eq!((limit.location.line, limit.location.end_line), (5, 5));
+    assert!(limit.exported);
+    let max = symbol_named(&result, "MAX");
+    assert_eq!(max.signature, "#define MAX(a, b)");
+    assert_eq!((max.location.line, max.location.end_line), (6, 7));
+    assert_eq!(
+        symbol_named(&result, "node_t").signature,
+        "typedef struct node node_t"
+    );
+    assert_eq!(symbol_named(&result, "node_t").location.line, 11);
+    assert_eq!(
+        symbol_named(&result, "word_t").signature,
+        "typedef unsigned long word_t"
+    );
+    for name in ["LIMIT", "MAX", "node_t", "color_t", "word_t"] {
+        assert!(result.exports.iter().any(|e| e == name), "{name}");
+    }
+    let local = parse("a.c", "#define SIZE 4\n");
+    assert!(!symbol_named(&local, "SIZE").exported && local.exports.is_empty());
+}
+
+#[test]
+fn vue_and_svelte_scripts_are_parsed_in_place() {
+    let source = "<!-- <script> in a comment -->\n<template>\n  <button @click=\"save\">Save {{ \"é\" }}</button>\n</template>\n\n<script setup lang=\"ts\" generic=\"T extends Record<string, T>\">\nimport { fmt } from \"./fmt\";\n// fmt in a comment\nconst save = (x: T) => fmt(x);\n</script>\n\n<style scoped>\n.a::after { content: \"<script>\"; }\n</style>\n";
+    let result = clean("App.vue", source);
+    assert_eq!(result.language, "ts");
+    assert_eq!(result.imports, ["./fmt"]);
+    let save = symbol_named(&result, "save");
+    assert_eq!(
+        (save.location.line, save.signature.as_str()),
+        (9, "const save = (x: T)")
+    );
+    let code = code(source, &result);
+    let kept: Vec<usize> = code
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(at, _)| at + 1)
+        .collect();
+    assert_eq!(kept, [7, 9], "{code}");
+
+    let both = "<script>\nimport a from './a';\nexport default { name: 'x' };\n</script>\n<script setup>\nimport b from './b';\nfunction run() {}\n</script>\n";
+    let result = clean("Two.vue", both);
+    assert_eq!(result.language, "js");
+    assert_eq!(result.imports, ["./a", "./b"]);
+    assert_eq!(outline("Two.vue", both), "run:7-7");
+
+    let svelte = "<script context=\"module\" lang=ts>export const A = 1;</script>\r\n<script src=\"./other.ts\" />\r\n<script type=\"application/ld+json\">{\"a\": 1}</script>\r\n<script src=./kept.js></script>\r\n<h1>{A}</h1>\r\n";
+    let result = clean("C.svelte", svelte);
+    assert_eq!(result.language, "ts");
+    assert_eq!(result.imports, ["./kept.js"]);
+    assert_eq!(describe(&result), "variable:A");
+
+    for broken in [
+        "<script",
+        "<script ",
+        "<script a=\"",
+        "<script>",
+        "<script>let é = 1",
+        "<!--",
+        "<",
+        "<script é='é'>é</script>",
+        "</script><style>",
+        "<script/",
+        "<scripté>",
+    ] {
+        parse("x.vue", broken);
     }
 }

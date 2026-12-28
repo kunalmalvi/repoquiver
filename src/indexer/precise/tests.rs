@@ -74,8 +74,9 @@ fn precise_project() -> (TempDir, Indexer) {
             "package m\n\ntype B struct{}\n\nfunc (B) Close() {}\n",
         ),
         (
+            // Receivers of unknown type: only a server can tell them apart.
             "use.go",
-            "package m\n\nfunc use(a A, b B) {\n\ta.Close()\n\tb.Close()\n}\n",
+            "package m\n\nfunc use() {\n\ta.Close()\n\tb.Close()\n}\n",
         ),
         ("web.py", "def run(x):\n    x.Close()\n"),
     ])
@@ -156,12 +157,9 @@ fn name_matches_stay_when_the_server_cannot_answer() {
             ..Fake::default()
         }));
         let result = find(&index, "A.Close");
-        // By name alone, the other definition of Close shows up too, after the
-        // file that depends on the one defining A.
-        assert_eq!(
-            places(&result.references),
-            "use.go:4 use.go:5 b.go:5 web.py:2"
-        );
+        // By name alone, both calls show up, but not the definition of B.Close.
+        assert_eq!(places(&result.references), "use.go:4 use.go:5 web.py:2");
+        assert!(result.references.iter().all(|hit| hit.by_name));
         assert!(result.engines.is_empty());
         assert_eq!(result.notes, [note]);
     }
@@ -178,10 +176,7 @@ fn nothing_is_asked_after_the_deadline_or_when_names_suffice() {
         deadline: Some(Instant::now()),
         ..options("A.Close")
     });
-    assert_eq!(
-        places(&late.references),
-        "use.go:4 use.go:5 b.go:5 web.py:2"
-    );
+    assert_eq!(places(&late.references), "use.go:4 use.go:5 web.py:2");
     assert_eq!(
         late.notes,
         ["gopls could not answer (context deadline exceeded); those files are matched by name."]

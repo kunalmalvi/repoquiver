@@ -16,7 +16,7 @@ use crate::util::quote;
 
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
-    ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
+    ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
 }
 
 /// The optional `scope` argument, checked to lie inside the project.
@@ -143,7 +143,7 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     Ok(ToolResult::text(out))
 }
 
-/// `  - file:line [kind in caller -> target]: text`
+/// `  - file:line [kind in caller -> target, as alias, matched by name only]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -151,6 +151,12 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     }
     if !hit.target.is_empty() {
         let _ = write!(caller, " -> {}", hit.target);
+    }
+    if !hit.alias.is_empty() {
+        let _ = write!(caller, ", as {}", hit.alias);
+    }
+    if hit.by_name {
+        caller.push_str(", matched by name only");
     }
     let _ = writeln!(
         out,
@@ -275,6 +281,26 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let _ = writeln!(out, "Impact analysis for {target}");
     let _ = writeln!(out, "Risk level: {}", report.risk_level.to_uppercase());
+    let undefined = report
+        .symbol_references
+        .as_ref()
+        .is_some_and(|refs| refs.definitions.is_empty());
+    if undefined {
+        let symbol = quote(&report.target_symbol);
+        let mut line = if report.symbol_missing {
+            format!("Symbol {symbol} was not found: the index has no definition or use of it.")
+        } else {
+            format!("No definition of {symbol} is indexed; its references are matched by name.")
+        };
+        if !report.similar_symbols.is_empty() {
+            let _ = write!(
+                line,
+                " Did you mean: {}?",
+                report.similar_symbols.join(", ")
+            );
+        }
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(
         out,
         "Direct dependents: {} | Transitive dependents: {} | Affected tests: {}",
@@ -330,7 +356,8 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             let _ = writeln!(out, "  ... +{} more", transitive.len() - 25);
         }
     }
-    if let Some(refs) = &report.symbol_references {
+    let found = report.symbol_references.as_ref();
+    if let Some(refs) = found.filter(|_| !report.symbol_missing) {
         let _ = writeln!(
             out,
             "\nSymbol callers & references for {} ({} non-test, {} test):",

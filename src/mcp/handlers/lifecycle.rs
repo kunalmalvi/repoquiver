@@ -122,7 +122,7 @@ fn check(runtime: &Runtime, touched: &[String]) -> Checks {
         let Ok((absolute, _, content)) = runtime.read_file(relative) else {
             continue;
         };
-        for m in PatternDetector::new().analyze_file(&content) {
+        for m in PatternDetector::new().analyze_source(relative, &content) {
             if m.category == "security" || m.severity == "warning" {
                 checks.findings.push(format!(
                     "[{}/{}] {relative}:{} {}: {}",

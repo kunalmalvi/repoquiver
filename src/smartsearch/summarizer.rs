@@ -186,6 +186,8 @@ fn language_from_path(path: &str) -> &'static str {
         ".ts" | ".mts" | ".cts" => "TypeScript",
         ".jsx" => "React (JSX)",
         ".tsx" => "React (TSX)",
+        ".vue" => "Vue",
+        ".svelte" => "Svelte",
         ".py" => "Python",
         ".rs" => "Rust",
         ".java" => "Java",

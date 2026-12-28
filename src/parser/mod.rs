@@ -6,6 +6,7 @@
 
 mod cfamily;
 mod cmacros;
+mod component;
 mod csharp;
 mod declaration;
 mod ecmascript;
@@ -35,6 +36,7 @@ use crate::model::ParseResult;
 use crate::util::ext;
 use tree::{Builder, Source};
 
+pub use component::is_component;
 pub use testpath::is_test_path;
 
 /// How long the grammar may take on one file.
@@ -141,7 +143,8 @@ impl Lang {
 pub fn detect_language(path: &str) -> &'static str {
     match ext(path).to_lowercase().as_str() {
         ".go" => "go",
-        ".js" | ".jsx" | ".mjs" | ".cjs" => "js",
+        // A component's `lang="ts"` is only known once it is read.
+        ".js" | ".jsx" | ".mjs" | ".cjs" | ".vue" | ".svelte" => "js",
         ".ts" | ".tsx" | ".mts" | ".cts" => "ts",
         ".py" | ".pyi" => "py",
         ".rs" => "rs",
@@ -183,6 +186,9 @@ pub fn parse_source(path: &str, content: &[u8]) -> Option<ParseResult> {
         return None;
     }
     let text = String::from_utf8_lossy(content).replace("\r\n", "\n");
+    if is_component(path) {
+        return Some(component::parse(path, &text));
+    }
     Some(match Lang::for_path(path) {
         Some(lang) => parse_with_grammar(lang, path, &text),
         None => sql::parse(path, &text),

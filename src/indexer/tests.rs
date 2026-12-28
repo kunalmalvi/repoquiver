@@ -811,3 +811,58 @@ fn links_without_imports_are_saved() {
     assert_eq!(related(&second, "s/a.go", "dependencies"), ["s/b.go"]);
     assert!(second.find_import_cycles(0).is_empty());
 }
+
+#[test]
+fn secrets_are_masked_wherever_signatures_are_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let long = "k".repeat(300);
+    let files = [
+        (
+            "a.ts",
+            format!(
+                "export const API_KEY = 'sk_live_4eC39HqLyjWZpGfa1';\n\
+                 export function login(user, password = 'hunter2hunter2') {{}}\n\
+                 export const SECRET = '{long}';\n\
+                 export const KEY_NAME = 'name';\n"
+            ),
+        ),
+        (
+            "b.py",
+            "# Log in with password = 'Sup3r!pass'.\ndef login():\n    pass\nDB_PASSWORD = 'qwerty123'\n"
+                .to_string(),
+        ),
+    ];
+    for (name, content) in &files {
+        fs::write(root.path().join(name), content).unwrap();
+    }
+    let index = Indexer::new(root.path(), 2, Box::new(MemoryStorage::default()));
+    index.index("").unwrap();
+
+    let mut shown = index.build_repo_map(RepoMapOptions::default()).rendered;
+    shown.push_str(&index.get_file_context("a.ts", "all"));
+    shown.push_str(&index.get_file_context("b.py", "all"));
+    let found = index.find_symbols(&SymbolSearchOptions {
+        query: "login".to_string(),
+        ..SymbolSearchOptions::default()
+    });
+    for symbol in found.iter().map(|m| &m.symbol) {
+        shown.push_str(&format!("{} {}\n", symbol.signature, symbol.doc));
+    }
+    for secret in [
+        "sk_live_4eC",
+        "hunter2",
+        "kkkkkkkk",
+        "Sup3r!pass",
+        "qwerty123",
+    ] {
+        assert!(!shown.contains(secret), "{secret} in:\n{shown}");
+    }
+    assert!(
+        shown.contains("export const API_KEY = '[REDACTED]'"),
+        "{shown}"
+    );
+    assert!(shown.contains("export const KEY_NAME = 'name'"), "{shown}");
+    // The file itself is indexed as written.
+    let file = index.get_file_info("a.ts").unwrap();
+    assert!(file.content.contains("hunter2hunter2"));
+}
