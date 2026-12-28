@@ -18,6 +18,9 @@ use crate::{parser, util};
 const MAX_REEXPORT_DEPTH: usize = 3;
 /// The removed definitions looked for in each changed file.
 const MAX_REMOVED: usize = 50;
+/// The lines naming one removed definition that are listed. Past them, only the
+/// first in each further file is, so that every such file is still known.
+const MAX_LISTED_USES: usize = 1000;
 
 /// An import of a file that has been deleted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,8 +39,11 @@ pub struct RemovedSymbol {
     /// Set when the bare name is also defined elsewhere, so that a use may be
     /// of that definition.
     pub ambiguous: bool,
-    /// The files and lines that still name it, matched by name.
+    /// The files and lines that still name it, matched by name. Of very many,
+    /// every file is here but not every line.
     pub uses: Vec<(String, usize)>,
+    /// The lines left out of `uses`.
+    pub more_uses: usize,
 }
 
 /// An earlier version of a file, parsed like an indexed one. `None` for a file
@@ -217,7 +223,7 @@ impl Indexer {
             sources.push(modules);
         }
 
-        let mut uses = vec![Vec::new(); gone.len()];
+        let mut uses = vec![(Vec::new(), 0); gone.len()];
         for (path, symbols) in wanted {
             let Some(&file) = files.get(path) else {
                 continue;
@@ -244,13 +250,14 @@ impl Indexer {
         gone.into_iter()
             .zip(uses)
             // Unused private functions and tests leave nothing to follow up.
-            .filter(|(symbol, uses)| {
+            .filter(|(symbol, (uses, _))| {
                 !uses.is_empty() || (is_public(before, symbol) && !is_test_path(&before.path))
             })
-            .map(|(symbol, uses)| RemovedSymbol {
+            .map(|(symbol, (uses, more_uses))| RemovedSymbol {
                 name: symbol.qualified_name(),
                 ambiguous: defined.contains(symbol.name.as_str()),
                 uses,
+                more_uses,
             })
             .collect()
     }
@@ -264,7 +271,7 @@ fn find_uses(
     before: &FileSnapshot,
     symbol: &Symbol,
     sources: &HashSet<String>,
-    uses: &mut Vec<(String, usize)>,
+    (uses, more): &mut (Vec<(String, usize)>, usize),
 ) {
     let name = symbol.name.as_str();
     // A file with its own definition of the name means that one.
@@ -286,8 +293,13 @@ fn find_uses(
     for (index, line) in text.code().split('\n').enumerate() {
         let used = find_identifier(line, name)
             .is_some_and(|at| !go || line[..at].ends_with('.') != same_package);
-        if used {
+        if !used {
+            continue;
+        }
+        if uses.len() < MAX_LISTED_USES || uses.last().is_some_and(|(path, _)| *path != file.path) {
             uses.push((file.path.clone(), index + 1));
+        } else {
+            *more += 1;
         }
     }
 }

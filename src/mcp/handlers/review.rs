@@ -24,6 +24,12 @@ use crate::parser::{detect_language, is_test_path};
 const REFERENCE_DEADLINE: Duration = Duration::from_secs(30);
 /// The changed symbols listed, and checked for callers, in each file.
 const SYMBOLS_PER_FILE: usize = 12;
+/// The changed symbols whose callers one review looks up. Each lookup reads
+/// every file that names the symbol.
+const MAX_CALLER_LOOKUPS: usize = 300;
+/// The lookups given to language servers at once: all of their matches are
+/// held until the servers answer.
+const LOOKUPS_AT_ONCE: usize = 32;
 
 /// One file of the diff as the index sees it.
 struct Changed<'a> {
@@ -98,11 +104,16 @@ fn old_version(git: &GitAnalyzer, base: &str, hunk: &FileDiffHunks) -> Option<Fi
     parse_version(&hunk.old_path, &content)
 }
 
-/// Callers of every listed exported symbol, in listing order. Language servers
-/// are asked in one batch so that they share a deadline.
-fn callers(index: &Indexer, changed: &[Changed], type_aware: bool) -> Vec<ReferenceResult> {
+/// Callers of the listed exported symbols, in listing order, up to
+/// [`MAX_CALLER_LOOKUPS`], and how many symbols there were. Language servers
+/// are asked in batches that share a deadline.
+fn callers(
+    index: &Indexer,
+    changed: &[Changed],
+    type_aware: bool,
+) -> (Vec<ReferenceResult>, usize) {
     let deadline = Some(Instant::now() + REFERENCE_DEADLINE);
-    let requests: Vec<ReferenceOptions> = changed
+    let mut requests: Vec<ReferenceOptions> = changed
         .iter()
         .flat_map(|change| {
             let path = change.file.as_ref().map(|f| f.path.clone());
@@ -121,12 +132,18 @@ fn callers(index: &Indexer, changed: &[Changed], type_aware: bool) -> Vec<Refere
                 })
         })
         .collect();
-    if type_aware {
-        index.find_references_batch(&requests)
+    let wanted = requests.len();
+    requests.truncate(MAX_CALLER_LOOKUPS);
+    let found = if type_aware {
+        requests
+            .chunks(LOOKUPS_AT_ONCE)
+            .flat_map(|some| index.find_references_batch(some))
+            .collect()
     } else {
         // One at a time, so that only one symbol's matches are held at once.
         requests.iter().map(|r| index.find_references(r)).collect()
-    }
+    };
+    (found, wanted)
 }
 
 pub(crate) fn review_changes(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -176,7 +193,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         .collect();
     let broken = index.broken_imports(&gone);
     let changed_paths: HashSet<&str> = hunks.iter().map(|h| h.path.as_str()).collect();
-    let references = callers(index, &changed, runtime.servers.is_some());
+    let (references, exported) = callers(index, &changed, runtime.servers.is_some());
 
     let mut out = format!("# Change Review ({range})\n\n");
     let _ = writeln!(
@@ -207,6 +224,13 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     {
         let _ = writeln!(out, "Note: {note}");
     }
+    if references.len() < exported {
+        let _ = writeln!(
+            out,
+            "Note: report truncated: callers were checked for only the first {} of {exported} changed exported symbols; use find_references for the others.",
+            references.len()
+        );
+    }
 
     let mut references = references.iter();
     let mut affected_tests: BTreeSet<String> = BTreeSet::new();
@@ -235,6 +259,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                     continue;
                 }
                 let Some(refs) = references.next() else {
+                    out.push_str("      callers not checked\n");
                     continue;
                 };
                 let external = refs

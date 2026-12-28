@@ -969,3 +969,59 @@ fn definitions_that_only_move_or_stop_parsing_are_not_called_removed() {
         &["`one` removed; still referenced in b.js:1, b.js:2"],
     );
 }
+
+#[test]
+fn review_of_many_changed_symbols_checks_a_bounded_number_and_says_so() {
+    let module = |value: &str| -> String {
+        (0..12)
+            .map(|i| format!("def name{i}():\n    return {value}\n\n"))
+            .collect()
+    };
+    let paths: Vec<String> = (0..30).map(|i| format!("p{i:02}.py")).collect();
+    let original = module("1");
+    let files: Vec<(&str, &str)> = paths.iter().map(|p| (&**p, &*original)).collect();
+    let project = committed(&files);
+    for path in &paths[..25] {
+        project.write(path, &module("2"));
+    }
+    let review = project.review();
+    lacks(&review, &["report truncated", "callers not checked"]);
+
+    for path in &paths {
+        project.write(path, &module("2"));
+    }
+    contains_all(
+        &project.review(),
+        &[
+            "Note: report truncated: callers were checked for only the first 300 of 360 changed exported symbols",
+            "def name11()",
+            "callers not checked",
+        ],
+    );
+    contains_all(
+        &project.ok("find_references", json!({"symbol": "name0", "limit": 1})),
+        &["Definitions (30):"],
+    );
+}
+
+#[test]
+fn a_removed_definition_with_very_many_uses_keeps_every_file() {
+    let calls = "area(1)\n".repeat(1500);
+    let main = format!("from lib import area\n{calls}");
+    let project = committed(&[
+        ("lib.py", "def area(w):\n    return w\n"),
+        ("main.py", &main),
+        ("other.py", "from lib import area\narea(2)\n"),
+    ]);
+    project.write("lib.py", "");
+    let review = project.review();
+    // 1501 lines of main.py and two of other.py, six of them shown.
+    contains_all(
+        &review,
+        &[
+            "main.py:5, main.py:6 +1497 more",
+            "  - main.py\n",
+            "  - other.py\n",
+        ],
+    );
+}

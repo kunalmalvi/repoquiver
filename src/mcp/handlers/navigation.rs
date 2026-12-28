@@ -211,7 +211,15 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         let _ = writeln!(out, "Note: {note}");
     }
     if !result.definitions.is_empty() {
-        let _ = writeln!(out, "\nDefinitions ({}):", result.definitions.len());
+        let (listed, total) = (result.definitions.len(), result.definitions_total);
+        let _ = if listed < total {
+            writeln!(
+                out,
+                "\nDefinitions (showing {listed} of {total}; pass scope or Type.name to narrow):"
+            )
+        } else {
+            writeln!(out, "\nDefinitions ({listed}):")
+        };
         for d in &result.definitions {
             let _ = writeln!(out, "  - {}:{}: {}", d.file_path, d.line, d.text);
         }

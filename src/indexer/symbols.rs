@@ -6,13 +6,14 @@ mod receiver;
 mod tests;
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
-use super::precise::{FileHits, NameSearch};
+use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
     dependents_unknown, in_scope, normalize_language_filter, parallel_map, Indexer, RelatedResult,
@@ -37,6 +38,10 @@ const MAX_IMPACT_DEPTH: usize = 6;
 const MAX_DECORATOR_LINES: usize = 40;
 /// The occurrences on one line whose receivers are looked at.
 const MAX_OCCURRENCES_PER_LINE: usize = 8;
+/// Definitions listed for a reference search, or its limit where that is higher.
+const MIN_DEFINITION_LIMIT: usize = 100;
+/// Files searched at once for references, between cuts to what is listed.
+const REFERENCE_BATCH: usize = 256;
 
 /// What [`Indexer::find_symbols`] looks for.
 #[derive(Clone, Debug, Default)]
@@ -76,7 +81,8 @@ pub struct ReferenceOptions {
     pub file_path: String,
     pub scope: String,
     pub include_tests: bool,
-    /// 0 means 60; at most 300.
+    /// 0 means 60; at most 300. It also bounds the definitions listed, which
+    /// are never cut below 100.
     pub limit: usize,
     /// When language servers must have answered; they never get more than a
     /// minute. A server not asked by then, or still busy, leaves its files
@@ -113,6 +119,8 @@ pub struct ReferenceHit {
 pub struct ReferenceResult {
     pub symbol: String,
     pub definitions: Vec<ReferenceHit>,
+    /// Counts the definitions beyond the limit too.
+    pub definitions_total: usize,
     pub references: Vec<ReferenceHit>,
     pub test_refs: Vec<ReferenceHit>,
     pub total_files: usize,
@@ -295,17 +303,31 @@ impl Indexer {
     pub fn find_references_batch(&self, requests: &[ReferenceOptions]) -> Vec<ReferenceResult> {
         let snapshot = self.snapshot();
         let files = &snapshot.files;
+        let provider = self
+            .precise
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut searches: Vec<NameSearch> = requests
             .iter()
-            .map(|options| self.name_search(files, options))
+            .map(|options| self.name_search(files, options, provider.is_some()))
             .collect();
-        self.refine(files, &mut searches);
+        if let Some(provider) = provider {
+            self.refine(provider, files, &mut searches);
+        }
         searches.into_iter().map(summarize).collect()
     }
 
     /// The matches of one request by name alone. An unusable request (no name,
-    /// or a scope outside the project) has no `name` and finds nothing.
-    fn name_search(&self, files: &[Arc<FileSnapshot>], options: &ReferenceOptions) -> NameSearch {
+    /// or a scope outside the project) has no `name` and finds nothing. Only
+    /// the hits that will be listed are kept, unless a server is to be asked,
+    /// which has to be compared with all of them.
+    fn name_search(
+        &self,
+        files: &[Arc<FileSnapshot>],
+        options: &ReferenceOptions,
+        servers: bool,
+    ) -> NameSearch {
         let symbol = options.symbol.trim();
         let mut search = NameSearch {
             symbol: symbol.to_string(),
@@ -358,12 +380,29 @@ impl Indexer {
         let searched = |path: &str| {
             in_scope(path, &search.scope) && (options.include_tests || !is_test_path(path))
         };
-        let mut buckets = parallel_map(files, |file| {
-            let is_test = is_test_path(&file.path);
-            if !searched(&file.path) || !file.content.contains(name) {
-                return FileHits::default();
+        // Only what is imported by name can be renamed, not a type's members.
+        let aliases = if parent.is_empty() || module {
+            aliases_of(files, name, &definers)
+        } else {
+            BTreeMap::new()
+        };
+        // The files to read, with the priority of each, in the order listed.
+        let positions: Vec<usize> = (0..files.len()).collect();
+        let mut order: Vec<(u8, usize)> = parallel_map(&positions, |&at| {
+            let file = &files[at];
+            if !searched(&file.path) {
+                return None;
             }
-            let priority = if definers.contains(file.path.as_str()) {
+            let is_test = is_test_path(&file.path);
+            let priority = if !file.content.contains(name) {
+                // Only an alias of the name can be here.
+                aliases.get(&at)?;
+                if is_test {
+                    1
+                } else {
+                    3
+                }
+            } else if definers.contains(file.path.as_str()) {
                 4
             } else if file
                 .resolved_imports
@@ -376,30 +415,55 @@ impl Indexer {
             } else {
                 1
             };
-            let mut declared = Declared::default();
-            for symbol in file.symbols.iter().filter(|s| s.name == name) {
-                let line = symbol.location.line;
-                if defines(symbol) {
-                    declared.definitions.insert(line);
-                } else {
-                    let value = matches!(symbol.kind.as_str(), "constant" | "variable");
-                    declared.others.insert(line, value);
-                }
-            }
+            Some((priority, at))
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        order.sort_unstable_by_key(|&(priority, at)| (Reverse(priority), at));
+
+        let keep_all = servers && !options.names_only && precise::may_be_asked(files, &search);
+        let mut room = if keep_all {
+            Room::ALL
+        } else {
+            Room::listed(search.limit)
+        };
+        let scan = |priority: u8, at: usize, room: Room| {
+            let file = &files[at];
             let mut hits = FileHits {
                 file_path: file.path.clone(),
                 priority,
                 ..FileHits::default()
             };
-            scan_lines(file, name, &declared, member.as_ref(), &mut hits);
+            let aliases = aliases.get(&at);
+            if file.content.contains(name) {
+                let mut declared = Declared::default();
+                for symbol in file.symbols.iter().filter(|s| s.name == name) {
+                    let line = symbol.location.line;
+                    if defines(symbol) {
+                        declared.definitions.insert(line);
+                    } else {
+                        let value = matches!(symbol.kind.as_str(), "constant" | "variable");
+                        declared.others.insert(line, value);
+                    }
+                }
+                // Aliases are told apart from all the other hits of the file.
+                let room = if aliases.is_some() { Room::ALL } else { room };
+                scan_lines(file, name, &declared, member.as_ref(), room, &mut hits);
+            }
+            if let Some(aliases) = aliases {
+                scan_aliases(file, aliases, &mut hits);
+            }
             hits
-        });
-        // Only what is imported by name can be renamed, not a type's members.
-        if parent.is_empty() || module {
-            for (at, aliases) in aliases_of(files, name, &definers) {
-                let file = &files[at];
-                if searched(&file.path) {
-                    scan_aliases(file, &aliases, &mut buckets[at]);
+        };
+        let mut buckets = BTreeMap::new();
+        for batch in order.chunks(REFERENCE_BATCH) {
+            let found = parallel_map(batch, |&(priority, at)| scan(priority, at, room));
+            for (&(_, at), mut hits) in batch.iter().zip(found) {
+                room.take(&mut hits);
+                // A server's notes go by every file that was searched.
+                if keep_all || hits.total() > 0 {
+                    buckets.insert(at, hits);
                 }
             }
         }
@@ -864,6 +928,47 @@ impl<'a> CodeText<'a> {
     }
 }
 
+/// How many more hits of each sort a search can list.
+#[derive(Clone, Copy)]
+struct Room {
+    definitions: usize,
+    references: usize,
+    tests: usize,
+}
+
+impl Room {
+    const ALL: Room = Room {
+        definitions: usize::MAX,
+        references: usize::MAX,
+        tests: usize::MAX,
+    };
+
+    /// What [`summarize`] lists under `limit`.
+    fn listed(limit: usize) -> Room {
+        Room {
+            definitions: limit.max(MIN_DEFINITION_LIMIT),
+            references: limit,
+            tests: limit / 2 + 10,
+        }
+    }
+
+    /// Cuts the next file's hits to what still fits and leaves the rest only
+    /// counted.
+    fn take(&mut self, hits: &mut FileHits) {
+        let cut = |room: &mut usize, list: &mut Vec<ReferenceHit>, dropped: &mut usize| {
+            if list.len() > *room {
+                *dropped += list.len() - *room;
+                list.truncate(*room);
+                list.shrink_to_fit();
+            }
+            *room -= list.len();
+        };
+        cut(&mut self.definitions, &mut hits.defs, &mut hits.more_defs);
+        cut(&mut self.references, &mut hits.refs, &mut hits.more_refs);
+        cut(&mut self.tests, &mut hits.tests, &mut hits.more_tests);
+    }
+}
+
 /// The lines of one file that declare the name searched for.
 #[derive(Default)]
 struct Declared {
@@ -882,6 +987,7 @@ fn scan_lines(
     name: &str,
     declared: &Declared,
     member: Option<&Member>,
+    room: Room,
     hits: &mut FileHits,
 ) {
     let is_test = is_test_path(&file.path);
@@ -897,6 +1003,10 @@ fn scan_lines(
             ..ReferenceHit::default()
         };
         if declared.definitions.contains(&line) {
+            if hits.defs.len() >= room.definitions {
+                hits.more_defs += 1;
+                continue;
+            }
             hit.column = raw.find(name).map_or(0, |at| at + 1);
             hit.kind = "definition";
             hit.text = snippet(raw);
@@ -950,15 +1060,20 @@ fn scan_lines(
             }
             Some(Receiver::Target) => {}
         }
+        let (kept, more, room) = if is_test {
+            (&mut hits.tests, &mut hits.more_tests, room.tests)
+        } else {
+            (&mut hits.refs, &mut hits.more_refs, room.references)
+        };
+        if kept.len() >= room {
+            *more += 1;
+            continue;
+        }
         hit.column = column + 1;
         hit.kind = classify_reference(code, column, name);
         hit.enclosing_symbol = enclosing.map(Symbol::qualified_name).unwrap_or_default();
         hit.text = snippet(raw);
-        if is_test {
-            hits.tests.push(hit);
-        } else {
-            hits.refs.push(hit);
-        }
+        kept.push(hit);
     }
 }
 
@@ -1001,10 +1116,6 @@ fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileH
                 alias: alias.name.clone(),
                 ..ReferenceHit::default()
             };
-            if hits.file_path.is_empty() {
-                hits.file_path.clone_from(&file.path);
-                hits.priority = if is_test { 1 } else { 3 };
-            }
             if is_test {
                 hits.tests.push(hit);
             } else {
@@ -1052,40 +1163,47 @@ pub(super) fn declared_column(line: &str, name: &str) -> Option<usize> {
 /// Orders the files of a search and applies its limits.
 fn summarize(search: NameSearch) -> ReferenceResult {
     let limit = search.limit;
+    let listed = Room::listed(limit);
     let mut result = ReferenceResult {
         symbol: search.symbol,
         engines: search.engines,
         notes: search.notes,
         ..ReferenceResult::default()
     };
-    let mut buckets = search.buckets;
+    let mut buckets: Vec<FileHits> = search.buckets.into_values().collect();
     buckets.sort_by(|a, b| {
         b.priority
             .cmp(&a.priority)
             .then_with(|| a.file_path.cmp(&b.file_path))
     });
     for bucket in buckets {
+        let dropped = bucket.dropped();
         result.unconfirmed_total += bucket.unconfirmed.len();
         let room = limit - result.unconfirmed.len();
         result
             .unconfirmed
             .extend(bucket.unconfirmed.into_iter().take(room));
-        let hits = bucket.defs.len() + bucket.refs.len() + bucket.tests.len();
+        let hits = bucket.defs.len() + bucket.refs.len() + bucket.tests.len() + dropped;
         if hits == 0 {
             continue;
         }
         result.total_files += 1;
         result.total_hits += hits;
-        result.definitions.extend(bucket.defs);
+        result.definitions_total += bucket.defs.len() + bucket.more_defs;
+        result.truncated |= bucket.more_refs + bucket.more_tests > 0;
+        let room = listed.definitions - result.definitions.len();
+        result
+            .definitions
+            .extend(bucket.defs.into_iter().take(room));
         for hit in bucket.refs {
-            if result.references.len() < limit {
+            if result.references.len() < listed.references {
                 result.references.push(hit);
             } else {
                 result.truncated = true;
             }
         }
         for hit in bucket.tests {
-            if result.test_refs.len() < limit / 2 + 10 {
+            if result.test_refs.len() < listed.tests {
                 result.test_refs.push(hit);
             } else {
                 result.truncated = true;

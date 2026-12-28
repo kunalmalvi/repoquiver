@@ -57,8 +57,9 @@ fn describe_removed(removed: &RemovedSymbol) -> String {
         "`{name}` removed; still referenced in {}",
         places.join(", ")
     );
-    if uses.len() > USES_PER_SYMBOL {
-        text.push_str(&format!(" +{} more", uses.len() - USES_PER_SYMBOL));
+    let more = uses.len().saturating_sub(USES_PER_SYMBOL) + removed.more_uses;
+    if more > 0 {
+        text.push_str(&format!(" +{more} more"));
     }
     if removed.ambiguous {
         let bare = name.rsplit('.').next().unwrap_or(name);
