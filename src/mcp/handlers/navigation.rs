@@ -278,6 +278,26 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let _ = writeln!(out, "Impact analysis for {target}");
     let _ = writeln!(out, "Risk level: {}", report.risk_level.to_uppercase());
+    let undefined = report
+        .symbol_references
+        .as_ref()
+        .is_some_and(|refs| refs.definitions.is_empty());
+    if undefined {
+        let symbol = quote(&report.target_symbol);
+        let mut line = if report.symbol_missing {
+            format!("Symbol {symbol} was not found: the index has no definition or use of it.")
+        } else {
+            format!("No definition of {symbol} is indexed; its references are matched by name.")
+        };
+        if !report.similar_symbols.is_empty() {
+            let _ = write!(
+                line,
+                " Did you mean: {}?",
+                report.similar_symbols.join(", ")
+            );
+        }
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(
         out,
         "Direct dependents: {} | Transitive dependents: {} | Affected tests: {}",
@@ -333,7 +353,8 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             let _ = writeln!(out, "  ... +{} more", transitive.len() - 25);
         }
     }
-    if let Some(refs) = &report.symbol_references {
+    let found = report.symbol_references.as_ref();
+    if let Some(refs) = found.filter(|_| !report.symbol_missing) {
         let _ = writeln!(
             out,
             "\nSymbol callers & references for {} ({} non-test, {} test):",

@@ -143,6 +143,11 @@ pub struct ImpactReport {
     pub transitive_dependents: Vec<RelatedResult>,
     pub affected_tests: Vec<String>,
     pub symbol_references: Option<ReferenceResult>,
+    /// The symbol asked for is neither defined nor used in the index.
+    pub symbol_missing: bool,
+    /// Indexed names close to a symbol without a definition, each as
+    /// `name (file:line)`.
+    pub similar_symbols: Vec<String>,
     pub exported_symbols: Vec<Symbol>,
 }
 
@@ -457,6 +462,11 @@ impl Indexer {
             for hit in references.test_refs.iter().chain(unconfirmed) {
                 tests.insert(hit.file_path.clone());
             }
+            if references.definitions.is_empty() {
+                report.symbol_missing =
+                    references.total_hits == 0 && references.unconfirmed_total == 0;
+                report.similar_symbols = self.similar_symbols(&report.target_symbol);
+            }
             report.symbol_references = Some(references);
         }
         report.affected_tests = tests.into_iter().collect();
@@ -466,7 +476,10 @@ impl Indexer {
         if let Some(references) = &report.symbol_references {
             blast += references.references.len() + references.unconfirmed_total;
         }
-        report.risk_level = if blast >= 25 || direct >= 10 {
+        report.risk_level = if report.symbol_missing {
+            // Nothing was analyzed, so "low" would read as safe to change.
+            "unknown"
+        } else if blast >= 25 || direct >= 10 {
             "critical"
         } else if blast >= 10 || direct >= 5 {
             "high"
@@ -480,6 +493,92 @@ impl Indexer {
         };
         Some(report)
     }
+
+    /// Up to three indexed symbols close in name to a query that matched no
+    /// definition: misspellings first, else names sharing its words.
+    fn similar_symbols(&self, query: &str) -> Vec<String> {
+        let (parent, name) = split_qualified(query);
+        let wanted: Vec<char> = name.to_lowercase().chars().collect();
+        let most = match wanted.len() {
+            0 | 101.. => return Vec::new(),
+            1..=3 => 1,
+            4..=7 => 2,
+            _ => 3,
+        };
+        let snapshot = self.snapshot();
+        let mut close: Vec<_> = snapshot
+            .files
+            .par_iter()
+            .flat_map_iter(|file| {
+                file.symbols.iter().filter_map(|symbol| {
+                    if symbol.name.chars().count().abs_diff(wanted.len()) > most {
+                        return None;
+                    }
+                    let distance = edit_distance(&wanted, &symbol.name.to_lowercase(), most)?;
+                    let elsewhere =
+                        !parent.is_empty() && !symbol.parent.eq_ignore_ascii_case(parent);
+                    let line = symbol.location.line;
+                    Some((
+                        distance,
+                        elsewhere,
+                        symbol.qualified_name(),
+                        &file.path,
+                        line,
+                    ))
+                })
+            })
+            .collect();
+        close.sort_unstable();
+        let mut names = HashSet::new();
+        let mut found: Vec<String> = close
+            .into_iter()
+            .filter(|(_, _, label, _, _)| names.insert(label.clone()))
+            .take(3)
+            .map(|(_, _, label, path, line)| format!("{label} ({path}:{line})"))
+            .collect();
+        if found.is_empty() && wanted.len() >= 3 {
+            let options = SymbolSearchOptions {
+                query: name.to_string(),
+                limit: 3,
+                ..SymbolSearchOptions::default()
+            };
+            found = self
+                .find_symbols(&options)
+                .into_iter()
+                .map(|m| {
+                    let label = m.symbol.qualified_name();
+                    format!("{label} ({}:{})", m.file_path, m.symbol.location.line)
+                })
+                .collect();
+        }
+        found
+    }
+}
+
+/// The number of insertions, deletions, substitutions, and swaps of neighbours
+/// that turn `a` into `b`, or `None` above `most`.
+fn edit_distance(a: &[char], b: &str, most: usize) -> Option<usize> {
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > most {
+        return None;
+    }
+    // The rows for the two previous characters of `a`, and the one being filled.
+    let mut before = vec![0; b.len() + 1];
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut row = vec![0; b.len() + 1];
+    for i in 1..=a.len() {
+        row[0] = i;
+        for j in 1..=b.len() {
+            let substituted = previous[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            row[j] = substituted.min(previous[j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                row[j] = row[j].min(before[j - 2] + 1);
+            }
+        }
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut row);
+    }
+    Some(previous[b.len()]).filter(|&distance| distance <= most)
 }
 
 /// Splits `Parent::name` or `Parent.name` at the last separator.

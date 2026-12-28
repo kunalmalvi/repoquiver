@@ -410,3 +410,41 @@ fn no_receiver_panics() {
     let (_root, index) = project(&[("a.ts", &source), ("b.go", &go), ("c.py", &source)]);
     assert!(with_tests(&index, "T.save").total_hits > 0);
 }
+
+#[test]
+fn impact_of_a_missing_symbol_is_unknown_and_suggests_names() {
+    let (_root, index) = project(&[
+        (
+            "a.py",
+            "def charge():\n    pass\n\nclass Cache:\n    def save(self):\n        pass\n",
+        ),
+        ("b.py", "from a import charge\ncharge()\nrequests.get()\n"),
+    ]);
+    let impact = |symbol: &str| {
+        let options = ImpactOptions {
+            file_path: "a.py".to_string(),
+            symbol: symbol.to_string(),
+            ..ImpactOptions::default()
+        };
+        index.analyze_impact(&options).unwrap()
+    };
+    for (symbol, want) in [
+        ("chrage", "charge (a.py:1)"),
+        ("Charge", "charge (a.py:1)"),
+        ("Cache.sav", "Cache.save (a.py:5)"),
+        ("charge_card_now", ""),
+        ("zzzzzz", ""),
+    ] {
+        let report = impact(symbol);
+        assert!(report.symbol_missing, "{symbol}");
+        assert_eq!(report.risk_level, "unknown", "{symbol}");
+        assert_eq!(report.similar_symbols.join(", "), want, "{symbol}");
+    }
+    let found = impact("charge");
+    assert!(!found.symbol_missing && found.similar_symbols.is_empty());
+    assert_eq!(found.risk_level, "medium");
+    // Used but defined elsewhere, as library functions are.
+    let external = impact("requests.get");
+    assert!(!external.symbol_missing);
+    assert_eq!(external.symbol_references.unwrap().definitions, []);
+}
