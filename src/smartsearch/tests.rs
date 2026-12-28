@@ -520,6 +520,8 @@ fn placeholders_references_and_labels_are_not_secrets() {
         r#"eos_token = "</s>""#,
         r#"pad_token = "[PAD]""#,
         r#"token = "v1beta""#,
+        r#"[aux_sym_string_token1] = "string_token1","#,
+        r#"const secret = "client_secret_2";"#,
         r#"password = """#,
         r#"label := "Enter your password:""#,
     ] {
@@ -553,7 +555,7 @@ fn unsafe_c_functions_are_found_in_c_only() {
         assert_eq!(found_lines(path, c, "BufferOverflow"), [5, 6, 9], "{path}");
         assert_eq!(found_lines(path, c, "FormatString"), [7, 8], "{path}");
     }
-    let safe = "#include <stdio.h>\nchar *gets(char *s);\nvoid f(void) {\n  fgets(b, 8, stdin);\n  strcpy(b, \"ok\");\n  obj->strcpy(b, s);\n  printf(\"%s\", s);\n  printf(USAGE);\n  snprintf(b, 8, fmt, s);\n  // gets(b)\n  puts(\"printf(s)\");\n}\n";
+    let safe = "#include <stdio.h>\nchar *gets(char *s);\n__NTH (strcpy (char *__restrict d, const char *s))\nvoid f(void) {\n  fgets(b, 8, stdin);\n  strcpy(b, \"ok\");\n  obj->strcpy(b, s);\n  printf(\"%s\", s);\n  printf(USAGE);\n  snprintf(b, 8, fmt, s);\n  // gets(b)\n  puts(\"printf(s)\");\n}\n";
     assert_eq!(found_lines("c.c", safe, "BufferOverflow"), [0; 0]);
     assert_eq!(found_lines("c.c", safe, "FormatString"), [0; 0]);
     assert_eq!(

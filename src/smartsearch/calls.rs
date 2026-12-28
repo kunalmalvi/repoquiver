@@ -70,6 +70,11 @@ pub(super) fn is_c_source(path: &str, lines: &[&str]) -> bool {
 pub(super) fn is_unbounded_copy(code: &str) -> bool {
     !DECLARATION.is_match(code.trim())
         && COPY.captures_iter(code).any(|found| {
+            // A prototype, as headers declare these functions.
+            let arguments = found[2].trim_start();
+            if arguments.starts_with("char ") || arguments.starts_with("const ") {
+                return false;
+            }
             let source = found[2].split_once(',').map_or("", |(_, source)| source);
             // A literal source is gone, leaving nothing before the bracket.
             &found[1] == "gets" || !source.trim_start().starts_with(')')

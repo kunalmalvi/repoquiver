@@ -73,9 +73,19 @@ fn is_secret_value(credential: &str, value: &str) -> bool {
     {
         return false;
     }
+    let credential = credential.to_ascii_lowercase();
+    // "string_token1" or "client_secret_2" names a thing rather than being it.
+    if credential != "password"
+        && lower.contains(&credential)
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
     let digit = value.chars().any(|c| c.is_ascii_digit());
     // "token" also names lexer tokens and page cursors, so ask for more.
-    if credential.eq_ignore_ascii_case("token") {
+    if credential == "token" {
         return digit && value.len() >= 8 && value.chars().any(char::is_alphabetic);
     }
     // Words alone are labels, field names, and translations.
