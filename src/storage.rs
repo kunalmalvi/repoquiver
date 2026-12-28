@@ -1,8 +1,9 @@
 //! Persists the index between runs.
 //!
 //! The index is one file, `.repoquiver/index.bin`: a magic number, a format
-//! version, an HMAC-SHA256 tag, then the gzipped JSON of all file snapshots. It
-//! is replaced atomically, and `index.lock` stays locked while the storage is
+//! version, an HMAC-SHA256 tag, then the file snapshots as independently
+//! gzipped JSON chunks, so that all cores can read and write it. It is
+//! replaced atomically, and `index.lock` stays locked while the storage is
 //! open so that only one server writes it. The Badger `index/` directory of
 //! earlier versions is left alone.
 //!
@@ -14,12 +15,14 @@
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::datadir;
@@ -36,7 +39,7 @@ pub(crate) const LOCK_FILE: &str = "index.lock";
 const MAGIC: &[u8; 4] = b"RQIX";
 /// Raise this when the stored layout changes; older files are then ignored and
 /// the project is indexed again.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 /// The magic number, the version, and the tag.
 const HEADER_BYTES: usize = 8 + TAG_BYTES;
 const TAG_BYTES: usize = 32;
@@ -49,6 +52,10 @@ const KEY_BYTES: usize = 32;
 const MAX_INDEX_BYTES: u64 = 1 << 30;
 /// Caps the index once decompressed, however small the file is.
 const MAX_DECODED_BYTES: u64 = 2 << 30;
+/// Caps one decompressed chunk, which bounds the memory of a parallel read.
+const MAX_CHUNK_BYTES: u64 = 256 << 20;
+/// How much file content goes into one chunk.
+const CHUNK_CONTENT_BYTES: usize = 4 << 20;
 
 pub trait Storage: Send + Sync {
     /// Replaces everything stored with these files.
@@ -138,10 +145,7 @@ impl DiskStorage {
     }
 
     fn write_temp(&self, temp: &Path, files: &[&FileSnapshot]) -> Result<()> {
-        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        let mut out = BufWriter::new(encoder);
-        serde_json::to_writer(&mut out, files)?;
-        let body = out.into_inner().map_err(|e| e.into_error())?.finish()?;
+        let body = encode(files)?;
 
         let mut header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes()].concat();
         let tag = self.signer.tag(&header, &body);
@@ -211,18 +215,92 @@ impl Storage for DiskStorage {
     }
 }
 
-/// The files in a gzipped body of at most `limit` decompressed bytes.
-fn decode(body: &[u8], limit: u64) -> Result<Vec<FileSnapshot>> {
-    let mut json = Vec::new();
-    GzDecoder::new(body)
-        .take(limit + 1)
-        .read_to_end(&mut json)
-        .map_err(|error| anyhow!("failed to decompress graph entry: {error}"))?;
-    if json.len() as u64 > limit {
-        bail!("failed to decompress graph entry: larger than {limit} bytes");
+/// Consecutive files holding about `CHUNK_CONTENT_BYTES` of content each.
+fn chunks<'a>(mut files: &'a [&'a FileSnapshot]) -> Vec<&'a [&'a FileSnapshot]> {
+    let mut chunks = Vec::new();
+    while !files.is_empty() {
+        let mut bytes = 0;
+        let end = files
+            .iter()
+            .position(|file| {
+                bytes += file.content.len();
+                bytes >= CHUNK_CONTENT_BYTES
+            })
+            .map_or(files.len(), |last| last + 1);
+        let (chunk, rest) = files.split_at(end);
+        chunks.push(chunk);
+        files = rest;
     }
-    let mut files: Vec<FileSnapshot> = serde_json::from_slice(&json)
-        .map_err(|error| anyhow!("failed to decode graph entry: {error}"))?;
+    chunks
+}
+
+/// The body of an index file: the number of chunks, the length of each, then
+/// the chunks.
+fn encode(files: &[&FileSnapshot]) -> Result<Vec<u8>> {
+    let compressed = chunks(files)
+        .into_par_iter()
+        .map(|chunk| {
+            let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            serde_json::to_writer(&mut out, chunk)?;
+            Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
+        })
+        .collect::<Result<Vec<Vec<u8>>>>()?;
+    Ok(frame(&compressed))
+}
+
+fn frame(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let length = |n: usize| (n as u64).to_le_bytes();
+    let mut body = length(chunks.len()).to_vec();
+    for chunk in chunks {
+        body.extend(length(chunk.len()));
+    }
+    for chunk in chunks {
+        body.extend_from_slice(chunk);
+    }
+    body
+}
+
+/// The chunks of a body, or `None` when its lengths do not add up.
+fn unframe(body: &[u8]) -> Option<Vec<&[u8]>> {
+    let (count, mut rest) = body.split_first_chunk::<8>()?;
+    let count = usize::try_from(u64::from_le_bytes(*count)).ok()?;
+    let table = count.checked_mul(8)?;
+    let (lengths, mut data) = rest.split_at_checked(table)?;
+    rest = lengths;
+    let mut chunks = Vec::with_capacity(count);
+    while let Some((length, tail)) = rest.split_first_chunk::<8>() {
+        let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+        let (chunk, after) = data.split_at_checked(length)?;
+        chunks.push(chunk);
+        (rest, data) = (tail, after);
+    }
+    data.is_empty().then_some(chunks)
+}
+
+/// The files in a body of at most `limit` decompressed bytes.
+fn decode(body: &[u8], limit: u64) -> Result<Vec<FileSnapshot>> {
+    let Some(chunks) = unframe(body) else {
+        bail!("failed to decompress graph entry: the chunk table is damaged");
+    };
+    let total = AtomicU64::new(0);
+    let decoded = chunks
+        .into_par_iter()
+        .map(|chunk| {
+            let cap = limit.min(MAX_CHUNK_BYTES);
+            let mut json = Vec::new();
+            GzDecoder::new(chunk)
+                .take(cap + 1)
+                .read_to_end(&mut json)
+                .map_err(|error| anyhow!("failed to decompress graph entry: {error}"))?;
+            let length = json.len() as u64;
+            if length > cap || total.fetch_add(length, Ordering::Relaxed) + length > limit {
+                bail!("failed to decompress graph entry: larger than {limit} bytes");
+            }
+            serde_json::from_slice::<Vec<FileSnapshot>>(&json)
+                .map_err(|error| anyhow!("failed to decode graph entry: {error}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut files: Vec<FileSnapshot> = decoded.into_iter().flatten().collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
@@ -480,10 +558,9 @@ mod tests {
 
     /// An index in the right format, tagged with something other than our key.
     fn forged(tag: [u8; TAG_BYTES], files: &[Arc<FileSnapshot>]) -> Vec<u8> {
-        let mut body = GzEncoder::new(Vec::new(), Compression::fast());
-        serde_json::to_writer(&mut body, files).unwrap();
+        let files: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
         let header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes(), &tag].concat();
-        [header, body.finish().unwrap()].concat()
+        [header, encode(&files).unwrap()].concat()
     }
 
     #[test]
@@ -546,15 +623,40 @@ mod tests {
 
     #[test]
     fn decompression_is_capped() {
-        let mut body = GzEncoder::new(Vec::new(), Compression::best());
-        body.write_all(b"[").unwrap();
-        body.write_all(&vec![b' '; 1 << 20]).unwrap();
-        body.write_all(b"]").unwrap();
-        let body = body.finish().unwrap();
-        assert!(body.len() < 4096);
+        let mut chunk = GzEncoder::new(Vec::new(), Compression::best());
+        chunk.write_all(b"[").unwrap();
+        chunk.write_all(&vec![b' '; 1 << 20]).unwrap();
+        chunk.write_all(b"]").unwrap();
+        let chunk = chunk.finish().unwrap();
+        assert!(chunk.len() < 4096);
+        let body = frame(std::slice::from_ref(&chunk));
         assert!(decode(&body, 2 << 20).unwrap().is_empty());
         let error = decode(&body, 1 << 16).unwrap_err().to_string();
         assert!(error.ends_with("larger than 65536 bytes"), "{error}");
+        // The limit holds for all chunks together.
+        let two = frame(&[chunk.clone(), chunk]);
+        let error = decode(&two, 3 << 19).unwrap_err().to_string();
+        assert!(error.contains("larger than"), "{error}");
+    }
+
+    #[test]
+    fn many_chunks_round_trip_and_a_damaged_table_is_refused() {
+        let files: Vec<Arc<FileSnapshot>> = (0..20)
+            .map(|i| snapshot(&format!("f{i:02}.go"), &"x".repeat(1 << 20)))
+            .collect();
+        let refs: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        assert_eq!(chunks(&refs).len(), 5);
+        let body = encode(&refs).unwrap();
+        let decoded = decode(&body, MAX_DECODED_BYTES).unwrap();
+        assert!(decoded.iter().eq(refs.iter().copied()));
+        for damaged in [
+            &body[..4],
+            &body[..body.len() - 1],
+            &[u64::MAX.to_le_bytes().as_slice(), &body[8..]].concat(),
+            &[body.as_slice(), b"extra"].concat(),
+        ] {
+            assert!(decode(damaged, MAX_DECODED_BYTES).is_err());
+        }
     }
 
     #[test]

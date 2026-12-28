@@ -12,6 +12,8 @@ use regex::Regex;
 
 use super::symbols::enclosing_symbol;
 use super::{in_scope, is_generated, normalize_language_filter, parallel_map, Indexer};
+use rayon::prelude::*;
+
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::is_test_path;
 use crate::util;
@@ -95,12 +97,16 @@ struct PreparedFile {
     lowered: String,
     /// In the order of `file.symbols`.
     symbols: Vec<PreparedSymbol>,
+    squashed_name: String,
+    is_test: bool,
+    is_generated: bool,
 }
 
 struct PreparedSymbol {
     lower: String,
     /// The identifier parts of the name, as written and stemmed.
     parts: HashSet<String>,
+    squashed: String,
 }
 
 impl PreparedFile {
@@ -114,6 +120,7 @@ impl PreparedFile {
             PreparedSymbol {
                 lower: symbol.name.to_lowercase(),
                 parts,
+                squashed: squash(&symbol.name),
             }
         });
         PreparedFile {
@@ -121,6 +128,9 @@ impl PreparedFile {
             lower_path: file.path.to_lowercase(),
             lowered: file.content.to_lowercase(),
             symbols: symbols.collect(),
+            squashed_name: squash(util::base(&file.path)),
+            is_test: is_test_path(&file.path),
+            is_generated: is_generated(&file.content),
         }
     }
 }
@@ -235,8 +245,8 @@ fn candidates<'a>(
         .collect()
 }
 
-fn ranked(
-    files: &[&PreparedFile],
+fn ranked<'a>(
+    files: &[&'a PreparedFile],
     query: &str,
     extra_terms: &[WeightedTerm],
     limit: usize,
@@ -273,8 +283,9 @@ fn ranked(
     let wants_tests = lower_query.contains("test");
     let wants_generated = lower_query.contains("generated");
 
-    let mut results: Vec<(SearchResult, &PreparedFile)> = Vec::new();
-    for (&prepared, file_hits) in files.iter().zip(&hits) {
+    let rank = |prepared: &'a PreparedFile,
+                file_hits: &[TermHit]|
+     -> Option<(SearchResult, &'a PreparedFile)> {
         let file = &prepared.file;
         let mut score = 0.0;
         let mut matched_weight = 0.0;
@@ -305,7 +316,7 @@ fn ranked(
             }
         }
         if score == 0.0 {
-            continue;
+            return None;
         }
         let coverage = if total_weight > 0.0 {
             (matched_weight / total_weight).min(1.0)
@@ -316,10 +327,10 @@ fn ranked(
         // buried by a file that merely mentions every term once.
         score *= 0.4 + 0.6 * coverage;
         score += phrase_bonus(prepared, &phrase, &pairs);
-        if !wants_tests && is_test_path(&file.path) {
+        if !wants_tests && prepared.is_test {
             score *= 0.8;
         }
-        if !wants_generated && is_generated(&file.content) {
+        if !wants_generated && prepared.is_generated {
             score *= 0.15;
         }
         let mut result = SearchResult {
@@ -330,14 +341,19 @@ fn ranked(
             ..SearchResult::default()
         };
         if named_symbol {
-            if let Some(symbol) = best_symbol(file, &terms) {
+            if let Some(symbol) = best_symbol(prepared, &terms) {
                 result.symbol = symbol.name.clone();
                 result.line = symbol.location.line;
                 result.best_match = format!("{} {}", symbol.kind, symbol.name);
             }
         }
-        results.push((result, prepared));
-    }
+        Some((result, prepared))
+    };
+    let mut results: Vec<(SearchResult, &PreparedFile)> = files
+        .par_iter()
+        .zip(&hits)
+        .filter_map(|(&prepared, file_hits)| rank(prepared, file_hits))
+        .collect();
 
     results.sort_by(|(a, _), (b, _)| by_score_then_path(a, b));
     results.truncate(limit);
@@ -872,19 +888,19 @@ fn symbol_density(count: usize) -> f64 {
 /// The definition whose name covers the most query weight, preferring exact
 /// names, so that "index project handler" points at handleIndexProject rather
 /// than indexedFile.
-fn best_symbol<'a>(file: &'a FileSnapshot, terms: &[Term]) -> Option<&'a Symbol> {
+fn best_symbol<'a>(prepared: &'a PreparedFile, terms: &[Term]) -> Option<&'a Symbol> {
     let texts: Vec<String> = terms.iter().map(|t| squash(&t.text)).collect();
     let mut best = None;
     let mut best_score = 0.0;
-    for symbol in &file.symbols {
-        let name = squash(&symbol.name);
+    for (symbol, known) in prepared.file.symbols.iter().zip(&prepared.symbols) {
+        let name = &known.squashed;
         let mut score = 0.0;
         for (term, text) in terms.iter().zip(&texts) {
             if text.is_empty() || !name.contains(text) {
                 continue;
             }
             score += term.weight;
-            if name == *text {
+            if name == text {
                 score += 1.0;
             }
         }
@@ -907,18 +923,11 @@ fn phrase_bonus(prepared: &PreparedFile, phrase: &str, pairs: &[String]) -> f64 
     if prepared.lowered.contains(phrase) {
         bonus += 3.0;
     }
-    let names: Vec<String> = prepared
-        .file
-        .symbols
-        .iter()
-        .map(|s| squash(&s.name))
-        .collect();
-    let file_name = squash(util::base(&prepared.file.path));
     for pair in pairs {
-        if names.iter().any(|name| name.contains(pair)) {
+        if prepared.symbols.iter().any(|s| s.squashed.contains(pair)) {
             bonus += 4.0;
         }
-        if file_name.contains(pair) {
+        if prepared.squashed_name.contains(pair) {
             bonus += 2.0;
         }
     }

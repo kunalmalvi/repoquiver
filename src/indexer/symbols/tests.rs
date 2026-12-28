@@ -233,3 +233,25 @@ fn bodies_and_enclosing_symbols() {
         .collect();
     assert_eq!(touched, ["A", "A.g"]);
 }
+
+/// The shortcut that avoids splitting names must not lose a match on parts.
+#[test]
+fn parts_and_stems_still_match() {
+    let (_root, index) = project(&[(
+        "a.py",
+        "def load_entries():\n    pass\ndef query_cache():\n    pass\n\
+         class Parser:\n    def run(self):\n        pass\n",
+    )]);
+    let find = |query: &str| -> Vec<String> {
+        let options = SymbolSearchOptions {
+            query: query.to_string(),
+            ..SymbolSearchOptions::default()
+        };
+        let found = index.find_symbols(&options);
+        found.iter().map(|m| m.symbol.qualified_name()).collect()
+    };
+    // "entry" is the stem of "entries", which the name does not contain.
+    assert_eq!(find("entry_load"), ["load_entries"]);
+    assert_eq!(find("queries_cache"), ["query_cache"]);
+    assert_eq!(find("run_parsers"), ["Parser.run"]);
+}

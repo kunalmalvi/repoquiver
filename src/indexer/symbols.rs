@@ -13,6 +13,8 @@ use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem}
 use super::{
     dependents_unknown, in_scope, normalize_language_filter, parallel_map, Indexer, RelatedResult,
 };
+use rayon::prelude::*;
+
 use crate::git::LineRange;
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::{blank_spans, is_test_path};
@@ -161,40 +163,47 @@ impl Indexer {
         let wanted = NameQuery::new(name);
 
         let snapshot = self.snapshot();
-        let mut matches: Vec<(f64, &FileSnapshot, &Symbol)> = Vec::new();
-        for file in &snapshot.files {
-            if !in_scope(&file.path, &scope) || (!language.is_empty() && file.language != language)
-            {
-                continue;
-            }
-            let test_penalty = if is_test_path(&file.path) { 0.85 } else { 1.0 };
-            for symbol in &file.symbols {
-                if (options.exported_only && !symbol.exported)
-                    || (!kind.is_empty() && !matches_kind(&symbol.kind, &kind))
+        let found: Vec<_> = snapshot
+            .files
+            .par_iter()
+            .map(|file| {
+                let mut matches: Vec<(f64, &Arc<FileSnapshot>, &Symbol)> = Vec::new();
+                if !in_scope(&file.path, &scope)
+                    || (!language.is_empty() && file.language != language)
                 {
-                    continue;
+                    return matches;
                 }
-                let lower_parent = symbol.parent.to_lowercase();
-                if !parent.is_empty()
-                    && (lower_parent.is_empty()
-                        || (!lower_parent.contains(&parent)
-                            && squash(&lower_parent) != squash(&parent)))
-                {
-                    continue;
+                let test_penalty = if is_test_path(&file.path) { 0.85 } else { 1.0 };
+                for symbol in &file.symbols {
+                    if (options.exported_only && !symbol.exported)
+                        || (!kind.is_empty() && !matches_kind(&symbol.kind, &kind))
+                    {
+                        continue;
+                    }
+                    let lower_parent = symbol.parent.to_lowercase();
+                    if !parent.is_empty()
+                        && (lower_parent.is_empty()
+                            || (!lower_parent.contains(&parent)
+                                && squash(&lower_parent) != squash(&parent)))
+                    {
+                        continue;
+                    }
+                    let mut score = wanted.score(symbol);
+                    if score <= 0.0 {
+                        continue;
+                    }
+                    if !parent.is_empty() && lower_parent == parent {
+                        score += 40.0;
+                    }
+                    if symbol.exported {
+                        score += 3.0;
+                    }
+                    matches.push((score * test_penalty, file, symbol));
                 }
-                let mut score = wanted.score(symbol);
-                if score <= 0.0 {
-                    continue;
-                }
-                if !parent.is_empty() && lower_parent == parent {
-                    score += 40.0;
-                }
-                if symbol.exported {
-                    score += 3.0;
-                }
-                matches.push((score * test_penalty, file, symbol));
-            }
-        }
+                matches
+            })
+            .collect();
+        let mut matches: Vec<_> = found.into_iter().flatten().collect();
         matches.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
                 .then_with(|| a.1.path.cmp(&b.1.path))
@@ -471,6 +480,8 @@ struct NameQuery<'a> {
     lower: String,
     squashed: String,
     parts: Vec<String>,
+    /// A name can only share a part with the query if it contains one of these.
+    needles: Vec<String>,
 }
 
 impl<'a> NameQuery<'a> {
@@ -479,6 +490,7 @@ impl<'a> NameQuery<'a> {
             raw,
             lower: raw.to_lowercase(),
             squashed: squash(raw),
+            needles: needles(&identifier_parts(raw)),
             parts: identifier_parts(raw),
         }
     }
@@ -508,8 +520,16 @@ impl<'a> NameQuery<'a> {
         if self.parts.is_empty() {
             return 0.0;
         }
+        // Splitting every name into parts would dominate the search.
+        let qualified = symbol.qualified_name();
+        if qualified.is_ascii() {
+            let qualified = qualified.to_ascii_lowercase();
+            if !self.needles.iter().any(|n| qualified.contains(n.as_str())) {
+                return 0.0;
+            }
+        }
         let mut known = HashSet::new();
-        for part in identifier_parts(&symbol.qualified_name()) {
+        for part in identifier_parts(&qualified) {
             known.insert(stem(&part));
             known.insert(part);
         }
@@ -527,6 +547,22 @@ impl<'a> NameQuery<'a> {
             0.0
         }
     }
+}
+
+/// The texts one of which an ASCII name must contain for one of its parts, or
+/// that part's stem, to equal a query part or its stem. A stem is a prefix of
+/// its word, except that "ies" becomes "y".
+fn needles(parts: &[String]) -> Vec<String> {
+    let mut needles = Vec::new();
+    for part in parts {
+        for needle in [part.clone(), stem(part)] {
+            if let Some(root) = needle.strip_suffix('y') {
+                needles.push(format!("{root}ies"));
+            }
+            needles.push(needle);
+        }
+    }
+    needles
 }
 
 /// Whether a symbol kind answers to a lower-case kind filter.
