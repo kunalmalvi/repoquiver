@@ -21,7 +21,8 @@ use crate::datadir::files::{
 use crate::util;
 
 const FILE_VERSION: i64 = 1;
-const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Waiters are not served in turn, so this covers many writers on a slow disk.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 /// A lock file older than this was left by a crashed process.
 const STALE_LOCK: Duration = Duration::from_secs(15);
 
@@ -282,7 +283,7 @@ impl Index {
                     io_message(&error)
                 );
             }
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 

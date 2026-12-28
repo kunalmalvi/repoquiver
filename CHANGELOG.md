@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Language servers no longer receive environment variables whose names mark them as credentials.
 
 ### Fixed
+- Saving project history could time out on a slow disk when several sessions wrote at once.
 - SQL declarations are found when they span lines, share a line, or use MySQL `DEFINER`, Oracle packages, templated schema names and other dialect forms. Added: domains, sequences, schemas, synonyms, packages and events. Routines end at their `END`.
 - Token estimates were off by 12% on average and by more than 40% on TOML and dense JSON. They are now within about 5% on average of common tokenizers on source code.
 
