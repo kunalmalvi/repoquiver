@@ -332,7 +332,7 @@ fn error_count(root: Node) -> usize {
 /// positions. `content` must be the CRLF-normalized source.
 pub fn blank_spans(content: &str, spans: &[u32]) -> String {
     let mut out = content.as_bytes().to_vec();
-    for pair in spans.chunks_exact(2) {
+    for pair in spans.as_chunks::<2>().0 {
         let end = (pair[1] as usize).min(out.len());
         for byte in out.iter_mut().take(end).skip(pair[0] as usize) {
             if *byte != b'\n' {

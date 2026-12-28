@@ -375,7 +375,12 @@ pub(super) fn add_spans(spans: &mut Vec<u32>, more: &[(usize, usize)]) {
     if more.is_empty() {
         return;
     }
-    let mut pairs: Vec<(u32, u32)> = spans.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    let mut pairs: Vec<(u32, u32)> = spans
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| (p[0], p[1]))
+        .collect();
     pairs.extend(more.iter().map(|&(a, b)| (a as u32, b as u32)));
     pairs.sort_unstable();
     *spans = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
