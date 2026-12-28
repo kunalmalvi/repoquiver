@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Range, Tree, TreeCursor};
@@ -201,12 +202,19 @@ pub(super) fn end_line(node: Node) -> usize {
 
 /// All direct children, named and anonymous.
 pub(super) fn children(node: Node<'_>) -> Vec<Node<'_>> {
+    // Most nodes are leaves, for which a cursor would be allocated in vain.
+    if node.child_count() == 0 {
+        return Vec::new();
+    }
     let mut cursor = node.walk();
     node.children(&mut cursor).collect()
 }
 
 /// The named direct children.
 pub(super) fn named(node: Node<'_>) -> Vec<Node<'_>> {
+    if node.named_child_count() == 0 {
+        return Vec::new();
+    }
     let mut cursor = node.walk();
     node.named_children(&mut cursor).collect()
 }
@@ -382,21 +390,31 @@ fn unterminated_line(source: &Source, node: Node, inside: &Quoted) -> Option<usi
 /// Start and end byte offsets, in pairs and in order, of the comments and
 /// literal text in the tree.
 pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
-    let kinds = non_code_kinds(source.lang);
+    let classes = node_classes(source.lang);
     let mut spans = Vec::new();
     // Kotlin splits "$name" into a "$" fragment followed by a fragment that
     // starts with the name.
     let mut dollar_end = None;
     let mut quoted = Quoted::default();
     traverse(root, |node| {
-        match node.kind() {
-            "string" if node.is_named() => quoted.plain = node.end_byte(),
+        // By number: reading the name of every node of a tree costs as much as
+        // the rest of the walk.
+        let class = classes
+            .get(usize::from(node.kind_id()))
+            .copied()
+            .unwrap_or_default();
+        match class {
+            NodeClass::Code => return true,
+            NodeClass::String => {
+                quoted.plain = node.end_byte();
+                return true;
+            }
             // Templates nest, so the outermost end still counts after an inner one.
-            "template_string" => quoted.template = quoted.template.max(node.end_byte()),
-            _ => {}
-        }
-        if !node.is_named() || !kinds.contains(&node.kind()) {
-            return true;
+            NodeClass::TemplateString => {
+                quoted.template = quoted.template.max(node.end_byte());
+                return true;
+            }
+            NodeClass::NonCode => {}
         }
         let (mut start, mut end) = (node.start_byte(), node.end_byte());
         if let Some(line) = unterminated_line(source, node, &quoted) {
@@ -417,6 +435,40 @@ pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
         false
     });
     spans
+}
+
+/// What a kind of node means to `non_code_spans`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum NodeClass {
+    #[default]
+    Code,
+    NonCode,
+    /// A quoted string, which holds `NonCode` nodes.
+    String,
+    TemplateString,
+}
+
+/// The class of each node kind of a grammar, by kind number.
+fn node_classes(lang: Lang) -> &'static [NodeClass] {
+    static CLASSES: [OnceLock<Vec<NodeClass>>; Lang::COUNT] =
+        [const { OnceLock::new() }; Lang::COUNT];
+    CLASSES[lang as usize].get_or_init(|| {
+        let grammar = lang.grammar();
+        let kinds = non_code_kinds(lang);
+        (0..grammar.node_kind_count())
+            .map(|id| {
+                let id = id as u16;
+                let named = grammar.node_kind_is_named(id);
+                match grammar.node_kind_for_id(id).unwrap_or_default() {
+                    // Protobuf's "string" is the literal itself.
+                    kind if named && kinds.contains(&kind) => NodeClass::NonCode,
+                    "string" if named => NodeClass::String,
+                    "template_string" => NodeClass::TemplateString,
+                    _ => NodeClass::Code,
+                }
+            })
+            .collect()
+    })
 }
 
 /// Merges further ranges into ordered `spans`; none overlaps them.

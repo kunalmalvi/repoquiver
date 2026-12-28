@@ -126,7 +126,7 @@ Flags override environment variables, which override the YAML file given by `--c
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
 | `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 40 |
 | `--verbose` | `VERBOSE` | `verbose` | `false` | Debug logging to stderr |
-| — | `WORKERS` | `workers` | `4` | Parser threads (1–64) |
+| — | `WORKERS` | `workers` | CPU count, at most `8` | Parser threads (1–64) |
 | — | `HISTORY_DIR` | `history_dir` | user config directory | Cross-project history |
 | `--config` | `CONFIG_PATH` | — | — | YAML config file |
 

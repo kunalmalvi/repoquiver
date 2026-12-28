@@ -240,7 +240,7 @@ fn encode(files: &[&FileSnapshot]) -> Result<Vec<u8>> {
     let compressed = chunks(files)
         .into_par_iter()
         .map(|chunk| {
-            let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::new(4)));
             serde_json::to_writer(&mut out, chunk)?;
             Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
         })

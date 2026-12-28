@@ -260,7 +260,11 @@ impl Indexer {
                 .filter(|c| *c != Component::CurDir)
                 .collect()
         });
-        let workers = if workers == 0 { 4 } else { workers };
+        let workers = if workers == 0 {
+            crate::config::default_workers()
+        } else {
+            workers
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .stack_size(SCAN_STACK_SIZE)
