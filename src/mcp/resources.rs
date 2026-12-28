@@ -85,7 +85,7 @@ fn audit(runtime: &Runtime) -> Result<String, String> {
     let (mut security, mut quality, mut style) = (0, 0, 0);
     let scanned = index.files(250);
     for file in &scanned {
-        for m in PatternDetector::new().analyze_file(&file.content) {
+        for m in PatternDetector::new().analyze_source(&file.path, &file.content) {
             match m.category {
                 "security" => security += 1,
                 "quality" => quality += 1,

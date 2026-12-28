@@ -2,9 +2,11 @@
 //! summaries, and context advice. Everything here is lexical.
 
 mod advisor;
+mod calls;
 mod lines;
 mod pattern;
 mod refactor;
+mod secrets;
 mod semantic;
 mod summarizer;
 

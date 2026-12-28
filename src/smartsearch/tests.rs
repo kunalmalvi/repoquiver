@@ -447,3 +447,129 @@ fn advisor_suggests_and_ranks_files() {
         [files[0].clone()]
     );
 }
+
+fn found_lines(path: &str, source: &str, pattern: &str) -> Vec<usize> {
+    PatternDetector::new()
+        .analyze_source(path, source)
+        .into_iter()
+        .filter(|m| m.pattern == pattern)
+        .map(|m| m.line)
+        .collect()
+}
+
+#[test]
+fn short_hardcoded_passwords_are_found_and_redacted() {
+    for (line, secret) in [
+        ("password = 'SuperSecret123!'", "SuperSecret123!"),
+        ("DB_PASSWORD = 'hunter2hunter2'", "hunter2hunter2"),
+        (r#"const password = "P@ssw0rd";"#, "P@ssw0rd"),
+        (r#"  "password": "s3cr3t!","#, "s3cr3t!"),
+        (r#"config["password"] = "admin123""#, "admin123"),
+        (r#"var dbPwd string = "qwe123""#, "qwe123"),
+        (r#"adminPwd := "letmein!""#, "letmein!"),
+        ("secret: str = 'abc123def'", "abc123def"),
+        ("'passwd' => 'Tr0ub4dor',", "Tr0ub4dor"),
+        (r#"if password == "zx81spectrum" {"#, "zx81spectrum"),
+        (r#"String apiKey = "a1b2c3d4";"#, "a1b2c3d4"),
+        (r#"client_secret=b"k3yk3yk3y""#, "k3yk3yk3y"),
+        ("token = 'deadbeef42'", "deadbeef42"),
+        ("const password = `Passw0rd1`", "Passw0rd1"),
+        ("stripe = 'sk_live_4eC39HqLyjWZ'", "sk_live_4eC39HqLyjWZ"),
+    ] {
+        let got = findings(line, "HardcodedSecret");
+        assert_eq!(got.len(), 1, "{line}");
+        assert!(!got[0].content.contains(secret), "{}", got[0].content);
+        assert!(got[0].content.contains("[REDACTED"), "{}", got[0].content);
+    }
+}
+
+#[test]
+fn placeholders_references_and_labels_are_not_secrets() {
+    for line in [
+        r#"password = "changeme""#,
+        r#"password = "<password>""#,
+        r#"password = "your_password1""#,
+        r#"password = "xxxxxxxx""#,
+        r#"password = "********""#,
+        r#"password = "test1234""#,
+        r#"password = os.environ["DB_PASSWORD"]"#,
+        r#"const password = process.env.PASSWORD_2;"#,
+        r#"password = "${DB_PASSWORD}""#,
+        r#"password = "$DB_PASSWORD1""#,
+        r#"password = "%(password)s""#,
+        r#"password = "DB_PASSWORD_2""#,
+        r#"password = "env:DB_PASS_1""#,
+        "password: str",
+        "password: string;",
+        r#"password: "string","#,
+        r#"password = "password""#,
+        r#"<input autocomplete="current-password" type="password">"#,
+        r#"const password = "new-password";"#,
+        r#"const password = "confirmPassword";"#,
+        r#""password": "Passwort","#,
+        r##"const password = "#password";"##,
+        r#"const password = ".password-field";"#,
+        r#"reset_password = "/users/reset/2""#,
+        r#"forgot_password = "ws://h/r?v=2""#,
+        r#"'password' => 'required|string|min:8',"#,
+        r#"password = "auth.pwd.v2""#,
+        r#"password_field = "user_passwd_1""#,
+        r#"token_type = "oauth2""#,
+        r#"secret = "sha256""#,
+        r#"const token = "ident";"#,
+        r#"eos_token = "</s>""#,
+        r#"pad_token = "[PAD]""#,
+        r#"token = "v1beta""#,
+        r#"password = """#,
+        r#"label := "Enter your password:""#,
+    ] {
+        assert_eq!(findings(line, "HardcodedSecret"), [], "{line}");
+    }
+}
+
+#[test]
+fn shell_commands_built_from_parts_are_found() {
+    let js = "const { exec, execSync: run } = require('child_process');\nfunction f(h) {\n  exec('ping ' + h);\n  run(`ls ${h}`, { cwd: h });\n  exec('echo a+b');\n  exec('ls ' + '-l', done);\n  /x/.exec(h + 'y');\n  regex.exec(`${h}`);\n  exec(\n    `ping ${h}`,\n  );\n}\n";
+    assert_eq!(found_lines("a.js", js, "CommandInjection"), [3, 4, 9]);
+    let module = "import * as cp from 'node:child_process';\ncp.exec('rm ' + dir);\ncp.execFile('rm', [dir + 'x']);\nrequire('child_process').exec(`rm ${dir}`);\n";
+    assert_eq!(found_lines("a.ts", module, "CommandInjection"), [2, 4]);
+    let python = "import subprocess\nsubprocess.check_output(c, shell=True)\nsubprocess.run(cmd.format(x), shell=True)\nsubprocess.check_call(\n    c,\n    shell=True,\n)\ncheck_output(c, shell = True)\nsubprocess.getoutput('ls ' + d)\nsubprocess.check_output(['ls', d])\nsubprocess.run(c, shell=False)\n";
+    assert_eq!(
+        found_lines("b.py", python, "CommandInjection"),
+        [2, 3, 4, 8, 9]
+    );
+}
+
+#[test]
+fn empty_catch_blocks_over_several_lines_are_found() {
+    let source = "try { g(); } catch (e) {\n  }\ntry {\n} catch {\n\n}\ncatch (Exception e)\n{\n}\ntry {\n} catch (e) {\n  // missing files are fine\n}\ntry {\n} catch (e) { // ignored\n}\ntry {\n} catch (e) {\n  log(e);\n}\np.catch((e) => {\n});\ntry { a() } catch {}\n";
+    assert_eq!(found_lines("a.js", source, "EmptyCatch"), [1, 4, 7, 23]);
+}
+
+#[test]
+fn unsafe_c_functions_are_found_in_c_only() {
+    let c = "#include <stdio.h>\n#include <string.h>\nvoid f(char *s) {\n  char b[8];\n  gets(b);\n  strcpy(b, s);\n  printf(s);\n  fprintf(stderr, s);\n  std::strcat(b, s);\n}\n";
+    for path in ["c.c", "c.hpp", ""] {
+        assert_eq!(found_lines(path, c, "BufferOverflow"), [5, 6, 9], "{path}");
+        assert_eq!(found_lines(path, c, "FormatString"), [7, 8], "{path}");
+    }
+    let safe = "#include <stdio.h>\nchar *gets(char *s);\nvoid f(void) {\n  fgets(b, 8, stdin);\n  strcpy(b, \"ok\");\n  obj->strcpy(b, s);\n  printf(\"%s\", s);\n  printf(USAGE);\n  snprintf(b, 8, fmt, s);\n  // gets(b)\n  puts(\"printf(s)\");\n}\n";
+    assert_eq!(found_lines("c.c", safe, "BufferOverflow"), [0; 0]);
+    assert_eq!(found_lines("c.c", safe, "FormatString"), [0; 0]);
+    assert_eq!(
+        found_lines("a.rb", "name = gets()\n", "BufferOverflow"),
+        [0; 0]
+    );
+    assert_eq!(
+        found_lines("a.go", "printf(message)\n", "FormatString"),
+        [0; 0]
+    );
+}
+
+#[test]
+fn returned_resources_and_non_security_hashes_are_not_flagged() {
+    let go = "func open(p string) (*os.File, error) {\n\treturn os.Open(p)\n}\n\nfunc create(p string) (*os.File, error) {\n\tf, err := os.Create(p)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn f, nil\n}\n\nfunc store(p string) (*Store, error) {\n\tdb, err := sql.Open(\"x\", p)\n\treturn &Store{db: db}, err\n}\n\nfunc size(p string) int64 {\n\tf, _ := os.Open(p)\n\treturn sizeOf(f)\n}\n";
+    assert_eq!(found_lines("d.go", go, "UnclosedResource"), [19]);
+    let python = "a = hashlib.md5(b, usedforsecurity=False)\nb = hashlib.sha1(\n    data,\n    usedforsecurity=False,\n)\nc = hashlib.md5(b)\nd = hashlib.md5(b, usedforsecurity=True)\ne = hashlib.md5(x, usedforsecurity=False) + hashlib.md5(y)\n";
+    assert_eq!(found_lines("h.py", python, "WeakCrypto"), [6, 7, 8]);
+}

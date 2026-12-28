@@ -9,7 +9,7 @@ use super::lines::{
     brace_delta, classify_comment_line, detect_deep_nesting, indentation, is_brace_function,
     is_python_function, python_body_end, strip_strings_and_comment,
 };
-use super::re2;
+use super::{calls, re2, secrets};
 
 macro_rules! patterns {
     ($($name:ident = $pattern:expr;)*) => {
@@ -59,6 +59,7 @@ patterns! {
         "(?i)(",
         r#"(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"][^'"\s]{16,}['"]"#,
         "|AKIA[0-9A-Z]{16}",
+        r"|\b[sr]k_live_[0-9A-Za-z]{10,}",
         "|gh[pousr]_[A-Za-z0-9]{20,}",
         "|xox[baprs]-[0-9A-Za-z-]{10,}",
         "|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
@@ -66,7 +67,7 @@ patterns! {
     );
     CREDENTIAL_NAME = r#"(?i)(api[_-]?key|secret|passw(or)?d|token|private[_-]?key)\w*['"]?\s*(:=|=>|[=:])\s*['"]"#;
 
-    SECRET_TOKEN = r"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)";
+    SECRET_TOKEN = r"(AKIA[0-9A-Z]{16}|\b[sr]k_live_[0-9A-Za-z]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)";
     SECRET_QUOTED = r#"([=:]>?\s*)(['"])([^'"\s]{8,})(['"])"#;
 }
 
@@ -111,7 +112,7 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         },
         rule(
             "EmptyCatch",
-            r"(?i)(catch\s*\([^)]*\)\s*\{\s*\}|except(\s+[A-Za-z0-9_.,\s]+)?\s*:\s*pass\b)",
+            r"(?i)(catch\s*\([^)]*\)\s*\{\s*\}|\bcatch\s*\{\s*\}|except(\s+[A-Za-z0-9_.,\s]+)?\s*:\s*pass\b)",
             "warning",
             "quality",
         ),
@@ -120,14 +121,15 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
             regex: SQL_STRUCTURE.clone(),
             ..rule("SQLInjection", "", "warning", "security")
         },
+        // Calls that need more than one line's text are in `calls`.
         rule(
             "CommandInjection",
             concat!(
                 "(?i)(",
                 r#"exec\.Command\s*\(\s*"(?:sh|bash|cmd)"\s*,\s*"(?:-c|/c)""#,
                 r"|os\.system\s*\([^)]*(\+|\{|%)",
-                r"|subprocess\.(?:run|Popen|call)\s*\([^)]*shell\s*=\s*True",
-                r"|child_process\.exec\s*\([^)]*(\+|\$\{)",
+                r"|subprocess\.get(?:status)?output\s*\([^)]*(\+|\{|%)",
+                r"|child_process\.exec(?:Sync)?\s*\([^)]*(\+|\$\{)",
                 ")"
             ),
             "warning",
@@ -171,10 +173,18 @@ impl PatternDetector {
 
     /// Findings ordered by line, then pattern name.
     pub fn analyze_file(&self, content: &str) -> Vec<PatternMatch> {
+        self.analyze_source("", content)
+    }
+
+    /// [`PatternDetector::analyze_file`] for a file of known path, whose
+    /// extension says which language's rules apply.
+    pub fn analyze_source(&self, path: &str, content: &str) -> Vec<PatternMatch> {
         let normalized = content.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
         let mut matches = Vec::new();
         let mut in_block_comment = false;
+        let c_source = calls::is_c_source(path, &lines);
+        let shell = calls::ShellCalls::read(&normalized);
 
         for (index, &line) in lines.iter().enumerate() {
             let number = index + 1;
@@ -182,6 +192,12 @@ impl PatternDetector {
             let (comment_only, next_block) = classify_comment_line(trimmed, in_block_comment);
             in_block_comment = next_block;
             let stripped = strip_strings_and_comment(line);
+            let secrets = if comment_only {
+                Vec::new()
+            } else {
+                secrets::named_secrets(line)
+            };
+            let mut command_injection = false;
             let mut report = |pattern, severity, category, content| {
                 matches.push(PatternMatch {
                     pattern,
@@ -203,12 +219,19 @@ impl PatternDetector {
                 } else {
                     line
                 };
-                if !rule.regex.is_match(target)
-                    || rule.name == "HardcodedSecret" && SECRET_PLACEHOLDER.is_match(line)
+                let found = if rule.name == "HardcodedSecret" {
+                    !secrets.is_empty()
+                        || rule.regex.is_match(target) && !SECRET_PLACEHOLDER.is_match(line)
+                } else {
+                    rule.regex.is_match(target)
+                };
+                if !found
                     || rule.name == "SQLInjection" && !SQL_DYNAMIC.is_match(line)
+                    || rule.name == "WeakCrypto" && calls::not_for_security(&lines, index)
                 {
                     continue;
                 }
+                command_injection |= rule.name == "CommandInjection";
                 report(
                     rule.name,
                     rule.severity,
@@ -219,6 +242,30 @@ impl PatternDetector {
 
             if comment_only {
                 continue;
+            }
+            if !command_injection && shell.is_injection(&lines, index) {
+                report(
+                    "CommandInjection",
+                    "warning",
+                    "security",
+                    safe_snippet(trimmed),
+                );
+            }
+            if c_source {
+                if calls::is_unbounded_copy(&stripped) {
+                    report(
+                        "BufferOverflow",
+                        "warning",
+                        "security",
+                        safe_snippet(trimmed),
+                    );
+                }
+                if calls::is_variable_format(&stripped) {
+                    report("FormatString", "warning", "security", safe_snippet(trimmed));
+                }
+            }
+            if calls::opens_empty_catch(&lines, index) {
+                report("EmptyCatch", "warning", "quality", safe_snippet(trimmed));
             }
             if EXCEPT_HEADER.is_match(trimmed) && only_pass_body(&lines, index) {
                 report("EmptyCatch", "warning", "quality", safe_snippet(trimmed));
@@ -506,12 +553,13 @@ fn trailing_comment(line: &str) -> &str {
 
 fn is_unclosed_resource(lines: &[&str], index: usize) -> bool {
     let line = lines[index].trim();
-    if !RESOURCE_OPEN.is_match(line) || line.contains("defer ") {
+    // What is returned is the caller's to close.
+    if !RESOURCE_OPEN.is_match(line) || line.contains("defer ") || line.starts_with("return ") {
         return false;
     }
-    let close = ASSIGNMENT_VAR
-        .captures(line)
-        .map(|captures| format!("{}.Close(", &captures[1]));
+    let captures = ASSIGNMENT_VAR.captures(line);
+    let name = captures.as_ref().map(|captures| &captures[1]);
+    let close = name.map(|name| format!("{name}.Close("));
     let end = (index + 12).min(lines.len());
     !lines[index + 1..end].iter().any(|following| {
         // Trimmed, so a line ending in "defer" does not count.
@@ -520,11 +568,27 @@ fn is_unclosed_resource(lines: &[&str], index: usize) -> bool {
             .as_ref()
             .is_some_and(|close| following.contains(close))
             || following.contains("defer ") && following.contains(".Close(")
+            || name.is_some_and(|name| hands_over(following, name))
+    })
+}
+
+/// Whether a line returns the variable itself, alone or in a struct.
+fn hands_over(line: &str, name: &str) -> bool {
+    line.strip_prefix("return ").is_some_and(|values| {
+        values
+            .split([',', '{', '}'])
+            .map(|value| value.rsplit(':').next().unwrap_or(value))
+            .any(|value| value.trim().trim_start_matches('&') == name)
     })
 }
 
 /// A source line as it may be echoed in a result.
 fn safe_snippet(line: &str) -> String {
+    let named = secrets::named_secrets(line);
+    if !named.is_empty() {
+        let masked = secrets::mask(line, &named);
+        return redact_quoted(&SECRET_TOKEN.replace_all(&masked, "[REDACTED]"));
+    }
     if HARDCODED_SECRET.is_match(line) {
         return redact_secret_line(line);
     }

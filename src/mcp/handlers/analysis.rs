@@ -175,7 +175,7 @@ pub(crate) fn analyze_code(runtime: &Runtime, args: &Args) -> ToolResult {
     }
     if args::flag(args, "include_patterns", true) {
         out.push_str(&format_matches(
-            &PatternDetector::new().analyze_file(&content),
+            &PatternDetector::new().analyze_source(&relative, &content),
         ));
         let refactoring = RefactoringDetector::new();
         out.push('\n');
@@ -279,7 +279,7 @@ pub(crate) fn detect_patterns(runtime: &Runtime, args: &Args) -> ToolResult {
             "category must be one of: all, security, quality, style, maintainability",
         );
     }
-    let mut matches = PatternDetector::new().analyze_file(&content);
+    let mut matches = PatternDetector::new().analyze_source(&relative, &content);
     if category != "all" {
         matches.retain(|m| m.category == category);
     }
