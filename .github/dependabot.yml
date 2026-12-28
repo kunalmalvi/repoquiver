@@ -1,12 +1,8 @@
 version: 2
 updates:
-  - package-ecosystem: "gomod"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-
-  - package-ecosystem: "bun"
+  # A dependency update also needs THIRD_PARTY_NOTICES.md regenerated:
+  # python3 scripts/third-party-notices.py
+  - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"

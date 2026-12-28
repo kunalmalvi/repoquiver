@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a bug in the RepoQuiver MCP server or CLI
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: What you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and platform
+      description: Output of `repoquiver --version`, your OS and CPU, and how you installed it.
+      placeholder: "repoquiver 2.0.0, macOS arm64, release binary"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `repoquiver doctor --project /path/to/repo`
+        2. Call the tool `...` with `...`
+        3. See the error
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `repoquiver doctor --json`
+      description: Remove private paths first.
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      description: stderr of the server run with `--verbose`, if relevant. Remove anything private.
+      render: text
