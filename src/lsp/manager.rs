@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use url::Url;
 
-use super::client::{lock, CallError, Client, Limits, Readiness};
+use super::client::{lock, CallError, Client, Killer, Limits, Readiness};
 use super::mirror::{Change, Mirror, Scratch};
 use super::project::{relative_within, Project};
 use super::servers::{language_id, server_for, Refresh, ServerSpec, Workspace, SERVERS};
@@ -30,6 +30,10 @@ const MAX_HELD_FILES: usize = 200;
 /// Servers that have not been asked anything for this long are stopped; they
 /// can hold gigabytes.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// A server that had this long to answer a request and did not is taken to be
+/// hung. One cut off sooner, by a caller's short deadline, is kept.
+const HUNG_AFTER: Duration = Duration::from_secs(10);
 
 /// A running server. Fields are dropped in order: the server is stopped before
 /// the directories it works in are removed.
@@ -70,6 +74,9 @@ struct State {
     /// In the order of `SERVERS`.
     slots: Vec<Mutex<Slot>>,
     closed: AtomicBool,
+    /// Every server process started, so that shutdown can reach one whose slot
+    /// is held by a query.
+    processes: Mutex<Vec<Killer>>,
 }
 
 impl State {
@@ -95,6 +102,8 @@ pub struct Manager {
     /// Stops the idle reaper when dropped.
     reaper: Mutex<Option<mpsc::Sender<()>>>,
     idle_timeout: Duration,
+    /// [`HUNG_AFTER`], which tests shorten.
+    pub(super) patience: Duration,
 }
 
 impl Manager {
@@ -120,9 +129,11 @@ impl Manager {
                 project,
                 slots,
                 closed: AtomicBool::new(false),
+                processes: Mutex::default(),
             }),
             reaper: Mutex::new(None),
             idle_timeout,
+            patience: HUNG_AFTER,
         }
     }
 
@@ -136,6 +147,15 @@ impl Manager {
             }
         }
         (ready, missing)
+    }
+
+    /// Makes queries in progress fail now and refuses new ones. Does not wait;
+    /// follow with [`Manager::close`].
+    pub fn interrupt(&self) {
+        self.state.closed.store(true, Ordering::SeqCst);
+        for process in lock(&self.state.processes).iter() {
+            process.kill();
+        }
     }
 
     /// Stops every server. Waits for queries in progress.
@@ -253,6 +273,14 @@ impl Manager {
                     bail!(failure);
                 }
             };
+        {
+            let mut processes = lock(&self.state.processes);
+            processes.retain(Killer::running);
+            processes.push(client.killer());
+        }
+        if self.state.closed.load(Ordering::SeqCst) {
+            bail!("language servers are shut down"); // dropping the client stops it
+        }
         let params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
@@ -495,7 +523,12 @@ impl ReferenceProvider for Manager {
             );
         };
         let spec = &SERVERS[index];
-        let mut slot = lock(&self.state.slots[index]);
+        let Some(mut slot) = lock_until(&self.state.slots[index], deadline) else {
+            bail!(
+                "{} is busy with another query: context deadline exceeded",
+                spec.name
+            );
+        };
         if self.state.closed.load(Ordering::SeqCst) {
             bail!("language servers are shut down");
         }
@@ -537,8 +570,11 @@ impl ReferenceProvider for Manager {
                 .settle(spec.quiet, session.need, deadline)
                 .map_err(|e| anyhow!(e))
                 .and_then(|()| {
+                    let asked = Instant::now();
                     let found = self.query(&session.client, &uri, at, &source, deadline);
-                    hung = found.is_err() && Instant::now() >= deadline;
+                    hung = found.is_err()
+                        && Instant::now() >= deadline
+                        && asked.elapsed() >= self.patience;
                     found
                 });
             if !held {
@@ -564,6 +600,20 @@ impl ReferenceProvider for Manager {
 impl Drop for Manager {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Locks `mutex`, giving up at `deadline`.
+fn lock_until<T>(mutex: &Mutex<T>, deadline: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                thread::sleep(left.min(Duration::from_millis(10)));
+            }
+        }
     }
 }
 

@@ -1,1 +1,667 @@
-fn main() {}
+//! `repoquiver` is a Model Context Protocol server that gives AI coding
+//! assistants an always-current index of a codebase. It speaks MCP over stdin
+//! and stdout and logs to stderr. Its subcommands (`init`, `uninstall`, `sync`,
+//! `doctor`) set up AI harnesses and run post-edit hooks.
+
+mod flags;
+
+use std::io::{self, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+
+use anyhow::{anyhow, Result};
+use crossbeam_channel::{unbounded, Receiver};
+use repoquiver::config::{parse_refresh_interval, Config};
+use repoquiver::harness;
+use repoquiver::lsp;
+use repoquiver::mcp::{self, Args, Runtime};
+use repoquiver::watcher::FileWatcher;
+use repoquiver::{log_info, log_warn};
+use serde_json::{json, Value};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+
+use flags::{flag, text, FlagSet, Parsed, Spec, Stop};
+
+const VERSION: &str = mcp::VERSION;
+
+fn out(message: impl std::fmt::Display) {
+    // Not println!, which panics when the reader has gone away.
+    let _ = writeln!(io::stdout(), "{message}");
+}
+
+fn err(message: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "{message}");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    std::process::exit(run(&args));
+}
+
+fn run(args: &[String]) -> i32 {
+    let rest = args.get(1..).unwrap_or_default();
+    match args.first().map(String::as_str) {
+        Some("init") => init(rest),
+        Some("uninstall") => uninstall(rest),
+        Some("sync") => sync(rest),
+        Some("doctor") => doctor(rest),
+        Some("serve") => serve(rest),
+        _ => serve(args),
+    }
+}
+
+/// Parses a subcommand's flags, or says what to exit with.
+fn parse(command: &'static str, specs: &'static [Spec], args: &[String]) -> Result<Parsed, i32> {
+    let set = FlagSet { specs };
+    set.parse(args).map_err(|stop| {
+        let usage = format!("Usage of repoquiver {command}:\n{}", set.defaults());
+        match stop {
+            Stop::Help => {
+                let _ = write!(io::stderr(), "{usage}");
+                0
+            }
+            Stop::Invalid { message, .. } => {
+                let _ = write!(io::stderr(), "{message}\n{usage}");
+                2
+            }
+        }
+    })
+}
+
+const SERVE_FLAGS: &[Spec] = &[
+    text("config", "", "YAML config file (overrides CONFIG_PATH)"),
+    flag("list-tools", false, "print the tool names and exit"),
+    flag(
+        "lsp",
+        false,
+        "type-aware references through installed language servers; trusted projects only",
+    ),
+    text(
+        "project",
+        "",
+        "project directory to index (overrides PROJECT_PATH)",
+    ),
+    text(
+        "refresh-interval",
+        "",
+        "max index staleness before a query rescans, e.g. 2s, 0, off",
+    ),
+    flag(
+        "verbose",
+        false,
+        "debug logging to stderr (same as VERBOSE=true)",
+    ),
+    flag("version", false, "print the version and exit"),
+    flag(
+        "watch",
+        true,
+        "watch files for changes automatically (default true, pass --watch=false to disable)",
+    ),
+];
+
+fn serve_usage(set: &FlagSet) -> String {
+    format!("RepoQuiver {VERSION} - Codebase intelligence MCP server\n\n\
+         Usage:\n  \
+         repoquiver [flags]                   Start MCP stdio server\n  \
+         repoquiver init [flags]              Auto-detect and configure AI harnesses (--dry-run supported)\n  \
+         repoquiver uninstall [flags]         Safely remove RepoQuiver harness config entries\n  \
+         repoquiver sync [flags]              Run offline post-edit index & heuristic sync\n  \
+         repoquiver doctor [flags]            Verify runtime, storage persistence, index, and harness setup\n\n\
+         Flags:\n{}\n\
+         Environment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR, REPOQUIVER_LSP\n", set.defaults())
+}
+
+/// An I/O failure reading the config file, worded as before.
+fn read_failure(path: &Path, error: &anyhow::Error) -> String {
+    match error.downcast_ref::<io::Error>() {
+        Some(cause) => {
+            let operation = if path.is_dir() { "read" } else { "open" };
+            let text = cause.to_string();
+            let reason = text.split(" (os error ").next().unwrap_or_default();
+            format!(
+                "failed to read config file: {operation} {}: {}",
+                path.display(),
+                reason.to_lowercase()
+            )
+        }
+        None => format!("{error:#}"),
+    }
+}
+
+/// Defaults, then the config file, then the environment.
+fn load_config(flag_path: &str) -> Result<Config> {
+    let path = match flag_path {
+        "" => std::env::var_os("CONFIG_PATH").map(PathBuf::from),
+        given => Some(PathBuf::from(given)),
+    };
+    let mut config = match path.filter(|p| !p.as_os_str().is_empty()) {
+        Some(path) => Config::load(&path)
+            .map_err(|e| anyhow!("failed to load config: {}", read_failure(&path, &e)))?,
+        None => Config::default(),
+    };
+    config
+        .apply_env()
+        .map_err(|e| anyhow!("invalid environment configuration: {e:#}"))?;
+    Ok(config)
+}
+
+/// The configuration for `serve`: flags that were given override the rest.
+fn serve_config(flags: &Parsed) -> Result<Config> {
+    let mut config = load_config(flags.text("config"))?;
+    if flags.given("project") {
+        config.project_path = PathBuf::from(flags.text("project"));
+    }
+    if flags.given("watch") {
+        config.watch = flags.flag("watch");
+    }
+    if flags.given("verbose") {
+        config.verbose = flags.flag("verbose");
+    }
+    if flags.given("lsp") {
+        config.lsp = flags.flag("lsp");
+    }
+    let invalid = |e: anyhow::Error| anyhow!("invalid configuration: {e:#}");
+    if !flags.text("refresh-interval").trim().is_empty() {
+        config.refresh_interval =
+            parse_refresh_interval(flags.text("refresh-interval")).map_err(invalid)?;
+    }
+    config.normalize().map_err(invalid)?;
+    Ok(config)
+}
+
+/// Delivers when the process is asked to stop. A second signal ends it at once.
+fn stop_signals() -> io::Result<Receiver<()>> {
+    let (sender, stop) = unbounded();
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    thread::Builder::new()
+        .name("signals".to_string())
+        .spawn(move || {
+            for (number, signal) in signals.forever().enumerate() {
+                if number > 0 {
+                    std::process::exit(128 + signal);
+                }
+                let _ = sender.send(());
+            }
+        })?;
+    Ok(stop)
+}
+
+fn serve(args: &[String]) -> i32 {
+    let set = FlagSet { specs: SERVE_FLAGS };
+    let flags = match set.parse(args) {
+        Ok(flags) => flags,
+        Err(Stop::Help) => {
+            let _ = write!(io::stderr(), "{}", serve_usage(&set));
+            return 0;
+        }
+        Err(Stop::Invalid { undefined, .. }) if undefined.as_deref() == Some("transport") => {
+            err("the -transport flag is not supported: the http transport was removed in \
+                 RepoQuiver 2.0.0 together with the web console, and repoquiver serves MCP over stdio");
+            return 2;
+        }
+        Err(Stop::Invalid { message, .. }) => {
+            let _ = write!(io::stderr(), "{message}\n{}", serve_usage(&set));
+            return 2;
+        }
+    };
+    if flags.flag("version") {
+        out(format_args!("repoquiver {VERSION}"));
+        return 0;
+    }
+    if flags.flag("list-tools") {
+        out(mcp::tool_names().join("\n"));
+        return 0;
+    }
+    match serve_config(&flags).and_then(|config| run_server(&config)) {
+        Ok(()) => 0,
+        Err(e) => {
+            err(format_args!("{e:#}"));
+            1
+        }
+    }
+}
+
+/// Serves MCP over stdio until the input ends or a signal arrives.
+fn run_server(config: &Config) -> Result<()> {
+    let runtime =
+        std::sync::Arc::new(Runtime::new(config).map_err(|e| anyhow!("failed to start: {e:#}"))?);
+    let stop = stop_signals().map_err(|e| anyhow!("failed to start: {e}"))?;
+
+    let watcher = runtime
+        .config()
+        .watch
+        .then(|| {
+            let watcher = FileWatcher::new(runtime.indexer())?;
+            watcher.start(&runtime.config().project_path)?;
+            Ok::<_, anyhow::Error>(watcher)
+        })
+        .transpose()
+        // Queries still rescan on demand, so watching is an optimization.
+        .unwrap_or_else(|e| {
+            log_warn!("file watching disabled: {e:#}");
+            None
+        });
+    let warm_up = runtime.warm_up();
+
+    log_info!(
+        "RepoQuiver {VERSION} serving MCP over stdio for {}",
+        config.project_path.display()
+    );
+    let served = mcp::serve(&runtime, BufReader::new(io::stdin()), io::stdout(), &stop);
+    log_info!("shutting down");
+
+    if let Some(watcher) = watcher {
+        let _ = watcher.close();
+    }
+    if let Some(warm_up) = warm_up {
+        let _ = warm_up.join();
+    }
+    if let Err(e) = runtime.close() {
+        log_warn!("failed to close the index cleanly: {e:#}");
+    }
+    served.map_err(|e| anyhow!("server stopped: {e}"))
+}
+
+const INIT_FLAGS: &[Spec] = &[
+    flag("dry-run", false, "preview files without writing to disk"),
+    text("harness", "auto", "auto, all, claude, cursor, windsurf, vscode, or universal"),
+    flag("json", false, "output JSON"),
+    flag("lsp", false, "enable type-aware references (language servers can run project code; trusted projects only)"),
+    text("project", ".", "target repository directory"),
+    text("server-url", "http://localhost:3000", "ignored; the http transport was removed"),
+    text(
+        "transport",
+        "stdio-go",
+        "stdio-go (http was removed in 2.0.0)",
+    ),
+];
+
+fn init(args: &[String]) -> i32 {
+    let flags = match parse("init", INIT_FLAGS, args) {
+        Ok(flags) => flags,
+        Err(code) => return code,
+    };
+    let binary = std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repoquiver".to_string());
+    let result = harness::install(&harness::Options {
+        project_root: PathBuf::from(flags.text("project")),
+        harness: flags.text("harness").to_string(),
+        transport: flags.text("transport").to_string(),
+        binary_path: binary,
+        dry_run: flags.flag("dry-run"),
+        lsp: flags.flag("lsp"),
+        ..harness::Options::default()
+    });
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            err(format_args!("init failed: {e:#}"));
+            return 1;
+        }
+    };
+    if flags.flag("json") {
+        out(result.to_json());
+        return 0;
+    }
+    let action = if result.dry_run {
+        "dry-run preview"
+    } else {
+        "initialized"
+    };
+    out(format_args!(
+        "RepoQuiver {VERSION} {action} for {}",
+        result.project_root
+    ));
+    out(format_args!("  Transport: {}", result.transport));
+    out(format_args!(
+        "  Harnesses: {}",
+        result.selected_harnesses.join(", ")
+    ));
+    out(format_args!(
+        "  Files ({}): {}",
+        result.written_files.len(),
+        result.written_files.join(", ")
+    ));
+    if !result.skipped_files.is_empty() {
+        out(format_args!(
+            "  Left unchanged (edited or hand-written): {}",
+            result.skipped_files.join(", ")
+        ));
+    }
+    0
+}
+
+const UNINSTALL_FLAGS: &[Spec] = &[
+    flag("dry-run", false, "preview removals without modifying files"),
+    text(
+        "harness",
+        "all",
+        "all, auto, claude, cursor, windsurf, vscode, or universal",
+    ),
+    flag("json", false, "output JSON"),
+    text("project", ".", "target repository directory"),
+];
+
+fn uninstall(args: &[String]) -> i32 {
+    let flags = match parse("uninstall", UNINSTALL_FLAGS, args) {
+        Ok(flags) => flags,
+        Err(code) => return code,
+    };
+    let result = harness::uninstall(&harness::Options {
+        project_root: PathBuf::from(flags.text("project")),
+        harness: flags.text("harness").to_string(),
+        dry_run: flags.flag("dry-run"),
+        ..harness::Options::default()
+    });
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => {
+            err(format_args!("uninstall failed: {e:#}"));
+            return 1;
+        }
+    };
+    if flags.flag("json") {
+        out(result.to_json());
+        return 0;
+    }
+    let action = if result.dry_run {
+        "uninstall dry-run"
+    } else {
+        "uninstalled"
+    };
+    out(format_args!(
+        "RepoQuiver {VERSION} {action} for {}",
+        result.project_root
+    ));
+    out(format_args!(
+        "  Cleaned files ({}): {}",
+        result.cleaned_files.len(),
+        join_or_none(&result.cleaned_files)
+    ));
+    out(format_args!(
+        "  Removed files ({}): {}",
+        result.removed_files.len(),
+        join_or_none(&result.removed_files)
+    ));
+    0
+}
+
+const SYNC_FLAGS: &[Spec] = &[
+    text("files", "", "comma-separated modified file paths"),
+    text("project", ".", "target repository directory"),
+    text(
+        "summary",
+        "PostToolUse auto-sync",
+        "summary for persistent project memory",
+    ),
+];
+
+/// A runtime for a one-off command, which reads only HISTORY_DIR from the
+/// environment and does not watch. Also returns the project path as given, made
+/// absolute but with links unresolved.
+fn command_runtime(command: &str, project: &str) -> Result<(Runtime, PathBuf), i32> {
+    let mut config = Config {
+        project_path: PathBuf::from(project),
+        watch: false,
+        ..Config::default()
+    };
+    if let Some(history) = std::env::var("HISTORY_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        config.history_dir = Some(PathBuf::from(history));
+    }
+    config.normalize().map_err(|e| {
+        err(format_args!("invalid project: {e:#}"));
+        1
+    })?;
+    let runtime = Runtime::new(&config).map_err(|e| {
+        err(format_args!("{command} failed: {e:#}"));
+        1
+    })?;
+    Ok((runtime, config.project_path))
+}
+
+fn close(runtime: &Runtime) {
+    if let Err(e) = runtime.close() {
+        log_warn!("failed to close the index cleanly: {e:#}");
+    }
+}
+
+fn sync(args: &[String]) -> i32 {
+    let flags = match parse("sync", SYNC_FLAGS, args) {
+        Ok(flags) => flags,
+        Err(code) => return code,
+    };
+    let runtime = match command_runtime("sync init", flags.text("project")) {
+        Ok((runtime, _)) => runtime,
+        Err(code) => return code,
+    };
+    let mut arguments = Args::new();
+    for name in ["files", "summary"] {
+        arguments.insert(name.to_string(), flags.text(name).into());
+    }
+    for name in ["record_memory", "run_checks"] {
+        arguments.insert(name.to_string(), true.into());
+    }
+    let result = runtime.call_tool("sync_after_edit", &arguments);
+    close(&runtime);
+    if result.is_error {
+        err(format_args!("sync failed: {}", result.text.trim()));
+        return 1;
+    }
+    out(result.text);
+    0
+}
+
+const DOCTOR_FLAGS: &[Spec] = &[
+    flag("json", false, "output JSON"),
+    text("project", ".", "target repository directory"),
+];
+
+fn join_or_none<S: AsRef<str>>(items: &[S]) -> String {
+    if items.is_empty() {
+        return "none".to_string();
+    }
+    let items: Vec<&str> = items.iter().map(AsRef::as_ref).collect();
+    items.join(", ")
+}
+
+/// An empty list is reported as null.
+fn list_or_null<S: serde::Serialize>(items: &[S]) -> Value {
+    if items.is_empty() {
+        Value::Null
+    } else {
+        json!(items)
+    }
+}
+
+/// The platform this was built for, named as `os/arch`.
+fn platform() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        other => other,
+    };
+    format!("{os}/{arch}")
+}
+
+fn doctor(args: &[String]) -> i32 {
+    let flags = match parse("doctor", DOCTOR_FLAGS, args) {
+        Ok(flags) => flags,
+        Err(code) => return code,
+    };
+    let (runtime, project) = match command_runtime("doctor", flags.text("project")) {
+        Ok(started) => started,
+        Err(code) => return code,
+    };
+    let index = runtime.indexer();
+    if let Err(e) = index.index("") {
+        err(format_args!("index check failed: {e:#}"));
+        close(&runtime);
+        return 1;
+    }
+    let status = index.status();
+    let files = index.node_count();
+    let cycles = index.find_import_cycles(10).len();
+    let git = Command::new("git")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || "unavailable".to_string(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        );
+    let detected = harness::detect(&project, None);
+    let installed = harness::installed(&project);
+    let storage = if status.persistent {
+        "persistent (disk)".to_string()
+    } else {
+        format!("degraded memory-only ({})", status.persist_reason)
+    };
+    let enabled = load_config("").is_ok_and(|c| c.lsp);
+    let (ready, missing) = lsp::Manager::new(&project).available();
+    let (tools, resources, prompts) = (
+        mcp::tool_names().len(),
+        mcp::RESOURCE_URIS.len(),
+        mcp::PROMPT_NAMES.len(),
+    );
+    let platform = platform();
+    let project = project.display().to_string();
+    close(&runtime);
+
+    if flags.flag("json") {
+        // Keys are written sorted.
+        let report = json!({
+            "ok": true,
+            "languageServers": {
+                "enabled": enabled,
+                "ready": list_or_null(&ready),
+                "unavailable": list_or_null(&missing),
+            },
+            "version": VERSION,
+            "runtime": platform,
+            "projectRoot": project,
+            "git": git,
+            "indexedFiles": files,
+            "storagePersistent": status.persistent,
+            "storageMode": storage,
+            "importCycles": cycles,
+            "toolCount": tools,
+            "resourceCount": resources,
+            "promptCount": prompts,
+            "detectedHarnesses": list_or_null(&detected),
+            "installedHarnesses": list_or_null(&installed),
+        });
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => out(escape_html(&text)),
+            Err(e) => {
+                err(format_args!("doctor failed: {e}"));
+                return 1;
+            }
+        }
+        return 0;
+    }
+    out(format_args!("RepoQuiver Doctor ({VERSION})"));
+    out(format_args!("  Runtime:            {platform}"));
+    out(format_args!("  Project:            {project}"));
+    out(format_args!("  Storage:            {storage}"));
+    out(format_args!("  Git:                {git}"));
+    out(format_args!(
+        "  Indexed files:      {files} (import cycles: {cycles})"
+    ));
+    out(format_args!(
+        "  MCP surface:        {tools} tools, {resources} resources, {prompts} prompts"
+    ));
+    out(format_args!(
+        "  Detected harnesses: {}",
+        join_or_none(&detected)
+    ));
+    out(format_args!(
+        "  Installed configs:  {}",
+        join_or_none(&installed)
+    ));
+    let state = if enabled {
+        "on"
+    } else {
+        "off (enable with --lsp or REPOQUIVER_LSP=1)"
+    };
+    out(format_args!(
+        "  Type-aware refs:    {state}; servers found: {}",
+        join_or_none(&ready)
+    ));
+    0
+}
+
+/// Escapes the characters earlier releases escaped in JSON. They only occur
+/// inside strings.
+fn escape_html(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_words(words: &[&str]) -> i32 {
+        let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        run(&args)
+    }
+
+    #[test]
+    fn informational_flags_exit_cleanly() {
+        for args in [["--version"], ["--list-tools"], ["--help"]] {
+            assert_eq!(run_words(&args), 0, "{args:?}");
+        }
+        assert_eq!(run_words(&["--no-such-flag"]), 2);
+        assert_eq!(run_words(&["--transport", "http"]), 2);
+        assert_eq!(run_words(&["serve", "-transport=http"]), 2);
+    }
+
+    #[test]
+    fn an_invalid_project_fails_fast() {
+        assert_eq!(run_words(&["--project", "/definitely/not/a/real/path"]), 1);
+    }
+
+    // The one test that changes the environment of this binary.
+    #[test]
+    fn init_sync_doctor_and_uninstall() {
+        let history = tempfile::tempdir().unwrap();
+        std::env::set_var("HISTORY_DIR", history.path());
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().to_str().unwrap();
+        let at = ["--project", project];
+        let command = |name: &str, rest: &[&str]| {
+            let words: Vec<&str> = [name].iter().chain(&at).chain(rest).copied().collect();
+            run_words(&words)
+        };
+        let init = ["--harness", "universal", "--json"];
+        assert_eq!(command("init", &[&init[..], &["--dry-run"]].concat()), 0);
+        assert!(!root.path().join("AGENTS.md").exists());
+        assert_eq!(command("init", &init), 0);
+        assert!(root.path().join("AGENTS.md").exists());
+        assert_eq!(command("init", &["--transport", "http"]), 1);
+        assert_eq!(command("doctor", &["--json"]), 0);
+        assert_eq!(command("doctor", &[]), 0);
+        assert_eq!(command("sync", &["--summary", "cli test"]), 0);
+        assert_eq!(command("uninstall", &["--json"]), 0);
+        assert!(!root.path().join("AGENTS.md").exists());
+        std::env::remove_var("HISTORY_DIR");
+    }
+}

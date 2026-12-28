@@ -111,9 +111,15 @@ impl Config {
             }
         }
         if let Some(value) = var("WORKERS") {
-            let workers: i64 = value
-                .parse()
-                .map_err(|e| anyhow!("invalid WORKERS {}: {e}", crate::util::quote(&value)))?;
+            let workers: i64 = value.parse().map_err(|e: std::num::ParseIntError| {
+                use std::num::IntErrorKind::{NegOverflow, PosOverflow};
+                let why = match e.kind() {
+                    PosOverflow | NegOverflow => "value out of range",
+                    _ => "invalid syntax",
+                };
+                let quoted = crate::util::quote(&value);
+                anyhow!("invalid WORKERS {quoted}: strconv.Atoi: parsing {quoted}: {why}")
+            })?;
             self.workers = workers.max(0) as usize;
         }
         if let Some(value) = var("REFRESH_INTERVAL") {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -275,6 +275,22 @@ impl std::fmt::Display for CallError {
     }
 }
 
+/// Kills a server without waiting for whoever is using its client.
+pub(super) struct Killer(Weak<Shared>);
+
+impl Killer {
+    pub fn kill(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.process.kill();
+        }
+    }
+
+    /// Whether the client still exists.
+    pub fn running(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 pub(super) struct Client {
     shared: Arc<Shared>,
     next_id: AtomicU64,
@@ -490,6 +506,10 @@ impl Client {
             .name("lsp-read".to_string())
             .spawn(move || read_loop(stdout, &reader))?;
         Ok(client)
+    }
+
+    pub fn killer(&self) -> Killer {
+        Killer(Arc::downgrade(&self.shared))
     }
 
     pub fn alive(&self) -> bool {

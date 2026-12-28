@@ -933,7 +933,8 @@ fn a_server_that_does_not_answer_is_killed_and_replaced() {
     if !fake_gopls(outside.path(), "pass") {
         return;
     }
-    let manager = manager_with_path(root.path(), path_with(outside.path()));
+    let mut manager = manager_with_path(root.path(), path_with(outside.path()));
+    manager.patience = Duration::from_secs(1);
     let position = at(root.path(), "a.go", "func F", "F");
     for attempt in 1..=2 {
         let error = manager
@@ -947,6 +948,65 @@ fn a_server_that_does_not_answer_is_killed_and_replaced() {
         assert_eq!(started.len(), attempt);
         assert!(!running(started[attempt - 1]), "the hung server survived");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_short_deadline_does_not_restart_a_server() {
+    let (root, outside) = (temp(), temp());
+    write(root.path(), FAKE_FILES);
+    if !fake_gopls(outside.path(), "pass") {
+        return;
+    }
+    let manager = manager_with_path(root.path(), path_with(outside.path()));
+    let position = at(root.path(), "a.go", "func F", "F");
+    for _ in 0..2 {
+        let error = manager
+            .references("go", &position, &hashes(root.path()), in_seconds(2))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "textDocument/references: context deadline exceeded"
+        );
+    }
+    let started = pids(outside.path());
+    assert_eq!(started.len(), 1, "the server was restarted");
+    assert!(running(started[0]), "the server was killed");
+}
+
+/// A query does not wait past its deadline for another to finish, and shutdown
+/// does not wait for either.
+#[cfg(unix)]
+#[test]
+fn a_busy_server_is_not_waited_for_and_can_be_interrupted() {
+    let (root, outside) = (temp(), temp());
+    write(root.path(), FAKE_FILES);
+    if !fake_gopls(outside.path(), "pass") {
+        return;
+    }
+    let manager = manager_with_path(root.path(), path_with(outside.path()));
+    let position = at(root.path(), "a.go", "func F", "F");
+    let files = hashes(root.path());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| manager.references("go", &position, &files, in_seconds(60)));
+        while pids(outside.path()).is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let asked = Instant::now();
+        let error = manager
+            .references("go", &position, &files, in_seconds(1))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "gopls is busy with another query: context deadline exceeded"
+        );
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        manager.interrupt();
+        assert!(first.join().unwrap().is_err());
+        assert!(asked.elapsed() < Duration::from_secs(20));
+    });
+    manager.close();
+    assert!(!running(pids(outside.path())[0]), "the server survived");
 }
 
 #[cfg(unix)]

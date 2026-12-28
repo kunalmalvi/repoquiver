@@ -1,0 +1,153 @@
+//! Persistent conversation sessions.
+
+use std::fmt::Write;
+
+use chrono::{DateTime, FixedOffset, SecondsFormat};
+
+use super::truncate;
+use crate::log_debug;
+use crate::mcp::args::{self, Args};
+use crate::mcp::runtime::detect_language;
+use crate::mcp::{Runtime, ToolResult};
+
+fn rfc3339(time: &DateTime<FixedOffset>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+pub(super) fn minutes(time: &DateTime<FixedOffset>) -> impl std::fmt::Display + '_ {
+    time.format("%Y-%m-%d %H:%M")
+}
+
+fn required<'a>(args: &'a Args, field: &str) -> Result<&'a str, ToolResult> {
+    args::require(args, &[field]).map_err(ToolResult::error)?;
+    Ok(args::string(args, field, ""))
+}
+
+pub(crate) fn create_session(runtime: &Runtime, args: &Args) -> ToolResult {
+    let project = runtime.project_path();
+    let id = args::string(args, "project_id", &project);
+    let created = match runtime.sessions.create_session(id) {
+        Ok(session) => session,
+        Err(e) => return ToolResult::error(format!("Failed to create session: {e:#}")),
+    };
+    if let Some(projects) = &runtime.projects {
+        let language = detect_language(&runtime.config.project_path);
+        if let Err(e) = projects.record_session(&project, language) {
+            log_debug!("failed to record session in project history: {e:#}");
+        }
+    }
+    ToolResult::text(format!(
+        "Created session: {}\nProject: {}\nCreated at: {}",
+        created.id,
+        created.project_id,
+        rfc3339(&created.created_at)
+    ))
+}
+
+pub(crate) fn get_session(runtime: &Runtime, args: &Args) -> ToolResult {
+    let id = match required(args, "session_id") {
+        Ok(id) => id,
+        Err(reply) => return reply,
+    };
+    let Some(session) = runtime.sessions.get_session(id) else {
+        return ToolResult::error(format!("Session not found: {id}"));
+    };
+    let mut out = format!(
+        "Session: {}\nProject: {}\nMessages: {}\nCreated: {}\nUpdated: {}",
+        session.id,
+        session.project_id,
+        session.messages.len(),
+        rfc3339(&session.created_at),
+        rfc3339(&session.updated_at)
+    );
+    if let Some(last) = session.messages.last() {
+        let _ = write!(
+            out,
+            "\nLast message ({}): {}",
+            last.role,
+            truncate(&last.content, 300)
+        );
+    }
+    ToolResult::text(out)
+}
+
+pub(crate) fn list_sessions(runtime: &Runtime, args: &Args) -> ToolResult {
+    let limit = args::bounded(args, "limit", 20, 1, 500);
+    let all = runtime.sessions.list_sessions();
+    if all.is_empty() {
+        return ToolResult::text("No sessions yet. Use create_session to start one.");
+    }
+    let mut out = format!("{} sessions (most recent first):\n\n", all.len());
+    for session in all.iter().take(limit) {
+        let _ = writeln!(
+            out,
+            "- {} | {} messages | updated {}",
+            session.id,
+            session.messages.len(),
+            minutes(&session.updated_at)
+        );
+        if let Some(last) = session.messages.last() {
+            let line = last.content.replace('\n', " ");
+            let _ = writeln!(out, "  last {}: {}", last.role, truncate(&line, 120));
+        }
+    }
+    if all.len() > limit {
+        let _ = writeln!(
+            out,
+            "... {} more (raise limit to see them)",
+            all.len() - limit
+        );
+    }
+    ToolResult::text(out)
+}
+
+pub(crate) fn add_message(runtime: &Runtime, args: &Args) -> ToolResult {
+    if let Err(e) = args::require(args, &["session_id", "role", "content"]) {
+        return ToolResult::error(e);
+    }
+    let id = args::string(args, "session_id", "");
+    let role = args::string(args, "role", "").to_lowercase();
+    let content = args::raw(args, "content");
+    match runtime.sessions.add_message(id, &role, content) {
+        Ok(()) => ToolResult::text(format!("Added {role} message to session {id}")),
+        Err(e) => ToolResult::error(format!("Failed to add message: {e:#}")),
+    }
+}
+
+pub(crate) fn get_conversation_history(runtime: &Runtime, args: &Args) -> ToolResult {
+    let id = match required(args, "session_id") {
+        Ok(id) => id,
+        Err(reply) => return reply,
+    };
+    let Some(session) = runtime.sessions.get_session(id) else {
+        return ToolResult::error(format!("Session not found: {id}"));
+    };
+    let messages = session.messages;
+    if messages.is_empty() {
+        return ToolResult::text(format!("No messages in session {id}"));
+    }
+    let start = match usize::try_from(args::int(args, "limit", 0)) {
+        Ok(limit) if limit > 0 => messages.len().saturating_sub(limit),
+        _ => 0,
+    };
+    let mut out = format!("Conversation history for session {id}");
+    if start > 0 {
+        let _ = write!(
+            out,
+            " (last {} of {} messages)",
+            messages.len() - start,
+            messages.len()
+        );
+    }
+    out.push_str(":\n\n");
+    for message in &messages[start..] {
+        let _ = writeln!(
+            out,
+            "[{}] {}: {}",
+            minutes(&message.time),
+            message.role,
+            message.content
+        );
+    }
+    ToolResult::text(out)
+}

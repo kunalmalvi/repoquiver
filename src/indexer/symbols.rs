@@ -263,9 +263,8 @@ impl Indexer {
     /// Where `engines` is empty, or `notes` says a server did not answer, the
     /// hits are name matches; `unconfirmed` holds those a server did not
     /// report. Servers are not asked about a name with more than 8
-    /// definitions, so pass `file_path` and a qualified name. Waiting for a
-    /// query another thread is running on the same server is not bounded by
-    /// the deadline.
+    /// definitions, so pass `file_path` and a qualified name. A server still
+    /// busy with another thread's query at the deadline is noted, not waited for.
     pub fn find_references_batch(&self, requests: &[ReferenceOptions]) -> Vec<ReferenceResult> {
         let snapshot = self.snapshot();
         let files = &snapshot.files;
