@@ -97,6 +97,10 @@ impl State {
 /// Starts language servers on demand and keeps them running. Language servers
 /// can execute code from the project they analyze, so only create a manager for
 /// projects the user trusts.
+/// How often, and after what pause, an empty answer is asked for again.
+const EMPTY_RETRIES: u32 = 3;
+const EMPTY_PAUSE: Duration = Duration::from_secs(1);
+
 pub struct Manager {
     state: Arc<State>,
     /// Stops the idle reaper when dropped.
@@ -431,6 +435,7 @@ impl Manager {
         uri: &str,
         at: &Position,
         source: &[Vec<u8>],
+        patient: bool,
         deadline: Instant,
     ) -> Result<Vec<Value>> {
         let line = &source[at.line - 1];
@@ -439,9 +444,18 @@ impl Manager {
             "position": {"line": at.line - 1, "character": utf16_length(&line[..at.column])},
             "context": {"includeDeclaration": false},
         });
-        let mut attempt = 0;
+        let (mut attempt, mut empty) = (0, 0);
         loop {
             match client.call("textDocument/references", params.clone(), deadline) {
+                Ok(Value::Array(found))
+                    if found.is_empty()
+                        && patient
+                        && empty < EMPTY_RETRIES
+                        && Instant::now() + EMPTY_PAUSE < deadline =>
+                {
+                    empty += 1;
+                    thread::sleep(EMPTY_PAUSE);
+                }
                 Ok(Value::Array(found)) => return Ok(found),
                 Ok(Value::Null) => return Ok(Vec::new()),
                 Ok(_) => bail!("textDocument/references: unexpected result"),
@@ -576,7 +590,10 @@ impl ReferenceProvider for Manager {
                 .map_err(|e| anyhow!(e))
                 .and_then(|()| {
                     let asked = Instant::now();
-                    let found = self.query(&session.client, &uri, at, &source, deadline);
+                    // clangd can be quiet before its background index covers
+                    // the project, and then finds nothing.
+                    let patient = session.need == Readiness::Indexed;
+                    let found = self.query(&session.client, &uri, at, &source, patient, deadline);
                     hung = found.is_err()
                         && Instant::now() >= deadline
                         && asked.elapsed() >= self.patience;
