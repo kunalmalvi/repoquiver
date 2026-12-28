@@ -4,7 +4,10 @@
 use tree_sitter::Node;
 
 use super::text::leading_doc_comment;
-use super::tree::{children, end_line, start_line, symbol, Builder, Source};
+use super::tree::{
+    children, end_line, start_line, symbol, Builder, Source, MAX_SIGNATURE_BYTES,
+};
+use super::Lang;
 
 /// Longest signature, in source lines.
 const MAX_SIGNATURE_LINES: usize = 4;
@@ -28,7 +31,13 @@ impl Declaration<'_, '_> {
     /// Adds the symbol; `export` also lists its name in the file's exports.
     pub fn emit(self, source: &Source, export: bool, out: &mut Builder) {
         let first = first_token(self.node, self.name_node.start_position().row);
-        let mut signature = signature(source, first, self.node, self.body);
+        let c = matches!(source.lang, Lang::C | Lang::Cpp);
+        let start = if c {
+            source.decorated_start(first)
+        } else {
+            first.start_byte()
+        };
+        let mut signature = signature(source, start, self.node, self.body);
         // A method without a body ends in a semicolon.
         if self.body.is_none() && matches!(self.kind, "method" | "function") {
             signature.truncate(signature.trim_end_matches(';').len());
@@ -37,7 +46,8 @@ impl Declaration<'_, '_> {
         // that span several lines.
         let mut doc = String::new();
         for at in [first, self.node] {
-            if doc.is_empty() && source.starts_line(at) {
+            let leads = source.starts_line(at) || c && source.decorated_start(at) < at.start_byte();
+            if doc.is_empty() && leads {
                 doc = leading_doc_comment(&source.lines, start_line(at) - 1, self.comments);
             }
         }
@@ -72,12 +82,15 @@ fn first_token(node: Node<'_>, name_row: usize) -> Node<'_> {
     node
 }
 
-/// From `first` to the body (or the end of `node`), at most four lines.
-fn signature(source: &Source, first: Node, node: Node, body: Option<Node>) -> String {
-    let start = first.start_byte();
+/// From `start` to the body (or the end of `node`), at most four lines.
+fn signature(source: &Source, start: usize, node: Node, body: Option<Node>) -> String {
     let mut end = body.map_or(node.end_byte(), |b| b.start_byte()).max(start);
-    let text = source.slice(start, end);
-    if let Some((at, _)) = text.match_indices('\n').nth(MAX_SIGNATURE_LINES - 1) {
+    // Only what a signature can hold is searched, so that nested declarations
+    // do not each read their whole body.
+    let head = source.text.as_bytes().get(start..end).unwrap_or_default();
+    let head = &head[..head.len().min(MAX_SIGNATURE_BYTES)];
+    let mut newlines = head.iter().enumerate().filter(|(_, &b)| b == b'\n');
+    if let Some((at, _)) = newlines.nth(MAX_SIGNATURE_LINES - 1) {
         end = start + at;
     }
     source.snippet(start, end)

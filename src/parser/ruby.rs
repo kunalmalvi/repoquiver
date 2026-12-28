@@ -1,10 +1,83 @@
 //! Ruby. As before, repeated requires and reopened types are listed each time.
 
+use std::borrow::Cow;
+
 use tree_sitter::Node;
 
 use super::declaration::unquote;
 use super::text::leading_doc_comment;
 use super::tree::{field, named, preorder, start_line, symbol, Builder, Source};
+
+/// Blanks what the grammar cannot take: `=begin` … `=end` comments, which it
+/// loses track of inside some bodies, and `<<` before an over-long heredoc
+/// terminator. Returns the text and the blanked comments.
+pub(super) fn mask(text: &str) -> (Cow<'_, str>, Vec<(usize, usize)>) {
+    let marks = |line: &str, word: &str| {
+        line.strip_prefix(word)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+    };
+    let mut ranges = Vec::new();
+    let mut open = None;
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let end = offset + line.len();
+        if open.is_none() && marks(line, "=begin") {
+            open = Some(offset);
+        } else if marks(line, "=end") {
+            if let Some(start) = open.take() {
+                ranges.push((start, end));
+            }
+        }
+        offset = end + 1;
+    }
+    let heredocs = overlong_heredocs(text);
+    if ranges.is_empty() && heredocs.is_empty() {
+        return (text.into(), ranges);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for &(start, end) in &ranges {
+        out.push_str(&text[done..start]);
+        out.extend(
+            text[start..end]
+                .bytes()
+                .map(|b| if b == b'\n' { '\n' } else { ' ' }),
+        );
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    for at in heredocs {
+        out.replace_range(at..at + 2, "  ");
+    }
+    (out.into(), ranges)
+}
+
+/// The longest heredoc terminator passed on. The grammar's scanner stores the
+/// length in a byte and aborts the process when it does not fit.
+const MAX_TERMINATOR: usize = 200;
+
+/// The offsets of `<<` openers whose terminator is too long for the grammar,
+/// which runs to the closing quote even across lines.
+fn overlong_heredocs(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let word = |b: &u8| *b == b'_' || b.is_ascii_alphanumeric() || *b >= 0x80;
+    let openers = text.match_indices("<<").map(|(at, _)| at);
+    openers
+        .filter(|&at| {
+            let mut from = at + 2;
+            from += usize::from(matches!(bytes.get(from), Some(b'-' | b'~')));
+            let rest = bytes.get(from..).unwrap_or_default();
+            match rest.first() {
+                Some(&quote @ (b'"' | b'\'' | b'`')) => !rest[1..]
+                    .iter()
+                    .take(MAX_TERMINATOR)
+                    .any(|&b| b == quote),
+                _ => rest.iter().take(MAX_TERMINATOR + 1).take_while(|b| word(b)).count()
+                    > MAX_TERMINATOR,
+            }
+        })
+        .collect()
+}
 
 pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder) {
     // The scope is the name of the innermost enclosing class or module.
@@ -96,7 +169,9 @@ fn require(source: &Source, node: Node, out: &mut Builder) {
     }
     let argument = field(node, "arguments").and_then(|a| named(a).into_iter().next());
     if let Some(path) = argument.filter(|a| a.kind() == "string") {
+        // As before, an interpolation holding quotes ends the path there.
         let path = unquote(source.of(path));
+        let path = path.split(['"', '\'']).next().unwrap_or(path);
         if !path.is_empty() {
             out.push_import(path);
         }

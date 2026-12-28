@@ -5,6 +5,7 @@
 //! strings, and export rules. SQL is scanned line by line.
 
 mod cfamily;
+mod cmacros;
 mod csharp;
 mod declaration;
 mod ecmascript;
@@ -15,6 +16,7 @@ mod python;
 mod recover;
 mod ruby;
 mod rust;
+mod rust_lines;
 mod schema;
 mod sql;
 mod swift;
@@ -24,6 +26,7 @@ mod tests;
 mod text;
 mod tree;
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use tree_sitter::{Language, Node};
@@ -40,6 +43,31 @@ const PARSE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(1);
 
 const PARSE_ERROR: &str = "syntax error: structure may be incomplete";
+
+/// How deep unfinished constructs may pile up before the grammar is not asked.
+/// Some grammars then need memory quadratic in the depth, gigabytes for a few
+/// tens of kilobytes, and cannot be interrupted meanwhile. Real sources stay
+/// well below this.
+const MAX_NESTING: usize = 1000;
+
+/// Whether brackets, or generic `<` within one statement, nest deeper than
+/// `MAX_NESTING`.
+fn nests_too_deep(text: &str) -> bool {
+    let (mut brackets, mut angles) = (0usize, 0usize);
+    text.bytes().any(|byte| {
+        match byte {
+            b'(' | b'[' | b'{' => brackets += 1,
+            b')' | b']' | b'}' => brackets = brackets.saturating_sub(1),
+            b'<' => angles += 1,
+            b'>' => angles = angles.saturating_sub(1),
+            _ => {}
+        }
+        if matches!(byte, b';' | b'{' | b'}') {
+            angles = 0;
+        }
+        brackets + angles > MAX_NESTING
+    })
+}
 
 /// The languages read through a grammar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,11 +193,30 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
         lang = Lang::Cpp;
     }
     let source = Source::new(lang, text);
+    // Literals the grammar does not get to see.
+    let mut hidden = Vec::new();
     let buffer = match lang {
-        Lang::C | Lang::Cpp => cfamily::mask_macros(text),
-        _ => text.into(),
+        Lang::C | Lang::Cpp => {
+            let named = cfamily::mask_macros(text);
+            let masked = cmacros::mask(&named);
+            hidden = masked.literals;
+            Cow::Owned(masked.text.into_owned())
+        }
+        Lang::Ruby => {
+            let (masked, comments) = ruby::mask(text);
+            hidden = comments;
+            masked
+        }
+        Lang::Swift => swift::mask_selectors(text),
+        _ => Cow::Borrowed(text),
     };
     let mut out = Builder::new(path, language_name(path));
+    let piles_up = matches!(lang, Lang::C | Lang::Cpp | Lang::Java)
+        && cmacros::pile_up(&buffer) > MAX_NESTING;
+    if piles_up || nests_too_deep(&buffer) {
+        out.result.parse_error = PARSE_ERROR.to_string();
+        return out.result;
+    }
     let deadline = Instant::now() + PARSE_TIMEOUT;
     let Some(tree) = tree::parse(lang, &buffer, &[], deadline) else {
         // Possibly only a busy machine: keep what short parses find.
@@ -177,6 +224,10 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
         let deadline = Instant::now() + RECOVERY_TIMEOUT;
         recover::recover(&source, &buffer, None, &[], &[], &mut out, deadline);
         finish(&source, &mut out);
+        if matches!(lang, Lang::C | Lang::Cpp) {
+            out.clear_imports();
+            cfamily::includes(&source, &[], &mut out);
+        }
         return out.result;
     };
     let root = tree.root_node();
@@ -185,7 +236,8 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     } else {
         extract(&source, root, &mut out);
     }
-    let spans = tree::non_code_spans(&source, root);
+    let mut spans = tree::non_code_spans(&source, root);
+    tree::add_spans(&mut spans, &hidden);
     if root.has_error() {
         out.result.parse_error = PARSE_ERROR.to_string();
         if lang != Lang::Go || golang::has_package(root) {
@@ -202,9 +254,17 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
                 &mut out,
                 deadline,
             );
+            if lang == Lang::Rust {
+                rust_lines::add_to_broken(text, &mut out);
+            }
         }
     }
     finish(&source, &mut out);
+    if matches!(lang, Lang::C | Lang::Cpp) {
+        // Recovery may have added some out of order.
+        out.clear_imports();
+        cfamily::includes(&source, &spans, &mut out);
+    }
     out.result.lexed = true;
     out.result.non_code = spans;
     out.result

@@ -224,6 +224,26 @@ impl Scanner {
     }
 }
 
+/// The lines that lie inside a triple-quoted string that does close.
+pub(super) fn string_lines(lines: &[&str]) -> Vec<bool> {
+    let mut inside = vec![false; lines.len()];
+    let mut scanner = Scanner::default();
+    let mut opened = None;
+    for (row, line) in lines.iter().enumerate() {
+        scanner.scan(line);
+        let open = scanner.quote.is_some_and(|q| q.len() == 3);
+        match opened {
+            Some(from) if !open => {
+                inside[from + 1..=row].fill(true);
+                opened = None;
+            }
+            None if open => opened = Some(row),
+            _ => {}
+        }
+    }
+    inside
+}
+
 /// The `def` or `class` statement starting on line `start`, without comments.
 pub(super) fn signature(source: &Source, start: usize) -> String {
     let mut parts = Vec::new();

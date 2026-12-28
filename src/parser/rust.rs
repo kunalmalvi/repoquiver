@@ -6,6 +6,7 @@ use std::time::Instant;
 use regex::Regex;
 use tree_sitter::{Node, Point, Range};
 
+use super::rust_lines;
 use super::text::leading_doc_comment;
 use super::tree::{
     child_of_kind, field, named, parse, preorder, start_line, symbol, Builder, Source,
@@ -138,7 +139,7 @@ fn declare<'t>(
         .filter(|&start| start > node.start_byte())
         .unwrap_or(node.end_byte());
     // A broken item may not have been given its body.
-    if node.has_error() {
+    if use_body && node.has_error() {
         if let Some(brace) = source.slice(node.start_byte(), end).find('{') {
             end = node.start_byte() + brace;
         }
@@ -191,28 +192,23 @@ fn macro_items<'t>(source: &Source<'t>, node: Node, scope: Scope<'t>, out: &mut 
     let Some(tree) = parse(Lang::Rust, source.text, &[inside], deadline) else {
         return;
     };
-    let inner = Scope {
-        macros: scope.macros + 1,
-        ..scope
-    };
     let mut found = out.empty();
-    walk(source, tree.root_node(), inner, &mut found);
     if tree.root_node().has_error() {
-        // Not plain Rust, as in cfg_if! or bitflags!: read what can be found.
-        super::recover::recover(
-            source,
-            source.text,
-            Some(&tree),
-            &[inside],
-            &[],
-            &mut found,
-            deadline,
-        );
+        // Not plain Rust, as in cfg_if! or bitflags!: read it line by line.
+        rust_lines::parse(&text[1..text.len() - 1], &mut found);
         for s in &mut found.result.symbols {
+            s.location.line += start.row;
+            s.location.end_line += start.row;
             if s.parent.is_empty() {
                 s.parent = scope.parent.to_string();
             }
         }
+    } else {
+        let inner = Scope {
+            macros: scope.macros + 1,
+            ..scope
+        };
+        walk(source, tree.root_node(), inner, &mut found);
     }
     let result = found.result;
     // `ref` is lazy_static!'s `static ref NAME`.
@@ -253,7 +249,7 @@ fn base_type<'a>(source: &Source<'a>, mut node: Option<Node>) -> &'a str {
 
 /// Rewrites leading `super::` segments that only climb out of inline modules
 /// (as in `mod tests { use super::*; }`) to `self::`.
-fn outside_inline_mods(imported: &str, nesting: usize) -> String {
+pub(super) fn outside_inline_mods(imported: &str, nesting: usize) -> String {
     let mut rest = imported;
     let mut climbed = 0;
     while climbed < nesting {
@@ -270,7 +266,7 @@ fn outside_inline_mods(imported: &str, nesting: usize) -> String {
 }
 
 /// Turns `crate::a::{b, c::{d, e}}` into one path per leaf.
-fn expand_use(expression: &str) -> Vec<String> {
+pub(super) fn expand_use(expression: &str) -> Vec<String> {
     let mut out = Vec::new();
     expand_into(expression, 0, &mut out);
     out

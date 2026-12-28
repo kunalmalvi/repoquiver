@@ -377,12 +377,33 @@ fn visit<'t>(
         // Wrappers such as `declare`, namespaces, and blocks keep the export
         // status of the statement around them.
         kind => {
+            if kind == "expression_statement" {
+                unclosed_function(source, node, out);
+            }
             let mut inner = scope.inner();
             if matches!(kind, "ambient_declaration" | "expression_statement") {
                 (inner.exported, inner.outer) = (scope.exported, scope.outer);
             }
             queue_named(Some(node), &inner, next);
         }
+    }
+}
+
+/// A statement cannot start with a function expression. The grammar reads one
+/// there when a declaration lacks its closing brace.
+fn unclosed_function(source: &Source, statement: Node, out: &mut Builder) {
+    let Some(node) = statement
+        .named_child(0)
+        .filter(|c| c.kind() == "function_expression")
+    else {
+        return;
+    };
+    let name = field(node, "name");
+    if name.is_some() {
+        let body = field(node, "body");
+        declare(
+            source, out, name, "function", "", false, None, node, body,
+        );
     }
 }
 

@@ -13,7 +13,7 @@ use super::Lang;
 use crate::model::{Location, ParseResult, Symbol};
 
 /// Bounds the text read for one signature; far above what is kept.
-const MAX_SIGNATURE_BYTES: usize = 2048;
+pub(super) const MAX_SIGNATURE_BYTES: usize = 2048;
 
 thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
@@ -109,6 +109,23 @@ impl<'a> Source<'a> {
             .get(node.start_position().row)
             .map_or(0, |l| l.len());
         self.snippet(start, line_start + rest)
+    }
+
+    /// Where a C declaration's line starts, if only decorations that the
+    /// grammar did not get to see precede the node on it.
+    pub fn decorated_start(&self, node: Node) -> usize {
+        let start = node.start_byte();
+        let column = node.start_position().column;
+        if column > MAX_SIGNATURE_BYTES {
+            return start;
+        }
+        let line = start.saturating_sub(column);
+        let prefix = self.slice(line, start);
+        if prefix.contains([';', '{', '}', '#']) || prefix.contains("*/") || prefix.contains("//") {
+            start
+        } else {
+            line
+        }
     }
 
     /// Whether only whitespace precedes the node on its line.
@@ -284,6 +301,35 @@ fn non_code_kinds(lang: Lang) -> &'static [&'static str] {
     }
 }
 
+/// Where the enclosing JavaScript strings seen so far end.
+#[derive(Default)]
+struct Quoted {
+    plain: usize,
+    template: usize,
+}
+
+/// The length of the first line of a literal that cannot span lines yet does:
+/// its closing quote is missing, and the grammar took what follows for text.
+fn unterminated_line(source: &Source, node: Node, inside: &Quoted) -> Option<usize> {
+    let start = node.start_byte();
+    let single_line = match (source.lang, node.kind()) {
+        (Lang::Go, "interpreted_string_literal_content") => true,
+        (Lang::Java, "string_fragment") => true,
+        (Lang::CSharp, "string_literal_content") => true,
+        (Lang::C | Lang::Cpp, "string_content") => true,
+        (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, "string_fragment") => {
+            start < inside.plain || start >= inside.template
+        }
+        _ => false,
+    };
+    if !single_line {
+        return None;
+    }
+    let text = source.of(node);
+    let mut newlines = text.match_indices('\n').map(|(at, _)| at);
+    newlines.find(|&at| !text[..at].ends_with('\\'))
+}
+
 /// Start and end byte offsets, in pairs and in order, of the comments and
 /// literal text in the tree.
 pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
@@ -292,11 +338,20 @@ pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
     // Kotlin splits "$name" into a "$" fragment followed by a fragment that
     // starts with the name.
     let mut dollar_end = None;
+    let mut quoted = Quoted::default();
     traverse(root, |node| {
+        match node.kind() {
+            "string" if node.is_named() => quoted.plain = node.end_byte(),
+            "template_string" => quoted.template = node.end_byte(),
+            _ => {}
+        }
         if !node.is_named() || !kinds.contains(&node.kind()) {
             return true;
         }
-        let (mut start, end) = (node.start_byte(), node.end_byte());
+        let (mut start, mut end) = (node.start_byte(), node.end_byte());
+        if let Some(line) = unterminated_line(source, node, &quoted) {
+            end = start + line;
+        }
         if source.lang == Lang::Kotlin && node.kind() == "string_content" {
             let text = source.of(node);
             if dollar_end == Some(start) {
@@ -312,6 +367,17 @@ pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
         false
     });
     spans
+}
+
+/// Merges further ranges into ordered `spans`; none overlaps them.
+pub(super) fn add_spans(spans: &mut Vec<u32>, more: &[(usize, usize)]) {
+    if more.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(u32, u32)> = spans.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    pairs.extend(more.iter().map(|&(a, b)| (a as u32, b as u32)));
+    pairs.sort_unstable();
+    *spans = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
 }
 
 /// Collects a `ParseResult` without duplicate imports or exports.
@@ -346,6 +412,11 @@ impl Builder {
         if !name.is_empty() && self.imports.insert(name.to_string()) {
             self.result.imports.push(name.to_string());
         }
+    }
+
+    pub fn clear_imports(&mut self) {
+        self.imports.clear();
+        self.result.imports.clear();
     }
 
     pub fn add_sub_import(&mut self, name: &str) {
