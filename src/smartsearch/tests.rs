@@ -575,3 +575,70 @@ fn returned_resources_and_non_security_hashes_are_not_flagged() {
     let python = "a = hashlib.md5(b, usedforsecurity=False)\nb = hashlib.sha1(\n    data,\n    usedforsecurity=False,\n)\nc = hashlib.md5(b)\nd = hashlib.md5(b, usedforsecurity=True)\ne = hashlib.md5(x, usedforsecurity=False) + hashlib.md5(y)\n";
     assert_eq!(found_lines("h.py", python, "WeakCrypto"), [6, 7, 8]);
 }
+
+#[test]
+fn nested_types_close_where_searching_from_each_would_find() {
+    let choices = [
+        "class A {",
+        "struct B {",
+        "class C {",
+        "{",
+        "}",
+        "}}",
+        "  x = 1;",
+        "class D {}",
+        "  y { }",
+    ];
+    let mut state = 1u64;
+    for round in 0..60 {
+        // More closing braces in some rounds than in others.
+        let lines: Vec<&str> = (0..700)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let pick = (state >> 33) as usize % (choices.len() + round % 12);
+                choices.get(pick).copied().unwrap_or("  z();")
+            })
+            .collect();
+        let mut expected = Vec::new();
+        for (start, line) in lines.iter().enumerate() {
+            let types = ["class ", "struct "];
+            if !types.iter().any(|t| line.starts_with(t)) || super::lines::brace_delta(line).0 == 0
+            {
+                continue;
+            }
+            let mut depth = 0i64;
+            let end = lines[start..].iter().position(|line| {
+                let (open, close) = super::lines::brace_delta(line);
+                depth += open as i64 - close as i64;
+                depth <= 0
+            });
+            let span = end.map_or(lines.len() - start, |at| at + 1);
+            if span > 200 {
+                expected.push((start + 1, format!("spans {span} lines")));
+            }
+        }
+        let found: Vec<(usize, String)> = RefactoringDetector::new()
+            .analyze_file(&lines.join("\n"))
+            .into_iter()
+            .filter(|r| r.title == "Potential God Object" && r.description.contains("spans"))
+            .map(|r| {
+                let span = r.description.split(" (").next().unwrap_or_default();
+                (r.line, span.trim_start_matches("Type/class ").to_string())
+            })
+            .collect();
+        assert_eq!(found, expected, "round {round}");
+    }
+}
+
+#[test]
+fn deeply_nested_types_are_analyzed_quickly() {
+    let source = "class A {\n".repeat(25_000) + &"}\n".repeat(25_000);
+    let started = std::time::Instant::now();
+    let found = RefactoringDetector::new().analyze_file(&source);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+    let god = found.iter().filter(|r| r.title == "Potential God Object");
+    assert_eq!(god.count(), 24_900);
+}
