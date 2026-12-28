@@ -128,6 +128,27 @@ pub(super) enum Layout {
     /// Under `src/<package>/`, which is where Java expects them, so that no
     /// source roots have to be guessed. Equal names go to `src2/`, `src3/`, …
     JavaPackages,
+    /// As in the project, except that no two files share a name, which the
+    /// Swift compiler does not accept within one module.
+    UniqueNames,
+}
+
+/// `rel`, renamed if its file name is taken. `names` maps each name in use, in
+/// lower case, to the path holding it.
+fn unique_name(names: &mut HashMap<String, String>, rel: &str) -> PathBuf {
+    let name = crate::util::base(rel);
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let mut candidate = name.to_string();
+    let mut number = 1;
+    while names
+        .get(&candidate.to_lowercase())
+        .is_some_and(|holder| holder != rel)
+    {
+        number += 1;
+        candidate = format!("{stem}~{number}.{extension}");
+    }
+    names.insert(candidate.to_lowercase(), rel.to_string());
+    Path::new(rel).with_file_name(candidate)
 }
 
 pub(super) const SOURCE_ROOTS: [&str; 8] = [
@@ -155,6 +176,8 @@ pub(super) struct Mirror {
     files: BTreeMap<String, Mirrored>,
     /// Project paths by mirror path.
     origins: HashMap<PathBuf, String>,
+    /// File names in use, for `Layout::UniqueNames`.
+    names: HashMap<String, String>,
 }
 
 /// A project path that stays below the directory it is joined to.
@@ -226,6 +249,7 @@ impl Mirror {
             layout,
             files: BTreeMap::new(),
             origins: HashMap::new(),
+            names: HashMap::new(),
         })
     }
 
@@ -240,9 +264,13 @@ impl Mirror {
     }
 
     /// Where to put a file, or `None` when it cannot be placed.
-    fn place(&self, rel: &str, content: &[u8]) -> Option<PathBuf> {
-        if self.layout == Layout::Project {
-            return Some(PathBuf::from(rel));
+    fn place(&mut self, rel: &str, content: &[u8]) -> Option<PathBuf> {
+        match self.layout {
+            Layout::Project => return Some(PathBuf::from(rel)),
+            // A manifest is a program, and a server that sees one may run it.
+            Layout::UniqueNames if super::swift::is_manifest(rel) => return None,
+            Layout::UniqueNames => return Some(unique_name(&mut self.names, rel)),
+            Layout::JavaPackages => {}
         }
         let name = crate::util::base(rel);
         // A module declaration would hide every package it does not list.
@@ -439,5 +467,34 @@ mod tests {
         let path = scratch.path.clone();
         drop(scratch);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn equal_file_names_are_made_unique_and_manifests_left_out() {
+        let project = tempfile::tempdir().unwrap();
+        let mut files = HashMap::new();
+        for rel in [
+            "a/Util.swift",
+            "b/util.swift",
+            "c/Util.swift",
+            "Package.swift",
+        ] {
+            let full = project.path().join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, rel).unwrap();
+            files.insert(rel.to_string(), "1".to_string());
+        }
+        let scratch = Scratch::new(project.path()).unwrap();
+        let mut mirror = Mirror::new(scratch.path.join("mirror"), Layout::UniqueNames).unwrap();
+        mirror.update(project.path(), &files).unwrap();
+        for (rel, at) in [
+            ("a/Util.swift", "a/Util.swift"),
+            ("b/util.swift", "b/util~2.swift"),
+            ("c/Util.swift", "c/Util~3.swift"),
+        ] {
+            assert_eq!(mirror.path(rel), Some(mirror.root.join(at)), "{rel}");
+            assert_eq!(mirror.origin(Path::new(at)), Some(rel));
+        }
+        assert_eq!(mirror.path("Package.swift"), None);
     }
 }

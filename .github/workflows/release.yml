@@ -90,6 +90,8 @@ jobs:
           if [ "$OS" = linux ]; then
             file "$bin" | grep -E 'statically linked|static-pie linked'
           fi
+          if [ "$OS" = windows ]; then python=python; else python=python3; fi
+          "$python" scripts/smoke-test.py "$bin"
           mkdir dist
           cp "$bin" "dist/repoquiver-${VERSION}-${OS}-${ARCH}${ext}"
 

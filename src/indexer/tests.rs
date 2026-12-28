@@ -140,7 +140,7 @@ fn related_files_in_both_directions() {
     let context = indexer.get_file_context("web/crypto.ts", "dependencies");
     assert!(
         context.starts_with(
-            "File: web/crypto.ts\nLanguage: TypeScript\nLines: 2 | Size: 54 bytes | ~14 tokens\n"
+            "File: web/crypto.ts\nLanguage: TypeScript\nLines: 2 | Size: 54 bytes | ~12 tokens\n"
         ),
         "{context}"
     );

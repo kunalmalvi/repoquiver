@@ -4,6 +4,7 @@ pub mod config;
 pub mod contextpack;
 pub mod datadir;
 pub mod error;
+pub mod estimate;
 pub mod git;
 pub mod graph;
 pub mod harness;

@@ -1235,6 +1235,92 @@ GO
 }
 
 #[test]
+fn sql_declarations_over_several_lines_and_dialects() {
+    let source = r#"CREATE TABLE
+    IF NOT EXISTS
+    "Order Details" (id int);
+CREATE DEFINER=`root`@`localhost` SQL SECURITY INVOKER VIEW v AS SELECT 1;
+CREATE DEFINER='root'@'%' PROCEDURE p()
+BEGIN
+  DECLARE x int;
+  IF x THEN SET x = CASE WHEN 1 THEN 2 END; END IF;
+END;
+CREATE SEQUENCE ${schema}.order_ids; CREATE TYPE mood AS ENUM ('a');
+CREATE UNLOGGED TABLE {{ schema }}.events (at int);
+CREATE INDEX ON events (at);
+CREATE TABLE #scratch (id int);
+CREATE PACKAGE BODY billing AS
+  PROCEDURE charge IS BEGIN NULL; END;
+END billing;
+/
+CREATE OR REPLACE FUNCTION total RETURN NUMBER IS
+  amount NUMBER;
+BEGIN
+  RETURN amount;
+END total;
+/
+CREATE TRIGGER touch ON t AFTER INSERT AS
+BEGIN TRY
+  SELECT 1;
+END TRY
+BEGIN CATCH
+  SELECT 2;
+END CATCH
+GO
+GRANT CREATE TABLE TO someone;
+CREATE TABLE db..last (id int)
+"#;
+    let result = clean("a.sql", source);
+    let found: Vec<(&str, u32, u32)> = result
+        .symbols
+        .iter()
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.location.line as u32,
+                s.location.end_line as u32,
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Order Details", 1, 3),
+            ("v", 4, 4),
+            ("p", 5, 9),
+            ("order_ids", 10, 10),
+            ("mood", 10, 10),
+            ("events", 11, 11),
+            ("billing", 14, 16),
+            ("total", 18, 22),
+            ("touch", 24, 30),
+            ("last", 33, 33),
+        ]
+    );
+    assert_eq!(
+        result.symbols[0].signature,
+        "CREATE TABLE IF NOT EXISTS \"Order Details\" (id int);"
+    );
+}
+
+#[test]
+fn sql_truncated_input_is_harmless() {
+    for source in [
+        "CREATE",
+        "CREATE TABLE",
+        "CREATE TABLE a.",
+        "CREATE TABLE ${",
+        "CREATE DEFINER=",
+        "CREATE TABLE \"",
+        "CREATE TABLE [",
+        "x $",
+        "CREATE VIEW \"\"",
+    ] {
+        assert_eq!(describe(&parse("a.sql", source)), "", "{source}");
+    }
+}
+
+#[test]
 fn sql_stray_quotes_hide_nothing() {
     let source = "# it's MySQL\n-- don't\nSELECT 'C:\\');\nSELECT 'it\\'s';\nCREATE TABLE a (x int);\nSELECT 'open\nCREATE TABLE b (x int);\n";
     assert_eq!(describe(&parse("a.sql", source)), "table:a table:b");

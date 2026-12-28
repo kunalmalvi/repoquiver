@@ -91,6 +91,8 @@ enum Lang {
 }
 
 impl Lang {
+    const COUNT: usize = Lang::GraphQl as usize + 1;
+
     fn for_path(path: &str) -> Option<Lang> {
         Some(match detect_language(path) {
             "go" => Lang::Go,

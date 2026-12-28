@@ -8,6 +8,7 @@ mod manager;
 mod mirror;
 mod project;
 mod servers;
+mod swift;
 #[cfg(test)]
 mod tests;
 

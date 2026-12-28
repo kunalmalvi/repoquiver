@@ -61,6 +61,8 @@ jobs:
           test "$("$BIN" --list-tools | wc -l)" -eq 40
           "$BIN" doctor --project . --json
           "$BIN" init --project . --harness all --dry-run --json
+          if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
+          "$python" scripts/smoke-test.py "$BIN"
 
   msrv:
     name: minimum supported Rust version
@@ -123,14 +125,15 @@ jobs:
         # `required` names the servers whose tests fail, rather than skip, when
         # the server cannot be used. See src/lsp/tests.rs.
         include:
-          - os: ubuntu-latest
+          # 24.04, not latest: the newer runner image has no Swift toolchain.
+          - os: ubuntu-24.04
             clangd: linux
             clangd_sha256: e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd
-            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,jdtls,kotlin-language-server
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,jdtls,kotlin-language-server,sourcekit-lsp
           - os: macos-latest
             clangd: mac
             clangd_sha256: 1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253
-            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,sourcekit-lsp
           - os: windows-latest
             clangd: windows
             clangd_sha256: 23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810

@@ -40,13 +40,21 @@ struct FileConfig {
     tools: Option<String>,
 }
 
+/// One parser thread per CPU the process may use, up to a number beyond which
+/// little is gained for the memory spent.
+pub fn default_workers() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().min(MAX_DEFAULT_WORKERS))
+}
+
+const MAX_DEFAULT_WORKERS: usize = 8;
+
 impl Default for Config {
     fn default() -> Self {
         Config {
             project_path: PathBuf::from("."),
             watch: true,
             verbose: false,
-            workers: 4,
+            workers: default_workers(),
             refresh_interval: Some(DEFAULT_REFRESH_INTERVAL),
             history_dir: None,
             lsp: false,
@@ -156,7 +164,7 @@ impl Config {
     /// Clamps the worker count and makes paths absolute.
     pub fn normalize(&mut self) -> Result<()> {
         if self.workers == 0 {
-            self.workers = 4;
+            self.workers = default_workers();
         }
         self.workers = self.workers.min(64);
         if self

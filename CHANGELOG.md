@@ -4,6 +4,24 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-28
+
+### Added
+- Type-aware references for Swift (sourcekit-lsp). RepoQuiver compiles a copy of the sources itself, so `Package.swift`, plugins and macros never run.
+
+### Security
+- Language servers no longer receive environment variables whose names mark them as credentials.
+
+### Fixed
+- SQL declarations are found when they span lines, share a line, or use MySQL `DEFINER`, Oracle packages, templated schema names and other dialect forms. Added: domains, sequences, schemas, synonyms, packages and events. Routines end at their `END`.
+- Token estimates were off by 12% on average and by more than 40% on TOML and dense JSON. They are now within about 5% on average of common tokenizers on source code.
+
+### Performance
+- The first index is about a third faster on an 8-CPU machine, and the index file about a quarter smaller. The default number of parser threads is now the CPU count, at most 8, instead of 4; this uses somewhat more memory.
+
+### Changed
+- Updated tree-sitter-c-sharp to 0.25, tree-sitter-graphql to 0.3, mimalloc to 3.7, sha2 to 0.11 and signal-hook to 0.4.
+
 ## [2.0.0] - 2026-12-28
 
 RepoQuiver is rewritten in Rust. Tool names, resources, prompts and CLI commands are unchanged. See [docs/upgrading.md](docs/upgrading.md).

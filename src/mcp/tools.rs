@@ -219,7 +219,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "estimate_tokens",
-        description: "Estimate the token count of text (about 4 characters per token).",
+        description: "Estimate the token count of text (fitted to common tokenizers; not exact).",
         params: &[text("text", "Text to measure")],
         required: &["text"],
         handler: analysis::estimate_tokens,
