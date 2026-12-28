@@ -287,7 +287,11 @@ pub(super) fn recover(
         let closes = !code.starts_with(['{', ')', ']', '#', '*'])
             && !code.starts_with("//")
             && !string_lines.get(row).is_some_and(|&inside| inside);
-        while closes && containers.last().is_some_and(|&(outer, ..)| outer >= indent) {
+        while closes
+            && containers
+                .last()
+                .is_some_and(|&(outer, ..)| outer >= indent)
+        {
             containers.pop();
         }
         let opens = match lang {
@@ -359,7 +363,11 @@ pub(super) fn recover(
         let mut ends = Vec::with_capacity(3);
         let sibling = siblings[index];
         if starts.get(sibling).map_or(to, |n| n.offset) - start.offset <= MAX_SEGMENT_BYTES {
-            ends.push(starts.get(sibling).map_or((to, end_point), |n| (n.offset, n.point)));
+            ends.push(
+                starts
+                    .get(sibling)
+                    .map_or((to, end_point), |n| (n.offset, n.point)),
+            );
         }
         let next = starts.get(index + 1);
         ends.push(next.map_or((to, end_point), |n| (n.offset, n.point)));
@@ -463,10 +471,7 @@ pub(super) fn recover(
         let value = matches!(symbol.kind.as_str(), "variable" | "constant" | "export");
         // Java has no free functions, so a member read as one lost its class.
         let orphan = lang == Lang::Java && symbol.kind == "function";
-        if !value
-            && members_of.contains_key(&line)
-            && (orphan || is_broken(offsets[line - 1]))
-        {
+        if !value && members_of.contains_key(&line) && (orphan || is_broken(offsets[line - 1])) {
             // Indentation says more about Python than a tree with errors does.
             if lang == Lang::Python {
                 symbol.parent.clear();

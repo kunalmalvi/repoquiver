@@ -68,12 +68,16 @@ fn overlong_heredocs(text: &str) -> Vec<usize> {
             from += usize::from(matches!(bytes.get(from), Some(b'-' | b'~')));
             let rest = bytes.get(from..).unwrap_or_default();
             match rest.first() {
-                Some(&quote @ (b'"' | b'\'' | b'`')) => !rest[1..]
-                    .iter()
-                    .take(MAX_TERMINATOR)
-                    .any(|&b| b == quote),
-                _ => rest.iter().take(MAX_TERMINATOR + 1).take_while(|b| word(b)).count()
-                    > MAX_TERMINATOR,
+                Some(&quote @ (b'"' | b'\'' | b'`')) => {
+                    !rest[1..].iter().take(MAX_TERMINATOR).any(|&b| b == quote)
+                }
+                _ => {
+                    rest.iter()
+                        .take(MAX_TERMINATOR + 1)
+                        .take_while(|b| word(b))
+                        .count()
+                        > MAX_TERMINATOR
+                }
             }
         })
         .collect()

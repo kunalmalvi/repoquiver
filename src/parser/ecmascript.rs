@@ -401,9 +401,7 @@ fn unclosed_function(source: &Source, statement: Node, out: &mut Builder) {
     let name = field(node, "name");
     if name.is_some() {
         let body = field(node, "body");
-        declare(
-            source, out, name, "function", "", false, None, node, body,
-        );
+        declare(source, out, name, "function", "", false, None, node, body);
     }
 }
 

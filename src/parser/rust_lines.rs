@@ -20,8 +20,7 @@ const MAX_LINES_TO_BRACE: usize = 8;
 
 macro_rules! pattern {
     ($name:ident, $text:expr) => {
-        static $name: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new($text).expect("valid pattern"));
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($text).expect("valid pattern"));
     };
 }
 
@@ -142,9 +141,11 @@ pub(super) fn parse(text: &str, out: &mut Builder) {
         let current = current.as_str();
 
         let mut added = None;
-        let header = (trimmed.starts_with("impl") || trimmed.starts_with("unsafe impl"))
-            .then(|| strip_generics(trimmed))
-            .unwrap_or_default();
+        let header = if trimmed.starts_with("impl") || trimmed.starts_with("unsafe impl") {
+            strip_generics(trimmed)
+        } else {
+            Default::default()
+        };
         if let Some(found) = IMPL.captures(&header) {
             impls.push((found[1].to_string(), depth));
         } else if let Some((pattern, kind)) = [
@@ -340,8 +341,7 @@ fn raw_string(bytes: &[u8], start: usize) -> Option<(usize, String)> {
     at += 1;
     let hashes = bytes[at..].iter().take_while(|&&b| b == b'#').count();
     at += hashes;
-    (bytes.get(at) == Some(&b'"'))
-        .then(|| (at + 1 - start, format!("\"{}", "#".repeat(hashes))))
+    (bytes.get(at) == Some(&b'"')).then(|| (at + 1 - start, format!("\"{}", "#".repeat(hashes))))
 }
 
 /// The end of the char literal at `start`; `None` for a lifetime or label.

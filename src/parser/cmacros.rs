@@ -115,7 +115,9 @@ const ATTRIBUTES: &[&str] = &[
 ];
 
 /// Wrap a parameter list for pre-ANSI compilers: `name OF((int x));`.
-const PROTOTYPE_MACROS: &[&str] = &["OF", "PARAMS", "__P", "__PMT", "P_", "ARGS", "_PROTO", "PROTO"];
+const PROTOTYPE_MACROS: &[&str] = &[
+    "OF", "PARAMS", "__P", "__PMT", "P_", "ARGS", "_PROTO", "PROTO",
+];
 
 const CALLING_CONVENTIONS: &[&str] = &[
     "__cdecl",
@@ -269,10 +271,7 @@ fn literal_end(bytes: &[u8], from: usize) -> usize {
 
 /// `R"delim( … )delim"`, with `from` at the quote.
 fn raw_string_end(bytes: &[u8], from: usize) -> usize {
-    let open = bytes[from + 1..]
-        .iter()
-        .take(18)
-        .position(|&b| b == b'(');
+    let open = bytes[from + 1..].iter().take(18).position(|&b| b == b'(');
     let Some(length) = open else {
         return literal_end(bytes, from);
     };
@@ -450,9 +449,8 @@ impl<'a> Masker<'a> {
     fn holds_type(&self, open: usize, close: usize) -> bool {
         close > open + 1
             && close - open <= 8
-            && (open + 1..close).all(|i| {
-                self.kind(i) == Some(Kind::Ident) || self.is(i, b'*') || self.is(i, b':')
-            })
+            && (open + 1..close)
+                .all(|i| self.kind(i) == Some(Kind::Ident) || self.is(i, b'*') || self.is(i, b':'))
     }
 
     /// A name, possibly behind `*` or `&`, followed by `(`.
@@ -595,16 +593,15 @@ impl<'a> Masker<'a> {
         let following = self.after(group.map_or(at, |(_, close)| close));
         // A body or a list of bases comes next.
         let opens = |i: usize| {
-            self.is(i, b'{')
-                || self.is(i, b':') && !self.is(i + 1, b':')
-                || self.word(i) == "final"
+            self.is(i, b'{') || self.is(i, b':') && !self.is(i + 1, b':') || self.word(i) == "final"
         };
         match &statement[head + 1..] {
             [] => {
                 let name = self.word(following);
                 !name.is_empty()
                     && name != "final"
-                    && (opens(self.after(following)) || is_shouting(self.word(self.after(following))))
+                    && (opens(self.after(following))
+                        || is_shouting(self.word(self.after(following))))
             }
             [Unit::Word(_)] => is_shouting(word) && opens(following),
             _ => false,
@@ -679,8 +676,9 @@ impl<'a> Masker<'a> {
                     || self.is(following, b';')
                     || is_macro_like(self.word(following)));
             // `LZMA_API(lzma_ret) name (`.
-            let types =
-                is_shouting(word) && self.holds_type(open, close) && self.starts_declarator(following);
+            let types = is_shouting(word)
+                && self.holds_type(open, close)
+                && self.starts_declarator(following);
             if wraps || types {
                 self.blank_tokens(at, open);
                 self.blank_tokens(close, close);
@@ -725,8 +723,11 @@ impl<'a> Masker<'a> {
     fn parameters(&mut self, open: usize, close: usize) {
         for at in open + 1..close {
             let word = self.word(at);
-            let first = at.checked_sub(1).is_some_and(|i| self.is(i, b'(') || self.is(i, b','));
-            if first && is_macro_like(word) && is_shouting(word) && self.starts_type(self.after(at)) {
+            let first = at
+                .checked_sub(1)
+                .is_some_and(|i| self.is(i, b'(') || self.is(i, b','));
+            if first && is_macro_like(word) && is_shouting(word) && self.starts_type(self.after(at))
+            {
                 self.blank_tokens(at, at);
             }
         }

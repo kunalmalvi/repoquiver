@@ -62,9 +62,8 @@ static CPP_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// `#include <path>` and `#include "path"`.
-static INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^#\s*include\s*[<"]([^>"]+)[>"]"#).expect("valid pattern")
-});
+static INCLUDE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^#\s*include\s*[<"]([^>"]+)[>"]"#).expect("valid pattern"));
 
 /// Every include outside comments, in source order. A line scan also finds
 /// those the grammar cannot place, such as inside a struct or initializer.
@@ -203,9 +202,8 @@ fn dropped_lines(lines: &[&str]) -> Vec<bool> {
             .filter(|_| continued.is_none());
         if continued.is_some() || directive.is_some() {
             let drop = continued.unwrap_or_else(|| {
-                directive.is_some_and(|d| {
-                    ["if", "el", "endif"].iter().any(|word| d.starts_with(word))
-                })
+                directive
+                    .is_some_and(|d| ["if", "el", "endif"].iter().any(|word| d.starts_with(word)))
             });
             dropped[at] |= drop;
             continued = trimmed.ends_with('\\').then_some(drop);
@@ -443,11 +441,7 @@ fn macro_argument<'t>(source: &Source, invocation: Node<'t>) -> Option<Named<'t>
 
 /// Walks through pointer, reference, and parenthesized declarators. Function
 /// pointer variables are not functions.
-fn function_name<'t>(
-    source: &Source,
-    mut node: Node<'t>,
-    definition: bool,
-) -> Option<Named<'t>> {
+fn function_name<'t>(source: &Source, mut node: Node<'t>, definition: bool) -> Option<Named<'t>> {
     let mut function = false;
     // Parentheses directly inside the parameter list's declarator.
     let mut pointer = false;

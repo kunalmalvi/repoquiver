@@ -12,9 +12,8 @@ use super::tree::{child_of_kind, field, named, preorder, Builder, Source};
 const COMMENTS: &[&str] = &["///", "//"];
 
 /// A module selector, `Module::`, which the grammar does not know.
-static SELECTOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?-u:\b)[A-Za-z_][0-9A-Za-z_]*::").expect("valid pattern")
-});
+static SELECTOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u:\b)[A-Za-z_][0-9A-Za-z_]*::").expect("valid pattern"));
 
 /// Blanks module selectors, keeping offsets.
 pub(super) fn mask_selectors(text: &str) -> Cow<'_, str> {

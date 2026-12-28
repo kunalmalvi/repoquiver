@@ -1530,7 +1530,9 @@ G_END_DECLS
     );
     let decode = symbol_named(&result, "lzma_block_decode");
     assert!(
-        decode.signature.starts_with("extern LZMA_API(lzma_ret) lzma_block_decode("),
+        decode
+            .signature
+            .starts_with("extern LZMA_API(lzma_ret) lzma_block_decode("),
         "{}",
         decode.signature
     );

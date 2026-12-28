@@ -342,7 +342,8 @@ pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
     traverse(root, |node| {
         match node.kind() {
             "string" if node.is_named() => quoted.plain = node.end_byte(),
-            "template_string" => quoted.template = node.end_byte(),
+            // Templates nest, so the outermost end still counts after an inner one.
+            "template_string" => quoted.template = quoted.template.max(node.end_byte()),
             _ => {}
         }
         if !node.is_named() || !kinds.contains(&node.kind()) {

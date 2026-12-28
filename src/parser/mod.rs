@@ -211,8 +211,8 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
         _ => Cow::Borrowed(text),
     };
     let mut out = Builder::new(path, language_name(path));
-    let piles_up = matches!(lang, Lang::C | Lang::Cpp | Lang::Java)
-        && cmacros::pile_up(&buffer) > MAX_NESTING;
+    let piles_up =
+        matches!(lang, Lang::C | Lang::Cpp | Lang::Java) && cmacros::pile_up(&buffer) > MAX_NESTING;
     if piles_up || nests_too_deep(&buffer) {
         out.result.parse_error = PARSE_ERROR.to_string();
         return out.result;

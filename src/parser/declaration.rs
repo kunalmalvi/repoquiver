@@ -4,9 +4,7 @@
 use tree_sitter::Node;
 
 use super::text::leading_doc_comment;
-use super::tree::{
-    children, end_line, start_line, symbol, Builder, Source, MAX_SIGNATURE_BYTES,
-};
+use super::tree::{children, end_line, start_line, symbol, Builder, Source, MAX_SIGNATURE_BYTES};
 use super::Lang;
 
 /// Longest signature, in source lines.

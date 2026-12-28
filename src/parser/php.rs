@@ -97,9 +97,9 @@ fn namespace_use(source: &Source, node: Node, out: &mut Builder) {
 fn include(source: &Source, node: Node, out: &mut Builder) {
     let mut argument = named(node).into_iter().find(|c| !c.is_extra());
     // `'dir/' . $name . '.php'` is listed by its leading literal, as before.
-    while let Some(wrapped) = argument.filter(|a| {
-        matches!(a.kind(), "parenthesized_expression" | "binary_expression")
-    }) {
+    while let Some(wrapped) =
+        argument.filter(|a| matches!(a.kind(), "parenthesized_expression" | "binary_expression"))
+    {
         argument = named(wrapped).into_iter().find(|c| !c.is_extra());
     }
     if let Some(path) = argument.filter(|a| matches!(a.kind(), "string" | "encapsed_string")) {
