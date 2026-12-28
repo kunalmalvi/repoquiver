@@ -2,7 +2,9 @@
 //! numbers keep their literal, and output is escaped as earlier releases did.
 
 /// Deeper input is rejected, as before.
-const MAX_DEPTH: usize = 10_000;
+// Encoding and dropping a value recurse, and the main thread on Windows has only
+// 1 MiB of stack. No real message comes near this.
+const MAX_DEPTH: usize = 500;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Json {
