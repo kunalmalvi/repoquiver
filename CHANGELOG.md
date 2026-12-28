@@ -4,6 +4,11 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Files named `tests.rs` or `tests.py` were not counted as tests, so `analyze_impact` left them out of the affected tests.
+
 ## [2.1.0] - 2026-12-28
 
 ### Added

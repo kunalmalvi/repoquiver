@@ -29,9 +29,26 @@ pub fn is_test_path(path: &str) -> bool {
     let lower = name.to_lowercase();
     let stem = lower.strip_suffix(ext(&lower)).unwrap_or(&lower);
     lower == "conftest.py"
+        // `mod tests;` in Rust, and Django's `tests.py`.
+        || stem == "tests"
         || stem.ends_with("_test")
         || lower.ends_with("_spec.rb")
         || lower.starts_with("test_")
         || lower.contains(".test.")
         || lower.contains(".spec.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_test_path;
+
+    #[test]
+    fn a_file_named_tests_holds_tests() {
+        for path in ["src/git/tests.rs", "shop/tests.py"] {
+            assert!(is_test_path(path), "{path}");
+        }
+        for path in ["src/contests.rs", "src/testsupport.rs"] {
+            assert!(!is_test_path(path), "{path}");
+        }
+    }
 }
