@@ -3,10 +3,13 @@
 //! Go, JS/TS, Python, Rust, Java, C/C++, and Protobuf imports name files or
 //! directories, so they are resolved from the path. C#, PHP, Kotlin, Ruby, and
 //! Swift imports name declarations, which are looked up in an index built from
-//! the file contents (the submodules).
+//! the file contents (the submodules). So are the uses that need no import:
+//! within a Go or JVM package, and of C functions declared by a header.
 
 mod cargo;
+mod cimpl;
 mod csharp;
+mod golang;
 mod jvm;
 mod lex;
 mod manifest;
@@ -79,12 +82,15 @@ enum Facts {
     Jvm(jvm::Facts),
     Swift(swift::Facts),
     Ruby(ruby::Facts),
+    Go(golang::Facts),
+    C(cimpl::Facts),
 }
 
-/// Extracted facts by path, with the content hash they came from, so an update
-/// only analyzes the files that changed.
+/// Extracted facts by path, with the content hash they came from and whether
+/// the parser had located its comments, so an update only analyzes the files
+/// that changed.
 #[derive(Default)]
-pub(super) struct FactsCache(HashMap<String, (String, Arc<Facts>)>);
+pub(super) struct FactsCache(HashMap<String, (String, bool, Arc<Facts>)>);
 
 fn analyze(file: &FileSnapshot) -> Option<Facts> {
     Some(match file.language.as_str() {
@@ -93,6 +99,8 @@ fn analyze(file: &FileSnapshot) -> Option<Facts> {
         "kt" | "java" => Facts::Jvm(jvm::analyze(&file.language, &file.content)),
         "swift" => Facts::Swift(swift::analyze(&file.path, &file.content)),
         "rb" => Facts::Ruby(ruby::analyze(&file.content)),
+        "go" => Facts::Go(golang::analyze(file)),
+        "c" | "cpp" => Facts::C(cimpl::analyze(file)),
         _ => return None,
     })
 }
@@ -103,19 +111,22 @@ fn collect_facts<'a>(
     files: &'a [Arc<FileSnapshot>],
     cache: &mut FactsCache,
 ) -> Vec<(&'a FileSnapshot, Arc<Facts>)> {
-    // Java facts only matter for linking with Kotlin.
-    let kotlin = files.iter().any(|f| f.language == "kt");
     let wanted: Vec<&FileSnapshot> = files
         .iter()
         .map(Arc::as_ref)
-        .filter(|f| match f.language.as_str() {
-            "cs" | "php" | "kt" | "swift" | "rb" => true,
-            "java" => kotlin,
-            _ => false,
+        .filter(|f| {
+            matches!(
+                f.language.as_str(),
+                "cs" | "php" | "kt" | "swift" | "rb" | "java" | "go" | "c" | "cpp"
+            )
         })
         .collect();
     let facts = super::parallel_map(&wanted, |file| match cache.0.get(&file.path) {
-        Some((hash, facts)) if *hash == file.hash && !hash.is_empty() => Some(facts.clone()),
+        Some((hash, lexed, facts))
+            if *hash == file.hash && *lexed == file.lexed && !hash.is_empty() =>
+        {
+            Some(facts.clone())
+        }
         _ => analyze(file).map(Arc::new),
     });
     cache.0.clear();
@@ -124,7 +135,7 @@ fn collect_facts<'a>(
         .zip(facts)
         .filter_map(|(file, facts)| {
             let facts = facts?;
-            let entry = (file.hash.clone(), facts.clone());
+            let entry = (file.hash.clone(), file.lexed, facts.clone());
             cache.0.insert(file.path.clone(), entry);
             Some((file, facts))
         })
@@ -152,7 +163,7 @@ pub(super) fn resolve_all(
     let mut paths = PathResolver::new(root, files, manifests.go_modules);
     let mut links = Links::new();
     // Dependencies that cannot be part of an import cycle: type-only imports,
-    // and a submodule's import of its own package.
+    // a submodule's import of its own package, and uses without any import.
     let mut weak = Links::new();
     let mut star_sources = BTreeMap::new();
     for file in files {
@@ -206,6 +217,8 @@ pub(super) fn resolve_all(
     let mut jvm = Vec::new();
     let mut swift = Vec::new();
     let mut ruby = Vec::new();
+    let mut go = Vec::new();
+    let mut c = Vec::new();
     for (file, facts) in &facts {
         let path = file.path.as_str();
         match facts.as_ref() {
@@ -214,13 +227,17 @@ pub(super) fn resolve_all(
             Facts::Jvm(facts) => jvm.push((*file, facts)),
             Facts::Swift(facts) => swift.push((path, facts)),
             Facts::Ruby(facts) => ruby.push((*file, facts)),
+            Facts::Go(facts) => go.push((path, facts)),
+            Facts::C(facts) => c.push((*file, facts)),
         }
     }
     csharp::link_all(&csharp, &manifests.csharp_usings, &mut links);
     php::link_all(&php, &paths.files, &mut links);
-    jvm::link_all(&jvm, &mut paths, &mut links);
+    jvm::link_all(&jvm, &mut paths, &mut links, &mut weak);
     swift::link_all(&swift, &mut links);
     ruby::link_all(&ruby, &paths.files, &mut links);
+    golang::link_all(&go, &mut weak);
+    cimpl::link_all(&c, &links, &mut weak);
 
     // An import that also exists in a form that can cycle counts as that.
     let mut weak_positions = BTreeMap::new();

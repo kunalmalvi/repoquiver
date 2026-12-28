@@ -763,6 +763,266 @@ fn rust_workspace_crates_by_name() {
 }
 
 #[test]
+fn java_and_kotlin_uses_without_a_single_import() {
+    expect_indexed(
+        &[
+            (
+                "src/main/java/a/Repo.java",
+                "package a;\npublic interface Repo {}\n",
+            ),
+            (
+                "src/main/java/a/Unused.java",
+                "package a;\npublic class Unused {}\n",
+            ),
+            (
+                "src/main/java/a/Clock.java",
+                "package a;\npublic class Clock {}\n",
+            ),
+            (
+                "src/main/java/b/Repo.java",
+                "package b;\npublic class Repo {}\n",
+            ),
+            (
+                "src/main/java/b/Builder.java",
+                "package b;\npublic class Builder {}\n",
+            ),
+            (
+                "src/main/java/b/Own.java",
+                "package b;\nimport a.*;\n// Unused\npublic class Own { Repo r; Clock c; String s = \"Unused\"; }\n",
+            ),
+            (
+                "src/main/java/b/Explicit.java",
+                "package b;\nimport java.time.Clock;\nimport a.*;\npublic class Explicit { Clock c; }\n",
+            ),
+            (
+                "src/main/java/b/Nested.java",
+                "package b;\npublic class Nested { static class Builder {} Builder b; Object o = x.Repo; }\n",
+            ),
+            (
+                "src/test/java/b/Fake.java",
+                "package b;\npublic class Fake { Repo r; }\n",
+            ),
+            (
+                "src/main/java/b/NotATest.java",
+                "package b;\npublic class NotATest {}\n",
+            ),
+            (
+                "src/main/java/b/UsesFake.java",
+                "package b;\npublic class UsesFake { Fake f; }\n",
+            ),
+            (
+                "src/main/kotlin/k/Helpers.kt",
+                "package k\nfun help() = 1\nclass Box\n",
+            ),
+            (
+                "src/main/kotlin/c/Wild.kt",
+                "package c\nimport k.*\nfun w() = help().also { Box() }\n",
+            ),
+            (
+                "src/main/kotlin/c/Alias.kt",
+                "package c\nimport k.Box as Crate\nimport a.*\nfun z(b: Crate, r: Repo) = 1\n",
+            ),
+        ],
+        &[
+            // The package's own Repo wins over the wildcard import's.
+            (
+                "src/main/java/b/Own.java",
+                "src/main/java/a/Clock.java src/main/java/b/Repo.java",
+            ),
+            ("src/main/java/b/Explicit.java", ""),
+            ("src/main/java/b/Nested.java", ""),
+            ("src/test/java/b/Fake.java", "src/main/java/b/Repo.java"),
+            ("src/main/java/b/UsesFake.java", ""),
+            ("src/main/kotlin/c/Wild.kt", "src/main/kotlin/k/Helpers.kt"),
+            (
+                "src/main/kotlin/c/Alias.kt",
+                "src/main/java/a/Repo.java src/main/kotlin/k/Helpers.kt",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn go_files_of_one_package_use_each_other() {
+    expect_indexed(
+        &[
+            ("go.mod", "module ex.com/m\n"),
+            (
+                "store/item.go",
+                "package store\n\ntype Item struct{ ID string }\n\nfunc (i Item) Valid() bool { return i.ID != \"\" }\n",
+            ),
+            (
+                "store/sql.go",
+                "package store\n\n// limit and helper are only mentioned here\nfunc Insert(i Item) string { return i.ID + \"limit\" }\n",
+            ),
+            (
+                "store/config.go",
+                "package store\n\nconst (\n\tlimit = 10\n\tother, third = 1, 2\n)\n\nvar db *int\n\nfunc helper() {}\n",
+            ),
+            (
+                "store/use.go",
+                "package store\n\nfunc use() int {\n\thelper()\n\treturn limit\n}\n",
+            ),
+            (
+                "store/shadow.go",
+                "package store\n\ntype row struct {\n\tlimit int\n\thelper string\n}\n\nfunc (r row) get(db int) (third int) {\n\tlimit := db\n\tfor other := range limit {\n\t\tthird = other\n\t}\n\treturn r.helper + third\n}\n",
+            ),
+            (
+                "store/keys.go",
+                "package store\n\nvar table = map[int]string{limit: \"a\"}\n\nfunc make2() any { return struct{ helper int }{helper: 1} }\n",
+            ),
+            (
+                "store/generic.go",
+                "package store\n\ntype List[Item any] []Item\n\nfunc first[limit any](v []limit) limit { return v[0] }\n",
+            ),
+            (
+                "store/stack.go",
+                "package store\n\ntype Stack[T any] struct{ items []T }\n\nfunc (s *Stack[limit]) Push(v limit) { s.items = append(s.items, v) }\n",
+            ),
+            (
+                "store/item_test.go",
+                "package store\n\nfunc fixture() Item { return Item{} }\n",
+            ),
+            (
+                "store/more_test.go",
+                "package store\n\nfunc again() Item { return fixture() }\n",
+            ),
+            (
+                "store/outside.go",
+                "package store\n\nfunc leak() { fixture() }\n",
+            ),
+            (
+                "store/external_test.go",
+                "package store_test\n\nfunc other() { helper() }\n",
+            ),
+            ("other/a.go", "package other\n\nfunc b() { helper() }\n"),
+        ],
+        &[
+            ("store/item.go", ""),
+            ("store/sql.go", "store/item.go"),
+            ("store/use.go", "store/config.go"),
+            ("store/shadow.go", ""),
+            ("store/keys.go", "store/config.go"),
+            ("store/generic.go", ""),
+            ("store/stack.go", ""),
+            ("store/item_test.go", "store/item.go"),
+            ("store/more_test.go", "store/item.go store/item_test.go"),
+            ("store/outside.go", ""),
+            ("store/external_test.go", ""),
+            ("other/a.go", ""),
+        ],
+    );
+}
+
+#[test]
+fn c_uses_of_what_a_header_declares() {
+    expect_indexed(
+        &[
+            (
+                "include/list.h",
+                "int push(int v);\nextern int total;\n// gone\n#define LIMIT 10\n",
+            ),
+            (
+                "src/list.c",
+                "#include \"list.h\"\nint total = 0;\nstatic int hidden(void) { return 1; }\nint push(int v) { return v + hidden(); }\nint gone(void) { return 0; }\n",
+            ),
+            ("include/app.h", "#include \"list.h\"\nint run(void);\n"),
+            (
+                "src/app.c",
+                "#include \"app.h\"\nint run(void) { return push(1); }\n",
+            ),
+            (
+                "src/count.c",
+                "#include <list.h>\nint main(void) { return total; }\n",
+            ),
+            // Its own `push`, a member, a comment, and no include.
+            (
+                "src/own.c",
+                "#include \"list.h\"\nstatic int push(int v) { return v; }\nint f(void) { return push(1); }\n",
+            ),
+            (
+                "src/member.c",
+                "#include \"list.h\"\nint g(struct q *s) { return s->push(1) + s.total; /* push(2) */ }\n",
+            ),
+            ("src/none.c", "int push(int);\nint h(void) { return push(1); }\n"),
+            (
+                "tests/mock.c",
+                "#include \"list.h\"\nint push(int v) { return 0; }\n",
+            ),
+            (
+                "tests/test_list.c",
+                "#include \"list.h\"\nint t(void) { return push(1); }\n",
+            ),
+            (
+                "shape.hpp",
+                "namespace geo {\nclass Shape {\npublic:\n  Shape();\n  double area() const;\n};\n}\n",
+            ),
+            (
+                "shape.cpp",
+                "#include \"shape.hpp\"\nnamespace geo {\nShape::Shape() {}\ndouble Shape::area() const { return 1; }\n}\n",
+            ),
+            ("log.hpp", "namespace util { void log(); void trace(); }\n"),
+            (
+                "log.cpp",
+                "#include \"log.hpp\"\nvoid util::log() {}\n",
+            ),
+            (
+                "trace.cpp",
+                "#include \"log.hpp\"\nvoid util::trace() {}\n",
+            ),
+            (
+                "report.cpp",
+                "#include \"log.hpp\"\nvoid report() { util::log(); }\n",
+            ),
+            (
+                "draw.cpp",
+                "#include \"shape.hpp\"\nvoid draw(geo::Shape& s) { s.area(); }\n",
+            ),
+            (
+                "factory.cpp",
+                "#include \"shape.hpp\"\ndouble total(const std::vector<int>& v) { auto s = make(); return s->area(); }\n",
+            ),
+        ],
+        &[
+            ("src/list.c", "include/list.h"),
+            ("src/app.c", "include/app.h src/list.c"),
+            ("src/count.c", "include/list.h src/list.c"),
+            ("src/own.c", "include/list.h"),
+            ("src/member.c", "include/list.h"),
+            ("src/none.c", ""),
+            ("tests/test_list.c", "include/list.h src/list.c"),
+            ("report.cpp", "log.cpp log.hpp"),
+            ("draw.cpp", "shape.cpp shape.hpp"),
+            ("factory.cpp", "shape.cpp shape.hpp"),
+        ],
+    );
+}
+
+#[test]
+fn c_names_defined_twice_follow_the_header() {
+    expect_indexed(
+        &[
+            ("a/util.h", "void init(void);\n"),
+            ("a/util.c", "#include \"util.h\"\nvoid init(void) {}\n"),
+            (
+                "a/main.c",
+                "#include \"util.h\"\nint main(void) { init(); }\n",
+            ),
+            ("b/util.h", "void init(void);\n"),
+            ("b/util.c", "#include \"util.h\"\nvoid init(void) {}\n"),
+            (
+                "b/main.c",
+                "#include \"util.h\"\nint main(void) { init(); }\n",
+            ),
+        ],
+        &[
+            ("a/main.c", "a/util.c a/util.h"),
+            ("b/main.c", "b/util.c b/util.h"),
+        ],
+    );
+}
+
+#[test]
 fn python_src_layout_inside_a_subproject() {
     expect_indexed(
         &[

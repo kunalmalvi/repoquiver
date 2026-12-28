@@ -670,6 +670,17 @@ fn imports_that_cannot_cycle_are_not_reported_as_cycles() {
             "export const load = (w: typeof import('./w')) => w;\n",
         ),
         ("w.ts", "import { load } from './z';\nexport const w = load;\n"),
+        // Files of one package use each other.
+        ("go.mod", "module ex.com/m\n"),
+        ("g/a.go", "package g\n\ntype A struct{ b *B }\n"),
+        ("g/b.go", "package g\n\ntype B struct{ a *A }\n"),
+        ("j/Node.java", "package j;\nclass Node { Edge e; }\n"),
+        ("j/Edge.java", "package j;\nclass Edge { Node n; }\n"),
+        // Two C files that call each other include only headers.
+        ("c/a.h", "void a(void);\n"),
+        ("c/b.h", "void b(void);\n"),
+        ("c/a.c", "#include \"b.h\"\nvoid a(void) { b(); }\n"),
+        ("c/b.c", "#include \"a.h\"\nvoid b(void) { a(); }\n"),
     ]);
     assert_eq!(found, Vec::<String>::new());
 }
@@ -753,4 +764,50 @@ fn file_context_lists_what_a_module_passes_on() {
     );
     indexer.index("").unwrap();
     assert_eq!(exports("index.ts"), "text * from lodash formatPrice day");
+}
+
+#[test]
+fn links_without_imports_follow_edits() {
+    let root = project(&[
+        ("go.mod", "module ex.com/m\n"),
+        ("s/item.go", "package s\n\ntype Item struct{}\n"),
+        ("s/use.go", "package s\n\nfunc use() {}\n"),
+    ]);
+    let indexer = indexed(root.path());
+    assert!(related(&indexer, "s/item.go", "dependents").is_empty());
+    write_file(
+        root.path(),
+        "s/use.go",
+        "package s\n\nfunc use(i Item) {}\n",
+    );
+    indexer
+        .update_files(&[root.path().join("s/use.go")])
+        .unwrap();
+    assert_eq!(related(&indexer, "s/item.go", "dependents"), ["s/use.go"]);
+    write_file(
+        root.path(),
+        "s/item.go",
+        "package s\n\ntype Other struct{}\n",
+    );
+    indexer
+        .update_files(&[root.path().join("s/item.go")])
+        .unwrap();
+    assert!(related(&indexer, "s/item.go", "dependents").is_empty());
+}
+
+#[test]
+fn links_without_imports_are_saved() {
+    let root = project(&[
+        ("go.mod", "module ex.com/m\n"),
+        ("s/a.go", "package s\n\ntype A struct{ b *B }\n"),
+        ("s/b.go", "package s\n\ntype B struct{ a *A }\n"),
+    ]);
+    let storage = Shared::default();
+    let first = Indexer::new(root.path(), 2, Box::new(storage.clone()));
+    first.index("").unwrap();
+    first.close().unwrap();
+    // Loaded without a scan, the edges and what they may not do are intact.
+    let second = Indexer::new(root.path(), 2, Box::new(storage));
+    assert_eq!(related(&second, "s/a.go", "dependencies"), ["s/b.go"]);
+    assert!(second.find_import_cycles(0).is_empty());
 }

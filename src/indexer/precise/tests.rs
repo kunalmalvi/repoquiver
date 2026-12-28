@@ -156,10 +156,11 @@ fn name_matches_stay_when_the_server_cannot_answer() {
             ..Fake::default()
         }));
         let result = find(&index, "A.Close");
-        // By name alone, the other definition of Close shows up too.
+        // By name alone, the other definition of Close shows up too, after the
+        // file that depends on the one defining A.
         assert_eq!(
             places(&result.references),
-            "b.go:5 use.go:4 use.go:5 web.py:2"
+            "use.go:4 use.go:5 b.go:5 web.py:2"
         );
         assert!(result.engines.is_empty());
         assert_eq!(result.notes, [note]);
@@ -179,7 +180,7 @@ fn nothing_is_asked_after_the_deadline_or_when_names_suffice() {
     });
     assert_eq!(
         places(&late.references),
-        "b.go:5 use.go:4 use.go:5 web.py:2"
+        "use.go:4 use.go:5 b.go:5 web.py:2"
     );
     assert_eq!(
         late.notes,

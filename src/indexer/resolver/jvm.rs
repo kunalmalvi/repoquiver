@@ -1,8 +1,9 @@
-//! Kotlin, and Java where the two meet. A Kotlin file name says nothing about
-//! what it declares, so imports, same-package references, and qualified names
-//! are matched against the top-level declarations of each package.
+//! Kotlin and Java. A Kotlin file name says nothing about what it declares, and
+//! neither language needs a single-class import within a package or after a
+//! wildcard one, so imports, same-package references, and qualified names are
+//! matched against the top-level declarations of each package.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -11,6 +12,8 @@ use super::lex::{self, Dialect, References, MAX_NAME_BYTES};
 use super::paths::PathResolver;
 use super::{closest, link, Links};
 use crate::model::FileSnapshot;
+use crate::parser::is_test_path;
+use crate::util::dir;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
@@ -34,6 +37,8 @@ struct Declaration {
 struct Import {
     name: String,
     wildcard: bool,
+    /// The name of `import a.b.C as D`.
+    alias: Option<String>,
 }
 
 #[derive(Default)]
@@ -41,6 +46,8 @@ pub(super) struct Facts {
     package: String,
     imports: Vec<Import>,
     declarations: Vec<Declaration>,
+    /// Types declared at any depth, which hide others of the same name.
+    types: HashSet<String>,
     refs: References,
 }
 
@@ -60,8 +67,12 @@ static FUNCTION_NAME: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"\bfun\s+(?:<[^(){}]*>\s*)?(?:[\w<>?]+\.)*(\w+)\s*\("));
 static PACKAGE: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?m)^[ \t]*package[ \t]+([\w.]+)[ \t]*;?"));
-static IMPORT: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?([\w.]*\w)(\.\*)?[ \t]*;?"));
+static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?m)^[ \t]*import[ \t]+(?:static[ \t]+)?([\w.]*\w)(\.\*)?",
+        r"(?:[ \t]+as[ \t]+(\w+))?[ \t]*;?",
+    ))
+});
 
 pub(super) fn analyze(language: &str, content: &str) -> Facts {
     let dialect = if language == "kt" {
@@ -82,12 +93,13 @@ pub(super) fn analyze(language: &str, content: &str) -> Facts {
             facts.imports.push(Import {
                 name: found[1].to_string(),
                 wildcard: found.get(2).is_some(),
+                alias: found.get(3).map(|m| m.as_str().to_string()),
             });
         }
         blanked.extend(found.get(0).map(|m| m.range()));
     }
     let code = lex::blank_ranges(&code, &blanked);
-    facts.declarations = declarations(&code, dialect);
+    (facts.declarations, facts.types) = declarations(&code, dialect);
     // Overloads link the same files, and every use of the name reads them all.
     let mut seen = HashSet::new();
     facts.declarations.retain(|d| seen.insert(d.clone()));
@@ -96,12 +108,26 @@ pub(super) fn analyze(language: &str, content: &str) -> Facts {
         .filter_map(|c| c.get(1).map(|m| m.range()))
         .collect();
     facts.refs = lex::references(&lex::blank_ranges(&code, &names), dialect);
+    if dialect == Dialect::Java {
+        // Java can only name types here, which are capitalized; keeping every
+        // local and member of a large project would cost memory.
+        let capital = |name: &String| name.contains(char::is_uppercase);
+        facts.refs.names.retain(capital);
+        facts.refs.chains.retain(|chain| chain.iter().any(capital));
+        facts.refs.members = HashSet::new();
+        facts.refs.calls = HashSet::new();
+        facts.refs.names.shrink_to_fit();
+        facts.refs.chains.shrink_to_fit();
+        facts.types.shrink_to_fit();
+    }
     facts
 }
 
-/// The declarations outside all braces and parentheses.
-fn declarations(code: &str, dialect: Dialect) -> Vec<Declaration> {
+/// The declarations outside all braces and parentheses, and the names of the
+/// types declared anywhere.
+fn declarations(code: &str, dialect: Dialect) -> (Vec<Declaration>, HashSet<String>) {
     let mut found = Vec::new();
+    let mut types = HashSet::new();
     let mut depth = 0usize;
     let mut operator = false;
     let mut at = 0;
@@ -118,9 +144,6 @@ fn declarations(code: &str, dialect: Dialect) -> Vec<Declaration> {
         }
         let word = word_at(code, at);
         at += word.len();
-        if depth > 0 {
-            continue;
-        }
         let kind = match (dialect, word) {
             (_, "operator") => {
                 operator = true;
@@ -133,6 +156,9 @@ fn declarations(code: &str, dialect: Dialect) -> Vec<Declaration> {
             (Dialect::Kotlin, "val" | "var") => Kind::Property,
             _ => continue,
         };
+        if depth > 0 && kind != Kind::Type {
+            continue;
+        }
         let rest = &code[at..];
         let (name, extension) = if kind == Kind::Type {
             (word_at(rest.trim_start(), 0), false)
@@ -144,6 +170,12 @@ fn declarations(code: &str, dialect: Dialect) -> Vec<Declaration> {
         if name.is_empty() || (kind == Kind::Function && name == "interface") {
             continue;
         }
+        if kind == Kind::Type && name.len() <= MAX_NAME_BYTES {
+            types.insert(name.to_string());
+        }
+        if depth > 0 {
+            continue;
+        }
         found.push(Declaration {
             name: name.to_string(),
             kind,
@@ -151,7 +183,7 @@ fn declarations(code: &str, dialect: Dialect) -> Vec<Declaration> {
             operator,
         });
     }
-    found
+    (found, types)
 }
 
 fn word_at(code: &str, at: usize) -> &str {
@@ -203,10 +235,11 @@ fn member_name(rest: &str, kind: Kind) -> (&str, bool) {
     (word_at(name, 0), dot.is_some())
 }
 
+#[derive(Clone, Copy)]
 struct Entry<'a> {
     path: &'a str,
     declaration: &'a Declaration,
-    kotlin: bool,
+    test: bool,
 }
 
 /// Declarations by package, then name.
@@ -229,10 +262,23 @@ fn qualified<'i, 'a>(index: &'i Index<'a>, name: &str) -> Option<&'i Vec<Entry<'
     }
 }
 
+/// Test files of a package are not offered to its other files.
+fn offered<'a>(entries: &[Entry<'a>], test: bool) -> Vec<Entry<'a>> {
+    entries
+        .iter()
+        .filter(|e| test || !e.test)
+        .copied()
+        .collect()
+}
+
+/// Imported and fully qualified names go to `links`. What a package shares
+/// without any import goes to `weak`: such files use each other freely, so
+/// these links are never part of an import cycle.
 pub(super) fn link_all(
     files: &[(&FileSnapshot, &Facts)],
     paths: &mut PathResolver,
     links: &mut Links,
+    weak: &mut Links,
 ) {
     let mut index = Index::new();
     for &(file, facts) in files {
@@ -243,7 +289,7 @@ pub(super) fn link_all(
             names.entry(&declaration.name).or_default().push(Entry {
                 path: &file.path,
                 declaration,
-                kotlin: file.language == "kt",
+                test: is_test_path(&file.path),
             });
         }
     }
@@ -251,12 +297,10 @@ pub(super) fn link_all(
     for &(file, facts) in files {
         let from = file.path.as_str();
         let kotlin = file.language == "kt";
-        // Java's own imports and same-package names are left to path
-        // resolution; only what Kotlin declares is added for Java files.
+        let test = is_test_path(from);
         let used = |links: &mut Links, entries: &[Entry], extensions_only: bool| {
             let entries: Vec<&Entry> = entries
                 .iter()
-                .filter(|e| kotlin || e.kotlin)
                 .filter(|e| !extensions_only || e.declaration.extension)
                 .collect();
             // A name declared here shadows other types of the same name.
@@ -270,20 +314,29 @@ pub(super) fn link_all(
                 .into_iter()
                 .partition(|e| e.declaration.kind == Kind::Type);
             link(links, from, closest(from, types.iter().map(|e| e.path)));
-            // Overloads may be spread over several files.
-            link(links, from, others.iter().map(|e| e.path));
+            // Java names no Kotlin function or property by itself. Overloads
+            // may be spread over several files.
+            if kotlin {
+                link(links, from, others.iter().map(|e| e.path));
+            }
         };
+        // Without an import, code cannot mean what only tests declare.
+        let reachable = |entries: &[Entry]| test || entries.iter().any(|e| !e.test);
 
-        let mut visible = HashSet::from([facts.package.as_str()]);
+        let mut wildcards = BTreeSet::new();
+        // Names that a single import binds hide those of any package.
+        let mut imported = HashSet::new();
         for import in &facts.imports {
             if import.wildcard {
                 if index.contains_key(import.name.as_str()) {
-                    visible.insert(&import.name);
+                    wildcards.insert(import.name.as_str());
                 } else if let Some(entries) = qualified(&index, &import.name) {
                     used(links, entries, false);
                 }
                 continue;
             }
+            let last = import.name.rsplit('.').next().unwrap_or(&import.name);
+            imported.insert(import.alias.as_deref().unwrap_or(last));
             let found = qualified(&index, &import.name);
             if kotlin {
                 if let Some(entries) = found {
@@ -298,18 +351,35 @@ pub(super) fn link_all(
                 }
             }
         }
-        for package in visible {
-            let Some(names) = index.get(package) else {
-                continue;
-            };
-            for name in &facts.refs.names {
-                if let Some(entries) = names.get(name.as_str()) {
-                    used(links, entries, false);
+        wildcards.remove(facts.package.as_str());
+
+        let own = index.get(facts.package.as_str());
+        // Unrelated Java files all over a repository declare no package.
+        let near = !kotlin && facts.package.is_empty();
+        for (names, members) in [(&facts.refs.names, false), (&facts.refs.members, true)] {
+            for name in names {
+                if !members && (imported.contains(name.as_str()) || facts.types.contains(name)) {
+                    continue;
                 }
-            }
-            for name in &facts.refs.members {
-                if let Some(entries) = names.get(name.as_str()) {
-                    used(links, entries, true);
+                let mine = own.and_then(|names| names.get(name.as_str()));
+                let mut shadowed = false;
+                if let Some(entries) = mine.filter(|e| reachable(e)) {
+                    let mut entries = offered(entries, test);
+                    if near {
+                        entries.retain(|e| dir(e.path) == dir(from));
+                    }
+                    used(weak, &entries, members);
+                    shadowed = entries.iter().any(|e| e.declaration.kind == Kind::Type);
+                }
+                // A type of the package itself wins over a wildcard import.
+                if shadowed && !members {
+                    continue;
+                }
+                for package in &wildcards {
+                    let found = index.get(package).and_then(|n| n.get(name.as_str()));
+                    if let Some(entries) = found.filter(|e| reachable(e)) {
+                        used(links, &offered(entries, test), members);
+                    }
                 }
             }
         }
