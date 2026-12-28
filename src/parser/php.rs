@@ -3,7 +3,7 @@
 use tree_sitter::Node;
 
 use super::declaration::{has_modifier, unquote, Declaration};
-use super::tree::{child_of_kind, field, named, preorder, Builder, Source};
+use super::tree::{child_of_kind, field, named, preorder, Builder, Source, MAX_NAME_BYTES};
 
 const COMMENTS: &[&str] = &["///", "//", "#"];
 
@@ -77,6 +77,9 @@ fn emit<'t>(
 fn namespace_use(source: &Source, node: Node, out: &mut Builder) {
     let group = child_of_kind(node, "namespace_use_group");
     let prefix = source.text_of(child_of_kind(node, "namespace_name"));
+    if group.is_some() && prefix.len() > MAX_NAME_BYTES {
+        return; // no such namespace, and every name would copy it
+    }
     for clause in named(group.unwrap_or(node)) {
         if clause.kind() != "namespace_use_clause" {
             continue;

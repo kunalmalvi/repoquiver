@@ -3,7 +3,6 @@
 
 use tree_sitter::Node;
 
-use super::text::leading_doc_comment;
 use super::tree::{children, end_line, start_line, symbol, Builder, Source, MAX_SIGNATURE_BYTES};
 use super::Lang;
 
@@ -22,7 +21,7 @@ pub(super) struct Declaration<'a, 't> {
     /// Where the signature stops.
     pub body: Option<Node<'t>>,
     /// Line comment markers that introduce a doc comment.
-    pub comments: &'a [&'a str],
+    pub comments: &'static [&'static str],
 }
 
 impl Declaration<'_, '_> {
@@ -46,7 +45,7 @@ impl Declaration<'_, '_> {
         for at in [first, self.node] {
             let leads = source.starts_line(at) || c && source.decorated_start(at) < at.start_byte();
             if doc.is_empty() && leads {
-                doc = leading_doc_comment(&source.lines, start_line(at) - 1, self.comments);
+                doc = source.doc_comment(start_line(at) - 1, self.comments);
             }
         }
         if export {

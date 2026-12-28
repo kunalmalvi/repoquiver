@@ -3,7 +3,7 @@
 use tree_sitter::Node;
 
 use super::declaration::unquote;
-use super::text::{clean_doc_comment, leading_doc_comment};
+use super::text::clean_doc_comment;
 use super::tree::{
     child_of_kind, end_line, field, named, preorder, start_line, symbol, Builder, Source,
 };
@@ -51,7 +51,7 @@ fn proto_symbol(
 ) {
     let line = start_line(node);
     let end = source.first_line_end(node);
-    let doc = leading_doc_comment(&source.lines, line - 1, &["///", "//"]);
+    let doc = source.doc_comment(line - 1, &["///", "//"]);
     let signature = source.snippet(node.start_byte(), end);
     let entry = symbol(name, kind, Some(parent), true, signature, doc);
     out.push(entry, line, end_line(node));
@@ -82,7 +82,7 @@ fn graphql_type(source: &Source, node: Node, kind: &str, out: &mut Builder) {
     let name = source.of(name_node);
     // The line of the declaration, after any description string.
     let line = start_line(name_node);
-    let mut doc = leading_doc_comment(&source.lines, line - 1, &["///", "//", "#"]);
+    let mut doc = source.doc_comment(line - 1, &["///", "//", "#"]);
     if doc.is_empty() {
         let description = source.text_of(child_of_kind(node, "description"));
         doc = clean_doc_comment(description.trim_matches('"'));

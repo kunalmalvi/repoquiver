@@ -13,9 +13,9 @@ use regex::Regex;
 use tree_sitter::{Node, Point, Range, Tree};
 
 use super::sql::in_spans;
-use super::text::{leading_doc_comment, normalize_signature};
+use super::text::normalize_signature;
 use super::tree::{
-    children, end_line, field, parse, start_line, symbol, traverse, Builder, Source,
+    bounded_name, children, end_line, field, parse, start_line, symbol, traverse, Builder, Source,
 };
 use super::Lang;
 use crate::model::Symbol;
@@ -208,7 +208,7 @@ fn members(
                     };
                     let header = code.split('{').next().unwrap_or(code);
                     let signature = normalize_signature(header);
-                    let doc = leading_doc_comment(&source.lines, row, &["//"]);
+                    let doc = source.doc_comment(row, &["//"]);
                     let mut entry = symbol(name, "method", Some(class), public, signature, doc);
                     entry.location.line = row + 1;
                     let end = (Instant::now() < deadline)
@@ -579,6 +579,10 @@ fn stop_at_siblings(source: &Source, starts: &[Start], siblings: &[usize], out: 
                 .iter()
                 .any(|mark| line.starts_with(mark))
     };
+    // For the last definition looked at: its row, the start of its line, and
+    // the row after the last code before it. Many symbols can share one, and
+    // reading it again for each would be quadratic.
+    let mut last: Option<(usize, String, usize)> = None;
     for symbol in &mut out.result.symbols {
         let row = symbol.location.line.saturating_sub(1);
         let at = starts.partition_point(|s| s.point.row < row);
@@ -591,17 +595,23 @@ fn stop_at_siblings(source: &Source, starts: &[Start], siblings: &[usize], out: 
         if next.point.row >= symbol.location.end_line {
             continue;
         }
-        let following = source.lines.get(next.point.row).map_or("", |l| l.trim());
-        let following = normalize_signature(crate::util::take_chars(following, 24));
-        let Some(cut) = symbol.signature.find(&following).filter(|&c| c > 0) else {
+        if last.as_ref().is_none_or(|l| l.0 != next.point.row) {
+            let following = source.lines.get(next.point.row).map_or("", |l| l.trim());
+            let following = normalize_signature(crate::util::take_chars(following, 24));
+            let mut end = next.point.row;
+            while end > 0 && source.lines.get(end - 1).is_some_and(|l| comment(l)) {
+                end -= 1;
+            }
+            last = Some((next.point.row, following, end));
+        }
+        let Some((_, following, code_end)) = &last else {
+            continue;
+        };
+        let Some(cut) = symbol.signature.find(following).filter(|&c| c > 0) else {
             continue;
         };
         symbol.signature = normalize_signature(&symbol.signature[..cut]);
-        let mut end = next.point.row;
-        while end > row + 1 && source.lines.get(end - 1).is_some_and(|l| comment(l)) {
-            end -= 1;
-        }
-        symbol.location.end_line = end.max(symbol.location.line);
+        symbol.location.end_line = (*code_end).max(row + 1).max(symbol.location.line);
     }
 }
 
@@ -613,7 +623,7 @@ fn adopt(symbol: &mut Symbol, parents: &HashMap<usize, &str>) {
     let Some(parent) = parents.get(&symbol.location.line) else {
         return;
     };
-    symbol.parent = parent.to_string();
+    symbol.parent = bounded_name(parent).to_string();
     match symbol.kind.as_str() {
         "function" => symbol.kind = "method".to_string(),
         "async_function" => symbol.kind = "async_method".to_string(),
@@ -792,7 +802,7 @@ fn error_definitions(source: &Source, root: Node) -> Vec<Symbol> {
             } else {
                 source.line_signature(name_node)
             };
-            let doc = leading_doc_comment(&source.lines, index, &["///", "//", "#"]);
+            let doc = source.doc_comment(index, &["///", "//", "#"]);
             let script = matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx);
             // Such as `pub type Opaque;`, which the Rust grammar rejects.
             let public = at > 0 && parts[at - 1].kind() == "visibility_modifier";

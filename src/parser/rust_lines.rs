@@ -134,11 +134,11 @@ pub(super) fn parse(text: &str, out: &mut Builder) {
             }
         }
 
+        // Borrowed: copying a long name for every line would be quadratic.
         let current = impls
             .last()
             .filter(|&&(_, at)| depth == at + 1)
-            .map_or_else(String::new, |(target, _)| target.clone());
-        let current = current.as_str();
+            .map_or("", |(target, _)| target.as_str());
 
         let mut added = None;
         let header = if trimmed.starts_with("impl") || trimmed.starts_with("unsafe impl") {

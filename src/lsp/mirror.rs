@@ -5,7 +5,7 @@
 //! files, so that there is no configuration for them to obey.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +14,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::project::within;
 use crate::harness::files::{eval_symlinks, reason};
 
+/// How the names of scratch directories begin. The process id, a time, and a
+/// count follow.
+const PREFIX: &str = "repoquiver-lsp-";
+/// The file in a scratch directory that its owner keeps locked. The system
+/// releases the lock however the owner ends.
+const OWNER: &str = ".owner";
+
 /// A directory only this user can read, removed when dropped.
 pub(super) struct Scratch {
     pub path: PathBuf,
+    /// The locked owner file; `None` where files cannot be locked.
+    owner: Option<File>,
 }
 
 impl Scratch {
@@ -31,10 +40,7 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let path = temp.join(format!(
-            "repoquiver-lsp-{}-{nanos}-{count}",
-            std::process::id()
-        ));
+        let path = temp.join(format!("{PREFIX}{}-{nanos}-{count}", std::process::id()));
         let mut builder = fs::DirBuilder::new();
         builder.recursive(false); // fails if anything is already there
         #[cfg(unix)]
@@ -42,13 +48,75 @@ impl Scratch {
         builder
             .create(&path)
             .map_err(|e| format!("mkdir {}: {}", path.display(), reason(&e)))?;
-        Ok(Scratch { path })
+        let owner = claim(&path).ok();
+        Ok(Scratch { path, owner })
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
+        self.owner = None; // Windows cannot remove a directory with open files
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Creates the owner file of a new directory. It gets its name only once it is
+/// locked, so that no other process can take it for abandoned.
+fn claim(directory: &Path) -> io::Result<File> {
+    let unnamed = directory.join(format!("{OWNER}.new"));
+    let file = File::create_new(&unnamed)?;
+    file.try_lock()?;
+    fs::rename(unnamed, directory.join(OWNER))?;
+    Ok(file)
+}
+
+/// Whether `name` is one `Scratch::new` gives.
+fn is_scratch_name(name: &str) -> bool {
+    let numbers = |rest: &str| {
+        let parts: Vec<&str> = rest.split('-').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    name.strip_prefix(PREFIX).is_some_and(numbers)
+}
+
+/// Removes the scratch directories in `temp` that killed runs left behind: real
+/// directories of this user whose owner file is no longer locked. Anything else
+/// is left alone.
+pub(super) fn remove_stale(temp: &Path) {
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_str().is_some_and(is_scratch_name) {
+            continue;
+        }
+        let path = entry.path();
+        // Of the entry itself, not of what a link points to.
+        let Ok(info) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        #[cfg(unix)]
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if std::os::unix::fs::MetadataExt::uid(&info) != unsafe { libc::geteuid() } {
+            continue;
+        }
+        if !info.is_dir() {
+            continue;
+        }
+        let Ok(owner) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(OWNER))
+        else {
+            continue;
+        };
+        if owner.try_lock().is_ok() {
+            drop(owner);
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -272,6 +340,46 @@ mod tests {
         assert_eq!(segments("package ..;"), "");
         assert_eq!(segments("package a/../b;"), "");
         assert_eq!(segments("/* unterminated"), "");
+    }
+
+    #[test]
+    fn only_abandoned_directories_are_removed() {
+        let (project, temp) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let make = |name: &str| {
+            let path = temp.path().join(name);
+            fs::create_dir_all(path.join("mirror/src")).unwrap();
+            path
+        };
+        // Its owner was killed: the file is there and nothing holds it.
+        let abandoned = make("repoquiver-lsp-1-2-3");
+        fs::write(abandoned.join(OWNER), "").unwrap();
+        // In use: claimed, as `Scratch::new` does.
+        let held = make("repoquiver-lsp-4-5-6");
+        let _owner = claim(&held).unwrap();
+        // Not ours to judge.
+        let unclaimed = make("repoquiver-lsp-7-8-9");
+        let other = make("repoquiver-lsp-old");
+        fs::write(other.join(OWNER), "").unwrap();
+        #[cfg(unix)]
+        let linked = {
+            let target = make("elsewhere");
+            fs::write(target.join(OWNER), "").unwrap();
+            let link = temp.path().join("repoquiver-lsp-10-11-12");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (link, target)
+        };
+
+        remove_stale(temp.path());
+        assert!(!abandoned.exists());
+        assert!(held.exists() && unclaimed.exists() && other.exists());
+        #[cfg(unix)]
+        assert!(linked.0.exists() && linked.1.join("mirror").exists());
+
+        // A live `Scratch` is claimed, and goes when dropped.
+        let scratch = Scratch::new(project.path()).unwrap();
+        assert!(scratch.path.join(OWNER).is_file());
+        let name = scratch.path.file_name().unwrap().to_str().unwrap();
+        assert!(is_scratch_name(name), "{name}");
     }
 
     #[test]

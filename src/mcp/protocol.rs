@@ -188,6 +188,18 @@ pub(crate) fn resource_reply(
     }
 }
 
+/// The reply to a line longer than the transport reads.
+pub(crate) fn oversized_reply(limit: usize) -> Json {
+    let why = format!("Parse error: message is longer than {limit} bytes");
+    failure(Json::Null, Refusal::new(PARSE_ERROR, why))
+}
+
+/// The reply to a request refused because too many wait for a worker already.
+pub(crate) fn busy_reply(request: Request) -> Json {
+    let why = "Server busy: too many requests are waiting; try again once some have been answered";
+    failure(request.id, Refusal::new(INTERNAL_ERROR, why))
+}
+
 /// Decides what to do with one line.
 pub(crate) fn receive(line: &[u8]) -> Action {
     let Some(message) = json::parse(line) else {

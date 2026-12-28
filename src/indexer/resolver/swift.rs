@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::lex::{self, Dialect, References};
+use super::lex::{self, Dialect, References, MAX_NAME_BYTES};
 use super::{link, Links};
 
 /// Member names so common that using one says nothing about which is meant.
@@ -104,10 +104,15 @@ fn declarations(code: &str, facts: &mut Facts) {
                 _ if keyword.is_empty() => {}
                 "extension" => {}
                 _ => {
+                    // A longer word is no name, and each member of an
+                    // extension looks up the name of the extended type.
+                    let named = word.len() <= MAX_NAME_BYTES;
                     if keyword == "extension" {
-                        extending = Some(word.to_string());
-                        facts.extensions.entry(word.to_string()).or_default();
-                    } else if depth == 0 {
+                        extending = named.then(|| word.to_string());
+                        if named {
+                            facts.extensions.entry(word.to_string()).or_default();
+                        }
+                    } else if named && depth == 0 {
                         facts.declarations.insert(word.to_string());
                     } else if let Some(members) =
                         extending.as_ref().and_then(|t| facts.extensions.get_mut(t))
@@ -270,5 +275,27 @@ pub(super) fn link_all(files: &[(&str, &Facts)], links: &mut Links) {
                 .filter(|(extended, _)| single || !declarations.contains_key(extended));
             link(links, from, usable.map(|(_, e)| e.path));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// The extended type's name was hashed once for every member.
+    #[test]
+    fn a_huge_extension_name_is_not_looked_up_per_member() {
+        let members: String = (0..30_000).map(|i| format!("func f{i}\n")).collect();
+        let source = format!("extension {} {{\n{members}}}\n", "A".repeat(400_000));
+        let started = Instant::now();
+        let facts = analyze("a.swift", &source);
+        assert!(facts.extensions.is_empty() && facts.declarations.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

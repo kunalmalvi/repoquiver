@@ -4,11 +4,11 @@
 //! definitions do not count, nor do reopened core classes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 
-use super::lex::{self, Dialect};
+use super::lex::{self, Dialect, MAX_NAME_BYTES};
 use super::{link, Links};
 use crate::model::FileSnapshot;
 use crate::util::{dir, join};
@@ -46,10 +46,15 @@ const CORE: [&str; 30] = [
     "TrueClass",
 ];
 
+/// Module and class bodies nested deeper than this are not followed. Real code
+/// stays well below it, and each name is looked up at every level.
+const MAX_NESTING: usize = 16;
+
 /// A constant written inside the given module and class bodies.
 #[derive(PartialEq, Eq, Hash)]
 struct Reference {
-    nesting: Vec<String>,
+    /// Shared by all the references of a body.
+    nesting: Arc<[String]>,
     /// A leading empty segment marks `::Name`.
     chain: Vec<String>,
 }
@@ -98,7 +103,7 @@ static AUTOLOAD: LazyLock<Regex> =
 /// An open `class` or `module` body, closed by `end` at the same indentation.
 struct Body {
     indent: usize,
-    path: Vec<String>,
+    path: Arc<[String]>,
     /// Holds something besides further classes and modules.
     filled: bool,
     wraps: bool,
@@ -111,7 +116,7 @@ impl Body {
     }
 }
 
-fn record_references(facts: &mut Facts, code: &str, nesting: &[String]) {
+fn record_references(facts: &mut Facts, code: &str, nesting: &Arc<[String]>) {
     let found = lex::references(code, Dialect::Ruby);
     let constant = |s: &String| s.starts_with(|c: char| c.is_uppercase());
     let names = found.names.into_iter().filter(|n| constant(n));
@@ -122,7 +127,7 @@ fn record_references(facts: &mut Facts, code: &str, nesting: &[String]) {
         chain.truncate(head + length);
         if length > 0 {
             facts.references.insert(Reference {
-                nesting: nesting.to_vec(),
+                nesting: nesting.clone(),
                 chain,
             });
         }
@@ -147,7 +152,7 @@ pub(super) fn analyze(content: &str) -> Facts {
             let relative = source.contains("__dir__");
             facts.requires.push((relative, found[1].to_string()));
         }
-        let nesting = bodies.last().map_or_else(Vec::new, |b| b.path.clone());
+        let nesting: Arc<[String]> = bodies.last().map_or_else(Arc::default, |b| b.path.clone());
         if text == "end" || text.starts_with("end ") || text.starts_with("end;") {
             if bodies.last().is_some_and(|b| b.indent == indent) {
                 if let Some(body) = bodies.pop().filter(|b| !b.is_wrapper()) {
@@ -159,7 +164,7 @@ pub(super) fn analyze(content: &str) -> Facts {
             let mut path = if name.starts_with("::") {
                 Vec::new()
             } else {
-                nesting.clone()
+                nesting.to_vec()
             };
             path.extend(
                 name.split("::")
@@ -168,6 +173,10 @@ pub(super) fn analyze(content: &str) -> Facts {
             );
             if let Some(outer) = bodies.last_mut() {
                 outer.wraps = true;
+            }
+            let length: usize = path.iter().map(String::len).sum();
+            if path.len() > MAX_NESTING || length > MAX_NAME_BYTES {
+                continue;
             }
             let rest = found[3].trim();
             let superclass = rest.strip_prefix('<').filter(|r| !r.starts_with('<'));
@@ -182,7 +191,7 @@ pub(super) fn analyze(content: &str) -> Facts {
             } else {
                 bodies.push(Body {
                     indent,
-                    path,
+                    path: path.into(),
                     filled: superclass.is_some(),
                     wraps: false,
                 });
@@ -192,7 +201,7 @@ pub(super) fn analyze(content: &str) -> Facts {
                 body.filled |= !(REQUIRE.is_match(source) || AUTOLOAD.is_match(source));
             }
             if let Some(found) = ASSIGNMENT.captures(text) {
-                let mut path = nesting.clone();
+                let mut path = nesting.to_vec();
                 path.push(found[1].to_string());
                 facts.define(&path);
             }
@@ -249,8 +258,9 @@ pub(super) fn link_all(
             link(links, from, required(paths, from, *relative, name));
         }
         // What the parser reported beyond that.
+        let seen: HashSet<&str> = facts.requires.iter().map(|r| r.1.as_str()).collect();
         for name in &file.imports {
-            if !facts.requires.iter().any(|(_, seen)| seen == name) {
+            if !seen.contains(name.as_str()) {
                 link(links, from, required(paths, from, false, name));
             }
         }
@@ -278,5 +288,42 @@ pub(super) fn link_all(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn hostile_files_are_analyzed_quickly() {
+        let started = Instant::now();
+        // Each line and body copied the whole path: 5 GB for 20,000 modules.
+        let nested: String = (0..20_000).map(|i| format!("module M{i}\n")).collect();
+        let facts = analyze(&(nested + &"X\n".repeat(20_000)));
+        assert!(facts
+            .references
+            .iter()
+            .all(|r| r.nesting.len() <= MAX_NESTING));
+        for name in ["A::".repeat(50_000), "A".repeat(400_000)] {
+            analyze(&format!("module {name}A\n{}end\n", "x\n".repeat(100_000)));
+        }
+
+        // Every import the parser reported was compared with every require.
+        let requires: String = (0..60_000).map(|i| format!("require 'a{i}'\n")).collect();
+        let facts = analyze(&requires);
+        let file = FileSnapshot {
+            path: "a.rb".to_string(),
+            imports: (0..60_000).map(|i| format!("a{i}")).collect(),
+            ..FileSnapshot::default()
+        };
+        link_all(&[(&file, &facts)], &HashSet::new(), &mut Links::new());
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

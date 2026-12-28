@@ -2,8 +2,10 @@
 
 use tree_sitter::Node;
 
-use super::text::{clean_doc_comment, leading_doc_comment};
-use super::tree::{child_of_kind, field, named, preorder, start_line, symbol, Builder, Source};
+use super::text::clean_doc_comment;
+use super::tree::{
+    child_of_kind, field, named, preorder, start_line, symbol, Builder, Source, MAX_NAME_BYTES,
+};
 
 /// Lines read for one `def` or `class` header.
 const MAX_HEADER_LINES: usize = 40;
@@ -89,7 +91,7 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder
                 let name = source.text_of(left);
                 if !scope.local && is_constant(name) {
                     out.add_export(name);
-                    let doc = leading_doc_comment(&source.lines, start_line(node) - 1, &["#"]);
+                    let doc = source.doc_comment(start_line(node) - 1, &["#"]);
                     let signature = source.snippet(node.start_byte(), node.end_byte());
                     let entry = symbol(name, "constant", None, true, signature, doc);
                     out.add_symbol(entry, node, left);
@@ -115,6 +117,9 @@ fn from_import(source: &Source, node: Node, out: &mut Builder) {
         .split_whitespace()
         .collect();
     out.add_import(&module);
+    if module.len() > MAX_NAME_BYTES {
+        return; // no such module, and every name would copy it
+    }
     let mut cursor = node.walk();
     for child in node.children_by_field_name("name", &mut cursor) {
         if !child.is_named() {
@@ -246,6 +251,10 @@ pub(super) fn string_lines(lines: &[&str]) -> Vec<bool> {
 
 /// The `def` or `class` statement starting on line `start`, without comments.
 pub(super) fn signature(source: &Source, start: usize) -> String {
+    source.header(start, || header(source, start))
+}
+
+fn header(source: &Source, start: usize) -> String {
     let mut parts = Vec::new();
     let mut scanner = Scanner::default();
     for line in source.lines.iter().skip(start).take(MAX_HEADER_LINES) {

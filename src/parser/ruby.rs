@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 
 use super::declaration::unquote;
-use super::text::leading_doc_comment;
 use super::tree::{field, named, preorder, start_line, symbol, Builder, Source};
 
 /// Blanks what the grammar cannot take: `=begin` … `=end` comments, which it
@@ -148,7 +147,7 @@ fn emit(
     let start = node.start_byte();
     let line_end = source.first_line_end(node);
     let end = header_end.map_or(line_end, |h| h.end_byte().max(line_end));
-    let doc = leading_doc_comment(&source.lines, start_line(node) - 1, &["#"]);
+    let doc = source.doc_comment(start_line(node) - 1, &["#"]);
     let name = source.of(name_node);
     let entry = symbol(
         name,

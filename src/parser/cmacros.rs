@@ -9,6 +9,11 @@
 
 use std::borrow::Cow;
 
+/// Braces or conditionals nested deeper than this are not real code, and masking
+/// stops there: each open conditional keeps a copy of the stack of braces, which
+/// would otherwise grow with the square of the file.
+const MAX_DEPTH: usize = 1000;
+
 /// Words that can stand before the type without being it.
 const STORAGE_WORDS: &[&str] = &[
     "static",
@@ -751,6 +756,8 @@ impl<'a> Masker<'a> {
                 continue;
             }
             match token.kind {
+                Kind::If if conditionals.len() >= MAX_DEPTH => break,
+                Kind::Punct(b'{') if scopes.len() >= MAX_DEPTH => break,
                 Kind::If => conditionals.push((scopes.clone(), None)),
                 Kind::Else => {
                     if let Some((start, first)) = conditionals.last_mut() {

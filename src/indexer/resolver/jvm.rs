@@ -7,18 +7,23 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::lex::{self, Dialect, References};
+use super::lex::{self, Dialect, References, MAX_NAME_BYTES};
 use super::paths::PathResolver;
 use super::{closest, link, Links};
 use crate::model::FileSnapshot;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
     Type,
     Function,
     Property,
 }
 
+/// How far the name of a function or property is looked for after its keyword,
+/// which bounds the reading of type arguments that are never closed.
+const MAX_HEADER_BYTES: usize = 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Declaration {
     name: String,
     kind: Kind,
@@ -72,14 +77,20 @@ pub(super) fn analyze(language: &str, content: &str) -> Facts {
         blanked.extend(found.get(0).map(|m| m.range()));
     }
     for found in IMPORT.captures_iter(&code) {
-        facts.imports.push(Import {
-            name: found[1].to_string(),
-            wildcard: found.get(2).is_some(),
-        });
+        // Looking a longer one up segment by segment would be quadratic.
+        if found[1].len() <= MAX_NAME_BYTES {
+            facts.imports.push(Import {
+                name: found[1].to_string(),
+                wildcard: found.get(2).is_some(),
+            });
+        }
         blanked.extend(found.get(0).map(|m| m.range()));
     }
     let code = lex::blank_ranges(&code, &blanked);
     facts.declarations = declarations(&code, dialect);
+    // Overloads link the same files, and every use of the name reads them all.
+    let mut seen = HashSet::new();
+    facts.declarations.retain(|d| seen.insert(d.clone()));
     let names: Vec<_> = FUNCTION_NAME
         .captures_iter(&code)
         .filter_map(|c| c.get(1).map(|m| m.range()))
@@ -126,7 +137,8 @@ fn declarations(code: &str, dialect: Dialect) -> Vec<Declaration> {
         let (name, extension) = if kind == Kind::Type {
             (word_at(rest.trim_start(), 0), false)
         } else {
-            member_name(rest, kind)
+            let rest = rest.trim_start();
+            member_name(&rest[..lex::floor_boundary(rest, MAX_HEADER_BYTES)], kind)
         };
         // "fun interface" is named by the word after "interface".
         if name.is_empty() || (kind == Kind::Function && name == "interface") {
@@ -312,5 +324,32 @@ pub(super) fn link_all(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn hostile_files_are_analyzed_quickly() {
+        let started = Instant::now();
+        // Type arguments that never close were read to the end of the file.
+        for line in ["val <\n", "fun <a\n", "var a<<\n"] {
+            analyze("kt", &line.repeat(20_000));
+        }
+        // Each segment of an import was looked up in turn.
+        let facts = analyze("kt", &format!("import {}a\n", "a.".repeat(100_000)));
+        assert!(facts.imports.is_empty());
+        // Every use of a name reads all of its declarations.
+        let facts = analyze("kt", &"val a = 1\n".repeat(40_000));
+        assert_eq!(facts.declarations.len(), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
