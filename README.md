@@ -82,11 +82,11 @@ Some limits to know about:
 
 ## Languages
 
-Go, TypeScript, JavaScript, Python, Rust, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf and GraphQL are parsed from tree-sitter syntax trees. SQL is read line by line. That makes 16. See [docs/language-support.md](docs/language-support.md).
+Go, TypeScript, JavaScript, Python, Rust, Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf and GraphQL are parsed from tree-sitter syntax trees. SQL is read token by token by a small parser of its own. That makes 16. See [docs/language-support.md](docs/language-support.md).
 
 ## Type-aware references
 
-By default references are matched by name, so two methods called `Close` are listed together. With language servers, `find_references` and symbol-level `analyze_impact` report the usages of the definition you ask about, in Go, TypeScript, JavaScript, Python, Rust, C, C++, Java and Kotlin.
+By default references are matched by name, so two methods called `Close` are listed together. With language servers, `find_references` and symbol-level `analyze_impact` report the usages of the definition you ask about, in Go, TypeScript, JavaScript, Python, Rust, C, C++, Java, Kotlin and Swift.
 
 Turn them on with `repoquiver init --lsp`, the `--lsp` flag or `REPOQUIVER_LSP=1`. **Do this only for projects you trust:** language servers can run code from the project. RepoQuiver restricts what they run but does not sandbox them. Read [docs/type-aware-references.md](docs/type-aware-references.md) first.
 
@@ -105,6 +105,8 @@ Measured against the last Go release (1.8.2) on shallow clones of tokio, django,
 | **First answer on a project never indexed** | **3.1 s** | **5.1 s** |
 
 The first index is slower here because C, C++, Java and the other languages 1.x matched with patterns are now parsed properly. Times vary with the mix of languages and the number of cores.
+
+2.1.0 is faster again than 2.0.0 at first indexing. On an 8-CPU machine with 9,126 files (mostly Rust, Python and JavaScript), the first answer went from 8.8 s to 5.9 s and the index from 79 MB to 59 MB; peak memory rose from 0.8 GB to 0.85 GB.
 
 ## Security
 

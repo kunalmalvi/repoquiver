@@ -16,12 +16,12 @@ All languages except SQL are parsed from [tree-sitter](https://tree-sitter.githu
 | Ruby | `.rb` | syntax tree | modules, classes, methods | yes: `require` and the constants a file uses | none |
 | PHP | `.php` | syntax tree | classes, interfaces, traits, enums, functions, methods | yes, by the names a file uses, and `require` | none |
 | Kotlin | `.kt`, `.kts` | syntax tree | classes (enum classes included), interfaces, objects, functions | yes, by declarations | kotlin-language-server (`.kt`) |
-| Swift | `.swift` | syntax tree | classes, structs, enums, protocols, extensions, actors, functions | yes, by the names a file uses | none |
+| Swift | `.swift` | syntax tree | classes, structs, enums, protocols, extensions, actors, functions | yes, by the names a file uses | sourcekit-lsp |
 | Protobuf | `.proto` | syntax tree | messages, enums, services, RPCs | yes: `import` | none |
 | GraphQL | `.graphql`, `.gql` | syntax tree | types, interfaces, inputs, enums, unions, scalars | no | none |
-| SQL | `.sql` | line by line | `CREATE` of tables, views, functions, procedures, indexes, types, triggers | no | none |
+| SQL | `.sql` | its own reader | `CREATE` of tables, views, functions, procedures, indexes, types, triggers, domains, sequences, schemas, synonyms, packages, events | no | none |
 
-SQL is read by line because the SQL grammar loses whole files on T-SQL, MySQL `DELIMITER` blocks and trigger bodies.
+SQL has its own reader, which looks for declarations only, because the SQL grammar loses whole files on T-SQL, MySQL `DELIMITER` blocks and trigger bodies. What a statement refers to is not tracked.
 
 ## Limits
 

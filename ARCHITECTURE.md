@@ -15,7 +15,7 @@ AI tool ── MCP over stdio ──> repoquiver ──> project files and git (
 | `main.rs` | Command line: the server and `init`, `uninstall`, `sync`, `doctor` |
 | `mcp/` | Tools, resources and prompts |
 | `indexer/` | File discovery, `.gitignore`, incremental scans, search, symbols, references, repository map, import resolution |
-| `parser/` | tree-sitter extraction for each language; line-based SQL |
+| `parser/` | tree-sitter extraction for each language; its own SQL reader |
 | `graph.rs` | Data types of the import graph |
 | `contextpack.rs`, `token.rs` | Packing code into a token budget |
 | `smartsearch/` | Topic search, summaries, pattern checks, refactoring hints |

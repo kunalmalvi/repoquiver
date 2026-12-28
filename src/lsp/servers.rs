@@ -5,13 +5,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::client::{Configure, Readiness};
 use super::mirror::{Layout, SOURCE_ROOTS};
 use super::project::{go_env, Env, Project};
+use super::swift;
 
 /// How to run one server for a project.
 pub(super) struct Launch {
@@ -23,10 +24,16 @@ pub(super) struct Launch {
     pub configure: Configure,
     /// Replaces the server's usual readiness.
     pub need: Option<Readiness>,
+    /// Sent once the server has started.
+    pub after_initialize: Option<(&'static str, Value)>,
+    /// What the workspace is built with, for a server that needs it built.
+    pub compiler: Option<swift::Compiler>,
+    /// When the workspace must be ready.
+    pub deadline: Option<Instant>,
 }
 
 impl Launch {
-    fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
         Launch {
             path,
             args: Vec::new(),
@@ -34,6 +41,9 @@ impl Launch {
             options: Value::Null,
             configure: Box::new(|_| Value::Null),
             need: None,
+            after_initialize: None,
+            compiler: None,
+            deadline: None,
         }
     }
 }
@@ -156,6 +166,16 @@ pub(super) static SERVERS: &[ServerSpec] = &[
         prepare: kotlin,
         workspace: Workspace::Mirror(Layout::Project, kotlin_workspace),
         refresh: Refresh::RestartOnNewFiles,
+    },
+    ServerSpec {
+        name: "sourcekit-lsp",
+        languages: &["swift"],
+        language_ids: &["swift"],
+        quiet: Duration::from_secs(1),
+        need: Readiness::Quiet,
+        prepare: swift::prepare,
+        workspace: Workspace::Mirror(Layout::UniqueNames, swift::workspace),
+        refresh: Refresh::Restart,
     },
 ];
 
@@ -436,6 +456,7 @@ pub(super) fn language_id(path: &str) -> &'static str {
         ".java" => "java",
         // `.kts` scripts are left out: they are programs for build tools.
         ".kt" => "kotlin",
+        ".swift" => "swift",
         _ => "",
     }
 }

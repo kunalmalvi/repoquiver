@@ -30,10 +30,11 @@ RepoQuiver does not install them. It finds them on `PATH`.
 | C, C++ | clangd | your package manager, or [clangd releases](https://github.com/clangd/clangd/releases) | |
 | Java | jdtls | `brew install jdtls`, or [Eclipse milestones](https://download.eclipse.org/jdtls/milestones/) with `bin/` on `PATH` | Java 21 or newer; Python 3 |
 | Kotlin | kotlin-language-server | `brew install kotlin-language-server`, or [releases](https://github.com/fwcd/kotlin-language-server/releases) | Java older than 25 (21 works) |
+| Swift | sourcekit-lsp | Ships with Xcode and the [Swift toolchain](https://www.swift.org/install/) | `swiftc` from the same toolchain |
 
 Java is taken from `JAVA_HOME`, or else from `PATH`.
 
-CI tests gopls, typescript-language-server, Pyright, rust-analyzer and clangd on Linux, macOS and Windows, and jdtls and kotlin-language-server on Linux only. The pinned versions are in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+CI tests gopls, typescript-language-server, Pyright, rust-analyzer and clangd on Linux, macOS and Windows, sourcekit-lsp on Linux and macOS, and jdtls and kotlin-language-server on Linux only. The pinned versions are in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 ## How results are reported
 
@@ -51,6 +52,7 @@ Common to all:
 
 - Programs (servers, compilers, `node`, `python`, `java`, ...) are never taken from inside the project, including through symlinks or relative `PATH` entries.
 - Version managers (mise) are told to ignore configuration files in the project.
+- Environment variables whose names mark them as credentials (containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` and the like, and `SSH_AUTH_SOCK`) are not passed to servers. This does not protect credentials kept in files.
 
 | Server | What RepoQuiver does | What that costs you |
 |---|---|---|
@@ -61,5 +63,6 @@ Common to all:
 | clangd | Project `.clangd`, `compile_commands.json` and `compile_flags.txt` are ignored; RepoQuiver writes its own compilation database with the project's header directories as include paths | Your defines and external include paths are not applied, so code behind project-specific `#ifdef`s is not analyzed |
 | jdtls | Shown a copy of the Java sources only, laid out by package: no build files, so Gradle, Maven and annotation processors never run | Third-party libraries are unknown; `module-info.java` is left out |
 | kotlin-language-server | Shown a copy of the `.kt` sources only, plus the standard library that ships with the server; restarted when files are added or removed | Third-party libraries are unknown; calls between Kotlin and Java are not followed |
+| sourcekit-lsp | Shown a copy of the `.swift` sources only, without `Package.swift`. RepoQuiver compiles them itself, one module per `Sources/<name>` or `Tests/<name>` directory, with no manifest, plugins or macros; repeated on every change | Third-party modules and macro-generated code are unknown; build settings are not applied; a project that takes too long to compile falls back to name matches |
 
 The private copies and indexes live in a temporary directory readable only by you, outside the project, and are removed when RepoQuiver exits.

@@ -22,6 +22,7 @@ use super::project::{relative_within, Project};
 use super::servers::{language_id, server_for, Refresh, ServerSpec, Workspace, SERVERS};
 use super::{Position, ReferenceProvider};
 use crate::harness::files::{eval_symlinks, lexical_clean, reason};
+use crate::log_debug;
 
 /// The most files held open for a server. Beyond this it is restarted, which
 /// reads them all from disk.
@@ -245,6 +246,7 @@ impl Manager {
                     slot.staging = Some(Scratch::new(&project.root).map_err(|e| anyhow!(e))?);
                 }
                 if let Some(staging) = &slot.staging {
+                    run.deadline = Some(deadline);
                     stage(&mut run, &staging.path, &project.root, known).map_err(|e| anyhow!(e))?;
                 }
             }
@@ -252,7 +254,13 @@ impl Manager {
                 let private = Scratch::new(&project.root).map_err(|e| anyhow!(e))?;
                 let mut copy = Mirror::new(private.path.join("mirror"), layout)?;
                 copy.update(&project.root, known)?;
-                stage(&mut run, &private.path, &project.root, known).map_err(|e| anyhow!(e))?;
+                run.deadline = Some(deadline);
+                if let Err(e) = stage(&mut run, &private.path, &project.root, known) {
+                    let failure = format!("{}: {e}", spec.name);
+                    // It would fail the same way again, after as long a wait.
+                    slot.failed = Some(failure.clone());
+                    bail!(failure);
+                }
                 workspace = copy.root.clone();
                 // Outside the project, so that version manager files do not apply.
                 directory = private.path.clone();
@@ -262,6 +270,7 @@ impl Manager {
         }
 
         let mut command = Command::new(&run.path);
+        withhold_secrets(&mut command);
         command
             .args(&run.args)
             .current_dir(directory)
@@ -311,6 +320,12 @@ impl Manager {
         client
             .notify("initialized", json!({}))
             .map_err(|e| anyhow!(e))?;
+        if let Some((method, params)) = run.after_initialize {
+            // A server that does not know the request is still usable.
+            if let Err(e) = client.call(method, params, deadline) {
+                log_debug!("{}: {method}: {e}", spec.name);
+            }
+        }
         client.known_content = Some(known.clone());
         Ok(Session {
             client,
@@ -754,4 +769,63 @@ fn byte_offset(line: &[u8], mut units: i64) -> usize {
         }
     }
     offset
+}
+
+/// Keeps the credentials in this process's environment out of a child's.
+pub(super) fn withhold_secrets(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if names_a_secret(&name) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Whether an environment variable is, by its name, a credential. A language
+/// server can run project code and needs none: module downloads are off.
+fn names_a_secret(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    name == "SSH_AUTH_SOCK"
+        || [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "CREDENTIAL",
+            "API_KEY",
+            "APIKEY",
+            "ACCESS_KEY",
+            "PRIVATE_KEY",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+}
+
+#[cfg(test)]
+mod secret_tests {
+    #[test]
+    fn credentials_are_recognized_by_name() {
+        let secret = |name: &str| super::names_a_secret(std::ffi::OsStr::new(name));
+        for name in [
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "OPENAI_API_KEY",
+            "npm_config__authToken",
+            "PGPASSWORD",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(secret(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "GOPATH",
+            "GOFLAGS",
+            "JAVA_HOME",
+            "CARGO_HOME",
+            "KEYBOARD",
+        ] {
+            assert!(!secret(name), "{name}");
+        }
+    }
 }

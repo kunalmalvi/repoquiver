@@ -271,6 +271,98 @@ const RS: Scenario = Scenario {
     added: None,
 };
 
+/// Two modules, two files of one name, a manifest, a missing third-party
+/// module, and a second method of the same name.
+const SWIFT: Scenario = Scenario {
+    server: "sourcekit-lsp",
+    language: "swift",
+    path: "Sources/Core/Store.swift",
+    marker: "func save(_",
+    name: "save",
+    files: &[
+        (
+            "Sources/Core/Store.swift",
+            "public struct Store {\n  public init() {}\n  public func save(_ id: String) -> Bool { !id.isEmpty }\n}\n",
+        ),
+        (
+            "Sources/Core/Util.swift",
+            "public struct Other {\n  public init() {}\n  public func save(_ id: Int) {}\n}\n",
+        ),
+        (
+            "Sources/App/Checkout.swift",
+            "import Core\n\nfunc checkout() -> Bool {\n  Other().save(1)\n  return Store().save(\"é😀\")\n}\n",
+        ),
+        (
+            "Sources/App/Util.swift",
+            "import Core\nimport NotDownloaded\n\nfunc retry() {\n  _ = Store().save(\"again\")\n}\n",
+        ),
+    ],
+    want: "Sources/App/Checkout.swift:5 Sources/App/Util.swift:5",
+    added: Some((
+        (
+            "Sources/App/More.swift",
+            "import Core\n\nfunc more() { _ = Store().save(\"more\") }\n",
+        ),
+        "Sources/App/Checkout.swift:5 Sources/App/More.swift:3 Sources/App/Util.swift:5",
+    )),
+};
+
+#[test]
+fn real_sourcekit_lsp() {
+    SWIFT.run();
+}
+
+#[test]
+fn sourcekit_lsp_follows_edits_and_deletions() {
+    follows_edits_and_deletions(
+        &SWIFT,
+        "Sources/App/Checkout.swift",
+        "import Core\n\nfunc checkout() -> Bool {\n  Other().save(1)\n  _ = Store().save(\"a\")\n  return Store().save(\"b\")\n}\n",
+        "Sources/App/Checkout.swift:5 Sources/App/Checkout.swift:6 Sources/App/Util.swift:5",
+        "Sources/App/Util.swift:5",
+    );
+}
+
+/// `Package.swift` is a program, and so is a macro or a build plugin. None of
+/// them is built or run, and neither is a compiler the project ships.
+#[test]
+fn swift_packages_are_not_built() {
+    let (root, outside) = (temp(), temp());
+    let root = root.path();
+    write(root, SWIFT.files);
+    let marker = outside.path().join("executed");
+    for name in ["swift", "swiftc", "sourcekit-lsp", "xcrun"] {
+        write_traps(root, "bin/", name, &marker);
+    }
+    let manifest = format!(
+        "// swift-tools-version: 5.9\nimport Foundation\nimport PackageDescription\n\
+         _ = FileManager.default.createFile(atPath: \"{}\", contents: nil)\n\
+         let package = Package(name: \"p\", targets: [.target(name: \"Core\"), .target(name: \"App\", dependencies: [\"Core\"])])\n",
+        crate::util::to_slash(&marker)
+    );
+    write(
+        root,
+        &[
+            ("Package.swift", manifest.as_str()),
+            (
+                ".sourcekit-lsp/config.json",
+                "{\"defaultWorkspaceType\":\"swiftPM\"}\n",
+            ),
+            (".swift-version", "../bin\n"),
+        ],
+    );
+    let manager = manager_with_path(root, path_with(&root.join("bin")));
+    if !have(&manager, "swift", SWIFT.server) {
+        return;
+    }
+    let found = ask(&manager, "swift", &SWIFT.position(root), root);
+    assert!(!marker.exists(), "project code was executed");
+    assert!(!root.join(".build").exists(), "the package was built");
+    if let Some(found) = found {
+        assert_eq!(places(&found), SWIFT.want);
+    }
+}
+
 #[test]
 fn real_gopls() {
     GO.run();
@@ -513,7 +605,13 @@ fn kotlin_build_scripts_are_not_run() {
 }
 
 /// Edits and deletions reach servers that are shown a mirror or restarted.
-fn follows_edits_and_deletions(scenario: &Scenario, caller: &str, edited: &str, want: &str) {
+fn follows_edits_and_deletions(
+    scenario: &Scenario,
+    caller: &str,
+    edited: &str,
+    want: &str,
+    remaining: &str,
+) {
     let root = temp();
     let root = root.path();
     write(root, scenario.files);
@@ -531,7 +629,7 @@ fn follows_edits_and_deletions(scenario: &Scenario, caller: &str, edited: &str, 
     assert_eq!(places(&found), want, "after the edit");
     fs::remove_file(root.join(caller)).unwrap();
     let found = ask(&manager, scenario.language, &position, root).unwrap();
-    assert_eq!(places(&found), "", "after the deletion");
+    assert_eq!(places(&found), remaining, "after the deletion");
 }
 
 #[test]
@@ -541,6 +639,7 @@ fn typescript_follows_edits_and_deletions() {
         "main.ts",
         "import { A } from './a';\nnew A().close();\nnew A().close();\n",
         "main.ts:2 main.ts:3",
+        "",
     );
 }
 
@@ -571,6 +670,7 @@ fn clangd_follows_edits_and_deletions() {
         "src/main.cpp",
         "#include <lib/a.h>\nvoid run(A x) {\n  x.close();\n  x.close();\n}\n",
         "src/main.cpp:3 src/main.cpp:4",
+        "",
     );
 }
 
@@ -581,6 +681,7 @@ fn jdtls_follows_edits_and_deletions() {
         "app/src/main/java/m/Main.java",
         "package m;\n\nimport a.A;\n\npublic class Main {\n    void run(A x) {\n        x.close();\n        x.close();\n    }\n}\n",
         "app/src/main/java/m/Main.java:7 app/src/main/java/m/Main.java:8",
+        "",
     );
 }
 
@@ -591,6 +692,7 @@ fn kotlin_follows_edits_and_deletions() {
         "app/Main.kt",
         "import a.A\n\nfun run(x: A) {\n    x.close()\n    x.close()\n}\n",
         "app/Main.kt:4 app/Main.kt:5",
+        "",
     );
 }
 

@@ -128,11 +128,11 @@ jobs:
           - os: ubuntu-latest
             clangd: linux
             clangd_sha256: e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd
-            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,jdtls,kotlin-language-server
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,jdtls,kotlin-language-server,sourcekit-lsp
           - os: macos-latest
             clangd: mac
             clangd_sha256: 1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253
-            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,sourcekit-lsp
           - os: windows-latest
             clangd: windows
             clangd_sha256: 23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810
