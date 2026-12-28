@@ -31,6 +31,10 @@ The client is trusted to read the project. The project may be hostile: a cloned 
 | Project code run by language servers | Off unless you enable it; see [type-aware references](docs/type-aware-references.md#what-each-server-may-see-and-run) |
 | Tampered releases | `checksums.txt` and a build provenance attestation for every binary; `cargo audit` in CI |
 
+## Repositories you did not write
+
+Opening a project must not run anything from it. Git is run with its command-running settings switched off, and filter programs configured by the repository are not used. Project files are read only if they are regular files inside the project, with a size limit. The stored index is accepted only if it was written by you, checked with a key kept outside the project.
+
 ## Limits
 
 - **Language servers are not sandboxed.** Enable them only for projects you trust.

@@ -57,6 +57,8 @@ repoquiver doctor --project /path/to/your/repo            # check the result
 repoquiver uninstall --project /path/to/your/repo         # remove it again
 ```
 
+Every tool offered to an agent takes up part of its context: all 40 cost about 5,400 tokens per session. `--tools core` offers the ten the workflow needs, for about 2,100. The others still answer if called.
+
 `init` supports Claude Code, Cursor, Windsurf, VS Code (GitHub Copilot) and tools that read `AGENTS.md`. It adds only its own entries and leaves the rest of your files alone. Any other MCP client can run `repoquiver --project /path/to/your/repo`. See [SETUP.md](SETUP.md).
 
 ## What it does
@@ -90,7 +92,19 @@ Turn them on with `repoquiver init --lsp`, the `--lsp` flag or `REPOQUIVER_LSP=1
 
 ## Performance
 
-<!-- BENCHMARKS -->
+Measured against the last Go release (1.8.2) on shallow clones of tokio, django, zod, ripgrep, gin and redis (11,086 files), on a 4-core GitHub Actions Linux runner:
+
+| | 1.8.2 (Go) | 2.0.0 (Rust) |
+|---|---|---|
+| Restart to first answer, index on disk | 1.4 s | 0.3 s |
+| `find_symbol` | 110 ms | 10 ms |
+| `get_task_context` | 150 ms | 50 ms |
+| `search_codebase`, several words | 80–90 ms | 30–40 ms |
+| Peak memory while answering | 465 MB | 361 MB |
+| Index size on disk | 18 MB | 21 MB |
+| **First answer on a project never indexed** | **3.1 s** | **5.1 s** |
+
+The first index is slower here because C, C++, Java and the other languages 1.x matched with patterns are now parsed properly. Times vary with the mix of languages and the number of cores.
 
 ## Security
 
@@ -110,6 +124,7 @@ Flags override environment variables, which override the YAML file given by `--c
 | `--watch` | `WATCH` | `watch` | `true` | Watch files and re-index changes |
 | `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once |
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
+| `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 40 |
 | `--verbose` | `VERBOSE` | `verbose` | `false` | Debug logging to stderr |
 | — | `WORKERS` | `workers` | `4` | Parser threads (1–64) |
 | — | `HISTORY_DIR` | `history_dir` | user config directory | Cross-project history |
