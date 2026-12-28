@@ -1,15 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="brand/logo-light.svg" />
-    <img src="brand/logo.svg" alt="RepoQuiver" width="360" />
-  </picture>
-</p>
-
-<h3 align="center">Give your AI coding agent a map of your codebase.</h3>
-
-<p align="center">
-  One local binary. 40 MCP tools. 16 languages. No API key, no database, no network requests.
+  <img src="brand/hero.svg" alt="RepoQuiver: give your AI coding agent a map of your codebase" width="100%" />
 </p>
 
 <p align="center">
@@ -17,46 +7,106 @@
   <a href="https://github.com/kunalmalvi/repoquiver/releases/latest"><img src="https://img.shields.io/github/v/release/kunalmalvi/repoquiver?color=0D9488" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0D9488" alt="License: MIT" /></a>
   <img src="https://img.shields.io/badge/built%20with-Rust-334155" alt="Built with Rust" />
-  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/Model%20Context%20Protocol-server-334155" alt="Model Context Protocol server" /></a>
+  <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-server-334155" alt="Model Context Protocol server" /></a>
   <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/PRs-welcome-14B8A6" alt="Pull requests welcome" /></a>
 </p>
 
+<h3 align="center">Your agent explores your code one search at a time.<br/>Hand it the map.</h3>
+
 <p align="center">
-  <a href="#quick-start"><b>Quick start</b></a> ·
-  <a href="#see-it-work">See it work</a> ·
-  <a href="#what-you-can-ask">What you can ask</a> ·
-  <a href="#languages">Languages</a> ·
-  <a href="#performance">Performance</a> ·
-  <a href="#privacy-and-security">Security</a> ·
-  <a href="#faq">FAQ</a>
+  RepoQuiver is a local <a href="https://modelcontextprotocol.io">MCP</a> server that tells <b>Claude Code, Cursor, Windsurf, GitHub Copilot and Codex</b><br/>
+  where things are, how they connect, and what a change is about to break.
 </p>
+
+<p align="center">
+  <a href="#-quick-start"><b>🚀 Quick start</b></a> &nbsp;·&nbsp;
+  <a href="#-superpowers"><b>✨ Superpowers</b></a> &nbsp;·&nbsp;
+  <a href="#-languages"><b>🌍 Languages</b></a> &nbsp;·&nbsp;
+  <a href="#-performance"><b>⚡ Performance</b></a> &nbsp;·&nbsp;
+  <a href="#-privacy-and-security"><b>🔒 Security</b></a> &nbsp;·&nbsp;
+  <a href="#-faq"><b>❓ FAQ</b></a>
+</p>
+
+<p align="center">
+  <img src="brand/demo.svg" alt="An AI agent asks what a change could break, whether a file is dangerous and which file is riskiest, and RepoQuiver answers" width="100%" />
+</p>
+<p align="center"><sub>The answers are real RepoQuiver output from a small sample app, shortened.</sub></p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="20%"><h2>40</h2><sub>tools for your agent</sub></td>
+    <td align="center" width="20%"><h2>16</h2><sub>languages</sub></td>
+    <td align="center" width="20%"><h2>10&nbsp;ms</h2><sub>symbol lookup on<br/>11,000 files</sub></td>
+    <td align="center" width="20%"><h2>0</h2><sub>network requests,<br/>API keys or accounts</sub></td>
+    <td align="center" width="20%"><h2>1</h2><sub>binary, nothing<br/>else to run</sub></td>
+  </tr>
+</table>
 
 ---
 
-## Why RepoQuiver
+## 🤔 Why it matters
 
-AI coding agents explore a repository by searching for text and opening files. That fills their context with code that does not matter, and it cannot answer the questions that decide whether a change is safe.
+An AI agent is only as good as what it can see. Left alone, it searches for words and opens files, spending its context on code that doesn't matter and guessing at the rest.
 
-RepoQuiver indexes your project once, keeps the index up to date as you edit, and answers those questions directly over the [Model Context Protocol](https://modelcontextprotocol.io).
-
-| Your agent needs to know | With text search | With RepoQuiver |
+| Your agent needs to know | 😵 With text search | 🎯 With RepoQuiver |
 |---|---|---|
-| Which code matters for this task? | Guess file names, open them one by one | The relevant code, ranked and packed into a token budget you set |
+| What should I read for this task? | Guess file names, open them one by one | The relevant code, ranked and packed into your token budget |
 | Who calls this function? | Every line containing the word | Call sites with their enclosing functions, comments and strings skipped |
 | Which `Close` is this? | All of them | The right one, using your language server |
-| What breaks if I change this file? | Unknown | Dependents, affected tests and files that usually change with it |
-| Why is this code like this? | Run several git commands | Blame, history and hotspots as structured answers |
+| What breaks if I change this? | 🤷 | Dependents, affected tests, and files that usually change with it |
+| Where does the trouble live? | Read the git log by hand | Hotspots ranked by churn, complexity and fan-in |
 | What did we decide yesterday? | Gone with the chat | Sessions that survive restarts |
 
-It works with **Claude Code, Cursor, Windsurf, VS Code (GitHub Copilot), Codex CLI** and any other MCP client.
+## ✨ Superpowers
 
-## See it work
+<p><sub>Every output below is real, trimmed for length.</sub></p>
 
-These are real outputs, trimmed for length.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3><a href="#-the-right-code-in-one-call">🎯 Context in one call</a></h3>
+      Describe the task. Get the code that matters, within the budget you set.
+    </td>
+    <td width="50%" valign="top">
+      <h3><a href="#-see-the-blast-radius-first">💥 Blast radius</a></h3>
+      Dependents, callers and tests, <i>before</i> the edit.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3><a href="#-review-a-change-in-one-call">🔍 Change review</a></h3>
+      Changed symbols, outside callers and tests to run.
+    </td>
+    <td valign="top">
+      <h3><a href="#-references-that-understand-types">🧠 Type-aware references</a></h3>
+      Tells your <code>Close</code> from everyone else's, in 10 languages.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3><a href="#-find-the-code-that-will-bite-you">🔥 Hotspots</a></h3>
+      The files where bugs are most likely to come from.
+    </td>
+    <td valign="top">
+      <h3><a href="#-catch-risky-code">🚨 Risk checks</a></h3>
+      Secrets, injection and weak crypto, flagged as you go.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3><a href="#-memory-that-survives-restarts">💾 Memory</a></h3>
+      What your agent records is there next session.
+    </td>
+    <td valign="top">
+      <h3><a href="#-privacy-and-security">🔒 Safe on strangers' code</a></h3>
+      Opening a cloned repository runs nothing from it, by default.
+    </td>
+  </tr>
+</table>
 
-### The right code for a task, within a budget
+### 🎯 The right code, in one call
 
-This is RepoQuiver reading its own source: 121 files, about 405,000 tokens in all. One `get_task_context` call returned what matters in about 3,800.
+Here RepoQuiver reads its own source: 121 files, about **405,000 tokens**. One `get_task_context` call picked out what matters in about **3,800**.
 
 ```text
 # Context for: stop git from running commands configured by a hostile repository
@@ -71,18 +121,56 @@ This is RepoQuiver reading its own source: 121 files, about 405,000 tokens in al
 ... followed by the code of each
 ```
 
-### References that understand types
+### 💥 See the blast radius first
 
-A small Go program has two methods called `Close`. Matching by name, `find_references` for `Conn.Close` reports both calls:
+*"I'm about to change `charge()`."* Before touching it, your agent knows who calls it and which test to run.
+
+```text
+Impact analysis for src/payments/charge.ts :: charge
+Risk level: MEDIUM
+Direct dependents: 2 | Transitive dependents: 1 | Affected tests: 1
+
+Symbol callers & references for "charge" (4 non-test, 0 test):
+  - src/checkout.ts:4 [call in checkout]: return charge(customerId, total);
+  - src/subscriptions.ts:4 [call in renew]: return charge(customerId, 900);
+  ...
+
+Affected tests to run:
+  - tests/checkout.test.ts
+```
+
+### 🔍 Review a change in one call
+
+Add a `currency` parameter, then ask *"review my changes"*:
+
+```text
+# Change Review (working tree vs HEAD)
+
+- src/payments/charge.ts [modified, +2/-5]
+  Modified symbols:
+    * export function charge(customerId: string, cents: number, currency = 'usd'): string (L2)
+      external callers: 4 reference(s) outside changed files
+
+## Downstream Dependents Not In This Diff (2)
+  - src/checkout.ts
+  - src/subscriptions.ts
+
+## Recommended Tests To Run (1)
+  - tests/checkout.test.ts
+```
+
+### 🧠 References that understand types
+
+Two types, two methods called `Close`. Matching by name reports both calls when you ask about `Conn.Close`:
 
 ```text
 Usages (3):
   - main.go:11 [call in main]: defer conn.Close()
-  - main.go:12 [call in main]: local.Close()
+  - main.go:12 [call in main]: local.Close()            <- belongs to another type
   - cache/cache.go:5 [call in Cache.Close]: func (c *Cache) Close() {}
 ```
 
-With `--lsp`, it asks the language server and separates the real one:
+Turn on `--lsp` and the language server settles it:
 
 ```text
 Type-aware results from gopls.
@@ -94,7 +182,34 @@ Matched by name only, not reported by the language server (1):
   - main.go:12 [call]: local.Close()
 ```
 
-## Quick start
+### 🔥 Find the code that will bite you
+
+`get_code_hotspots` combines how often a file changes, how complex it is and how much depends on it.
+
+```text
+1. src/payments/charge.ts
+   churn: 4 commit(s), +8/-0 lines | size: 6 lines, 1 symbols | max complexity: 2 | used by: 2
+2. src/checkout.ts
+   churn: 1 commit(s), +5/-0 lines | size: 6 lines, 1 symbols | max complexity: 1 | used by: 2
+```
+
+### 🚨 Catch risky code
+
+`detect_patterns` flags common mistakes, and never echoes the secret back in its findings.
+
+```text
+=== security (2) ===
+  [warning] line 1 HardcodedSecret: const API_KEY = '[REDACTED]';
+  [warning] line 4 SQLInjection: return db.query("SELECT * FROM orders WHERE id = '" + id + "'");
+```
+
+These are fast pattern checks. Keep your compiler, tests and security scanner.
+
+### 💾 Memory that survives restarts
+
+Sessions, messages and notes about recent work are stored on your machine. `get_harness_brief` hands a new chat the architecture, the git state and where you left off, in one call.
+
+## 🚀 Quick start
 
 **1. Install.** Download a binary for Linux or Windows from [Releases](https://github.com/kunalmalvi/repoquiver/releases/latest), or build it on any system:
 
@@ -102,22 +217,22 @@ Matched by name only, not reported by the language server (1):
 cargo install --git https://github.com/kunalmalvi/repoquiver --locked
 ```
 
-**2. Connect your AI tool.** `init` detects what you use. Preview first if you like.
+**2. Connect your AI tool.** `init` detects what you use.
 
 ```bash
-repoquiver init --project /path/to/your/repo --dry-run
-repoquiver init --project /path/to/your/repo
-repoquiver doctor --project /path/to/your/repo
+repoquiver init --project /path/to/your/repo --dry-run   # preview
+repoquiver init --project /path/to/your/repo             # apply
+repoquiver doctor --project /path/to/your/repo           # check
 ```
 
 **3. Ask.** Restart your AI tool and try:
 
 > Give me the RepoQuiver brief for this project.
 
-To remove it again: `repoquiver uninstall --project /path/to/your/repo`.
+Changed your mind? `repoquiver uninstall --project /path/to/your/repo` removes what `init` added.
 
 <details>
-<summary><b>More ways to install</b></summary>
+<summary><b>📦 More ways to install</b></summary>
 
 #### Release binary
 
@@ -147,7 +262,7 @@ Both accept a harness name (`--harness`, `-Harness`), a preview (`--dry-run`, `-
 </details>
 
 <details>
-<summary><b>Manual MCP configuration</b></summary>
+<summary><b>🔧 Manual MCP configuration</b></summary>
 
 ```json
 {
@@ -164,22 +279,23 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 
 </details>
 
-### Supported AI tools
+### 🤝 Works with your tools
 
 | Tool | Set up by `repoquiver init` |
 |---|---|
-| Claude Code | Yes (server entry, post-edit hook, `CLAUDE.md` rules) |
-| Cursor | Yes |
-| Windsurf | Yes |
-| VS Code / GitHub Copilot | Yes |
-| Agents that read `AGENTS.md` | Yes |
-| Codex CLI, Claude Desktop, Cline, Roo Code, others | [Manual entry](SETUP.md#manual-setup) |
+| **Claude Code** | ✅ server entry, post-edit hook, `CLAUDE.md` rules |
+| **Cursor** | ✅ |
+| **Windsurf** | ✅ |
+| **VS Code / GitHub Copilot** | ✅ |
+| Agents that read `AGENTS.md` | ✅ |
+| Codex CLI, Claude Desktop, Cline, Roo Code, any MCP client | ✍️ [one manual entry](SETUP.md#manual-setup) |
 
 `init` adds only its own entries and leaves the rest of your files alone.
 
-> **Tip:** every tool offered to an agent takes part of its context. All 40 cost about 5,200 tokens per session. `--tools core` offers the ten a normal workflow needs, for about 1,900.
+> [!TIP]
+> Every tool offered to an agent takes part of its context. All 40 cost about 5,200 tokens per session. `--tools core` offers the ten a normal workflow needs, for about 1,900.
 
-## What you can ask
+## 💬 What you can ask
 
 | Say to your agent | Tool it uses |
 |---|---|
@@ -187,12 +303,12 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 | "What do I need to read to add rate limiting?" | `get_task_context` |
 | "Who calls `Conn.Close`?" | `find_references` |
 | "What breaks if I change `src/auth.rs`?" | `analyze_impact` |
-| "Review my uncommitted changes." | `review_changes` |
+| "Review my changes." | `review_changes` |
 | "Which files are changed most and hardest to maintain?" | `get_code_hotspots` |
 | "Why is this line here?" | `get_git_blame`, `get_file_history` |
 
 <details>
-<summary><b>All 40 tools</b></summary>
+<summary><b>🧰 All 40 tools</b></summary>
 
 | Area | Tools |
 |---|---|
@@ -209,7 +325,7 @@ There are also 5 resources (`repoquiver://brief`, `repo-map`, `git-status`, `syn
 
 </details>
 
-## Languages
+## 🌍 Languages
 
 | Language | Symbols | Files linked by imports | Type-aware references |
 |---|:---:|:---:|---|
@@ -225,68 +341,74 @@ There are also 5 resources (`repoquiver://brief`, `repo-map`, `git-status`, `syn
 | Protobuf | ✅ | ✅ | by name |
 | GraphQL, SQL | ✅ | — | by name |
 
-All except SQL are parsed from tree-sitter syntax trees. SQL has its own small reader that handles the dialects a grammar tends to fail on. Details: [language support](docs/language-support.md).
+All except SQL are parsed from tree-sitter syntax trees. SQL has its own small reader that handles dialects a grammar tends to fail on. Details: [language support](docs/language-support.md).
 
-### Type-aware references
+> [!IMPORTANT]
+> Type-aware references are off by default. Turn them on with `repoquiver init --lsp`, the `--lsp` flag or `REPOQUIVER_LSP=1`, after installing the language server you need. Use them **only on projects you trust**: language servers can run code from the project, and RepoQuiver does not sandbox them. See [type-aware references](docs/type-aware-references.md).
 
-They are off by default. Turn them on with `repoquiver init --lsp`, the `--lsp` flag or `REPOQUIVER_LSP=1`, after installing the language server you need.
-
-> **Only for projects you trust.** Language servers can run code from the project. RepoQuiver restricts what they run but does not sandbox them. Read [type-aware references](docs/type-aware-references.md) first.
-
-## How it works
+## ⚙️ How it works
 
 ```mermaid
 flowchart LR
-    agent["Your AI agent"] <-->|"MCP over stdio"| server["RepoQuiver"]
-    repo["Your repository"] -->|"parse and watch"| server
-    git["git history"] --> server
+    agent["🤖 Your AI agent"] <-->|"MCP over stdio"| server["🏹 RepoQuiver"]
+    repo["📁 Your repository"] -->|"parse and watch"| server
+    git["🕰️ git history"] --> server
     server <--> index[("Local index<br/>.repoquiver/")]
-    lsp["Language servers<br/>(optional)"] -.-> server
+    lsp["🧠 Language servers<br/>(optional)"] -.-> server
 ```
 
-1. **Parse.** Every source file is parsed in parallel for its symbols and imports.
-2. **Link.** Imports become a graph, so the most depended-on files can be ranked.
+1. **Parse.** Source files are parsed in parallel for symbols and imports.
+2. **Link.** Imports become a graph, so the most depended-on files rank first.
 3. **Watch.** Edits are picked up as you work.
 4. **Answer.** Each reply is sized for a model to read.
 
 More in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Performance
+## ⚡ Performance
 
-Measured with 2.0.0 on 11,086 files (tokio, django, zod, ripgrep, gin and redis) on a 4-core GitHub Actions Linux runner:
+Measured with 2.0.0 on **11,086 files** (tokio, django, zod, ripgrep, gin and redis) on a 4-core GitHub Actions Linux runner:
 
 | Operation | Time or size |
 |---|---|
 | First answer on a project never indexed | 5.1 s |
-| Restart, index already on disk | 0.3 s |
-| `find_symbol` | 10 ms |
-| `get_task_context` | 50 ms |
-| `search_codebase`, several words | 30–40 ms |
+| Restart, index already on disk | **0.3 s** |
+| `find_symbol` | **10 ms** |
+| `search_codebase`, several words | **30–40 ms** |
+| `get_task_context` | **50 ms** |
 | Peak memory while answering | 361 MB |
 | Index on disk | 21 MB |
 
 2.1.0 indexes faster again: on an 8-CPU machine with 9,126 files, the first answer went from 8.8 s to 5.9 s and the index from 79 MB to 59 MB, using about 5 to 8% more memory. Results vary with your languages and hardware.
 
-## Privacy and security
+## 🔒 Privacy and security
 
-- **Local.** RepoQuiver opens no ports, makes no network requests and has no telemetry. What it returns goes to your AI tool, which may send it to its model provider.
-- **Safe to point at a cloned repository.** With default settings nothing from the project is run, including commands hidden in its git configuration.
+- **Stays local.** RepoQuiver opens no ports, makes no network requests and has no telemetry. What it returns goes to your AI tool, which may send it to its model provider.
+- **Built for code you didn't write.** With default settings, nothing from the project is run, including commands hidden in its git configuration.
 - **Stays inside the project.** Paths and symlinks that lead outside it are refused.
-- **Credential files are skipped.** `.env`, private keys, `.npmrc` and similar are not indexed or returned.
+- **Skips credential files.** `.env`, private keys, `.npmrc` and similar are not indexed or returned.
 - **Verifiable releases.** Every binary has a checksum and a build provenance attestation.
 
 The threat model is in [SECURITY.md](SECURITY.md).
 
-> **Still on 1.x?** Every 1.x release can be made to run commands by a hostile project. [Upgrade](docs/upgrading.md).
+> [!WARNING]
+> Every 1.x release can be made to run commands by a hostile project. [Upgrade to 2.x](docs/upgrading.md).
 
-## Know the limits
+## 📏 Know the limits
 
-- `semantic_search` expands a topic into related words and ranks text matches. It does not use embeddings.
-- Token counts are estimates: within about 5% of common tokenizers on source code on average, exact for no model.
-- `detect_patterns` and the checks in `sync_after_edit` are pattern matches. They do not replace a compiler, tests or a security scanner.
-- Files over 1 MB, binaries and minified files are not indexed, and a project is indexed up to 50,000 files.
+We would rather you hear these from us.
 
-## Configuration
+- **Dependency links come from imports.** Go or Java files in the same package, npm workspace package names and Rust `use` of another workspace crate are not linked yet, so impact analysis can miss dependents there.
+- **New files** that git isn't tracking yet are not part of `review_changes`.
+- **Without `--lsp`**, references are matched by name.
+- **A secret written into source code** is redacted in security findings, but search results and the repository map can show it.
+- **`semantic_search`** expands a topic into related words. It does not use embeddings.
+- **Token counts** are estimates, within about 5% of common tokenizers on source code on average.
+- **Size limits:** files over 1 MB, binaries and minified files are skipped, and a project is indexed up to 50,000 files.
+
+## 🎛️ Configuration
+
+<details>
+<summary><b>Flags, environment variables and YAML keys</b></summary>
 
 Flags override environment variables, which override the YAML file given by `--config`, which overrides the defaults.
 
@@ -302,7 +424,9 @@ Flags override environment variables, which override the YAML file given by `--c
 | — | `HISTORY_DIR` | `history_dir` | user config directory | Cross-project history |
 | `--config` | `CONFIG_PATH` | — | — | YAML config file |
 
-## FAQ
+</details>
+
+## ❓ FAQ
 
 <details>
 <summary><b>Is it free?</b></summary>
@@ -340,22 +464,21 @@ No tool edits your source files. RepoQuiver writes its index under `.repoquiver/
 Yes. Build it with Cargo or `install.sh`. Prebuilt macOS binaries are published with major versions.
 </details>
 
-## Contributing
+## 🛠️ Contributing
 
 Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test, and [BUILD.md](BUILD.md) covers releases.
 
 Good places to help:
 
-- Type-aware references for C#, Ruby and PHP
-- Sandboxing language servers
-- Search by meaning that still runs locally
-- Trying it on your codebase and [reporting what went wrong](https://github.com/kunalmalvi/repoquiver/issues/new/choose)
+- 🔗 Linking same-package and workspace dependencies
+- 🧠 Type-aware references for C#, Ruby and PHP
+- 🧱 Sandboxing language servers
+- 🔎 Search by meaning that still runs locally
+- 🐞 Trying it on your codebase and [reporting what went wrong](https://github.com/kunalmalvi/repoquiver/issues/new/choose)
 
 Please report security problems privately, as described in [SECURITY.md](SECURITY.md). Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
-If RepoQuiver saves your agent some wandering, a ⭐ helps others find it.
-
-## Documentation
+## 📚 Documentation
 
 | Read | For |
 |---|---|
@@ -368,6 +491,12 @@ If RepoQuiver saves your agent some wandering, a ⭐ helps others find it.
 | [CHANGELOG.md](CHANGELOG.md) | What changed |
 | [llms.txt](llms.txt) | Instructions an AI agent can follow to install it |
 
-## License
+## 📄 License
 
 [MIT](LICENSE). Licenses of the dependencies are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
+<p align="center">
+  <b>If RepoQuiver saves your agent some wandering, <a href="https://github.com/kunalmalvi/repoquiver">give it a ⭐</a> so others can find it.</b>
+</p>
