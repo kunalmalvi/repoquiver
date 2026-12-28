@@ -669,8 +669,12 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             result.failed
         );
     }
-    if result.truncated {
-        let _ = writeln!(out, "Warning: the project has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    if result.truncated && !target.is_empty() {
+        let _ = writeln!(out, "Warning: {target} alone has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    }
+    let note = index.truncation_note();
+    if !note.is_empty() {
+        let _ = writeln!(out, "{note}");
     }
     if !status.persistent {
         let _ = writeln!(out, "Note: the on-disk index is unavailable ({}), so this index lasts for this session only.", status.persist_reason);

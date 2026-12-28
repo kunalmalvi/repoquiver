@@ -13,9 +13,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::discover::{detect_language, discover_files, excluded, linked_parent};
-use super::{
-    format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILES, MAX_FILE_SIZE,
-};
+use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILE_SIZE};
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, Symbol};
 use crate::smartsearch::redact_secrets;
@@ -84,7 +82,16 @@ impl Indexer {
         let started = Instant::now();
         let started_at = Local::now();
         let (dir, prefix) = self.resolve_dir(target)?;
-        let (files, truncated) = discover_files(&self.root, &dir)
+        let pinned = {
+            let mut pinned = lock(&self.pinned);
+            // A directory asked for by name stays indexed, over the cap too.
+            if !prefix.is_empty() {
+                pinned.retain(|dir| *dir != prefix);
+                pinned.insert(0, prefix.clone());
+            }
+            pinned.clone()
+        };
+        let (files, over_cap) = discover_files(&self.root, &dir, &pinned, self.max_files)
             .map_err(|e| anyhow!("failed to list project files: {e}"))?;
 
         let mut graph = self.store.current().graph.clone();
@@ -101,7 +108,7 @@ impl Indexer {
         };
 
         let mut result = IndexResult {
-            truncated,
+            truncated: over_cap.is_some(),
             ..IndexResult::default()
         };
         let previous: Vec<String> = graph.files().iter().map(|f| f.path.clone()).collect();
@@ -157,9 +164,13 @@ impl Indexer {
             let mut state = lock(&self.scan_state);
             state.scanned = true;
             state.last = Some((started, started_at));
+            state.over_cap = over_cap;
         }
-        if truncated {
-            log_warn!("project has more than {MAX_FILES} indexable files; only the first {MAX_FILES} are indexed");
+        if let Some(found) = over_cap {
+            log_warn!(
+                "found {found} indexable files, of which only {} are indexed",
+                self.max_files
+            );
         }
         result.duration = started.elapsed();
         if result.changed() {

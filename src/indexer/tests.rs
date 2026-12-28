@@ -866,3 +866,37 @@ fn secrets_are_masked_wherever_signatures_are_shown() {
     let file = index.get_file_info("a.ts").unwrap();
     assert!(file.content.contains("hunter2hunter2"));
 }
+
+#[test]
+fn directories_indexed_by_name_are_kept_over_the_cap() {
+    let root = project(&[
+        ("a/one.py", "def one():\n    pass\n"),
+        ("a/two.py", "def two():\n    pass\n"),
+        ("b/three.py", "def three():\n    pass\n"),
+        ("z/last.py", "def the_entrypoint():\n    pass\n"),
+    ]);
+    let mut indexer = new_indexer(root.path());
+    indexer.max_files = 2;
+    assert!(indexer.index("").unwrap().truncated);
+    assert_eq!(paths(&indexer), ["a/one.py", "a/two.py"]);
+    let note = indexer.truncation_note();
+    assert!(note.contains("4 source files and only 2"), "{note}");
+
+    let rescan = |indexer: &Indexer| indexer.ensure_fresh(Some(Duration::ZERO)).unwrap();
+    assert!(!indexer.index("z").unwrap().truncated);
+    rescan(&indexer);
+    assert_eq!(paths(&indexer), ["a/one.py", "z/last.py"]);
+    // The directory named last comes first.
+    indexer.index("b").unwrap();
+    rescan(&indexer);
+    assert_eq!(paths(&indexer), ["b/three.py", "z/last.py"]);
+    indexer.index("z").unwrap();
+    assert!(!indexer.index("a").unwrap().truncated);
+    rescan(&indexer);
+    assert_eq!(paths(&indexer), ["a/one.py", "a/two.py"]);
+
+    indexer.max_files = 4;
+    rescan(&indexer);
+    assert_eq!(indexer.node_count(), 4);
+    assert_eq!(indexer.truncation_note(), "");
+}

@@ -238,6 +238,8 @@ struct ScanState {
     scanned: bool,
     /// The start of the last full scan, for freshness and for display.
     last: Option<(Instant, DateTime<Local>)>,
+    /// How many files the last full scan found, when more than it indexes.
+    over_cap: Option<usize>,
 }
 
 type Flusher = (Sender<()>, JoinHandle<()>);
@@ -253,6 +255,10 @@ pub struct Indexer {
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
+    /// `MAX_FILES`, lowered by tests.
+    max_files: usize,
+    /// Directories scanned by name, the latest first.
+    pinned: Mutex<Vec<String>>,
     rank_cache: Derived<Vec<repomap::Ranked>>,
     search_cache: Derived<search::SearchCache>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
@@ -335,6 +341,8 @@ impl Indexer {
             persist_reason: String::new(),
             retried: Mutex::default(),
             facts: Mutex::default(),
+            max_files: MAX_FILES,
+            pinned: Mutex::default(),
             rank_cache: Derived::default(),
             search_cache: Derived::default(),
             cycle_cache: Mutex::default(),
@@ -392,6 +400,26 @@ impl Indexer {
             persistent: self.store.persistent,
             persist_reason: self.persist_reason.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_files(&mut self, max: usize) {
+        self.max_files = max;
+    }
+
+    /// What a reply should say when the project has more files than the index
+    /// holds, so that "not found" is not taken for "does not exist". Empty
+    /// otherwise.
+    pub fn truncation_note(&self) -> String {
+        let Some(found) = lock(&self.scan_state).over_cap else {
+            return String::new();
+        };
+        format!(
+            "Note: the index is incomplete: the project has {found} source files and only {} \
+             of them are indexed, so what is reported as missing may exist. \
+             index_project(path) adds a directory.",
+            self.max_files
+        )
     }
 
     /// The number of indexed files.

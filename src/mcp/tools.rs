@@ -445,6 +445,26 @@ pub const CORE_TOOLS: [&str; 10] = [
     "sync_after_edit",
 ];
 
+/// The tools that answer from the index, whose replies say when it does not hold
+/// every file. `index_project` words that itself.
+pub(super) const INDEX_QUERIES: [&str; 15] = [
+    "analyze_impact",
+    "find_references",
+    "find_symbol",
+    "get_code_hotspots",
+    "get_file_context",
+    "get_harness_brief",
+    "get_project_graph",
+    "get_related_files",
+    "get_repo_map",
+    "get_task_context",
+    "get_token_stats",
+    "review_changes",
+    "search_codebase",
+    "semantic_search",
+    "sync_after_edit",
+];
+
 /// The `tools/list` entries, sorted by name.
 pub(super) fn listing() -> Vec<(&'static str, Json)> {
     let mut tools: Vec<&Tool> = TOOLS.iter().collect();
