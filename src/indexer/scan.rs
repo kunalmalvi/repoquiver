@@ -42,13 +42,15 @@ enum Outcome {
 
 impl Indexer {
     /// Scans the project, or one directory inside it, and persists any changes
-    /// immediately. An empty target means the whole project.
+    /// immediately. An empty target means the whole project. When they cannot
+    /// be saved the index in memory is current all the same, and
+    /// [`Indexer::status`] says why it is not persistent.
     pub fn index(&self, target: &str) -> Result<IndexResult> {
         let _guard = lock(&self.store.index_lock);
         let result = self.scan_locked(target)?;
-        self.store
-            .persist()
-            .map_err(|e| anyhow!("index updated in memory but could not be saved: {e}"))?;
+        if let Err(error) = self.store.persist() {
+            log_warn!("failed to save index: {error:#}");
+        }
         Ok(result)
     }
 
@@ -231,6 +233,43 @@ impl Indexer {
         }
         if !errors.is_empty() {
             bail!("{}", errors.join("\n"));
+        }
+        Ok(())
+    }
+
+    /// Drops the indexed files below `paths` that are no longer there. A
+    /// directory that was renamed away leaves them behind when something else
+    /// has taken its name, as after `mv pkg old; mkdir pkg`.
+    pub fn prune<P: AsRef<Path>>(&self, paths: &[P]) -> Result<()> {
+        let _guard = lock(&self.store.index_lock);
+        self.ensure_open()?;
+        let snapshot = self.store.snapshot();
+        let dirs = Mutex::new(HashMap::new());
+        let mut gone = Vec::new();
+        for path in paths {
+            let Ok(rel) = self.resolve_path(&path.as_ref().to_string_lossy()) else {
+                continue;
+            };
+            let prefix = match rel.as_str() {
+                "." => String::new(),
+                rel => format!("{rel}/"),
+            };
+            // The files are in path order, so those below `rel` are together.
+            let start = snapshot.files.partition_point(|file| file.path < prefix);
+            let below = snapshot.files[start..]
+                .iter()
+                .take_while(|file| file.path.starts_with(&prefix));
+            gone.extend(below.filter(|file| {
+                linked_parent(&self.root, &file.path, Some(&dirs))
+                    || !fs::symlink_metadata(self.root.join(&file.path)).is_ok_and(|m| m.is_file())
+            }));
+        }
+        if !gone.is_empty() {
+            let mut graph = self.store.current().graph.clone();
+            for file in gone {
+                graph.remove(&file.path);
+            }
+            self.install_locked(graph);
         }
         Ok(())
     }

@@ -64,7 +64,7 @@ These need `git` and a git repository.
 
 ## Sessions
 
-Stored in `.repoquiver/sessions` and kept across restarts.
+Stored in `.repoquiver/sessions` and kept across restarts. A session holds up to 64 MiB; a message past that is refused. When the directory cannot be written, sessions are kept in memory and the tools say so.
 
 | Tool | Parameters (default) |
 |---|---|
@@ -123,3 +123,5 @@ repoquiver sync      [--project DIR] [--files a,b] [--summary TEXT]
 repoquiver doctor    [--project DIR] [--json]
 repoquiver --version | --list-tools
 ```
+
+While a server holds the index, `sync` does not index the project again: it checks the touched files against the index the server last saved.

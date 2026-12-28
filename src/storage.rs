@@ -4,7 +4,8 @@
 //! version, an HMAC-SHA256 tag, then the file snapshots as independently
 //! gzipped JSON chunks, so that all cores can read and write it. It is
 //! replaced atomically, and `index.lock` stays locked while the storage is
-//! open so that only one server writes it. The Badger `index/` directory of
+//! open so that only one server writes it; others may read it. An index that
+//! would be too large to load is not saved. The Badger `index/` directory of
 //! earlier versions is left alone.
 //!
 //! The index holds file contents that are served in place of the files, and a
@@ -59,6 +60,68 @@ const MAX_CHUNK_BYTES: u64 = 256 << 20;
 /// How much file content goes into one chunk.
 const CHUNK_CONTENT_BYTES: usize = 4 << 20;
 
+/// What a stored index may not exceed, checked alike when saving and loading.
+#[derive(Clone, Copy)]
+struct Limits {
+    file: u64,
+    decoded: u64,
+    chunk: u64,
+}
+
+const LIMITS: Limits = Limits {
+    file: MAX_INDEX_BYTES,
+    decoded: MAX_DECODED_BYTES,
+    chunk: MAX_CHUNK_BYTES,
+};
+
+/// The index is larger than what would be loaded again, so it is not saved.
+#[derive(Debug)]
+pub struct TooLarge {
+    what: &'static str,
+    limit: u64,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { what, limit } = self;
+        write!(
+            f,
+            "the index is too large to save ({what} would exceed {limit} bytes); \
+             it is built again at each start"
+        )
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
+/// A stored index that decompresses to more than may be loaded.
+#[derive(Debug)]
+struct Oversized(u64);
+
+impl std::fmt::Display for Oversized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to decompress graph entry: larger than {} bytes",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Oversized {}
+
+/// Another process has the index open.
+#[derive(Debug)]
+struct Locked(String);
+
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Locked {}
+
 pub trait Storage: Send + Sync {
     /// Replaces everything stored with these files.
     fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()>;
@@ -99,7 +162,13 @@ pub struct DiskStorage {
     signer: Signer,
     /// The chunks of the file as this process last wrote it.
     writing: Mutex<Vec<Written>>,
-    lock: File,
+    /// [`LIMITS`], except in tests.
+    limits: Limits,
+    /// How much content there was when the index was last too large, so that
+    /// it is not compressed again only to be refused.
+    refused: Mutex<Option<(u64, &'static str, u64)>>,
+    /// `None` when another process holds the index: it can only be read.
+    lock: Option<File>,
 }
 
 /// A chunk as written, so that it need not be compressed again while it holds
@@ -115,6 +184,8 @@ struct Written {
     last: String,
     /// Where it lies in the body.
     range: Range<usize>,
+    /// Its length once decompressed.
+    decoded: u64,
     hash: [u8; 32],
 }
 
@@ -122,7 +193,9 @@ impl Drop for DiskStorage {
     fn drop(&mut self) {
         // As for `datadir::LockGuard`: release now, not when the last copy of
         // the handle goes away.
-        let _ = self.lock.unlock();
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 
@@ -131,11 +204,8 @@ impl DiskStorage {
     /// default the user configuration directory), when the data directory is
     /// unusable, or when another server holds the index.
     pub fn open(project: &Path, history_dir: Option<&Path>) -> Result<Self> {
-        let signer = Signer::new(project, history_dir)
-            .map_err(|error| anyhow!("cannot protect the index file: {error}"))?;
-        let dir = datadir::ensure(project, &[])
-            .map_err(|error| anyhow!("failed to create storage dir: {error}"))?;
-        let lock_path = dir.join(LOCK_FILE);
+        let mut storage = Self::unlocked(project, history_dir)?;
+        let lock_path = storage.dir.join(LOCK_FILE);
         let lock = datadir::open_lock_file(&lock_path).map_err(|error| {
             anyhow!(
                 "failed to open index database: {}",
@@ -144,11 +214,14 @@ impl DiskStorage {
         })?;
         match lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => bail!(
-                "failed to open index database: Cannot acquire lock on \"{}\".  Another process \
-                 is using this index. err: resource temporarily unavailable",
-                lock_path.display()
-            ),
+            Err(TryLockError::WouldBlock) => {
+                return Err(Locked(format!(
+                    "failed to open index database: Cannot acquire lock on \"{}\".  Another \
+                     process is using this index. err: resource temporarily unavailable",
+                    lock_path.display()
+                ))
+                .into())
+            }
             Err(TryLockError::Error(error)) => bail!(
                 "failed to open index database: Cannot acquire lock on \"{}\". err: {}",
                 lock_path.display(),
@@ -156,14 +229,34 @@ impl DiskStorage {
             ),
         }
         // Left behind if a server died while saving.
-        let _ = fs::remove_file(dir.join(TEMP_FILE));
+        let _ = fs::remove_file(storage.dir.join(TEMP_FILE));
+        storage.lock = Some(lock);
+        Ok(storage)
+    }
+
+    /// The index without its lock, for reading what its holder has saved.
+    fn unlocked(project: &Path, history_dir: Option<&Path>) -> Result<Self> {
+        let signer = Signer::new(project, history_dir)
+            .map_err(|error| anyhow!("cannot protect the index file: {error}"))?;
+        let dir = datadir::ensure(project, &[])
+            .map_err(|error| anyhow!("failed to create storage dir: {error}"))?;
         Ok(Self {
             project: project.to_path_buf(),
             dir,
             signer,
             writing: Mutex::default(),
-            lock,
+            limits: LIMITS,
+            refused: Mutex::default(),
+            lock: None,
         })
+    }
+
+    /// Removes an index that no start could load, as earlier releases saved
+    /// them. It would be read in vain each time, and it need not be replaced.
+    fn discard(&self, path: &Path) {
+        if self.lock.is_some() {
+            let _ = fs::remove_file(path);
+        }
     }
 
     /// Writes a new index to `temp`, copying from the current one the chunks
@@ -174,10 +267,11 @@ impl DiskStorage {
         files: &[&Arc<FileSnapshot>],
         written: &[Written],
     ) -> Result<Vec<Written>> {
+        let limits = self.limits;
         let current = (!written.is_empty())
             .then(|| {
                 let path = self.dir.join(INDEX_FILE);
-                util::read_within(&self.project, &path, MAX_INDEX_BYTES).ok()
+                util::read_within(&self.project, &path, limits.file).ok()
             })
             .flatten();
         let old_body = current
@@ -188,18 +282,31 @@ impl DiskStorage {
         let chunks = groups
             .par_iter()
             .map(|group| match unchanged(group, written, old_body) {
-                Some((bytes, hash)) => Ok((Cow::Borrowed(bytes), hash)),
-                None => compress(group).map(|bytes| {
+                Some((bytes, chunk)) => Ok((Cow::Borrowed(bytes), chunk.decoded, chunk.hash)),
+                None => compress(group).map(|(bytes, decoded)| {
                     let hash = Sha256::digest(&bytes).into();
-                    (Cow::Owned(bytes), hash)
+                    (Cow::Owned(bytes), decoded, hash)
                 }),
             })
-            .collect::<Result<Vec<(Cow<[u8]>, [u8; 32])>>>()?;
+            .collect::<Result<Vec<(Cow<[u8]>, u64, [u8; 32])>>>()?;
 
         // The parts of the body are signed and written without joining them.
-        let table = chunk_table(chunks.iter().map(|(bytes, _)| bytes.len()));
+        let table = chunk_table(chunks.iter().map(|(bytes, ..)| bytes.len()));
         let mut body = vec![table.as_slice()];
-        body.extend(chunks.iter().map(|(bytes, _)| &**bytes));
+        body.extend(chunks.iter().map(|(bytes, ..)| &**bytes));
+        // What `load` would refuse.
+        let too_large = |what, limit| Err(TooLarge { what, limit }.into());
+        if chunks.iter().map(|(_, decoded, _)| decoded).sum::<u64>() > limits.decoded {
+            return too_large("its decompressed size", limits.decoded);
+        }
+        let chunk_limit = limits.chunk.min(limits.decoded);
+        if chunks.iter().any(|(_, decoded, _)| *decoded > chunk_limit) {
+            return too_large("a decompressed chunk", chunk_limit);
+        }
+        let stored: usize = body.iter().map(|part| part.len()).sum();
+        if (HEADER_BYTES + stored) as u64 > limits.file {
+            return too_large("the file", limits.file);
+        }
         let mut header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes()].concat();
         let tag = self.signer.tag(&header, &body);
         header.extend(tag);
@@ -214,7 +321,7 @@ impl DiskStorage {
         Ok(groups
             .iter()
             .zip(&chunks)
-            .map(|(group, (bytes, hash))| {
+            .map(|(group, (bytes, decoded, hash))| {
                 let range = end..end + bytes.len();
                 end = range.end;
                 Written {
@@ -222,6 +329,7 @@ impl DiskStorage {
                     files: group.iter().map(|file| Arc::downgrade(file)).collect(),
                     last: group.last().map_or_else(String::new, |f| f.path.clone()),
                     range,
+                    decoded: *decoded,
                     hash: *hash,
                 }
             })
@@ -231,6 +339,22 @@ impl DiskStorage {
 
 impl Storage for DiskStorage {
     fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()> {
+        if self.lock.is_none() {
+            bail!("the index is held by another process");
+        }
+        // The decompressed index holds at least the content.
+        let content: u64 = files.iter().map(|file| file.content.len() as u64).sum();
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, what, limit)) = refused.filter(|(before, ..)| content >= *before) {
+            return Err(TooLarge { what, limit }.into());
+        }
+        if content > self.limits.decoded {
+            return Err(TooLarge {
+                what: "its decompressed size",
+                limit: self.limits.decoded,
+            }
+            .into());
+        }
         let mut sorted: Vec<&Arc<FileSnapshot>> = files.iter().collect();
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -244,11 +368,18 @@ impl Storage for DiskStorage {
         match saved {
             Ok(next) => {
                 *written = next;
+                *refused = None;
                 Ok(())
             }
             Err(error) => {
                 let _ = fs::remove_file(&temp);
-                Err(anyhow!("failed to write graph data: {error}"))
+                match error.downcast::<TooLarge>() {
+                    Ok(too_large) => {
+                        *refused = Some((content, too_large.what, too_large.limit));
+                        Err(too_large.into())
+                    }
+                    Err(error) => Err(anyhow!("failed to write graph data: {error}")),
+                }
             }
         }
     }
@@ -258,10 +389,15 @@ impl Storage for DiskStorage {
     /// before indexing again.
     fn load(&self) -> Result<Vec<FileSnapshot>> {
         let path = self.dir.join(INDEX_FILE);
-        let data = match util::read_within(&self.project, &path, MAX_INDEX_BYTES) {
+        let data = match util::read_within(&self.project, &path, self.limits.file) {
             Ok(data) => data,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(path_error("open", &path, &error)),
+            Err(error) => {
+                if error.kind() == ErrorKind::FileTooLarge {
+                    self.discard(&path);
+                }
+                return Err(path_error("open", &path, &error));
+            }
         };
         let Some((header, body)) = data.split_first_chunk::<HEADER_BYTES>() else {
             bail!("failed to load graph data: {} is truncated", path.display());
@@ -285,8 +421,12 @@ impl Storage for DiskStorage {
                 path.display()
             );
         }
-        let decoded = decode(body, MAX_DECODED_BYTES)?;
-        *self.writing.lock().unwrap_or_else(|e| e.into_inner()) = layout(body, &decoded);
+        let (decoded, lengths) = decode(body, self.limits).inspect_err(|error| {
+            if error.is::<Oversized>() {
+                self.discard(&path);
+            }
+        })?;
+        *self.writing.lock().unwrap_or_else(|e| e.into_inner()) = layout(body, &decoded, &lengths);
         let mut files: Vec<FileSnapshot> = decoded.into_iter().flatten().collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
@@ -307,7 +447,7 @@ impl Storage for DiskStorage {
     }
 
     fn persistent(&self) -> bool {
-        true
+        self.lock.is_some()
     }
 }
 
@@ -357,13 +497,12 @@ fn regroup<'a, 'f>(
     groups
 }
 
-/// The bytes and hash of the chunk already in `body` that holds exactly these
-/// files.
-fn unchanged<'a>(
+/// The chunk already in `body` that holds exactly these files, with its bytes.
+fn unchanged<'a, 'w>(
     group: &[&Arc<FileSnapshot>],
-    written: &[Written],
+    written: &'w [Written],
     body: &'a [u8],
-) -> Option<(&'a [u8], [u8; 32])> {
+) -> Option<(&'a [u8], &'w Written)> {
     let last = &group.last()?.path;
     let at = written
         .binary_search_by(|chunk| chunk.last.cmp(last))
@@ -381,13 +520,36 @@ fn unchanged<'a>(
     let bytes = body.get(chunk.range.clone())?;
     // The file may have been changed since: only what this process wrote may be
     // signed again.
-    (<[u8; 32]>::from(Sha256::digest(bytes)) == chunk.hash).then_some((bytes, chunk.hash))
+    (<[u8; 32]>::from(Sha256::digest(bytes)) == chunk.hash).then_some((bytes, chunk))
 }
 
-fn compress(chunk: &[&Arc<FileSnapshot>]) -> Result<Vec<u8>> {
-    let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::new(4)));
+/// Counts what is written through it.
+struct Counted<W> {
+    out: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let written = self.out.write(data)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// A chunk, and how long it is before compression.
+fn compress(chunk: &[&Arc<FileSnapshot>]) -> Result<(Vec<u8>, u64)> {
+    let mut out = BufWriter::new(Counted {
+        out: GzEncoder::new(Vec::new(), Compression::new(4)),
+        bytes: 0,
+    });
     serde_json::to_writer(&mut out, chunk)?;
-    Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
+    let counted = out.into_inner().map_err(|e| e.into_error())?;
+    Ok((counted.out.finish()?, counted.bytes))
 }
 
 /// The start of an index body: the number of chunks, then the length of each.
@@ -409,7 +571,7 @@ fn frame(chunks: &[Vec<u8>]) -> Vec<u8> {
 fn encode(files: &[&Arc<FileSnapshot>]) -> Result<Vec<u8>> {
     let compressed = chunks(files)
         .into_iter()
-        .map(compress)
+        .map(|chunk| compress(chunk).map(|(bytes, _)| bytes))
         .collect::<Result<Vec<Vec<u8>>>>()?;
     Ok(frame(&compressed))
 }
@@ -432,7 +594,7 @@ fn unframe(body: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 /// The chunks of a body just read, to be matched to their records.
-fn layout(body: &[u8], decoded: &[Vec<FileSnapshot>]) -> Vec<Written> {
+fn layout(body: &[u8], decoded: &[Vec<FileSnapshot>], lengths: &[u64]) -> Vec<Written> {
     let Some(chunks) = unframe(body) else {
         return Vec::new();
     };
@@ -448,27 +610,29 @@ fn layout(body: &[u8], decoded: &[Vec<FileSnapshot>]) -> Vec<Written> {
     chunks
         .par_iter()
         .zip(ranges)
-        .zip(decoded)
-        .map(|((chunk, range), files)| Written {
+        .zip(decoded.par_iter().zip(lengths))
+        .map(|((chunk, range), (files, &decoded))| Written {
             count: files.len(),
             files: Vec::new(),
             last: files.last().map_or_else(String::new, |f| f.path.clone()),
             range,
+            decoded,
             hash: Sha256::digest(chunk).into(),
         })
         .collect()
 }
 
-/// The files of each chunk in a body of at most `limit` decompressed bytes.
-fn decode(body: &[u8], limit: u64) -> Result<Vec<Vec<FileSnapshot>>> {
+/// The files of each chunk in a body, and the decompressed length of each.
+fn decode(body: &[u8], limits: Limits) -> Result<(Vec<Vec<FileSnapshot>>, Vec<u64>)> {
+    let limit = limits.decoded;
     let Some(chunks) = unframe(body) else {
         bail!("failed to decompress graph entry: the chunk table is damaged");
     };
     let total = AtomicU64::new(0);
-    chunks
+    let decoded = chunks
         .into_par_iter()
         .map(|chunk| {
-            let cap = limit.min(MAX_CHUNK_BYTES);
+            let cap = limit.min(limits.chunk);
             let mut json = Vec::new();
             GzDecoder::new(chunk)
                 .take(cap + 1)
@@ -476,14 +640,15 @@ fn decode(body: &[u8], limit: u64) -> Result<Vec<Vec<FileSnapshot>>> {
                 .map_err(|error| anyhow!("failed to decompress graph entry: {error}"))?;
             let length = json.len() as u64;
             if length > cap || total.fetch_add(length, Ordering::Relaxed) + length > limit {
-                bail!("failed to decompress graph entry: larger than {limit} bytes");
+                return Err(Oversized(limit).into());
             }
             let mut files = serde_json::from_slice::<Vec<FileSnapshot>>(&json)
                 .map_err(|error| anyhow!("failed to decode graph entry: {error}"))?;
             files.iter_mut().for_each(FileSnapshot::compact);
-            Ok(files)
+            Ok((files, length))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(decoded.into_iter().unzip())
 }
 
 /// Tags an index with the user's key, for one project.
@@ -615,6 +780,24 @@ pub fn open(project: &Path, history_dir: Option<&Path>) -> (Box<dyn Storage>, Op
     match DiskStorage::open(project, history_dir) {
         Ok(storage) => (Box::new(storage), None),
         Err(error) => (Box::new(MemoryStorage::default()), Some(error.to_string())),
+    }
+}
+
+/// As [`open`], for a short-lived command that runs beside the server. When
+/// another process holds the index, what it last saved can be read but not
+/// replaced, and the last value returned is true.
+pub fn open_beside(
+    project: &Path,
+    history_dir: Option<&Path>,
+) -> (Box<dyn Storage>, Option<String>, bool) {
+    let memory = || Box::new(MemoryStorage::default());
+    match DiskStorage::open(project, history_dir) {
+        Ok(storage) => (Box::new(storage), None, false),
+        Err(error) if error.is::<Locked>() => match DiskStorage::unlocked(project, history_dir) {
+            Ok(storage) => (Box::new(storage), Some(error.to_string()), true),
+            Err(error) => (memory(), Some(error.to_string()), true),
+        },
+        Err(error) => (memory(), Some(error.to_string()), false),
     }
 }
 
@@ -805,6 +988,139 @@ mod tests {
         );
     }
 
+    fn decoded(decoded: u64) -> Limits {
+        Limits { decoded, ..LIMITS }
+    }
+
+    #[test]
+    fn what_could_not_be_loaded_is_not_saved() {
+        let (project, keys) = (temp(), temp());
+        // Random enough that compression does not shrink it below the limits.
+        let noise = |seed: usize| -> String {
+            (0..64u32)
+                .flat_map(|i| Sha256::digest([seed as u8, i as u8]))
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let small = [snapshot("a.go", "package a")];
+        let large: Vec<Arc<FileSnapshot>> = (0..4)
+            .map(|i| snapshot(&format!("f{i}.go"), &noise(i)))
+            .collect();
+        // Fits by content, but not once its JSON is counted.
+        let escaped = [snapshot("e.go", &"\u{1}".repeat(3000))];
+        for (limits, files, what) in [
+            (decoded(10_000), &large[..], "its decompressed size"),
+            (decoded(10_000), &escaped[..], "its decompressed size"),
+            (
+                Limits {
+                    chunk: 1000,
+                    ..LIMITS
+                },
+                &large[..],
+                "a decompressed chunk",
+            ),
+            (
+                Limits {
+                    file: 2000,
+                    ..LIMITS
+                },
+                &large[..],
+                "the file",
+            ),
+        ] {
+            let mut store = disk(project.path(), keys.path());
+            store.limits = limits;
+            store.save(&small).unwrap();
+            for _ in 0..2 {
+                let error = store.save(files).unwrap_err();
+                assert!(error.is::<TooLarge>(), "{error}");
+                assert!(error.to_string().contains(what), "{error}");
+            }
+            // What was saved before is still there to be loaded.
+            assert_eq!(store.load().unwrap()[0].path, "a.go");
+            assert!(!store.dir.join(TEMP_FILE).exists());
+            // And it is saved again once it fits.
+            store.save(&small).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stored_index_that_can_never_load_is_removed_by_its_holder() {
+        let (project, keys) = (temp(), temp());
+        let path = project.path().join(".repoquiver").join(INDEX_FILE);
+        let files = [snapshot("a.go", &"package a\n".repeat(1000))];
+        for limits in [decoded(2000), Limits { file: 40, ..LIMITS }] {
+            let mut store = disk(project.path(), keys.path());
+            store.save(&files).unwrap();
+            // Another process may only read it.
+            let mut beside = DiskStorage::unlocked(project.path(), Some(keys.path())).unwrap();
+            beside.limits = limits;
+            assert!(beside.load().is_err());
+            assert!(path.exists());
+
+            store.limits = limits;
+            assert!(store.load().is_err());
+            assert!(!path.exists());
+            assert!(store.load().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_index_too_large_to_save_is_reported_as_not_persistent() {
+        let (project, keys) = (temp(), temp());
+        let file = project.path().join("a.py");
+        fs::write(&file, "x = 1\n").unwrap();
+        let mut store = disk(project.path(), keys.path());
+        store.limits = decoded(2000);
+        let indexer = crate::indexer::Indexer::new(project.path(), 1, Box::new(store));
+        indexer.index("").unwrap();
+        assert!(indexer.status().persistent);
+
+        fs::write(&file, "x = 1\n".repeat(1000)).unwrap();
+        indexer.index("").unwrap();
+        // The query side still has the file.
+        assert!(indexer.get_file_info("a.py").unwrap().size > 2000);
+        let status = indexer.status();
+        assert!(!status.persistent);
+        assert!(
+            status.persist_reason.contains("too large to save"),
+            "{}",
+            status.persist_reason
+        );
+        // Not tried again until something changes, so closing is quiet.
+        indexer.save().unwrap();
+        assert!(!indexer.status().persistent);
+
+        fs::write(&file, "x = 2\n").unwrap();
+        indexer.index("").unwrap();
+        assert!(indexer.status().persistent);
+        indexer.close().unwrap();
+    }
+
+    #[test]
+    fn what_another_process_holds_can_be_read_but_not_replaced() {
+        let (project, keys) = (temp(), temp());
+        let beside = || super::open_beside(project.path(), Some(keys.path()));
+        let (first, reason, held) = beside();
+        assert!(first.persistent() && reason.is_none() && !held);
+        first.save(&[snapshot("a.go", "package a")]).unwrap();
+
+        // A save in progress.
+        let temp_file = project.path().join(".repoquiver").join(TEMP_FILE);
+        fs::write(&temp_file, "half").unwrap();
+        let (second, reason, held) = beside();
+        assert!(held && reason.unwrap().contains("Another process is using"));
+        assert!(!second.persistent());
+        assert_eq!(second.load().unwrap()[0].path, "a.go");
+        assert!(second.save(&[]).is_err());
+        assert!(temp_file.exists(), "the holder's file is not removed");
+        assert_eq!(first.load().unwrap().len(), 1);
+
+        drop(first);
+        drop(second);
+        assert!(!beside().2);
+    }
+
     #[test]
     fn decompression_is_capped() {
         let mut chunk = GzEncoder::new(Vec::new(), Compression::best());
@@ -814,12 +1130,16 @@ mod tests {
         let chunk = chunk.finish().unwrap();
         assert!(chunk.len() < 4096);
         let body = frame(std::slice::from_ref(&chunk));
-        assert!(decode(&body, 2 << 20).unwrap().concat().is_empty());
-        let error = decode(&body, 1 << 16).unwrap_err().to_string();
+        assert!(decode(&body, decoded(2 << 20))
+            .unwrap()
+            .0
+            .concat()
+            .is_empty());
+        let error = decode(&body, decoded(1 << 16)).unwrap_err().to_string();
         assert!(error.ends_with("larger than 65536 bytes"), "{error}");
         // The limit holds for all chunks together.
         let two = frame(&[chunk.clone(), chunk]);
-        let error = decode(&two, 3 << 19).unwrap_err().to_string();
+        let error = decode(&two, decoded(3 << 19)).unwrap_err().to_string();
         assert!(error.contains("larger than"), "{error}");
     }
 
@@ -831,15 +1151,15 @@ mod tests {
         let refs: Vec<&Arc<FileSnapshot>> = files.iter().collect();
         assert_eq!(chunks(&refs).len(), 5);
         let body = encode(&refs).unwrap();
-        let decoded = decode(&body, MAX_DECODED_BYTES).unwrap().concat();
-        assert!(decoded.iter().eq(files.iter().map(Arc::as_ref)));
+        let restored = decode(&body, LIMITS).unwrap().0.concat();
+        assert!(restored.iter().eq(files.iter().map(Arc::as_ref)));
         for damaged in [
             &body[..4],
             &body[..body.len() - 1],
             &[u64::MAX.to_le_bytes().as_slice(), &body[8..]].concat(),
             &[body.as_slice(), b"extra"].concat(),
         ] {
-            assert!(decode(damaged, MAX_DECODED_BYTES).is_err());
+            assert!(decode(damaged, LIMITS).is_err());
         }
     }
 

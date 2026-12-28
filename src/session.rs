@@ -2,6 +2,9 @@
 //!
 //! Other processes (a second server, or the sync hook) share the directory, so
 //! reads reload from disk and writes hold a cross-process lock.
+//!
+//! When the directory cannot be written to, sessions are kept in memory and
+//! [`SessionManager::persist_reason`] says why.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,8 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::datadir;
 use crate::datadir::files::{
-    go_json, go_time, io_message, now, null_default, path_error, random_u64, write_atomic,
-    zero_time,
+    create_private, go_json, go_time, io_message, now, null_default, path_error, random_u64,
+    write_atomic, zero_time,
 };
 use crate::logger::{self, Level};
 use crate::util;
@@ -26,8 +29,37 @@ use crate::util;
 /// Caps one stored message so a runaway client cannot fill the disk or the next
 /// response.
 pub const MAX_MESSAGE_BYTES: usize = 256 << 10;
-/// Caps how much of one session file is read.
+/// Caps one stored session. A message that would take it past this is refused.
 const MAX_SESSION_BYTES: u64 = 64 << 20;
+/// How much more than that is still read. Earlier releases saved one message
+/// past the limit and then could not read the file; JSON writes each of its
+/// bytes as six at most.
+const READ_SLACK_BYTES: u64 = 6 * MAX_MESSAGE_BYTES as u64 + 4096;
+/// The names of files being saved, between these two.
+const TEMP_PREFIX: &str = ".session-";
+const TEMP_SUFFIX: &str = ".tmp";
+const LOCK_FILE: &str = ".lock";
+
+/// A session that cannot take another message.
+#[derive(Debug)]
+pub struct SessionFull {
+    id: String,
+    bytes: u64,
+    limit: u64,
+}
+
+impl std::fmt::Display for SessionFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { id, bytes, limit } = self;
+        write!(
+            f,
+            "session {id} is full: it would be {bytes} bytes and the limit is {limit}. \
+             Its history is kept; start a new session with create_session"
+        )
+    }
+}
+
+impl std::error::Error for SessionFull {}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -87,22 +119,75 @@ enum ReadError {
 
 type Cache = BTreeMap<String, Session>;
 
+/// Where sessions are kept.
+enum Store {
+    /// One file each in this directory.
+    Disk(PathBuf),
+    /// Nothing can be stored, for this reason: the cache is all there is.
+    Memory(String),
+}
+
 /// Caches the sessions stored on disk.
 pub struct SessionManager {
     sessions: Mutex<Cache>,
-    storage: PathBuf,
+    store: Store,
+    /// [`MAX_SESSION_BYTES`], except in tests.
+    limit: u64,
 }
 
 impl SessionManager {
+    /// Fails when the sessions directory cannot be created or must not be used.
     pub fn new(project: impl AsRef<Path>) -> Result<Self> {
-        let storage = datadir::ensure(project.as_ref(), &["sessions"])
-            .map_err(|error| anyhow!("failed to create sessions dir: {error}"))?;
-        let manager = Self {
-            sessions: Mutex::new(Cache::new()),
-            storage,
-        };
-        manager.load_sessions(&mut manager.cache(), Level::Warn);
+        let dir = Self::directory(project.as_ref())?;
+        remove_abandoned_files(&dir);
+        let manager = Self::with(Store::Disk(dir.clone()));
+        manager.load_sessions(&dir, &mut manager.cache(), Level::Warn);
         Ok(manager)
+    }
+
+    /// As [`SessionManager::new`], keeping sessions in memory when they cannot
+    /// be stored. Those already stored are still shown if they can be read.
+    pub fn open(project: impl AsRef<Path>) -> Self {
+        let dir = match Self::directory(project.as_ref()) {
+            Ok(dir) => dir,
+            Err(error) => return Self::with(Store::Memory(error.to_string())),
+        };
+        if let Err(error) = writable(&dir) {
+            let reason = format!("cannot write to {}: {error}", dir.display());
+            let manager = Self::with(Store::Memory(reason));
+            manager.load_sessions(&dir, &mut manager.cache(), Level::Warn);
+            return manager;
+        }
+        remove_abandoned_files(&dir);
+        let manager = Self::with(Store::Disk(dir.clone()));
+        manager.load_sessions(&dir, &mut manager.cache(), Level::Warn);
+        manager
+    }
+
+    fn directory(project: &Path) -> Result<PathBuf> {
+        datadir::ensure(project, &["sessions"])
+            .map_err(|error| anyhow!("failed to create sessions dir: {error}"))
+    }
+
+    fn with(store: Store) -> Self {
+        Self {
+            sessions: Mutex::new(Cache::new()),
+            store,
+            limit: MAX_SESSION_BYTES,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
+    /// Why sessions are lost when this process ends, if they are.
+    pub fn persist_reason(&self) -> Option<&str> {
+        match &self.store {
+            Store::Disk(_) => None,
+            Store::Memory(reason) => Some(reason),
+        }
     }
 
     fn cache(&self) -> MutexGuard<'_, Cache> {
@@ -128,7 +213,8 @@ impl SessionManager {
             updated_at: created,
             ..Session::default()
         };
-        self.save_session(&session)
+        self.lock()
+            .and_then(|_lock| self.save_session(&session))
             .map_err(|error| anyhow!("failed to persist new session: {error}"))?;
         cache.insert(id, session.clone());
         Ok(session)
@@ -138,7 +224,8 @@ impl SessionManager {
         self.refresh(&mut self.cache(), id)
     }
 
-    /// Appends a "user" or "assistant" message.
+    /// Appends a "user" or "assistant" message. Fails with [`SessionFull`] when
+    /// the session has no room for it.
     pub fn add_message(&self, session_id: &str, role: &str, content: &str) -> Result<()> {
         if role != "user" && role != "assistant" {
             bail!("role must be 'user' or 'assistant'");
@@ -154,7 +241,11 @@ impl SessionManager {
 
         // Append to what is on disk now, not to the cached copy: another
         // process may have added messages since it was loaded.
-        let mut session = match self.read_session(session_id) {
+        let current = match &self.store {
+            Store::Disk(dir) => self.read_session(dir, session_id),
+            Store::Memory(_) => cache.get(session_id).cloned().ok_or(ReadError::Missing),
+        };
+        let mut session = match current {
             Ok(session) => session,
             Err(ReadError::Missing) => {
                 cache.remove(session_id);
@@ -186,7 +277,9 @@ impl SessionManager {
     /// All sessions, most recently updated first.
     pub fn list_sessions(&self) -> Vec<Session> {
         let mut cache = self.cache();
-        self.load_sessions(&mut cache, Level::Debug);
+        if let Store::Disk(dir) = &self.store {
+            self.load_sessions(dir, &mut cache, Level::Debug);
+        }
         sorted(cache.values().cloned().collect())
     }
 
@@ -196,13 +289,47 @@ impl SessionManager {
         sessions
     }
 
+    /// Why a session that is stored cannot be shown, if that is the case.
+    pub fn load_error(&self, id: &str) -> Option<String> {
+        let Store::Disk(dir) = &self.store else {
+            return None;
+        };
+        match self.read_session(dir, id) {
+            Err(ReadError::Failed(error)) => Some(error.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The stored sessions missing from [`SessionManager::list_sessions`]
+    /// because they cannot be read, with the reason for each.
+    pub fn unreadable_sessions(&self) -> Vec<String> {
+        let Store::Disk(dir) = &self.store else {
+            return Vec::new();
+        };
+        let cache = self.cache();
+        session_ids(dir)
+            .iter()
+            .filter(|id| !cache.contains_key(*id))
+            .filter_map(|id| match self.read_session(dir, id) {
+                Err(ReadError::Failed(error)) => Some(error.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let mut cache = self.cache();
         if !valid_session_id(id) {
             bail!("session not found: {id}");
         }
+        let Store::Disk(dir) = &self.store else {
+            return match cache.remove(id) {
+                Some(_) => Ok(()),
+                None => bail!("session not found: {id}"),
+            };
+        };
         let _lock = self.lock()?;
-        let path = self.file_path(id);
+        let path = file_path(dir, id);
         match fs::remove_file(&path) {
             Ok(()) => {
                 cache.remove(id);
@@ -221,12 +348,13 @@ impl SessionManager {
         }
     }
 
-    fn lock(&self) -> Result<datadir::LockGuard> {
-        datadir::lock(&self.storage.join(".lock"))
-    }
-
-    fn file_path(&self, id: &str) -> PathBuf {
-        self.storage.join(format!("{id}.json"))
+    /// Held by everyone who writes to the directory. There is nothing to lock
+    /// in memory.
+    fn lock(&self) -> Result<Option<datadir::LockGuard>> {
+        match &self.store {
+            Store::Disk(dir) => datadir::lock(&dir.join(LOCK_FILE)).map(Some),
+            Store::Memory(_) => Ok(None),
+        }
     }
 
     fn save_session(&self, session: &Session) -> Result<()> {
@@ -234,27 +362,45 @@ impl SessionManager {
             bail!("invalid session id");
         }
         let data = go_json(session)?;
-        write_atomic(&self.file_path(&session.id), ".session-", data.as_bytes())
+        // What could not be read again must not be written.
+        let bytes = data.len() as u64;
+        if bytes > self.limit {
+            return Err(SessionFull {
+                id: session.id.clone(),
+                bytes,
+                limit: self.limit,
+            }
+            .into());
+        }
+        match &self.store {
+            Store::Disk(dir) => {
+                write_atomic(&file_path(dir, &session.id), TEMP_PREFIX, data.as_bytes())
+            }
+            Store::Memory(_) => Ok(()),
+        }
     }
 
     /// Loads one session from disk. It does not need the file lock because
     /// saves replace files atomically.
-    fn read_session(&self, id: &str) -> Result<Session, ReadError> {
+    fn read_session(&self, dir: &Path, id: &str) -> Result<Session, ReadError> {
         if !valid_session_id(id) {
             return Err(ReadError::Missing);
         }
-        let path = self.file_path(id);
+        let path = file_path(dir, id);
         // Session files live in the project, where a repository can ship them.
-        let data = util::read_within(&self.storage, &path, MAX_SESSION_BYTES);
+        let limit = self.limit.saturating_add(READ_SLACK_BYTES);
+        let data = util::read_within(dir, &path, limit);
         let data = data.map_err(|error| match error.kind() {
             ErrorKind::NotFound => ReadError::Missing,
             _ => ReadError::Failed(path_error("open", &path, &error)),
         })?;
-        let session: Session = serde_json::from_slice(&data)
-            .map_err(|error| ReadError::Failed(anyhow!("failed to decode: {error}")))?;
+        let session: Session = serde_json::from_slice(&data).map_err(|error| {
+            ReadError::Failed(anyhow!("failed to decode: {error} in {}", path.display()))
+        })?;
         if session.id != id {
             return Err(ReadError::Failed(anyhow!(
-                "file holds a different session id"
+                "file holds a different session id: {}",
+                path.display()
             )));
         }
         Ok(session)
@@ -263,59 +409,100 @@ impl SessionManager {
     /// Brings one cached session up to date. On a read error other than a
     /// missing file the cached copy is kept.
     fn refresh(&self, cache: &mut Cache, id: &str) -> Option<Session> {
-        match self.read_session(id) {
-            Ok(session) => {
-                cache.insert(id.to_string(), session);
+        if let Store::Disk(dir) = &self.store {
+            match self.read_session(dir, id) {
+                Ok(session) => {
+                    cache.insert(id.to_string(), session);
+                }
+                Err(ReadError::Missing) => {
+                    cache.remove(id);
+                }
+                Err(ReadError::Failed(_)) => {}
             }
-            Err(ReadError::Missing) => {
-                cache.remove(id);
-            }
-            Err(ReadError::Failed(_)) => {}
         }
         cache.get(id).cloned()
     }
 
     /// Replaces the cache with what is on disk.
-    fn load_sessions(&self, cache: &mut Cache, report: Level) {
-        let entries = match fs::read_dir(&self.storage) {
-            Ok(entries) => entries,
-            Err(error) => {
-                crate::log_debug!("cannot list sessions: {}", io_message(&error));
-                return;
-            }
-        };
-        let mut names: Vec<String> = entries
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .collect();
-        names.sort();
-
+    fn load_sessions(&self, dir: &Path, cache: &mut Cache, report: Level) {
         let mut loaded = Cache::new();
-        for name in names {
-            let Some(id) = name.strip_suffix(".json") else {
-                continue;
-            };
-            match self.read_session(id) {
+        for id in session_ids(dir) {
+            match self.read_session(dir, &id) {
                 Ok(session) => {
-                    loaded.insert(id.to_string(), session);
+                    loaded.insert(id, session);
                 }
                 Err(ReadError::Missing) => logger::log(
                     report,
-                    format_args!("ignoring session file {name}: file does not exist"),
+                    format_args!("ignoring session file {id}.json: file does not exist"),
                 ),
                 Err(ReadError::Failed(error)) => {
                     logger::log(
                         report,
-                        format_args!("ignoring session file {name}: {error}"),
+                        format_args!("ignoring session file {id}.json: {error}"),
                     );
-                    if let Some(cached) = cache.remove(id) {
-                        loaded.insert(id.to_string(), cached);
+                    if let Some(cached) = cache.remove(&id) {
+                        loaded.insert(id, cached);
                     }
                 }
             }
         }
         *cache = loaded;
+    }
+}
+
+fn file_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
+/// The ids the files in `dir` are named after, in order.
+fn session_ids(dir: &Path) -> Vec<String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            crate::log_debug!("cannot list sessions: {}", io_message(&error));
+            return Vec::new();
+        }
+    };
+    let mut ids: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_string))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Whether files can be saved in `dir`, which a read-only checkout or mount
+/// does not allow.
+fn writable(dir: &Path) -> Result<()> {
+    let lock = dir.join(LOCK_FILE);
+    datadir::open_lock_file(&lock).map_err(|error| path_error("open", &lock, &error))?;
+    let probe = dir.join(format!("{TEMP_PREFIX}{}{TEMP_SUFFIX}", random_u64()));
+    create_private(&probe).map_err(|error| path_error("open", &probe, &error))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Removes what processes that were killed while saving left behind. Every
+/// writer holds the lock, so while we do, none of these is being written.
+fn remove_abandoned_files(dir: &Path) {
+    // Someone is writing: the next start will do it.
+    let Ok(_lock) = datadir::try_lock(&dir.join(LOCK_FILE)) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(TEMP_PREFIX)
+            && name.ends_with(TEMP_SUFFIX)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
     }
 }
 

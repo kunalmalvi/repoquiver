@@ -50,6 +50,16 @@ impl Runtime {
     /// Opens the index, sessions, project history, and git repository of
     /// `config.project_path`, which must be a directory.
     pub fn new(config: &Config) -> Result<Runtime> {
+        Runtime::open(config, Indexer::new_indexer)
+    }
+
+    /// As [`Runtime::new`], for a short-lived command that may run while a
+    /// server holds the index; see [`Indexer::new_beside_server`].
+    pub fn new_beside_server(config: &Config) -> Result<Runtime> {
+        Runtime::open(config, Indexer::new_beside_server)
+    }
+
+    fn open(config: &Config, indexer: fn(&Config) -> Result<Indexer>) -> Result<Runtime> {
         let mut config = config.clone();
         config.normalize()?;
         let shown = config.project_path.display().to_string();
@@ -71,15 +81,17 @@ impl Runtime {
             Level::Info
         });
 
-        let indexer = Indexer::new_indexer(&config)
-            .map_err(|e| anyhow!("failed to initialize indexer: {e:#}"))?;
+        let indexer =
+            indexer(&config).map_err(|e| anyhow!("failed to initialize indexer: {e:#}"))?;
         let servers = config.lsp.then(|| {
             let servers = Arc::new(lsp::Manager::new(&config.project_path));
             indexer.set_reference_provider(servers.clone());
             servers
         });
-        let sessions = SessionManager::new(&config.project_path)
-            .map_err(|e| anyhow!("failed to initialize sessions: {e:#}"))?;
+        let sessions = SessionManager::open(&config.project_path);
+        if let Some(reason) = sessions.persist_reason() {
+            log_warn!("sessions are kept in memory and will not be saved: {reason}");
+        }
 
         let history = match &config.history_dir {
             Some(dir) => Ok(dir.clone()),
@@ -133,6 +145,11 @@ impl Runtime {
                     format_duration(started.elapsed())
                 );
                 runtime.record_index();
+                // Now rather than at the next flush: the sync hook reads it,
+                // and a failure shows in the brief.
+                if let Err(error) = runtime.indexer.save() {
+                    log_warn!("failed to save index: {error:#}");
+                }
             })
             .ok()
     }
@@ -239,6 +256,11 @@ impl Runtime {
 
     fn syncs(&self) -> MutexGuard<'_, Vec<SyncEvent>> {
         self.syncs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why session memory does not outlive this process, if it does not.
+    pub fn unsaved_sessions(&self) -> Option<&str> {
+        self.sessions.persist_reason()
     }
 
     pub(super) fn record_sync(&self, event: SyncEvent) {
