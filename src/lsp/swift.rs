@@ -33,11 +33,25 @@ static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn prepare(project: &Project) -> Result<Launch, String> {
-    let mut launch = Launch::new(project.resolve("sourcekit-lsp")?);
+    let compiler = compiler(project);
+    let server = project.resolve("sourcekit-lsp").or_else(|missing| {
+        // Some installations put only the compiler on PATH.
+        let name = if cfg!(windows) {
+            "sourcekit-lsp.exe"
+        } else {
+            "sourcekit-lsp"
+        };
+        let beside = compiler.as_ref().map(|c| c.swiftc.with_file_name(name));
+        beside
+            .ok()
+            .filter(|path| project.outside_file(path).is_some())
+            .ok_or(missing)
+    })?;
+    let mut launch = Launch::new(server);
     launch.args = ["--default-workspace-type", "compilationDatabase"]
         .map(Into::into)
         .to_vec();
-    launch.compiler = Some(compiler(project)?);
+    launch.compiler = Some(compiler?);
     launch.after_initialize = Some(("workspace/synchronize", json!({"index": true})));
     Ok(launch)
 }

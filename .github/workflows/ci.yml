@@ -125,7 +125,8 @@ jobs:
         # `required` names the servers whose tests fail, rather than skip, when
         # the server cannot be used. See src/lsp/tests.rs.
         include:
-          - os: ubuntu-latest
+          # 24.04, not latest: the newer runner image has no Swift toolchain.
+          - os: ubuntu-24.04
             clangd: linux
             clangd_sha256: e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd
             required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,jdtls,kotlin-language-server,sourcekit-lsp
