@@ -115,7 +115,7 @@ fn repo_info_staged_changes_and_blame() {
         ]
     );
     assert_eq!(
-        Path::new(&info.root),
+        fs::canonicalize(&info.root).unwrap(),
         fs::canonicalize(repo.root()).unwrap()
     );
     assert!(analyzer.get_staged_changes().unwrap().contains("b.go"));

@@ -617,9 +617,10 @@ fn errors_name_what_was_wrong() {
     let error = install(&options(root.path(), "universal"))
         .unwrap_err()
         .to_string();
-    assert!(error.starts_with("read AGENTS.md: read /"), "{error}");
+    assert!(error.starts_with("read AGENTS.md: "), "{error}");
+    // Windows reports opening a directory as a refusal of access.
     assert!(
-        error.ends_with("AGENTS.md: is a directory (no files were changed)"),
+        cfg!(windows) || error.ends_with("AGENTS.md: is a directory (no files were changed)"),
         "{error}"
     );
 }

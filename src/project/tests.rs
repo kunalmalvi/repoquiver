@@ -41,6 +41,8 @@ fn index(dir: &Path) -> Index {
     Index::new(dir).unwrap()
 }
 
+// The recorded history holds Unix paths.
+#[cfg(unix)]
 #[test]
 fn history_written_by_go_loads_and_round_trips_unchanged() {
     for text in [GO_HISTORY, GO_REGISTERED_ONLY] {
@@ -159,10 +161,9 @@ fn a_held_lock_times_out() {
         .unwrap_err()
         .to_string();
     let path = lock.display();
-    assert_eq!(
-        error,
-        format!("timed out waiting for the project history lock {path}: open {path}: file exists")
-    );
+    let waiting = format!("timed out waiting for the project history lock {path}: open {path}: ");
+    assert!(error.starts_with(&waiting), "{error}");
+    assert!(cfg!(windows) || error.ends_with("file exists"), "{error}");
 }
 
 #[test]

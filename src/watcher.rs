@@ -98,7 +98,7 @@ impl FileWatcher {
                 return Ok(());
             }
         };
-        if let Err(error) = add_tree(&mut watcher, &root, &root) {
+        if let Err(error) = watch_root(&mut watcher, &root) {
             *state = State::Ready(watcher);
             return Err(error);
         }
@@ -109,6 +109,9 @@ impl FileWatcher {
         let event_loop = EventLoop {
             indexer: self.indexer.clone(),
             root: root.clone(),
+            resolved: std::fs::canonicalize(&root)
+                .ok()
+                .filter(|real| *real != root),
             watcher,
             pending: BTreeMap::new(),
             recovering: Arc::default(),
@@ -161,6 +164,8 @@ impl Drop for FileWatcher {
 struct EventLoop {
     indexer: Arc<Indexer>,
     root: PathBuf,
+    /// The root with links resolved, when that differs.
+    resolved: Option<PathBuf>,
     watcher: RecommendedWatcher,
     pending: BTreeMap<PathBuf, Change>,
     /// Set while a rescan is waiting to start.
@@ -218,12 +223,16 @@ impl EventLoop {
         let Some((path, change)) = change_of(&event) else {
             return false;
         };
+        let path = &under_root(&self.root, self.resolved.as_deref(), path);
+        // A project reached through a linked root is not followed.
         if should_ignore(&self.root, path) || is_editor_temp_file(path) {
             return false;
         }
         if change == Change::Created && path.symlink_metadata().is_ok_and(|info| info.is_dir()) {
-            if let Err(error) = add_tree(&mut self.watcher, &self.root, path) {
-                log_warn!("failed to watch new directory {}: {error}", path.display());
+            if !WHOLE_TREE {
+                if let Err(error) = add_tree(&mut self.watcher, &self.root, path) {
+                    log_warn!("failed to watch new directory {}: {error}", path.display());
+                }
             }
             // Files may have appeared before their directory was watched.
             for entry in WalkDir::new(path)
@@ -308,10 +317,12 @@ fn change_of(event: &Event) -> Option<(&Path, Change)> {
 fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
     let mut changed = Vec::new();
     let mut removed = Vec::new();
-    for (path, &change) in batch {
+    // What is on disk decides: macOS reports a creation and a removal of the
+    // same path in either order.
+    for path in batch.keys() {
         match path.symlink_metadata() {
             Err(error) => {
-                if change == Change::Removed && error.kind() == ErrorKind::NotFound {
+                if error.kind() == ErrorKind::NotFound {
                     removed.push(path);
                 }
             }
@@ -319,7 +330,7 @@ fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
             // must also leave the index.
             Ok(info) if info.file_type().is_symlink() => removed.push(path),
             Ok(info) => {
-                if change != Change::Removed && info.is_file() && is_indexable(path) {
+                if info.is_file() && is_indexable(path) {
                     changed.push(path);
                 }
             }
@@ -334,6 +345,29 @@ fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
         if let Err(error) = indexer.update_files(&changed) {
             log_warn!("failed to update index: {error}");
         }
+    }
+}
+
+/// Windows and macOS watch a whole tree with one handle. Watching each directory
+/// there would be slow to set up on macOS, and on Windows would stop users from
+/// renaming the directories above a watched one. Elsewhere each directory is
+/// watched, so that dependency directories cost nothing.
+const WHOLE_TREE: bool = cfg!(any(windows, target_os = "macos"));
+
+fn watch_root(watcher: &mut impl Watcher, root: &Path) -> Result<()> {
+    if WHOLE_TREE {
+        watcher.watch(root, RecursiveMode::Recursive)?;
+        return Ok(());
+    }
+    add_tree(watcher, root, root)
+}
+
+/// Events may name the root with its links resolved, as macOS does for paths
+/// under /var. Returns the path below the root as the caller named it.
+fn under_root(root: &Path, resolved: Option<&Path>, path: &Path) -> PathBuf {
+    match resolved.and_then(|resolved| path.strip_prefix(resolved).ok()) {
+        Some(rest) => root.join(rest),
+        None => path.to_path_buf(),
     }
 }
 
@@ -699,6 +733,7 @@ mod tests {
         let mut event_loop = EventLoop {
             indexer: indexer.clone(),
             root: root.path().to_path_buf(),
+            resolved: None,
             watcher: RecommendedWatcher::new(|_| {}, Config::default()).expect("watcher"),
             pending: BTreeMap::new(),
             recovering: Arc::default(),

@@ -223,7 +223,7 @@ fn scoped_index_leaves_other_directories_alone() {
     let error = indexer.index("missing").unwrap_err().to_string();
     assert!(
         error.starts_with("cannot access missing: stat ")
-            && error.ends_with("missing: no such file or directory"),
+            && (cfg!(windows) || error.ends_with("missing: no such file or directory")),
         "{error}"
     );
     let error = indexer.index("web/new.ts").unwrap_err().to_string();

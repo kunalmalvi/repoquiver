@@ -12,6 +12,12 @@ fn text(path: PathBuf) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// `root` joined with a slash-separated path, using the platform's separator.
+fn under(root: &std::path::Path, path: &str) -> std::path::PathBuf {
+    path.split('/')
+        .fold(root.to_path_buf(), |full, part| full.join(part))
+}
+
 #[test]
 fn workspaces_stay_inside_the_project() {
     let parent = tempfile::tempdir().unwrap();
@@ -24,12 +30,15 @@ fn workspaces_stay_inside_the_project() {
         r#"{"workspaces":["../*","packages/*","*/../../*","/etc","!x"," "]}"#,
     );
     #[cfg(unix)]
-    std::os::unix::fs::symlink(parent.path().join("sibling"), root.join("packages/linked"))
-        .unwrap();
+    std::os::unix::fs::symlink(
+        parent.path().join("sibling"),
+        under(root, "packages/linked"),
+    )
+    .unwrap();
     let found = MonorepoDetector::new()
         .detect_project(&root, &INDICATORS)
         .unwrap();
-    assert_eq!(found.modules, [text(root.join("packages/a"))]);
+    assert_eq!(found.modules, [text(under(root, "packages/a"))]);
 }
 
 #[test]
@@ -47,7 +56,7 @@ fn oversized_workspace_patterns_are_ignored() {
     let found = MonorepoDetector::new()
         .detect_project(root.path(), &INDICATORS)
         .unwrap();
-    assert_eq!(found.modules, [text(root.path().join("packages/a"))]);
+    assert_eq!(found.modules, [text(under(&root.path(), "packages/a"))]);
 }
 
 #[cfg(unix)]
@@ -108,7 +117,7 @@ fn workspace_patterns_follow_go_globs() {
     // because "apps/web" is already listed and "apps/file" is not a directory.
     let want: Vec<String> = ["tool", "libs/a1", "libs/b2", "apps/web", "apps/.hidden"]
         .iter()
-        .map(|dir| text(root.path().join(dir)))
+        .map(|dir| text(under(root.path(), dir)))
         .collect();
     assert_eq!(found.modules, want);
 }
@@ -119,9 +128,14 @@ fn wildcard_matching() {
         parse_pattern(pattern).is_some_and(|tokens| matches_tokens(&tokens, name))
     };
     assert!(matches("*", ".x") && matches("a*b*c", "aXXbYbc") && matches("*.go", "é.go"));
-    assert!(matches("[a-c]?", "b1") && matches("\\*", "*") && matches("a**", "a"));
+    assert!(matches("[a-c]?", "b1") && matches("a**", "a"));
+    // A backslash separates directories on Windows instead of escaping.
+    assert!(cfg!(windows) || matches("\\*", "*"));
     assert!(!matches("a*b", "ac") && !matches("?", "") && !matches("[^a]", "a"));
-    for bad in ["[", "[]", "[a-", "[-a]", "a\\"] {
+    for bad in ["[", "[]", "[a-", "[-a]"] {
+        assert!(parse_pattern(bad).is_none(), "{bad}");
+    }
+    for bad in ["a\\"].iter().filter(|_| !cfg!(windows)) {
         assert!(parse_pattern(bad).is_none(), "{bad}");
     }
 }
