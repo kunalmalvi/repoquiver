@@ -165,7 +165,7 @@ fn serve_usage(set: &FlagSet) -> String {
          repoquiver sync [flags]              Run offline post-edit index & heuristic sync\n  \
          repoquiver doctor [flags]            Verify runtime, storage persistence, index, and harness setup\n\n\
          Flags:\n{}\n\
-         Environment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR, REPOQUIVER_LSP\n", set.defaults())
+         Environment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR, REPOQUIVER_LSP, REPOQUIVER_TOOLS\n", set.defaults())
 }
 
 /// An I/O failure reading the config file, worded as before.

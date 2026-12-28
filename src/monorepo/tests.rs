@@ -13,9 +13,9 @@ fn text(path: PathBuf) -> String {
 }
 
 /// `root` joined with a slash-separated path, using the platform's separator.
-fn under(root: &std::path::Path, path: &str) -> std::path::PathBuf {
+fn under(root: &impl AsRef<std::path::Path>, path: &str) -> std::path::PathBuf {
     path.split('/')
-        .fold(root.to_path_buf(), |full, part| full.join(part))
+        .fold(root.as_ref().to_path_buf(), |full, part| full.join(part))
 }
 
 #[test]
@@ -32,13 +32,13 @@ fn workspaces_stay_inside_the_project() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(
         parent.path().join("sibling"),
-        under(root, "packages/linked"),
+        under(&root, "packages/linked"),
     )
     .unwrap();
     let found = MonorepoDetector::new()
         .detect_project(&root, &INDICATORS)
         .unwrap();
-    assert_eq!(found.modules, [text(under(root, "packages/a"))]);
+    assert_eq!(found.modules, [text(under(&root, "packages/a"))]);
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn workspace_patterns_follow_go_globs() {
     // because "apps/web" is already listed and "apps/file" is not a directory.
     let want: Vec<String> = ["tool", "libs/a1", "libs/b2", "apps/web", "apps/.hidden"]
         .iter()
-        .map(|dir| text(under(root.path(), dir)))
+        .map(|dir| text(under(&root.path(), dir)))
         .collect();
     assert_eq!(found.modules, want);
 }
