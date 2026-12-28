@@ -146,11 +146,21 @@ impl<T> Default for Derived<T> {
 impl<T> Derived<T> {
     /// The cached value for `generation`, building it first when needed.
     pub(crate) fn get_or_build(&self, generation: u64, build: impl FnOnce() -> T) -> Arc<T> {
+        self.get_or_update(generation, |_| build())
+    }
+
+    /// As [`Derived::get_or_build`], handing `build` the value of an earlier
+    /// generation so that it can keep what has not changed.
+    pub(crate) fn get_or_update(
+        &self,
+        generation: u64,
+        build: impl FnOnce(Option<&T>) -> T,
+    ) -> Arc<T> {
         let mut cached = lock(&self.0);
         match cached.as_ref() {
             Some((built_for, value)) if *built_for == generation => value.clone(),
-            _ => {
-                let value = Arc::new(build());
+            previous => {
+                let value = Arc::new(build(previous.map(|(_, value)| value.as_ref())));
                 *cached = Some((generation, value.clone()));
                 value
             }
@@ -207,11 +217,20 @@ impl Store {
         if self.persistent {
             if let Some(storage) = lock(&self.storage).as_ref() {
                 storage.save(&self.snapshot().files)?;
+                release_free_memory();
             }
         }
         self.dirty.store(false, Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// Hands the memory that indexing, saving or loading has freed back to the
+/// system. The allocator does that when it is next used, which an idle server
+/// may not be for hours.
+fn release_free_memory() {
+    // SAFETY: may be called from any thread at any time.
+    unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
 #[derive(Default)]
@@ -234,7 +253,7 @@ pub struct Indexer {
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
-    rank_cache: Derived<Vec<RepoMapEntry>>,
+    rank_cache: Derived<Vec<repomap::Ranked>>,
     search_cache: Derived<search::SearchCache>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
@@ -284,12 +303,14 @@ impl Indexer {
             Ok(files) if !files.is_empty() => {
                 graph = Graph::from_files(files);
                 log_info!("loaded {} files from the persisted index", graph.len());
+                release_free_memory();
             }
             Ok(_) => {}
         }
 
         let persistent = storage.persistent();
         let files = graph.files();
+        storage.loaded(&files);
         let store = Arc::new(Store {
             index_lock: Mutex::new(()),
             current: RwLock::new(Current {

@@ -394,7 +394,7 @@ impl Indexer {
             }
             file.imports = parsed.imports;
             file.exports = parsed.exports;
-            file.symbols = convert_symbols(rel, parsed.symbols);
+            file.symbols = convert_symbols(parsed.symbols);
             file.sub_imports = parsed.sub_imports;
             file.type_imports = parsed.type_imports;
             file.star_exports = parsed.star_exports;
@@ -405,6 +405,7 @@ impl Indexer {
                 lock(&self.retried).insert(rel.to_string());
             }
         }
+        file.compact();
         if previous.is_some() {
             Outcome::Updated(Box::new(file))
         } else {
@@ -456,11 +457,10 @@ fn decode(bytes: Vec<u8>) -> String {
 
 /// Signatures and docs are shown apart from their files, in maps, briefs, and
 /// symbol lists, so their secrets are masked as they are indexed.
-pub(super) fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
+pub(super) fn convert_symbols(symbols: Vec<Symbol>) -> Vec<Symbol> {
     symbols
         .into_iter()
         .map(|mut symbol| {
-            symbol.location.file = rel.to_string();
             symbol.location.end_line = symbol.location.end_line.max(symbol.location.line);
             for text in [&mut symbol.signature, &mut symbol.doc] {
                 if let Some(redacted) = redact_secrets(text) {

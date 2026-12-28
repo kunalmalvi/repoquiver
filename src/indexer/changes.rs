@@ -56,7 +56,7 @@ pub fn parse_version(path: &str, content: &[u8]) -> Option<FileSnapshot> {
     if let Some(parsed) = parser::parse_source(path, content) {
         file.imports = parsed.imports;
         file.exports = parsed.exports;
-        file.symbols = convert_symbols(path, parsed.symbols);
+        file.symbols = convert_symbols(parsed.symbols);
         file.sub_imports = parsed.sub_imports;
         file.lexed = parsed.lexed;
         file.non_code = parsed.non_code;

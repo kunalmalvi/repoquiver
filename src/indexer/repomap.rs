@@ -35,6 +35,31 @@ pub struct RepoMapEntry {
     pub omitted_syms: usize,
 }
 
+/// One file's place in the ranking. Entries with their symbols are only made
+/// for the files the map shows.
+pub(super) struct Ranked {
+    /// The position of the file among those ranked, which are in path order.
+    at: usize,
+    rank: f64,
+    dependents: usize,
+}
+
+impl Ranked {
+    fn entry(&self, files: &[&FileSnapshot]) -> RepoMapEntry {
+        let file = files[self.at];
+        let symbols = select_symbols(&file.symbols, SYMBOLS_PER_FILE);
+        RepoMapEntry {
+            path: file.path.clone(),
+            language: file.language.clone(),
+            rank: self.rank,
+            dependents: self.dependents,
+            dependencies: file.resolved_imports.len(),
+            omitted_syms: file.symbols.len() - symbols.len(),
+            symbols,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RepoMapResult {
     pub total_files: usize,
@@ -96,11 +121,11 @@ impl Indexer {
             scored.len()
         );
         let mut used = estimate_tokens(&out);
-        for entry in scored.iter() {
+        for ranked in scored.iter() {
             if result.entries.len() >= max_files {
                 break;
             }
-            let mut entry = entry.clone();
+            let mut entry = ranked.entry(&files);
             let mut block = render(&entry);
             let mut tokens = estimate_tokens(&block);
             if used + tokens > budget && !result.entries.is_empty() {
@@ -132,8 +157,8 @@ impl Indexer {
     }
 }
 
-/// Every file as a map entry, most important first.
-fn score(files: &[&FileSnapshot], focus: &HashSet<String>) -> Vec<RepoMapEntry> {
+/// Every file, most important first.
+fn score(files: &[&FileSnapshot], focus: &HashSet<String>) -> Vec<Ranked> {
     let positions: HashMap<&str, usize> = files
         .iter()
         .enumerate()
@@ -158,11 +183,12 @@ fn score(files: &[&FileSnapshot], focus: &HashSet<String>) -> Vec<RepoMapEntry> 
         .collect();
     let ranks = page_rank(files, &outgoing, focus);
 
-    let mut scored: Vec<RepoMapEntry> = files
+    let mut scored: Vec<Ranked> = files
         .iter()
         .zip(ranks)
         .zip(dependents)
-        .map(|((file, mut rank), dependents)| {
+        .enumerate()
+        .map(|(at, ((file, mut rank), dependents))| {
             // Tests and generated files matter less to the architecture.
             if is_test_path(&file.path) {
                 rank *= 0.35;
@@ -173,19 +199,15 @@ fn score(files: &[&FileSnapshot], focus: &HashSet<String>) -> Vec<RepoMapEntry> 
             // Files that define exported APIs matter more.
             let exported = file.symbols.iter().filter(|s| s.exported).count();
             rank *= 1.0 + (exported as f64 * 0.04).min(0.6);
-            let symbols = select_symbols(&file.symbols, SYMBOLS_PER_FILE);
-            RepoMapEntry {
-                path: file.path.clone(),
-                language: file.language.clone(),
+            Ranked {
+                at,
                 rank,
                 dependents,
-                dependencies: file.resolved_imports.len(),
-                omitted_syms: file.symbols.len() - symbols.len(),
-                symbols,
             }
         })
         .collect();
-    scored.sort_by(|a, b| b.rank.total_cmp(&a.rank).then_with(|| a.path.cmp(&b.path)));
+    // Equal ranks stay in path order.
+    scored.sort_by(|a, b| b.rank.total_cmp(&a.rank).then_with(|| a.at.cmp(&b.at)));
     scored
 }
 

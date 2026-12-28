@@ -23,6 +23,9 @@ pub(super) struct PathResolver<'a> {
     by_name: Option<HashMap<&'a str, Vec<&'a str>>>,
     /// Directories holding top-level Python packages.
     py_roots: Vec<String>,
+    /// Every dotted name, written with slashes, that some Python file answers
+    /// to from some directory.
+    py_names: HashSet<&'a str>,
     pub files: HashSet<&'a str>,
     /// The files of each directory, sorted.
     dirs: HashMap<String, Vec<&'a str>>,
@@ -43,6 +46,7 @@ impl<'a> PathResolver<'a> {
             cargo: Cargo::new(root),
             by_name: None,
             py_roots: Vec::new(),
+            py_names: HashSet::new(),
             files: HashSet::with_capacity(files.len()),
             dirs: HashMap::new(),
         };
@@ -50,6 +54,7 @@ impl<'a> PathResolver<'a> {
             resolver.files.insert(&file.path);
             let dir = dir(&file.path);
             resolver.dirs.entry(dir).or_default().push(&file.path);
+            resolver.add_py_names(&file.path);
         }
         resolver.find_py_roots();
         resolver
@@ -198,6 +203,22 @@ impl<'a> PathResolver<'a> {
         self.py_roots = roots.into_iter().collect();
     }
 
+    fn add_py_names(&mut self, file: &'a str) {
+        let Some(module) = file.strip_suffix(".py") else {
+            return;
+        };
+        for mut name in [Some(module), module.strip_suffix("/__init__")]
+            .into_iter()
+            .flatten()
+        {
+            self.py_names.insert(name);
+            while let Some((_, below)) = name.split_once('/') {
+                self.py_names.insert(below);
+                name = below;
+            }
+        }
+    }
+
     fn is_package(&self, at: &str) -> bool {
         self.files.contains(join(&[at, "__init__.py"]).as_str())
     }
@@ -229,6 +250,12 @@ impl<'a> PathResolver<'a> {
     /// Finds a dotted module from the project root, src/, a directory above the
     /// importer that is not itself a package, or any package root.
     fn py_absolute(&self, from: &str, rel: &str) -> Vec<String> {
+        // Most imports name no file of the project. Trying every base for them
+        // took most of the time of an update.
+        let plain = rel.split('/').all(|part| !part.is_empty());
+        if plain && !self.py_names.contains(rel) {
+            return Vec::new();
+        }
         let mut bases = vec![".".to_string(), "src".to_string()];
         let mut at = dir(from);
         while at != "." && at != "/" {
@@ -534,4 +561,44 @@ fn rust_module_dir(file: &str) -> String {
 
 fn rust_crate_src(from: &str) -> &str {
     from.find("/src/").map_or("src", |at| &from[..at + 4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The names collected up front must cover every base `py_absolute` tries.
+    #[test]
+    fn python_modules_are_found_below_any_base() {
+        let files: Vec<Arc<FileSnapshot>> = [
+            "__init__.py",
+            "app/db/__init__.py",
+            "app/db/models.py",
+            "src/tools/run.py",
+            "x.py/y.py",
+        ]
+        .into_iter()
+        .map(|path| {
+            Arc::new(FileSnapshot {
+                path: path.to_string(),
+                ..FileSnapshot::default()
+            })
+        })
+        .collect();
+        let resolver = PathResolver::new(Path::new("."), &files, Vec::new());
+        for (from, rel, found) in [
+            ("main.py", "app/db", "app/db/__init__.py"),
+            ("main.py", "app/db/__init__", "app/db/__init__.py"),
+            ("main.py", "app/db/models", "app/db/models.py"),
+            ("main.py", "__init__", "__init__.py"),
+            ("main.py", "tools/run", "src/tools/run.py"),
+            ("app/main.py", "db/models", "app/db/models.py"),
+            ("main.py", "x.py/y", "x.py/y.py"),
+            // Not a plain dotted name, so every base is tried.
+            ("main.py", "db//models", "app/db/models.py"),
+            ("main.py", "models", ""),
+        ] {
+            assert_eq!(resolver.py_absolute(from, rel).join(" "), found, "{rel}");
+        }
+    }
 }

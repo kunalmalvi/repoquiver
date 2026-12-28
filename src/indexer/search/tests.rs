@@ -241,3 +241,97 @@ fn globs_match_like_go() {
     assert!(match_double_star("src/**/a.go", "src/a.go"));
     assert!(!match_double_star("src/**/a.go", "lib/a.go"));
 }
+
+/// `has_part` and the test before it stand in for a set of every name's parts
+/// and their stems.
+#[test]
+fn only_names_that_spell_a_term_can_have_it_as_a_part() {
+    let names = [
+        "queries",
+        "Entries",
+        "parseHTTPSessions",
+        "handleHTTPServer_v2",
+        "XMLHttpRequest",
+        "matches",
+        "boxes",
+        "processes",
+        "indexing",
+        "persisted",
+        "status",
+        "is_alias",
+        "__init__",
+        "a1B2c3",
+        "ÉtatCivil",
+        "ΣΟΦΟΣmodes",
+        "οδοςName",
+        "",
+        "_",
+    ];
+    let mut terms: Vec<String> = names
+        .iter()
+        .flat_map(|name| identifier_parts(name))
+        .flat_map(|part| [stem(&part), part])
+        .collect();
+    terms.extend(["query", "entry", "quer", "ies", "http", "οδος", "οδοσ"].map(str::to_string));
+    for name in names {
+        let known: HashSet<String> = identifier_parts(name)
+            .into_iter()
+            .flat_map(|part| [stem(&part), part])
+            .collect();
+        for term in terms.iter().filter(|term| term.len() >= 2) {
+            let expected = known.contains(term);
+            assert_eq!(has_part(name, term), expected, "{name:?} {term:?}");
+            if expected && name.is_ascii() {
+                let lower = name.to_lowercase();
+                let plural = term.strip_suffix('y').map(|root| format!("{root}ies"));
+                assert!(
+                    lower.contains(term.as_str())
+                        || plural.is_some_and(|plural| lower.contains(&plural)),
+                    "{name:?} {term:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unchanged_files_are_not_prepared_again() {
+    let (root, index) = sample();
+    assert!(!search(&index, "Add").is_empty());
+    let before = index.search_data();
+    fs::write(
+        root.path().join("web/crypto.ts"),
+        "export function digest(value: string) { return value; }\n",
+    )
+    .unwrap();
+    index.index("").unwrap();
+    assert_eq!(search(&index, "digest")[0].file_path, "web/crypto.ts");
+    let after = index.search_data();
+    let kept: Vec<&str> = after
+        .files
+        .iter()
+        .filter(|f| before.files.iter().any(|old| Arc::ptr_eq(old, f)))
+        .map(|f| f.file.path.as_str())
+        .collect();
+    assert_eq!(kept, ["lib/util.go", "main.go", "web/auth.ts"]);
+}
+
+#[test]
+fn content_is_lower_cased_as_str_does_it() {
+    for content in [
+        "Plain ASCII Only",
+        "Copyright © Émile — “quoted” é 日本",
+        "ÉTAT Ärger İstanbul",
+        "ΟΔΟΣ ΣΟΦΙΑ Σ",
+        "",
+    ] {
+        let prepared = PreparedFile::new(&Arc::new(FileSnapshot {
+            content: content.to_string(),
+            ..FileSnapshot::default()
+        }));
+        let mut text = "left over".to_string();
+        prepared.lower_into(&mut text);
+        assert_eq!(text, content.to_lowercase(), "{content:?}");
+        assert_eq!(prepared.lowered_len, text.len(), "{content:?}");
+    }
+}
