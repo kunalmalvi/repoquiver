@@ -618,3 +618,160 @@ fn dependency_notes_name_unresolved_languages() {
         assert_eq!(dependency_note(resolved), "", "{resolved}");
     }
 }
+
+#[test]
+fn npm_workspace_packages_by_name() {
+    expect_indexed(
+        &[
+            (
+                "package.json",
+                r#"{"workspaces":{"packages":["packages/*","!packages/ignored"]}}"#,
+            ),
+            (
+                "packages/main/package.json",
+                r#"{"name":"@a/main","main":"./lib/entry.js"}"#,
+            ),
+            ("packages/main/lib/entry.js", "module.exports = 1\n"),
+            ("packages/main/lib/other.js", "module.exports = 2\n"),
+            (
+                "packages/built/package.json",
+                r#"{"name":"@a/dist","types":"dist/index.d.ts","main":"dist/index.js"}"#,
+            ),
+            ("packages/built/src/index.ts", "export const d = 1\n"),
+            (
+                "packages/map/package.json",
+                r#"{"name":"@a/map","exports":{
+                    ".":{"import":"./dist/esm/main.js","require":"./dist/cjs/main.js"},
+                    "./feature":"./src/the-feature.ts",
+                    "./utils/*":{"types":"./dist/types/utils/*.d.ts"}}}"#,
+            ),
+            ("packages/map/src/main.ts", "export const m = 1\n"),
+            ("packages/map/src/the-feature.ts", "export const f = 1\n"),
+            ("packages/map/src/utils/date.ts", "export const u = 1\n"),
+            ("packages/bare/package.json", r#"{"name":"bare"}"#),
+            ("packages/bare/src/index.tsx", "export const b = 1\n"),
+            ("packages/bare/src/deep/thing.ts", "export const t = 1\n"),
+            ("packages/ignored/package.json", r#"{"name":"ignored"}"#),
+            ("packages/ignored/index.ts", "export const i = 1\n"),
+            (
+                "app/main.ts",
+                "import a from '@a/main'\nimport {d} from '@a/dist'\nimport {m} from '@a/map'\n",
+            ),
+            (
+                "app/subpaths.ts",
+                "import {f} from '@a/map/feature'\nimport {u} from '@a/map/utils/date'\n\
+                 import {b} from 'bare'\nimport {t} from 'bare/deep/thing'\n",
+            ),
+            (
+                "app/none.ts",
+                "import x from 'ignored'\nimport y from '@a/unknown'\nimport z from 'react'\n\
+                 import w from 'bare/missing'\n",
+            ),
+        ],
+        &[
+            (
+                "app/main.ts",
+                "packages/built/src/index.ts packages/main/lib/entry.js packages/map/src/main.ts",
+            ),
+            (
+                "app/subpaths.ts",
+                "packages/bare/src/deep/thing.ts packages/bare/src/index.tsx \
+                 packages/map/src/the-feature.ts packages/map/src/utils/date.ts",
+            ),
+            ("app/none.ts", ""),
+        ],
+    );
+}
+
+#[test]
+fn pnpm_workspaces_below_the_root() {
+    expect_indexed(
+        &[
+            (
+                "web/pnpm-workspace.yaml",
+                "packages:\n  - 'libs/**'\n  - apps/*\n",
+            ),
+            ("web/libs/ui/core/package.json", r#"{"name":"@w/core"}"#),
+            ("web/libs/ui/core/index.ts", "export const c = 1\n"),
+            ("web/apps/site/page.ts", "import {c} from '@w/core'\n"),
+            // Outside that workspace the name means an installed package.
+            ("tools/script.ts", "import {c} from '@w/core'\n"),
+        ],
+        &[
+            ("web/apps/site/page.ts", "web/libs/ui/core/index.ts"),
+            ("tools/script.ts", ""),
+        ],
+    );
+}
+
+#[test]
+fn rust_workspace_crates_by_name() {
+    expect_indexed(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n\
+                 shared = { path = \"crates/shared\", package = \"the-shared\" }\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"core\"\n[lib]\nname = \"engine\"\npath = \"lib/root.rs\"\n",
+            ),
+            ("crates/core/lib/root.rs", "pub mod run;\npub struct Top;\n"),
+            ("crates/core/lib/run.rs", "pub fn go() {}\n"),
+            (
+                "crates/shared/Cargo.toml",
+                "[package]\nname = \"the-shared\"\n",
+            ),
+            ("crates/shared/src/lib.rs", "pub mod text;\n"),
+            ("crates/shared/src/text.rs", "pub fn trim() {}\n"),
+            (
+                "crates/app-cli/Cargo.toml",
+                "[package]\nname = \"app-cli\"\n[dependencies]\nshared.workspace = true\n\
+                 core = { path = \"../core\" }\n[dev-dependencies]\nrenamed = { package = \"core\", path = \"../core\" }\n",
+            ),
+            ("crates/app-cli/src/lib.rs", "pub fn start() {}\n"),
+            (
+                "crates/app-cli/src/main.rs",
+                "use app_cli::start;\nuse engine::run::go;\nfn main() {}\n",
+            ),
+            (
+                "crates/app-cli/src/bin/tool.rs",
+                "use shared::text::{self, trim};\nfn main() {}\n",
+            ),
+            ("crates/app-cli/examples/demo.rs", "use app_cli::*;\n"),
+            ("crates/app-cli/benches/bench.rs", "use ::engine::Top;\n"),
+            ("crates/app-cli/tests/it.rs", "use renamed::run;\n"),
+            // Not a dependency: `core` here is the language's own.
+            (
+                "crates/shared/src/fmt.rs",
+                "use core::fmt;\nuse engine::run;\nuse the_shared::text;\n",
+            ),
+        ],
+        &[
+            (
+                "crates/app-cli/src/main.rs",
+                "crates/app-cli/src/lib.rs crates/core/lib/run.rs",
+            ),
+            ("crates/app-cli/src/bin/tool.rs", "crates/shared/src/text.rs"),
+            ("crates/app-cli/examples/demo.rs", "crates/app-cli/src/lib.rs"),
+            ("crates/app-cli/benches/bench.rs", "crates/core/lib/root.rs"),
+            ("crates/app-cli/tests/it.rs", "crates/core/lib/run.rs"),
+            ("crates/shared/src/fmt.rs", "crates/shared/src/text.rs"),
+        ],
+    );
+}
+
+#[test]
+fn python_src_layout_inside_a_subproject() {
+    expect_indexed(
+        &[
+            ("services/api/src/mypkg/__init__.py", ""),
+            ("services/api/tests/test_a.py", "import mypkg\n"),
+        ],
+        &[(
+            "services/api/tests/test_a.py",
+            "services/api/src/mypkg/__init__.py",
+        )],
+    );
+}

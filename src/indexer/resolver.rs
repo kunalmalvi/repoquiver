@@ -5,10 +5,12 @@
 //! Swift imports name declarations, which are looked up in an index built from
 //! the file contents (the submodules).
 
+mod cargo;
 mod csharp;
 mod jvm;
 mod lex;
 mod manifest;
+mod npm;
 mod paths;
 mod php;
 mod ruby;

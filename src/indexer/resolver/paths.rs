@@ -4,7 +4,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::cargo::Cargo;
 use super::manifest::GoModule;
+use super::npm::{self, Workspaces};
 use super::tsconfig::{self, TsConfig};
 use crate::model::FileSnapshot;
 use crate::util::{base, clean, dir, ext, join};
@@ -14,6 +16,9 @@ pub(super) struct PathResolver<'a> {
     go_modules: Vec<GoModule>,
     /// By directory; `None` when it has no config.
     ts_configs: HashMap<String, Option<Arc<TsConfig>>>,
+    /// Read on first use.
+    workspaces: Option<Workspaces>,
+    cargo: Cargo,
     /// Base name to paths, built on first use.
     by_name: Option<HashMap<&'a str, Vec<&'a str>>>,
     /// Directories holding top-level Python packages.
@@ -34,6 +39,8 @@ impl<'a> PathResolver<'a> {
             root,
             go_modules,
             ts_configs: HashMap::new(),
+            workspaces: None,
+            cargo: Cargo::new(root),
             by_name: None,
             py_roots: Vec::new(),
             files: HashSet::with_capacity(files.len()),
@@ -116,6 +123,12 @@ impl<'a> PathResolver<'a> {
         let found = self.ts_alias(from, imported);
         if !found.is_empty() {
             return found;
+        }
+        let workspaces = self
+            .workspaces
+            .get_or_insert_with(|| npm::load(self.root, self.dirs.keys().map(String::as_str)));
+        if let Some(file) = workspaces.resolve(from, imported, &self.files) {
+            return vec![file];
         }
         // Common aliases for src/.
         if let Some(rest) = imported.strip_prefix("@/") {
@@ -221,6 +234,8 @@ impl<'a> PathResolver<'a> {
         while at != "." && at != "/" {
             if !self.is_package(&at) {
                 bases.push(at.clone());
+                // A src/ layout inside a subproject.
+                bases.push(join(&[&at, "src"]));
             }
             at = dir(&at);
         }
@@ -352,7 +367,28 @@ impl<'a> PathResolver<'a> {
             .collect()
     }
 
-    fn rust_import(&self, from: &str, imported: &str) -> Vec<String> {
+    /// A `use` of a library by its crate name: the file's own, as its tests and
+    /// binaries write it, or a local dependency.
+    fn rust_crate_import(&mut self, from: &str, imported: &str) -> Vec<String> {
+        let path = imported.strip_prefix("::").unwrap_or(imported);
+        let (name, rest) = path.split_once("::").unwrap_or((path, ""));
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let Some(library) = self.cargo.library(from, name) else {
+            return Vec::new();
+        };
+        let found = if rest.is_empty() {
+            Vec::new()
+        } else {
+            self.rust_path(&dir(&library), rest)
+        };
+        // Otherwise the name is declared or re-exported by the crate root.
+        if found.is_empty() {
+            return self.exact(&library);
+        }
+        found
+    }
+
+    fn rust_import(&mut self, from: &str, imported: &str) -> Vec<String> {
         if let Some(name) = imported.strip_prefix("mod:") {
             let found = self.rust_module(&join(&[&rust_module_dir(from), name]));
             if found.is_empty() {
@@ -367,7 +403,7 @@ impl<'a> PathResolver<'a> {
             return self.rust_path(&rust_module_dir(from), rest);
         }
         if !imported.starts_with("super::") {
-            return Vec::new();
+            return self.rust_crate_import(from, imported);
         }
         let mut at = rust_module_dir(from);
         let mut rest = imported;
