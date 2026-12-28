@@ -38,8 +38,20 @@ const fn flag(name: &'static str, description: &'static str) -> Param {
     }
 }
 
+/// What a tool touches, which decides what may run beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Access {
+    /// Only its arguments, the files on disk, and git: no state of the server.
+    Free,
+    /// Reads the index, sessions, or project history.
+    Read,
+    /// Changes them.
+    Write,
+}
+
 pub(super) struct Tool {
     pub name: &'static str,
+    pub access: Access,
     description: &'static str,
     params: &'static [Param],
     required: &'static [&'static str],
@@ -49,6 +61,7 @@ pub(super) struct Tool {
 pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_repo_map",
+        access: Access::Read,
         description: "Architectural skeleton of the repository ranked by PageRank centrality over the local import graph, showing top files and public symbol signatures within a token budget.",
         params: &[
             text("focus_files", "Optional comma-separated file paths to bias centrality toward"),
@@ -61,6 +74,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "find_symbol",
+        access: Access::Read,
         description: "Find symbol definitions (functions, methods, structs, classes, interfaces, types, enums, traits) across the codebase with signatures, line ranges, doc comments, and optional source body.",
         params: &[
             flag("exported_only", "Only return exported/public symbols (default false)"),
@@ -76,6 +90,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "find_references",
+        access: Access::Read,
         description: "Find all word-boundary references and call sites of a symbol across the indexed codebase, skipping comments and strings, and tagging each hit with its enclosing caller symbol. Type-aware through language servers when the server runs with --lsp.",
         params: &[
             text("file_path", "Optional defining file path to prioritize its importers"),
@@ -89,6 +104,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "analyze_impact",
+        access: Access::Read,
         description: "Blast-radius analysis before modifying a file or symbol: direct and transitive dependents, symbol callers, affected test files, git co-change coupling, and risk level.",
         params: &[
             number("depth", "Maximum transitive dependent hops (default 3, max 6)"),
@@ -100,6 +116,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "review_changes",
+        access: Access::Read,
         description: "One-shot change review of uncommitted worktree changes or a commit/branch range: changed hunks, modified symbols, external callers, affected tests, and static analysis findings.",
         params: &[
             text("from", "Base ref (default HEAD when reviewing WORKTREE, or parent of 'to')"),
@@ -111,6 +128,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "search_codebase",
+        access: Access::Read,
         description: "Ranked search over file paths, symbol definitions, and file contents. Supports identifiers, phrases, globs (*.test.ts), language/exclude filters, and regular expressions (regex=true).",
         params: &[
             text("exclude", "Optional comma-separated path substrings or globs to exclude (e.g. '*_test.go,vendor')"),
@@ -125,6 +143,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_task_context",
+        access: Access::Read,
         description: "Best first call for a new task. Finds relevant code using ranked search + 1-hop import graph expansion and packs it into a token budget using full files, symbol-boundary excerpts, and signature outlines.",
         params: &[
             flag("exclude_tests", "Exclude test files from packed context (default false)"),
@@ -139,6 +158,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_related_files",
+        access: Access::Read,
         description: "Files connected to a file through local imports: what it depends on and what uses it.",
         params: &[
             number("depth", "How many import hops to follow (default 2, max 8)"),
@@ -150,6 +170,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_project_graph",
+        access: Access::Read,
         description: "Overview of indexed files grouped by directory, with language, symbol counts, and local import counts.",
         params: &[
             number("limit", "Maximum files to list (default 100)"),
@@ -160,6 +181,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "index_project",
+        access: Access::Write,
         description: "Force a rescan of the project or one directory and report what changed. Normally unnecessary: queries refresh the index automatically.",
         params: &[text("path", "Directory inside the project to rescan (default: whole project)")],
         required: &[],
@@ -167,6 +189,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_file_context",
+        access: Access::Read,
         description: "Structure of one file: imports, exports, local dependencies, files that use it, symbols with signatures and line ranges, doc comments, and recent commits.",
         params: &[
             text("context_type", "all (default), imports, exports, or dependencies"),
@@ -177,6 +200,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "create_session",
+        access: Access::Write,
         description: "Start a persistent conversation session for this project. Sessions survive server restarts.",
         params: &[text("project_id", "Project identifier (defaults to the project path)")],
         required: &[],
@@ -184,6 +208,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_session",
+        access: Access::Read,
         description: "Show a session's metadata and its latest message.",
         params: &[text("session_id", "Session ID")],
         required: &["session_id"],
@@ -191,6 +216,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "list_sessions",
+        access: Access::Read,
         description: "List sessions, most recently updated first, with a preview of each last message.",
         params: &[number("limit", "Maximum sessions to list (default 20)")],
         required: &[],
@@ -198,6 +224,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "add_message",
+        access: Access::Write,
         description: "Append a message (up to 256 KiB) to a session. It is written to disk before the call returns.",
         params: &[
             text("content", "Message text"),
@@ -209,6 +236,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_conversation_history",
+        access: Access::Read,
         description: "Read the messages stored in a session.",
         params: &[
             number("limit", "Only return the most recent N messages"),
@@ -219,6 +247,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "estimate_tokens",
+        access: Access::Free,
         description: "Estimate the token count of text (fitted to common tokenizers; not exact).",
         params: &[text("text", "Text to measure")],
         required: &["text"],
@@ -226,6 +255,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "optimize_context",
+        access: Access::Free,
         description: "Shrink text: drop decorative comments and extra blank lines, then cut it to a token budget.",
         params: &[
             text("level", "low, medium (default), or high (high also removes ordinary comments)"),
@@ -237,6 +267,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_token_stats",
+        access: Access::Read,
         description: "Size of the indexed code in tokens, by language, with the largest files and index status.",
         params: &[],
         required: &[],
@@ -244,6 +275,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "detect_monorepo",
+        access: Access::Free,
         description: "Detect sub-projects (go.mod, package.json, Cargo.toml, pyproject.toml, ...) and the monorepo tool in use.",
         params: &[text("path", "Directory to inspect (default: project root)")],
         required: &[],
@@ -251,6 +283,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_project_info",
+        access: Access::Free,
         description: "Describe one sub-project: type, language, and workspaces.",
         params: &[text("path", "Sub-project directory")],
         required: &["path"],
@@ -258,6 +291,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "analyze_code",
+        access: Access::Read,
         description: "Static analysis of one file: purpose and complexity summary, security & quality issues (secrets, SQL/command injection, insecure TLS, weak crypto, swallowed errors, unclosed resources, deep nesting), cyclomatic complexity, duplicates, and refactoring hints.",
         params: &[
             text("file_path", "File to analyze"),
@@ -269,6 +303,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "semantic_search",
+        access: Access::Read,
         description: "Concept-expanded lexical search: expands a topic such as 'authentication', 'database', 'networking', 'serialization', or 'error handling' into related terms using a curated lexicon and ranks matching files via BM25 (zero-dependency; not vector embeddings).",
         params: &[
             text("file_path", "Directory or file to search within"),
@@ -280,6 +315,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_code_summary",
+        access: Access::Read,
         description: "Short summary of one file: language, size, purpose, detected concepts, and top-level symbol signatures.",
         params: &[text("file_path", "File to summarize")],
         required: &["file_path"],
@@ -287,6 +323,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "detect_patterns",
+        access: Access::Read,
         description: "Pattern-based security, quality, style, and maintainability issue detection for one file.",
         params: &[
             text("category", "all (default), security, quality, style, or maintainability"),
@@ -297,6 +334,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_git_info",
+        access: Access::Free,
         description: "Repository root, active branch, remotes, branches, and uncommitted changes.",
         params: &[],
         required: &[],
@@ -304,6 +342,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_commits",
+        access: Access::Free,
         description: "Recent commits on the current branch.",
         params: &[number("limit", "Maximum commits (default 10, max 200)")],
         required: &[],
@@ -311,6 +350,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_file_history",
+        access: Access::Free,
         description: "Commits that touched a file, following renames.",
         params: &[
             text("file_path", "File path"),
@@ -321,6 +361,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_git_blame",
+        access: Access::Free,
         description: "Structured git blame for a file or line range, showing commit hash, author, date, commit summary, and code.",
         params: &[
             number("end_line", "Optional 1-based end line (inclusive)"),
@@ -332,6 +373,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_code_hotspots",
+        access: Access::Read,
         description: "Identify maintenance hotspots combining git churn (commit frequency + lines changed) with file size, symbol count, and cyclomatic complexity.",
         params: &[number("days", "Lookback window in days (default 90, max 3650)"), number("limit", "Maximum hotspot files to return (default 15, max 50)")],
         required: &[],
@@ -339,6 +381,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "search_commits",
+        access: Access::Free,
         description: "Find commits whose message contains text (case-insensitive, all branches).",
         params: &[
             number("limit", "Maximum commits (default 10)"),
@@ -349,6 +392,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_contributors",
+        access: Access::Free,
         description: "Commit counts per author.",
         params: &[],
         required: &[],
@@ -356,6 +400,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_diff",
+        access: Access::Free,
         description: "Unified diff. No arguments: the last commit. to=WORKTREE: uncommitted changes against from (default HEAD). Output is capped at 60,000 characters.",
         params: &[
             text("file_path", "Limit the diff to one file or directory"),
@@ -367,6 +412,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_changed_files",
+        access: Access::Free,
         description: "Files added, modified, deleted, or renamed by a commit (merges are compared with their first parent).",
         params: &[text("commit_hash", "Commit hash or ref such as HEAD~1")],
         required: &["commit_hash"],
@@ -374,6 +420,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "list_projects",
+        access: Access::Read,
         description: "Projects this server has indexed or held sessions for, across all projects on this machine.",
         params: &[number("limit", "Maximum projects (default 10)")],
         required: &[],
@@ -381,6 +428,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "search_projects",
+        access: Access::Read,
         description: "Search project history by name, path, language, or recent-work note.",
         params: &[text("query", "Search text")],
         required: &["query"],
@@ -388,6 +436,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "register_project",
+        access: Access::Write,
         description: "Record the current project in the shared history with an optional note about recent work.",
         params: &[
             text("language", "Primary language (detected when omitted)"),
@@ -399,6 +448,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_project_activity",
+        access: Access::Read,
         description: "Sessions, indexing, and recent-work notes for a project.",
         params: &[text("path", "Project directory (default: project root)")],
         required: &[],
@@ -406,6 +456,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "sync_after_edit",
+        access: Access::Write,
         description: "Autonomous post-edit lifecycle tool. Call automatically after modifying files to incrementally re-index changes, rebuild the import graph, check security/quality regressions, identify affected tests, and persist project memory without user intervention.",
         params: &[
             text("files", "Optional comma-separated list of modified/created/deleted file paths (auto-detected if omitted)"),
@@ -418,12 +469,19 @@ pub(super) const TOOLS: [Tool; 40] = [
     },
     Tool {
         name: "get_harness_brief",
+        access: Access::Read,
         description: "Zero-input autonomous startup brief for AI coding harnesses: returns live architecture skeleton, recent AI session memory, git status, and index health in one call.",
         params: &[number("max_tokens", "Token budget for the brief (default 2500, max 12000)")],
         required: &[],
         handler: lifecycle::get_harness_brief,
     },
 ];
+
+/// How the tool called `name` shares the server's state.
+pub(super) fn access(name: &str) -> Access {
+    let tool = TOOLS.iter().find(|t| t.name == name);
+    tool.map_or(Access::Write, |t| t.access)
+}
 
 /// The registered name equal to `name`.
 pub(super) fn find(name: &str) -> Option<&'static str> {

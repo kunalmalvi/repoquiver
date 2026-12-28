@@ -1,29 +1,32 @@
 //! The stdio transport: one JSON-RPC message per line in each direction.
 //!
-//! Tool calls run on a worker thread in the order they arrive, because tools
-//! change shared state. With language servers enabled, the calls that may wait
-//! on one have a worker of their own so that the others keep answering, and so
+//! Tool calls start in the order they arrive. Those that only read run side by
+//! side, so that a slow one does not hold up the rest; one that changes shared
+//! state waits for the calls before it and runs alone. With language servers
+//! enabled, the calls that may wait on one have a worker of their own, and so
 //! do resource reads, which may wait for a scan. Everything else is answered as
-//! soon as it is read.
+//! soon as it is read. A cancelled request gets no reply.
 //!
 //! Replies are written by a thread of their own, so that a client that stops
 //! reading cannot keep the server from noticing that it should stop.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{
-    after, bounded, never, select, select_biased, Receiver, RecvTimeoutError, Sender, TrySendError,
+    after, bounded, never, select, select_biased, unbounded, Receiver, RecvTimeoutError, Sender,
+    TrySendError,
 };
 
 use super::args::Args;
 use super::json::Json;
 use super::protocol::{self, Action, Request};
+use super::tools::{self, Access};
 use super::{panic_message, resources, Runtime};
 use crate::{log_error, log_warn};
 
@@ -31,6 +34,11 @@ use crate::{log_error, log_warn};
 const SERVER_TOOLS: [&str; 3] = ["find_references", "analyze_impact", "review_changes"];
 /// Tool code recurses over syntax trees.
 const WORKER_STACK: usize = 16 << 20;
+/// Tool calls whose replies are wanted that may run together.
+const CALLS_AT_ONCE: usize = 4;
+/// Threads for tool calls, counting those still busy with cancelled calls,
+/// which cannot be interrupted.
+const TOOL_THREADS: usize = 16;
 /// How long calls in progress get to finish once asked to stop, before and
 /// after the language servers are killed.
 const STOP_PATIENCE: Duration = Duration::from_millis(500);
@@ -67,6 +75,36 @@ struct Job {
     work: Work,
     /// The bytes of the request, counted while it waits.
     size: usize,
+    /// Set when the client cancels the request.
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn access(&self) -> Access {
+        match self.work {
+            Work::Tool { name, .. } => tools::access(name),
+            Work::Resource { .. } => Access::Read,
+        }
+    }
+}
+
+/// The requests waiting for a reply from a worker, by id, and whether each has
+/// been cancelled.
+#[derive(Clone, Default)]
+struct InFlight(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
+
+impl InFlight {
+    fn requests(&self) -> MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets a request, unless another has taken its id since.
+    fn finish(&self, id: &str, cancelled: &Arc<AtomicBool>) {
+        let mut requests = self.requests();
+        if requests.get(id).is_some_and(|c| Arc::ptr_eq(c, cancelled)) {
+            requests.remove(id);
+        }
+    }
 }
 
 /// A line of input.
@@ -231,18 +269,191 @@ struct Workers {
     done: Receiver<()>,
     /// Makes workers drop the jobs still queued.
     cancel: Arc<AtomicBool>,
+    /// The requests a cancellation may name.
+    in_flight: InFlight,
+    /// Tells the dispatcher that a call was cancelled.
+    wake: Sender<()>,
     /// List only the core tools.
     core_only: bool,
+}
+
+/// What every thread that runs jobs needs.
+#[derive(Clone)]
+struct Context {
+    runtime: Arc<Runtime>,
+    replies: Replies,
+    in_flight: InFlight,
+    /// Set to have the jobs not yet started dropped.
+    stopping: Arc<AtomicBool>,
+}
+
+impl Context {
+    /// Runs a job and sends its reply, unless it is cancelled before or while
+    /// running.
+    fn deliver(&self, job: Job) {
+        let id = job.request.id.encode();
+        if !job.cancelled.load(Ordering::SeqCst) {
+            let reply = run(&self.runtime, job.request, job.work);
+            if !job.cancelled.load(Ordering::SeqCst) {
+                self.replies.send(&reply);
+            }
+        }
+        self.in_flight.finish(&id, &job.cancelled);
+    }
+}
+
+/// A tool call that has been started.
+struct Running {
+    access: Access,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Running {
+    fn wanted(&self) -> bool {
+        !self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Which waiting call may start now. Reads run side by side. A change waits for
+/// the calls before it and runs alone, so that later calls see its effect. Calls
+/// that depend on no state of the server go ahead regardless.
+fn next_call(pending: &VecDeque<Job>, running: &[Running]) -> Option<usize> {
+    let wanted = || running.iter().filter(|call| call.wanted());
+    if wanted().count() >= CALLS_AT_ONCE || running.len() >= TOOL_THREADS {
+        return None;
+    }
+    let writing = running.iter().any(|call| call.access == Access::Write);
+    // Nobody sees what a cancelled read returns, so a change need not wait.
+    let reading = wanted().any(|call| call.access == Access::Read);
+    let mut behind_change = false;
+    for (at, job) in pending.iter().enumerate() {
+        match job.access() {
+            Access::Free => return Some(at),
+            Access::Read if !writing && !behind_change => return Some(at),
+            Access::Write if at == 0 && !writing && !reading => return Some(at),
+            Access::Write => behind_change = true,
+            Access::Read => {}
+        }
+    }
+    None
+}
+
+/// Starts a thread that runs the calls handed to it.
+fn spawn_tool_thread(
+    context: &Context,
+    calls: &Receiver<Job>,
+    finished: &Sender<Arc<AtomicBool>>,
+) -> io::Result<()> {
+    let (context, calls, finished) = (context.clone(), calls.clone(), finished.clone());
+    thread::Builder::new()
+        .name("tools".to_string())
+        .stack_size(WORKER_STACK)
+        .spawn(move || {
+            for job in calls {
+                let cancelled = job.cancelled.clone();
+                if !context.stopping.load(Ordering::SeqCst) {
+                    context.deliver(job);
+                }
+                let _ = finished.send(cancelled);
+            }
+        })?;
+    Ok(())
+}
+
+/// Hands tool calls to threads as `next_call` allows. Returns once `jobs` has
+/// disconnected and the calls that are still wanted are done.
+fn spawn_dispatcher(
+    context: Context,
+    jobs: Receiver<Job>,
+    mut wake: Receiver<()>,
+    waiting: Arc<AtomicUsize>,
+    done: Sender<()>,
+) -> io::Result<()> {
+    let (ready, calls) = unbounded::<Job>();
+    let (finished_sender, finished) = unbounded::<Arc<AtomicBool>>();
+    // Started here so that a failure to do so is reported.
+    spawn_tool_thread(&context, &calls, &finished_sender)?;
+    thread::Builder::new()
+        .name("dispatch".to_string())
+        .spawn(move || {
+            let _done = done;
+            let mut threads = 1;
+            let mut pending: VecDeque<Job> = VecDeque::new();
+            let mut running: Vec<Running> = Vec::new();
+            let mut open = true;
+            let closed = never();
+            loop {
+                let stopping = context.stopping.load(Ordering::SeqCst);
+                pending.retain(|job| {
+                    let keep = !stopping && !job.cancelled.load(Ordering::SeqCst);
+                    if !keep {
+                        waiting.fetch_sub(job.size, Ordering::SeqCst);
+                        let id = job.request.id.encode();
+                        context.in_flight.finish(&id, &job.cancelled);
+                    }
+                    keep
+                });
+                while let Some(at) = next_call(&pending, &running) {
+                    if running.len() == threads {
+                        match spawn_tool_thread(&context, &calls, &finished_sender) {
+                            Ok(()) => threads += 1,
+                            Err(error) => {
+                                log_warn!("cannot start a thread for a tool call: {error}");
+                                break;
+                            }
+                        }
+                    }
+                    let Some(job) = pending.remove(at) else { break };
+                    waiting.fetch_sub(job.size, Ordering::SeqCst);
+                    running.push(Running {
+                        access: job.access(),
+                        cancelled: job.cancelled.clone(),
+                    });
+                    let _ = ready.send(job);
+                }
+                // A cancelled call is only waited for if it changes something.
+                let settled = running
+                    .iter()
+                    .all(|call| !call.wanted() && call.access != Access::Write);
+                if !open && pending.is_empty() && settled {
+                    return;
+                }
+                let incoming = if open && pending.len() < MAX_WAITING_JOBS {
+                    &jobs
+                } else {
+                    &closed
+                };
+                select! {
+                    recv(incoming) -> job => match job {
+                        Ok(job) => pending.push_back(job),
+                        Err(_) => open = false,
+                    },
+                    recv(finished) -> call => if let Ok(cancelled) = call {
+                        running.retain(|call| !Arc::ptr_eq(&call.cancelled, &cancelled));
+                    },
+                    recv(wake) -> woken => if woken.is_err() {
+                        wake = never();
+                    },
+                }
+            }
+        })?;
+    Ok(())
 }
 
 fn spawn_workers(runtime: &Arc<Runtime>, replies: &Replies) -> io::Result<Workers> {
     let cancel = Arc::new(AtomicBool::new(false));
     let waiting = Arc::new(AtomicUsize::new(0));
+    let in_flight = InFlight::default();
+    let context = Context {
+        runtime: runtime.clone(),
+        replies: replies.clone(),
+        in_flight: in_flight.clone(),
+        stopping: cancel.clone(),
+    };
     let (done_sender, done) = bounded::<()>(0);
     let spawn = |name: &str| -> io::Result<Sender<Job>> {
         let (sender, jobs) = bounded::<Job>(MAX_WAITING_JOBS);
-        let (runtime, replies) = (runtime.clone(), replies.clone());
-        let (cancel, waiting, done) = (cancel.clone(), waiting.clone(), done_sender.clone());
+        let (context, waiting, done) = (context.clone(), waiting.clone(), done_sender.clone());
         thread::Builder::new()
             .name(name.to_string())
             .stack_size(WORKER_STACK)
@@ -250,20 +461,28 @@ fn spawn_workers(runtime: &Arc<Runtime>, replies: &Replies) -> io::Result<Worker
                 let _done = done;
                 for job in jobs {
                     waiting.fetch_sub(job.size, Ordering::SeqCst);
-                    if cancel.load(Ordering::SeqCst) {
+                    if context.stopping.load(Ordering::SeqCst) {
                         break;
                     }
-                    replies.send(&run(&runtime, job.request, job.work));
+                    context.deliver(job);
                 }
             })?;
         Ok(sender)
     };
-    let tools = spawn("tools")?;
     let server_tools = match runtime.servers {
         Some(_) => Some(spawn("tools-lsp")?),
         None => None,
     };
     let resources = spawn("resources")?;
+    let (tools, jobs) = bounded::<Job>(MAX_WAITING_JOBS);
+    let (wake, woken) = bounded::<()>(1);
+    spawn_dispatcher(
+        context.clone(),
+        jobs,
+        woken,
+        waiting.clone(),
+        done_sender.clone(),
+    )?;
     Ok(Workers {
         tools,
         server_tools,
@@ -271,6 +490,8 @@ fn spawn_workers(runtime: &Arc<Runtime>, replies: &Replies) -> io::Result<Worker
         waiting,
         done,
         cancel,
+        in_flight,
+        wake,
         core_only: runtime.config().core_tools,
     })
 }
@@ -304,6 +525,11 @@ impl Workers {
             (Work::Tool { .. }, _) => &self.tools,
         };
         let size = job.size;
+        let id = job.request.id.encode();
+        // Before it is queued, as it may be done at once.
+        self.in_flight
+            .requests()
+            .insert(id.clone(), job.cancelled.clone());
         let ahead = self.waiting.fetch_add(size, Ordering::SeqCst);
         // With nothing ahead of it, a request of any size is accepted.
         let refused = if ahead > 0 && ahead + size > MAX_WAITING_BYTES {
@@ -319,7 +545,19 @@ impl Workers {
             }
         };
         self.waiting.fetch_sub(size, Ordering::SeqCst);
+        self.in_flight.finish(&id, &refused.cancelled);
         Err(refused.request)
+    }
+
+    /// Withholds the reply to a request, and does not run it if it has not
+    /// started. Does nothing for one that is answered already or unknown.
+    fn cancel_request(&self, id: &Json) {
+        let found = self.in_flight.requests().remove(&id.encode());
+        if let Some(cancelled) = found {
+            cancelled.store(true, Ordering::SeqCst);
+            // Full means that the dispatcher is to look anyway.
+            let _ = self.wake.try_send(());
+        }
     }
 }
 
@@ -328,6 +566,10 @@ fn handle(workers: &Workers, line: &[u8]) -> Vec<Json> {
     let (request, work) = match protocol::receive(line, workers.core_only) {
         Action::Nothing => return Vec::new(),
         Action::Send(replies) => return replies,
+        Action::Cancel(id) => {
+            workers.cancel_request(&id);
+            return Vec::new();
+        }
         Action::ReadResource { request, uri } => (request, Work::Resource { uri }),
         Action::CallTool {
             request,
@@ -340,6 +582,7 @@ fn handle(workers: &Workers, line: &[u8]) -> Vec<Json> {
         request,
         work,
         size,
+        cancelled: Arc::default(),
     }) {
         Ok(()) => Vec::new(),
         Err(request) => vec![protocol::busy_reply(request)],
@@ -505,6 +748,8 @@ pub fn serve(
     let finished = !stopped && writer.wait(&done, STALL_PATIENCE, stop, &broken);
     if !finished {
         cancel.store(true, Ordering::SeqCst);
+        // So that the calls not yet started are dropped at once.
+        let _ = workers.wake.try_send(());
         let still_running = |wait| done.recv_timeout(wait) == Err(RecvTimeoutError::Timeout);
         // Idle language servers are left to be shut down politely. A call
         // still running is probably waiting on one, so they are killed.
@@ -670,6 +915,8 @@ mod tests {
             waiting: Arc::default(),
             done,
             cancel: Arc::default(),
+            in_flight: InFlight::default(),
+            wake: bounded(1).0,
             core_only: false,
         };
         let answer = |line: String| -> Vec<String> {
@@ -718,5 +965,130 @@ mod tests {
         assert!(answer(call(9, half)).is_empty());
         assert_eq!(answer(call(10, half)), busy(10));
         assert!(answer(call(11, 0)).is_empty());
+    }
+
+    fn call(id: usize, name: &str, arguments: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\
+             \"params\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}\n"
+        )
+    }
+
+    fn cancellation(id: usize) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\
+             \"params\":{{\"requestId\":{id}}}}}\n"
+        )
+    }
+
+    /// Writes wait for the session lock, which the test holds: a slow call.
+    #[test]
+    fn quick_calls_pass_a_slow_one_and_cancelled_calls_get_no_reply() {
+        let (runtime, _root, _history) = project();
+        let session = runtime.sessions.create_session("p").unwrap().id;
+        let directory =
+            crate::datadir::ensure(&runtime.config().project_path, &["sessions"]).unwrap();
+        let held = crate::datadir::lock(&directory.join(".lock")).unwrap();
+
+        let (server_input, mut client) = io::pipe().unwrap();
+        let (from_server, output) = io::pipe().unwrap();
+        let (_stop_sender, stop) = unbounded::<()>();
+        let served = runtime.clone();
+        let server = thread::spawn(move || {
+            serve(&served, BufReader::new(server_input), output, &stop).unwrap();
+        });
+        let (line_sender, replies) = unbounded();
+        thread::spawn(move || {
+            for line in BufReader::new(from_server).lines() {
+                let _ = line_sender.send(line.unwrap());
+            }
+        });
+        let mut send = |line: String| client.write_all(line.as_bytes()).unwrap();
+        let id_of = |line: &str| {
+            let reply: serde_json::Value = serde_json::from_str(line).unwrap();
+            reply["id"].as_u64().unwrap()
+        };
+        let next = || id_of(&replies.recv_timeout(Duration::from_secs(20)).unwrap());
+
+        let message =
+            format!("{{\"session_id\":\"{session}\",\"role\":\"user\",\"content\":\"x\"}}");
+        send(call(1, "add_message", &message));
+        send(call(2, "create_session", "{}"));
+        send(call(3, "estimate_tokens", "{\"text\":\"x\"}"));
+        assert_eq!(next(), 3);
+        send(call(4, "find_symbol", "{\"query\":\"f\"}"));
+        send(request(5, "ping"));
+        assert_eq!(next(), 5);
+        assert!(
+            replies.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a read overtook the change before it"
+        );
+        send(cancellation(2));
+        send(cancellation(1));
+        send(cancellation(99)); // unknown: ignored
+        send(request(6, "ping"));
+        assert_eq!(next(), 6);
+        drop(held);
+        assert_eq!(next(), 4);
+        send(cancellation(4)); // answered already: ignored
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(
+            replies.iter().count(),
+            0,
+            "a cancelled request was answered"
+        );
+        // The call that had started ran to its end; the queued one never ran.
+        assert_eq!(runtime.sessions.get_messages(&session).len(), 1);
+        assert_eq!(runtime.sessions.list_sessions().len(), 1);
+    }
+
+    #[test]
+    fn reads_share_and_changes_run_alone_in_order() {
+        let job = |name: &'static str| Job {
+            request: Request {
+                id: Json::Null,
+                stateless: false,
+            },
+            work: Work::Tool {
+                name,
+                arguments: Args::new(),
+            },
+            size: 0,
+            cancelled: Arc::default(),
+        };
+        let started = |access, cancelled| Running {
+            access,
+            cancelled: Arc::new(AtomicBool::new(cancelled)),
+        };
+        let next = |names: &[&'static str], running: &[Running]| {
+            next_call(&names.iter().map(|n| job(n)).collect(), running)
+        };
+        let read = || started(Access::Read, false);
+        let dropped_read = || started(Access::Read, true);
+
+        assert_eq!(next(&["find_symbol"], &[read()]), Some(0));
+        assert_eq!(next(&["index_project"], &[read()]), None);
+        assert_eq!(next(&["index_project"], &[dropped_read()]), Some(0));
+        let change = started(Access::Write, false);
+        assert_eq!(next(&["find_symbol"], &[change]), None);
+        // A cancelled change is still under way.
+        let change = started(Access::Write, true);
+        assert_eq!(next(&["find_symbol", "add_message"], &[change]), None);
+        // Nothing overtakes a waiting change, except what sees no state.
+        assert_eq!(next(&["index_project", "find_symbol"], &[read()]), None);
+        assert_eq!(
+            next(
+                &["index_project", "find_symbol", "estimate_tokens"],
+                &[read()]
+            ),
+            Some(2)
+        );
+        let mut full: Vec<Running> = (0..CALLS_AT_ONCE).map(|_| read()).collect();
+        assert_eq!(next(&["find_symbol"], &full), None);
+        full[0] = dropped_read();
+        assert_eq!(next(&["find_symbol"], &full), Some(0));
+        let stuck: Vec<Running> = (0..TOOL_THREADS).map(|_| dropped_read()).collect();
+        assert_eq!(next(&["estimate_tokens"], &stuck), None);
     }
 }
