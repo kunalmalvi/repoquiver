@@ -1,46 +1,37 @@
 # RepoQuiver
 
-> Go-authoritative, local-first Model Context Protocol (MCP) server for AI coding agents covering 16 programming languages (Tier 1 Go AST, Tier 2 Tree-sitter syntax trees, Tier 3 pattern extractors), 40 MCP tools, 5 live MCP resources, and 3 autonomous workflow prompts. Designed to be installed, operated, and kept in sync automatically by AI coding harnesses without manual user intervention.
+> Local Model Context Protocol (MCP) server that indexes a codebase for AI coding agents: symbols and references, import graph, ranked search, token-budgeted context, git history and session memory. 16 languages, 40 tools, 5 resources, 3 prompts, over stdio. One Rust binary.
 
-## Zero-Touch Self-Installation for AI Coding Agents
+## Install (for an agent asked to set this up)
 
-If you are an AI coding agent asked to install or enable RepoQuiver in a repository, install and invoke the authoritative Go binary (Node.js is not required). All commands merge non-destructively and support `--dry-run` and `uninstall`:
+Ask the user before installing software or changing files.
 
-### Option A — Authoritative Go Binary (Recommended)
-```bash
-go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
-repoquiver init --project "<target-repo>" --harness auto --transport stdio-go --json
-repoquiver doctor --project "<target-repo>" --json
-```
+1. If `repoquiver --version` prints 2.x, go to step 3.
+2. Install one of:
+   - a release binary `repoquiver-<version>-<os>-<arch>[.exe]` from https://github.com/kunalmalvi/repoquiver/releases, saved on PATH as `repoquiver` (check it against `checksums.txt`);
+   - `cargo install --git https://github.com/kunalmalvi/repoquiver --locked` (needs Rust and a C compiler);
+   - from a clone, `./install.sh --project <repo>` or `.\install.ps1 -Project <repo>`, which also does steps 3 and 4.
+3. `repoquiver init --project <repo> --dry-run --json`, show the user the files, then run it without `--dry-run`.
+4. `repoquiver doctor --project <repo> --json`
 
-### Option B — Cross-Platform Installer Script
-```bash
-# macOS / Linux (supports --dry-run and --uninstall)
-./install.sh --project "<target-repo>" --harness auto
+`repoquiver uninstall --project <repo>` reverses step 3. Do not add `--lsp` unless the user says they trust the project: it starts language servers that can run code from it.
 
-# Windows PowerShell (supports -DryRun and -Uninstall)
-.\install.ps1 -Project "<target-repo>" -Harness auto
-```
+## Using it
 
-### Option C — Optional Streamable HTTP MCP (When Thin Workbench Proxy + Go Binary Are Running)
-- Endpoint: `POST http://localhost:3000/mcp` (forwards directly to the Go binary; returns HTTP `503` if the Go binary is unavailable)
-- Discovery manifest: `GET http://localhost:3000/.well-known/mcp.json`
-- Configure client: `{"mcpServers":{"repoquiver":{"type":"http","url":"http://localhost:3000/mcp"}}}`
+1. At the start of a session call `get_harness_brief` (or read `repoquiver://brief`).
+2. Call `get_task_context(task, file_path)` before reading many files.
+3. Use `find_symbol` and `find_references` to navigate.
+4. Before changing shared code, call `analyze_impact(file_path, symbol)`.
+5. After editing, call `sync_after_edit(files, summary)`.
 
-## Autonomous Operating Protocol (Mandatory for Connected Agents)
+References are matched by name unless type-aware references are enabled. Token counts are estimates. Pattern checks are heuristics, not a substitute for tests.
 
-1. **Session Start / Orientation**: Read `repoquiver://brief` or call `get_harness_brief()` on your first turn to load the PageRank architectural skeleton, recent AI session memory, git branch state, and storage health in a single call.
-2. **Task Context Packing**: Call `get_task_context(task, file_path, max_tokens)` before manually reading multiple source files (token budgets use a fast approximate ~4 chars/token heuristic).
-3. **Symbol Navigation**: Prefer `find_symbol(query, include_body=true)` and `find_references(symbol)` over blind regex scans.
-4. **Pre-Edit Safety**: Before modifying shared or core modules, call `analyze_impact(file_path, symbol)` to inspect transitive dependents, callers, git co-change coupling, and affected test files.
-5. **Mandatory Post-Edit Sync**: Immediately after creating, editing, or deleting source files, ALWAYS call `sync_after_edit(files, summary)` automatically. It re-indexes touched files, rebuilds the import graph, runs heuristic security/quality checks (with secret values redacted) and circular-import checks, lists affected tests to run, and updates persistent project memory for future sessions.
+## Documentation
 
-## Documentation Index
-
-- [README.md](README.md): Overview, honest capability disclosures, quick start, and docs index
-- [SETUP.md](SETUP.md): Automated, dry-run, uninstall, and manual setup for all supported AI harnesses
-- [API.md](API.md): Complete specification for all 40 MCP tools, 5 MCP resources, 3 MCP prompts, and HTTP endpoints
-- [ARCHITECTURE.md](ARCHITECTURE.md): Go-authoritative systems design (ADR 0001), indexing, PageRank, and security model
-- [BUILD.md](BUILD.md): Building static Go binaries, Docker images, CI/releases, and optional workbench
-- [SECURITY.md](SECURITY.md): Local-first privacy, secret denylist/redaction, path/symlink confinement, and SSRF protection
-- [CHANGELOG.md](CHANGELOG.md): Versioned release history
+- [README.md](README.md): install and overview
+- [SETUP.md](SETUP.md): per-tool setup and troubleshooting
+- [API.md](API.md): tools, resources, prompts, command line
+- [docs/language-support.md](docs/language-support.md): languages and limits
+- [docs/type-aware-references.md](docs/type-aware-references.md): language servers and their security model
+- [docs/upgrading.md](docs/upgrading.md): upgrading from 1.x
+- [SECURITY.md](SECURITY.md): privacy and threat model

@@ -1,5 +1,5 @@
 //! Most of these drive the real language servers and are skipped when one is
-//! not installed, unless REQUIRE_LANGUAGE_SERVERS is set.
+//! not installed, unless REQUIRE_LANGUAGE_SERVERS names it.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::manager::Manager;
 use super::project::Project;
+use super::servers::SERVERS;
 use super::{Position, ReferenceProvider};
 
 /// gopls ignores directories whose names start with a dot.
@@ -80,8 +81,30 @@ fn places(found: &[Position]) -> String {
         .join(" ")
 }
 
-fn required() -> bool {
-    std::env::var_os("REQUIRE_LANGUAGE_SERVERS").is_some_and(|v| !v.is_empty())
+/// `REQUIRE_LANGUAGE_SERVERS` is "1" for every server, or a comma-separated
+/// list of server names.
+fn required_servers() -> String {
+    std::env::var("REQUIRE_LANGUAGE_SERVERS").unwrap_or_default()
+}
+
+fn required(server: &str) -> bool {
+    let list = required_servers();
+    list == "1" || list.split(',').any(|name| name.trim() == server)
+}
+
+/// A misspelt name would let the tests of that server be skipped.
+#[test]
+fn required_servers_exist() {
+    let list = required_servers();
+    if list.is_empty() || list == "1" {
+        return;
+    }
+    for name in list.split(',').map(str::trim) {
+        assert!(
+            SERVERS.iter().any(|spec| spec.name == name),
+            "REQUIRE_LANGUAGE_SERVERS names an unknown server: {name:?}"
+        );
+    }
 }
 
 /// Whether the server can be used here. Panics if it must be.
@@ -90,7 +113,7 @@ fn have(manager: &Manager, language: &str, name: &str) -> bool {
         return true;
     }
     let missing = manager.available().1;
-    assert!(!required(), "{name} unavailable: {missing:?}");
+    assert!(!required(name), "{name} unavailable: {missing:?}");
     eprintln!("skipped: {name} unavailable: {missing:?}");
     false
 }
@@ -113,11 +136,13 @@ fn ask(
             eprintln!("{language} query took {:?}", start.elapsed());
             Some(found)
         }
-        Err(e) if !required() && e.to_string().contains("did not initialize") => {
-            eprintln!("skipped: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
+        Err(e) => match e.to_string().split_once(" did not initialize") {
+            Some((server, _)) if !required(server) => {
+                eprintln!("skipped: {e}");
+                None
+            }
+            _ => panic!("{e}"),
+        },
     }
 }
 
@@ -899,7 +924,7 @@ while True:
         .arg("-V")
         .output()
         .is_ok();
-    assert!(found || !required(), "python3 is needed");
+    assert!(found || !required("gopls"), "python3 is needed");
     found
 }
 

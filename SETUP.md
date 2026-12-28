@@ -1,94 +1,67 @@
-# Setup & AI Harness Integration Guide
+# Setup
 
-RepoQuiver is built for **zero-touch autonomous operation**: once initialized in a repository, your AI coding harness registers the MCP server, loads always-on operating rules, watches disk edits in real time, and executes post-edit sync hooks automatically without manual user prompting.
+Install the `repoquiver` binary first ([README](README.md#install)). Then configure your AI tool for a project.
 
----
-
-## 1. Automated One-Command Installation (Recommended)
-
-### Option A: Cross-Platform Installer Script
-
-Automatically builds/installs the authoritative Go `repoquiver` binary, configures every detected AI harness in your workspace, and runs `doctor` verification:
+## Automatic setup
 
 ```bash
-# macOS / Linux
-./install.sh --project /path/to/your/repo --harness auto
-
-# Windows PowerShell
-.\install.ps1 -Project "C:\path\to\your\repo" -Harness auto
+repoquiver init --project /path/to/repo --dry-run   # list the files that would change
+repoquiver init --project /path/to/repo             # write them
+repoquiver doctor --project /path/to/repo           # check index, git and configs
 ```
 
-### Option B: Authoritative Go CLI (`init`, `doctor`, `uninstall`)
+`--harness` chooses what to configure:
 
-Install and run the **authoritative Go binary** directly (Node.js is not required):
+| Value | Configures | Files |
+|---|---|---|
+| `claude` | Claude Code | `.mcp.json`, `.claude/settings.json`, `CLAUDE.md` |
+| `cursor` | Cursor | `.cursor/mcp.json`, `.cursor/rules/repoquiver.mdc` |
+| `windsurf` | Windsurf | `.windsurf/mcp.json`, `.windsurfrules` |
+| `vscode` | VS Code / GitHub Copilot | `.vscode/mcp.json`, `.github/copilot-instructions.md` |
+| `universal` | Agents that read `AGENTS.md` | `AGENTS.md`, `.mcp.json` |
+| `all` | All of the above | |
+| `auto` (default) | The tools detected in the project or your home directory, plus `universal` | |
+
+Add `--lsp` to turn on [type-aware references](docs/type-aware-references.md), only for projects you trust.
+
+The server entry that `init` writes uses the absolute path of the binary and of the project. Run `init` again after moving either.
+
+### What `init` and `uninstall` change
+
+- **JSON files:** only the `repoquiver` server entry, and in `.claude/settings.json` RepoQuiver's `PostToolUse` hook. Other servers and hooks stay. If a file cannot be parsed, no file is changed.
+- **Markdown files:** only the block between `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`.
+- **Cursor rule:** a rule file you have edited is left alone and reported.
 
 ```bash
-# Install the Go binary
-go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
-
-# Preview changes without writing to disk
-repoquiver init --project /path/to/your/repo --harness auto --dry-run
-
-# Configure detected harnesses and verify
-repoquiver init --project /path/to/your/repo --harness auto
-repoquiver doctor --project /path/to/your/repo
-
-# Cleanly remove RepoQuiver entries anytime without touching other user settings
-repoquiver uninstall --project /path/to/your/repo --harness all
+repoquiver uninstall --project /path/to/repo                    # everything
+repoquiver uninstall --project /path/to/repo --harness cursor   # one tool
 ```
 
-**Supported `--harness` values:** `auto` (default — detects installed harnesses on the host & workspace plus `AGENTS.md`), `all` (configures all 5 harnesses), `claude`, `cursor`, `windsurf`, `vscode`, `universal`.
+The installer scripts (`install.sh`, `install.ps1`) build the binary with Cargo and then run these commands for you.
 
-**Supported `--transport` values:** `stdio-go` (recommended default — spawns the native `repoquiver` binary over stdio), `http` (requires `--server-url`, default `http://localhost:3000`, proxied to the Go binary).
+## Manual setup
 
-### Option C: Optional Web Workbench One-Click Bootstrap
-
-With the Go `repoquiver` binary installed on `PATH` (or `REPOQUIVER_BIN` set), start the optional workbench (`bun run dev`), open `http://localhost:3000`, navigate to **AI Harness**, select your transport, and click **Auto-Detect & Install** (or **Install All 5**).
-
-### Option D: AI Coding Agent Self-Installation
-
-Point any AI coding agent with terminal/file tools to [`llms.txt`](llms.txt) (or `http://localhost:3000/llms.txt` when the server is running):
-
-> Read `llms.txt`, run `repoquiver init --project . --harness auto --json` and `repoquiver doctor --project . --json`, then operate RepoQuiver autonomously (`get_harness_brief`, `analyze_impact`, `sync_after_edit`) on every task.
-
----
-
-## 2. Non-Destructive Merging & Reversible Uninstall
-
-Running `repoquiver init` or `repoquiver uninstall` never overwrites unrelated user configuration:
-
-- **Dry-Run Preview**: Pass `--dry-run` to inspect every file that would be touched without writing to disk.
-- **JSON configs** (`.mcp.json`, `.cursor/mcp.json`, `.windsurf/mcp.json`, `.vscode/mcp.json`, `.claude/settings.json`): `init` merges only the `repoquiver` server entry and deduplicates RepoQuiver's `PostToolUse` hook; `uninstall` removes only those entries while leaving all other MCP servers and hooks intact.
-- **Markdown rules** (`CLAUDE.md`, `.windsurfrules`, `.github/copilot-instructions.md`, `AGENTS.md`): `init` updates only the section bounded by `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`; `uninstall` removes only that marked block (and `.cursor/rules/repoquiver.mdc`), preserving all custom team notes.
-
-See per-harness guides in [`docs/integrations/`](docs/integrations/claude-code.md).
-
----
-
-## 3. Manual Per-Harness Configuration Reference
-
-If your organization manages dotfiles manually, use these exact configurations (always prefer absolute paths).
+Use absolute paths. If `repoquiver` is not on the `PATH` your AI tool sees, give the full path to the binary as the command.
 
 ### Claude Code
 
-1. `.mcp.json` (stdio with the native Go binary — or swap for HTTP transport if running the optional workbench proxy):
+`.mcp.json` in the project:
 
 ```json
 {
   "mcpServers": {
     "repoquiver": {
       "command": "repoquiver",
-      "args": ["--project", "/absolute/path/to/your/repo"],
-      "env": {
-        "PROJECT_PATH": "/absolute/path/to/your/repo",
-        "WATCH": "true"
-      }
+      "args": ["--project", "/absolute/path/to/repo"],
+      "env": { "PROJECT_PATH": "/absolute/path/to/repo", "WATCH": "true" }
     }
   }
 }
 ```
 
-2. `.claude/settings.json` — **offline-capable** `PostToolUse` hook (no web server required):
+Or `claude mcp add repoquiver -- repoquiver --project /absolute/path/to/repo`.
+
+Optionally, re-index and record memory after each edit, in `.claude/settings.json`:
 
 ```json
 {
@@ -99,7 +72,7 @@ If your organization manages dotfiles manually, use these exact configurations (
         "hooks": [
           {
             "type": "command",
-            "command": "repoquiver sync --project \"/absolute/path/to/your/repo\" --summary \"PostToolUse auto-sync\" >/dev/null 2>&1 || true"
+            "command": "repoquiver sync --project \"/absolute/path/to/repo\" --summary \"PostToolUse auto-sync\" >/dev/null 2>&1 || true"
           }
         ]
       }
@@ -108,51 +81,18 @@ If your organization manages dotfiles manually, use these exact configurations (
 }
 ```
 
-*(For HTTP transport, `init --transport http` wires `POST http://localhost:3000/api/harness/sync`, which forwards directly to the Go binary.)*
+### Cursor, Windsurf, Claude Desktop, Cline, Roo Code and others
 
-3. Alternatively, register via the Claude CLI:
+The same `mcpServers` entry as above goes into:
 
-```bash
-claude mcp add repoquiver -- repoquiver --project /absolute/path/to/your/repo
-```
-
-### Cursor
-
-`.cursor/mcp.json` (paired with `.cursor/rules/repoquiver.mdc` containing `alwaysApply: true`):
-
-```json
-{
-  "mcpServers": {
-    "repoquiver": {
-      "command": "repoquiver",
-      "args": ["--project", "/absolute/path/to/your/repo"],
-      "env": {
-        "PROJECT_PATH": "/absolute/path/to/your/repo",
-        "WATCH": "true"
-      }
-    }
-  }
-}
-```
-
-### Windsurf
-
-`.windsurf/mcp.json` (paired with `.windsurfrules`):
-
-```json
-{
-  "mcpServers": {
-    "repoquiver": {
-      "command": "repoquiver",
-      "args": ["--project", "/absolute/path/to/your/repo"]
-    }
-  }
-}
-```
+- Cursor: `.cursor/mcp.json`
+- Windsurf: `.windsurf/mcp.json`
+- Claude Desktop: `claude_desktop_config.json` (macOS `~/Library/Application Support/Claude/`, Windows `%APPDATA%\Claude\`, Linux `~/.config/Claude/`)
+- Other clients: their MCP server settings
 
 ### VS Code / GitHub Copilot
 
-VS Code requires `"servers"` in `.vscode/mcp.json` (paired with `.github/copilot-instructions.md`):
+`.vscode/mcp.json` uses `servers`:
 
 ```json
 {
@@ -165,73 +105,38 @@ VS Code requires `"servers"` in `.vscode/mcp.json` (paired with `.github/copilot
 }
 ```
 
-### Claude Desktop
+### Codex CLI
 
-Edit `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS), `%APPDATA%\Claude\claude_desktop_config.json` (Windows), or `~/.config/Claude/claude_desktop_config.json` (Linux):
+Codex keeps MCP servers in `~/.codex/config.toml`:
 
-```json
-{
-  "mcpServers": {
-    "repoquiver": {
-      "command": "/absolute/path/to/repoquiver",
-      "args": ["--project", "/absolute/path/to/your/repo"]
-    }
-  }
-}
+```toml
+[mcp_servers.repoquiver]
+command = "repoquiver"
+args = ["--project", "/absolute/path/to/repo"]
 ```
 
-### Streamable HTTP MCP (Codex CLI, Cline, Roo Code, OpenCode, Custom Agents)
+`repoquiver init --harness universal` adds the usage rules to `AGENTS.md`.
 
-With the optional workbench HTTP proxy running (`bun run dev` or `NODE_ENV=production bun run start`) and the Go `repoquiver` binary available:
-
-```json
-{
-  "mcpServers": {
-    "repoquiver": {
-      "type": "http",
-      "url": "http://localhost:3000/mcp"
-    }
-  }
-}
-```
-
-Agents can inspect capabilities dynamically at `GET http://localhost:3000/.well-known/mcp.json` and `GET http://localhost:3000/llms.txt`.
-
----
-
-## 4. Verification & Diagnostics
-
-Run the built-in health check:
+## Checking the connection
 
 ```bash
-# Go binary health & harness check
-repoquiver doctor --project /path/to/your/repo
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"check","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | repoquiver --project /absolute/path/to/repo
 ```
 
-Or test the live MCP handshake directly:
+The first reply names the server `RepoQuiver` and its version; the second lists 40 tools.
 
-```bash
-# Streamable HTTP (proxied to the Go binary)
-curl -fsS http://localhost:3000/mcp \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}'
+## Troubleshooting
 
-# Stdio (native Go binary)
-printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' \
-  | repoquiver --project /path/to/your/repo
-```
-
-Expected result: `"serverInfo":{"name":"RepoQuiver","version":"1.8.2"}` and **40** registered tools, **5** live resources, and **3** workflow prompts.
-
----
-
-## 5. Troubleshooting
-
-| Symptom | Cause & Resolution |
-|---------|--------------------|
-| Client cannot spawn `repoquiver` | Build or install the Go binary (`go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest`) and provide the full binary path (`$(go env GOPATH)/bin/repoquiver`) or set `REPOQUIVER_BIN`. |
-| `0` files indexed | RepoQuiver indexes **16 languages** (Go, TypeScript, JavaScript, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL). Verify `--project` points to the repository root and files are not excluded by `.gitignore` or larger than 1 MiB. |
-| Git tools return an error | Confirm `git` is on `PATH` and the target directory is inside a Git repository (`doctor` reports Git status). |
-| Two Go processes open the same repo | BadgerDB locks `<project>/.repoquiver/`; the second process automatically falls back to an in-memory index and stays operational. |
-| OS file-watch limit reached on massive monorepos | Pass `--watch=false` or `WATCH=false`. On-demand mtime/size rescans (`--refresh-interval 2s`) continue keeping queries fresh automatically. |
-| Need protocol/indexer debug output | Run with `--verbose` (`VERBOSE=true`). All diagnostic logs go to `stderr` so `stdout` JSON-RPC frames remain uncorrupted. |
+| Problem | What to do |
+|---|---|
+| The client cannot start `repoquiver` | Use the full path of the binary as the command. |
+| Old behaviour after upgrading | Check `repoquiver --version`. A 1.x binary from `go install` may come first on `PATH`; see [upgrading](docs/upgrading.md). |
+| No or few files indexed | Check `--project`. Files ignored by `.gitignore`, in hidden, `node_modules` or `vendor` directories, larger than 1 MiB, binary or minified are skipped. Outside git, `dist`, `build`, `target`, `out`, `coverage`, `venv` and `env` are skipped too. |
+| Git tools fail | `git` must be on `PATH` and the project inside a git repository. |
+| `doctor` reports memory-only storage | Another RepoQuiver process holds this project's index. The second one still works but does not save its index. |
+| File watch limit reached | Start with `--watch=false`; queries still rescan changed files. |
+| Anything else | Run with `--verbose`. Logs go to stderr; stdout carries only the protocol. |

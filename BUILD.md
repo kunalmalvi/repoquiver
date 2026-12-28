@@ -1,144 +1,103 @@
-# Build, Release & Deployment Guide
+# Building, testing and releasing
 
-This guide covers building, testing, and packaging RepoQuiver:
-- **Go 1.26+ Authoritative MCP Server & CLI** (`cmd/repoquiver/`, `internal/`) — zero Node.js dependency
-- **Optional Thin React/TypeScript Workbench** (`server.ts`, `server/mcpBridge.ts`, `src/`) — standardized on Bun (`bun.lock`) and backed strictly by the Go binary
+## Requirements
 
----
+- Rust 1.89 or newer (`rust-version` in `Cargo.toml`)
+- A C compiler, for the tree-sitter grammars (`build-essential`, the Xcode command line tools, or the Visual Studio Build Tools)
+- git, used by the server and by some tests
 
-## 1. Optional Thin Web Workbench (Bun + Vite)
-
-### Prerequisites
-
-- **Compiled Go `repoquiver` binary** on `PATH` or via `REPOQUIVER_BIN` (required for live intelligence; the workbench refuses silent fallback and displays connection diagnostics if absent)
-- **Bun 1.4+** (`bun -v`) — canonical lockfile `bun.lock`
-
-### Install, Verify, and Build
+## Build and test
 
 ```bash
-git clone https://github.com/kunalmalvi/repoquiver.git
-cd repoquiver
-bun install --frozen-lockfile
-
-bun run lint    # TypeScript typecheck (tsc --noEmit)
-bun run test    # Bridge, security & parser unit tests
-bun run build   # Production Vite bundle -> dist/
+cargo build --release          # target/release/repoquiver
+cargo test
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
 ```
 
-### Run Modes
+`make check` runs the last three. `cargo install --path . --locked` installs the binary.
+
+The tests in `tests/install_script.rs` run `install.sh` (macOS, Linux) and `install.ps1` (where `pwsh` is installed) against a stand-in toolchain; they install nothing.
+
+### Language server tests
+
+Tests in `src/lsp/tests.rs` drive real language servers and are skipped when a server is not found. To make missing servers fail instead, set `REQUIRE_LANGUAGE_SERVERS` to `1` (all of them) or to a comma-separated list:
 
 ```bash
-# Development server (Express + Vite + Go-backed POST /mcp + /llms.txt + /.well-known/mcp.json on port 3000)
-bun run dev
-
-# Production server (serves built dist/ + Go-backed HTTP MCP on PORT, default 3000)
-NODE_ENV=production bun run start
+REQUIRE_LANGUAGE_SERVERS=gopls,rust-analyzer cargo test lsp::
 ```
 
-The server listens on `127.0.0.1` and accepts only loopback `Host` headers. Behind a proxy or in a container, set `HOST` (for example `0.0.0.0`) and `ALLOWED_HOSTS` (comma-separated public hostnames). There is no built-in authentication.
+The names are `gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`, `clangd`, `jdtls` and `kotlin-language-server`. See [type-aware references](docs/type-aware-references.md#servers) for how to install them. The Java and Kotlin tests need `JAVA_HOME` set to Java 21.
 
----
-
-## 2. Go Native Binary
-
-### Prerequisites
-
-- **Go 1.26+** (`go version`)
-- **Git** (optional; used by `make` and release scripts for version stamping)
-
-The Go server has zero CGO dependencies and cross-compiles cleanly from any OS.
-
-### Build & Install Locally
+## Release binaries
 
 ```bash
-make build
-./repoquiver --version
-./repoquiver --list-tools | wc -l   # 40
+./build.sh                     # or .\build.ps1
 ```
 
-Without `make`:
+writes `dist/repoquiver-<version>-<os>-<arch>[.exe]`. Without arguments it builds what a standard toolchain on your system can: the static musl binary on Linux (needs `musl-tools`), both architectures on macOS, this machine's on Windows. Set `TARGETS` (`-Targets`) to choose; add missing targets with `rustup target add`. `make linux`, `make macos` and `make windows` build both architectures of one system.
+
+The version in the file names can be overridden with `VERSION` (`-Version`); the version the binary reports is always that of `Cargo.toml`.
+
+Cross-compiling needs a C compiler and linker for the target. For Linux arm64 from x86_64, for example:
 
 ```bash
-go build -o repoquiver ./cmd/repoquiver
+CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc \
+TARGETS=aarch64-unknown-linux-musl ./build.sh
 ```
 
-Install into `$(go env GOPATH)/bin`:
-
-```bash
-make install
-# or directly from GitHub:
-go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@latest
-```
-
-### Makefile Targets
-
-| Target | Action |
-|--------|--------|
-| `make build` | Compile `./repoquiver` for the host OS/arch |
-| `make install` | `go install` with stamped `main.version` |
-| `make test` | `go test ./...` |
-| `make race` | `go test -race ./...` |
-| `make vet` | `go vet ./...` |
-| `make check` | `vet`, `test`, and `race` |
-| `make web-test` | `bun run lint && bun run test` |
-| `make web-build` | `bun run build` |
-| `make all` | Cross-compile release binaries for Windows, macOS, and Linux (`amd64` + `arm64`) into `dist/` |
-| `make clean` | Remove `dist/` and local binaries |
-
-### Cross-Platform Release Builds
-
-```bash
-# macOS / Linux
-VERSION=1.8.2 ./build.sh
-
-# Windows PowerShell
-.\build.ps1 -Version 1.8.2
-```
-
-Produces 6 static artifacts:
-
-```text
-dist/repoquiver-<version>-<os>-<arch>[.exe]
-```
-
-### Explicit Version Stamping
-
-```bash
-go build -trimpath -ldflags "-s -w -X main.version=1.8.2" -o repoquiver ./cmd/repoquiver
-```
-
----
-
-## 3. Docker Container (Go MCP Binary)
+## Docker
 
 ```dockerfile
-FROM golang:1.23-alpine AS build
+FROM rust:alpine AS build
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /src
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/repoquiver ./cmd/repoquiver
+RUN cargo build --release --locked
 
-FROM alpine:3.20
+FROM alpine
 RUN apk add --no-cache git
-COPY --from=build /out/repoquiver /usr/local/bin/repoquiver
+COPY --from=build /src/target/release/repoquiver /usr/local/bin/repoquiver
 ENTRYPOINT ["repoquiver"]
 ```
 
-Run over stdio (`-i` keeps `stdin` open):
-
 ```bash
 docker build -t repoquiver .
-docker run --rm -i \
-  -v "$PWD:/project" \
-  -e HISTORY_DIR=/project/.repoquiver/history \
+docker run --rm -i -u "$(id -u):$(id -g)" \
+  -v "$PWD:/project" -e HISTORY_DIR=/project/.repoquiver/history \
   repoquiver --project /project
 ```
 
----
+## Continuous integration
 
-## 4. Continuous Integration & Automated Releases
+`.github/workflows/ci.yml` runs:
 
-- **CI (`.github/workflows/ci.yml`)**:
-  1. **Go Authoritative Core (`ubuntu-latest`, `macos-latest`, `windows-latest`)**: `gofmt` check, `go mod verify`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...`, `go test -race -count=1 ./...` (Linux), `golangci-lint`, `govulncheck`, plus binary smoke tests verifying `--version`, **40** tools, `doctor --json`, and `init --dry-run --json`.
-  2. **Optional Thin Workbench (`ubuntu-latest`, Bun `1.4.5`)**: `bun install --frozen-lockfile`, `bun audit`, `bun run lint`, `bun run test`, `bun run build`.
-  3. **`go install` Verification (on push)**: Installs the pushed commit via `go install` and verifies `--version` and **40** tools.
-- **Releases (`.github/workflows/release.yml`)**: Pushing a `v*` tag compiles all 6 static Go binaries (`linux/darwin/windows` × `amd64/arm64`), generates `checksums.txt`, attaches build provenance attestations, and publishes a GitHub Release. See [docs/releases/release-process.md](docs/releases/release-process.md).
+- on Linux, macOS and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 40 tools, `doctor --json`, `init --dry-run`);
+- a check with the minimum Rust version;
+- `cargo audit`, and a check that `THIRD_PARTY_NOTICES.md` matches `Cargo.lock`;
+- the language server tests on all three systems, with pinned server versions;
+- on pushes, `cargo install --git` of the pushed commit.
+
+After changing dependencies, regenerate the notices with `python3 scripts/third-party-notices.py` (or `make notices`).
+
+## Releasing
+
+1. Set the version in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and regenerate the notices.
+2. Date the version's entry in `CHANGELOG.md`, and merge.
+3. Tag and push:
+
+   ```bash
+   git tag -a v2.0.0 -m "Release v2.0.0"
+   git push origin v2.0.0
+   ```
+
+`.github/workflows/release.yml` fails if the tag does not match `Cargo.toml`, runs the whole CI workflow, then builds on a native runner per target:
+
+| Asset | Target |
+|---|---|
+| `linux-amd64`, `linux-arm64` | `*-unknown-linux-musl`, statically linked |
+| `darwin-amd64`, `darwin-arm64` | `*-apple-darwin` |
+| `windows-amd64`, `windows-arm64` | `*-pc-windows-msvc`, static C runtime |
+
+It publishes them with `checksums.txt`, `LICENSE`, `THIRD_PARTY_NOTICES.md` and a build provenance attestation. A tag containing `-` is published as a prerelease.
