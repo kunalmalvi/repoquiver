@@ -178,12 +178,14 @@ pub(super) fn merge(existing: &Value, ours: &Map) -> (Option<Map>, Vec<String>) 
     }
     merged.insert("env".to_string(), Value::Object(env));
 
+    let stdio = Value::from("stdio");
     yours.extend(
         existing
             .iter()
-            .filter(|(key, value)| {
-                !matches!(key.as_str(), "command" | "args" | "env")
-                    && !(*key == "type" && value.as_str() == Some("stdio"))
+            .filter(|&(key, value)| match key.as_str() {
+                "command" | "args" | "env" => false,
+                "type" => *value != stdio,
+                _ => true,
             })
             .map(|(key, _)| key.clone()),
     );

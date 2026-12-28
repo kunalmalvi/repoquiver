@@ -161,6 +161,11 @@ impl Fence {
     }
 }
 
+fn closes_comment(line: &[u8]) -> bool {
+    let mut ends = line.iter().enumerate().filter(|&(_, &c)| c == b'>');
+    ends.any(|(at, _)| line[..at].ends_with(b"--"))
+}
+
 /// Whether the text between two markers is a rule exactly as RepoQuiver wrote it.
 fn is_generated_block(block: &[u8]) -> bool {
     let text = normalize_text(block);
@@ -235,9 +240,9 @@ fn scan(content: &[u8]) -> Result<Document, String> {
             });
             in_comment = false;
         } else if in_comment {
-            in_comment = !line.windows(3).any(|w| w == b"-->");
+            in_comment = !closes_comment(line);
         } else if !is_code && rest.starts_with(b"<!--") {
-            in_comment = !rest.windows(3).any(|w| w == b"-->");
+            in_comment = !closes_comment(rest);
         } else {
             fence = opening_fence(text, offset);
         }
