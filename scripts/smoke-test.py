@@ -221,8 +221,10 @@ def hostile_projects(binary, root, home):
     write(project, "fake/HEAD", "ref: refs/heads/main\n")
     write(project, "fake/objects/keep", "")
     write(project, "fake/refs/heads/keep", "")
+    # Git ignores the rest of a config that names no format version.
     write(project, "fake/config",
-          f'[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = "{config("bare")}"\n')
+          '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n'
+          f'\tfsmonitor = "{config("bare")}"\n')
     git(project, "init", "-q")
     git(project, "add", "-A")
     git(project, "commit", "-qm", "add")
@@ -248,9 +250,11 @@ def hostile_projects(binary, root, home):
         fail(f"a hostile project ran commands: {ran}")
 
     # The traps must be live, or the check above proves nothing.
-    subprocess.run(["git", "status"], cwd=project, capture_output=True, check=False)
-    if not (marks / "fsmonitor").exists() and not (marks / "clean").exists():
-        fail("the hostile project did not trap plain git, so nothing was tested")
+    for directory, trap in ((project, "fsmonitor"), (project / "fake", "bare")):
+        subprocess.run(["git", "-c", "safe.bareRepository=all", "status"],
+                       cwd=directory, capture_output=True, check=False)
+        if not (marks / trap).exists():
+            fail(f"the {trap} trap did not catch plain git, so it tested nothing")
     print("ok: hostile Git configuration runs nothing")
 
     if os.name == "posix":

@@ -657,7 +657,7 @@ fn a_committed_bare_repository_layout_is_not_a_repository() {
     outer.write(
         "fake/config",
         &format!(
-            "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = \"{}\"\n",
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = \"{}\"\n",
             mark("fsmonitor")
         ),
     );
