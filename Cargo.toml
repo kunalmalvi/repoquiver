@@ -22,7 +22,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
-signal-hook = "0.3"
+signal-hook = "0.4"
 url = "2"
 walkdir = "2"
 tree-sitter = "0.25"
