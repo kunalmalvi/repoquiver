@@ -296,8 +296,10 @@ fn decode(body: &[u8], limit: u64) -> Result<Vec<FileSnapshot>> {
             if length > cap || total.fetch_add(length, Ordering::Relaxed) + length > limit {
                 bail!("failed to decompress graph entry: larger than {limit} bytes");
             }
-            serde_json::from_slice::<Vec<FileSnapshot>>(&json)
-                .map_err(|error| anyhow!("failed to decode graph entry: {error}"))
+            let mut files = serde_json::from_slice::<Vec<FileSnapshot>>(&json)
+                .map_err(|error| anyhow!("failed to decode graph entry: {error}"))?;
+            files.iter_mut().for_each(FileSnapshot::compact);
+            Ok(files)
         })
         .collect::<Result<Vec<_>>>()?;
     let mut files: Vec<FileSnapshot> = decoded.into_iter().flatten().collect();

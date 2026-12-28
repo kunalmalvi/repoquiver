@@ -390,7 +390,7 @@ impl Indexer {
             }
             file.imports = parsed.imports;
             file.exports = parsed.exports;
-            file.symbols = convert_symbols(rel, parsed.symbols);
+            file.symbols = convert_symbols(parsed.symbols);
             file.sub_imports = parsed.sub_imports;
             file.lexed = parsed.lexed;
             file.non_code = parsed.non_code;
@@ -399,6 +399,7 @@ impl Indexer {
                 lock(&self.retried).insert(rel.to_string());
             }
         }
+        file.compact();
         if previous.is_some() {
             Outcome::Updated(Box::new(file))
         } else {
@@ -448,11 +449,10 @@ fn decode(bytes: Vec<u8>) -> String {
     })
 }
 
-fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
+fn convert_symbols(symbols: Vec<Symbol>) -> Vec<Symbol> {
     symbols
         .into_iter()
         .map(|mut symbol| {
-            symbol.location.file = rel.to_string();
             symbol.location.end_line = symbol.location.end_line.max(symbol.location.line);
             symbol
         })
