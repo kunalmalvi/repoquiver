@@ -629,7 +629,7 @@ fn path_with(dir: &Path) -> OsString {
 
 /// A manager that sees `path` as PATH.
 fn manager_with_path(root: &Path, path: OsString) -> Manager {
-    let mut project = Project::new(fs::canonicalize(root).unwrap());
+    let mut project = Project::new(crate::harness::files::eval_symlinks(root).unwrap());
     project.path_override = Some(path);
     Manager::for_project(project, Duration::from_secs(600))
 }
@@ -1141,7 +1141,7 @@ fn unused_servers_are_stopped_and_close_is_final() {
     ) {
         return;
     }
-    let mut project = Project::new(fs::canonicalize(root.path()).unwrap());
+    let mut project = Project::new(crate::harness::files::eval_symlinks(root.path()).unwrap());
     project.path_override = Some(path_with(outside.path()));
     let manager = Manager::for_project(project, Duration::from_secs(1));
     let position = at(root.path(), "a.go", "func F", "F");

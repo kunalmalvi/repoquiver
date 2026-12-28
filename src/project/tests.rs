@@ -3,6 +3,7 @@ use std::sync::Arc;
 use super::*;
 
 /// Written by the Go server (v1.8.2), byte for byte.
+#[cfg(unix)]
 const GO_HISTORY: &str = r#"{
   "version": 1,
   "projects": [
@@ -22,6 +23,7 @@ const GO_HISTORY: &str = r#"{
 
 /// Also from Go: a project only registered has zero times, which are written
 /// out, and no `last_work` or `indexed_files`.
+#[cfg(unix)]
 const GO_REGISTERED_ONLY: &str = r#"{
   "version": 1,
   "projects": [
