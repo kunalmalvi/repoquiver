@@ -492,6 +492,11 @@ pub(super) struct Builder {
     pub result: ParseResult,
     imports: HashSet<String>,
     sub_imports: HashSet<String>,
+    /// Imports and sub-imports that code needs when it runs.
+    values: HashSet<String>,
+    /// Those a type checker needs.
+    types: HashSet<String>,
+    star_exports: HashSet<String>,
     exports: HashSet<String>,
 }
 
@@ -505,6 +510,9 @@ impl Builder {
             },
             imports: HashSet::new(),
             sub_imports: HashSet::new(),
+            values: HashSet::new(),
+            types: HashSet::new(),
+            star_exports: HashSet::new(),
             exports: HashSet::new(),
         }
     }
@@ -516,20 +524,94 @@ impl Builder {
 
     pub fn add_import(&mut self, name: &str) {
         let name = name.trim();
-        if !name.is_empty() && self.imports.insert(name.to_string()) {
+        if !name.is_empty() {
+            self.values.insert(name.to_string());
+            self.list_import(name);
+        }
+    }
+
+    /// An import that only a type checker follows.
+    pub fn add_type_import(&mut self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() {
+            self.note_type(name);
+            self.list_import(name);
+        }
+    }
+
+    fn list_import(&mut self, name: &str) {
+        if self.imports.insert(name.to_string()) {
             self.result.imports.push(name.to_string());
+        }
+    }
+
+    fn note_type(&mut self, name: &str) {
+        if self.types.insert(name.to_string()) {
+            self.result.type_imports.push(name.to_string());
         }
     }
 
     pub fn clear_imports(&mut self) {
         self.imports.clear();
+        self.values.clear();
+        self.types.clear();
         self.result.imports.clear();
+        self.result.type_imports.clear();
     }
 
     pub fn add_sub_import(&mut self, name: &str) {
-        if !name.is_empty() && self.sub_imports.insert(name.to_string()) {
+        if !name.is_empty() {
+            self.values.insert(name.to_string());
+            self.list_sub_import(name);
+        }
+    }
+
+    pub fn add_type_sub_import(&mut self, name: &str) {
+        if !name.is_empty() {
+            self.note_type(name);
+            self.list_sub_import(name);
+        }
+    }
+
+    fn list_sub_import(&mut self, name: &str) {
+        if self.sub_imports.insert(name.to_string()) {
             self.result.sub_imports.push(name.to_string());
         }
+    }
+
+    pub fn add_star_export(&mut self, module: &str) {
+        if !module.is_empty() && self.star_exports.insert(module.to_string()) {
+            self.result.star_exports.push(module.to_string());
+        }
+    }
+
+    /// Takes over the imports of another reading of the same file.
+    pub fn merge_imports(&mut self, other: &Builder) {
+        let type_only = |name: &str| other.types.contains(name) && !other.values.contains(name);
+        for name in &other.result.imports {
+            if type_only(name) {
+                self.add_type_import(name);
+            } else {
+                self.add_import(name);
+            }
+        }
+        for name in &other.result.sub_imports {
+            if type_only(name) {
+                self.add_type_sub_import(name);
+            } else {
+                self.add_sub_import(name);
+            }
+        }
+        for module in &other.result.star_exports {
+            self.add_star_export(module);
+        }
+    }
+
+    /// The result, once everything has been added.
+    pub fn finish(mut self) -> ParseResult {
+        let values = &self.values;
+        self.result.type_imports.retain(|n| !values.contains(n));
+        self.result
     }
 
     pub fn add_export(&mut self, name: &str) {

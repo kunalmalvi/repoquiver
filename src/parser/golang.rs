@@ -223,6 +223,31 @@ fn type_spec(source: &Source, node: Node, doc: String, out: &mut Builder) {
     if exported {
         out.push_export(name);
     }
+    if kind == "interface" {
+        if let Some(body) = field(node, "type") {
+            interface_methods(source, body, name, out);
+        }
+    }
+}
+
+/// The methods an interface declares, as `Interface.method`.
+fn interface_methods(source: &Source, body: Node, interface: &str, out: &mut Builder) {
+    for Documented { node, doc } in documented(source, body) {
+        if node.kind() != "method_elem" {
+            continue; // an embedded type
+        }
+        let name = source.text_of(field(node, "name"));
+        let signature = source.snippet(node.start_byte(), node.end_byte());
+        let entry = symbol(
+            name,
+            "method",
+            Some(interface),
+            is_exported(name),
+            signature,
+            doc,
+        );
+        out.add_symbol(entry, node, None);
+    }
 }
 
 /// One symbol per exported name of a constant or variable spec.

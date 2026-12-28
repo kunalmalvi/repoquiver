@@ -217,6 +217,11 @@ pub fn lock(path: &Path) -> Result<LockGuard> {
     lock_within(path, LOCK_TIMEOUT)
 }
 
+/// As [`lock`], without waiting for a holder.
+pub(crate) fn try_lock(path: &Path) -> Result<LockGuard> {
+    lock_within(path, Duration::ZERO)
+}
+
 fn lock_within(path: &Path, timeout: Duration) -> Result<LockGuard> {
     let file = open_lock_file(path)
         .map_err(|error| anyhow!("open lock file: {}", path_error("open", path, &error)))?;

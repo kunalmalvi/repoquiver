@@ -469,6 +469,9 @@ fn init(args: &[String]) -> i32 {
             result.skipped_files.join(", ")
         ));
     }
+    for warning in &result.warnings {
+        out(format_args!("  Warning: {warning}"));
+    }
     0
 }
 
@@ -539,8 +542,13 @@ const SYNC_FLAGS: &[Spec] = &[
 
 /// A runtime for a one-off command, which reads only HISTORY_DIR from the
 /// environment and does not watch. Also returns the project path as given, made
-/// absolute but with links unresolved.
-fn command_runtime(command: &str, project: &str) -> Result<(Runtime, PathBuf), i32> {
+/// absolute but with links unresolved. `open` is how the command shares the
+/// index with a running server.
+fn command_runtime(
+    command: &str,
+    project: &str,
+    open: fn(&Config) -> Result<Runtime>,
+) -> Result<(Runtime, PathBuf), i32> {
     let mut config = Config {
         project_path: PathBuf::from(project),
         watch: false,
@@ -557,7 +565,7 @@ fn command_runtime(command: &str, project: &str) -> Result<(Runtime, PathBuf), i
         err(format_args!("invalid project: {e:#}"));
         1
     })?;
-    let runtime = Runtime::new(&config).map_err(|e| {
+    let runtime = open(&config).map_err(|e| {
         err(format_args!("{command} failed: {e:#}"));
         1
     })?;
@@ -575,7 +583,9 @@ fn sync(args: &[String]) -> i32 {
         Ok(flags) => flags,
         Err(code) => return code,
     };
-    let runtime = match command_runtime("sync init", flags.text("project")) {
+    // The hook runs after every edit, mostly while a server holds the index.
+    let project = flags.text("project");
+    let runtime = match command_runtime("sync init", project, Runtime::new_beside_server) {
         Ok((runtime, _)) => runtime,
         Err(code) => return code,
     };
@@ -638,7 +648,8 @@ fn doctor(args: &[String]) -> i32 {
         Ok(flags) => flags,
         Err(code) => return code,
     };
-    let (runtime, project) = match command_runtime("doctor", flags.text("project")) {
+    let project = flags.text("project");
+    let (runtime, project) = match command_runtime("doctor", project, Runtime::new) {
         Ok(started) => started,
         Err(code) => return code,
     };
@@ -667,6 +678,7 @@ fn doctor(args: &[String]) -> i32 {
     } else {
         format!("degraded memory-only ({})", status.persist_reason)
     };
+    let unsaved_sessions = runtime.unsaved_sessions().map(str::to_string);
     let enabled = load_config("").is_ok_and(|c| c.lsp);
     let (ready, missing) = lsp::Manager::new(&project).available();
     let (tools, resources, prompts) = (
@@ -694,6 +706,7 @@ fn doctor(args: &[String]) -> i32 {
             "indexedFiles": files,
             "storagePersistent": status.persistent,
             "storageMode": storage,
+            "sessionsPersistent": unsaved_sessions.is_none(),
             "importCycles": cycles,
             "toolCount": tools,
             "resourceCount": resources,
@@ -714,6 +727,11 @@ fn doctor(args: &[String]) -> i32 {
     out(format_args!("  Runtime:            {platform}"));
     out(format_args!("  Project:            {project}"));
     out(format_args!("  Storage:            {storage}"));
+    if let Some(reason) = &unsaved_sessions {
+        out(format_args!(
+            "  Sessions:           NOT saved, kept in memory only ({reason})"
+        ));
+    }
     out(format_args!("  Git:                {git}"));
     out(format_args!(
         "  Indexed files:      {files} (import cycles: {cycles})"

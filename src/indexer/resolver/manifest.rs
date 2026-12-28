@@ -9,6 +9,7 @@ use regex::Regex;
 use crate::indexer::discover::is_skipped_dir;
 use crate::util;
 
+#[derive(Clone)]
 pub(super) struct GoModule {
     pub path: String,
     /// "" for the root, or a directory such as "services/api".

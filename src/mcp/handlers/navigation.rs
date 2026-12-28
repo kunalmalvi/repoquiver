@@ -3,20 +3,24 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use super::{short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
+use super::{limited_query, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
 use crate::contextpack;
 use crate::indexer::{
     format_duration, language_name, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions,
     RepoMapOptions, SearchOptions, SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE,
+    MAX_SYMBOL_QUERY_BYTES,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{cap_output, Runtime, ToolResult};
 use crate::model::Symbol;
-use crate::util::quote;
+use crate::util::{quote, take_bytes};
+
+/// The partly parsed files that `index_project` names.
+const MAX_PARTLY_PARSED_SHOWN: usize = 10;
 
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
-    ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
+    ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
 }
 
 /// The optional `scope` argument, checked to lie inside the project.
@@ -95,7 +99,13 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     args::require(args, &["query"]).map_err(ToolResult::error)?;
     let index = searchable(runtime)?;
     let scope = scope(runtime, args)?;
-    let query = args::string(args, "query", "");
+    let whole = args::string(args, "query", "");
+    let query = take_bytes(whole, MAX_SYMBOL_QUERY_BYTES);
+    let note = if query.len() < whole.len() {
+        format!("Note: the query is longer than any symbol name; only its first {MAX_SYMBOL_QUERY_BYTES} bytes were searched for.\n")
+    } else {
+        String::new()
+    };
     let include_body = args::flag(args, "include_body", false);
     let matches = index.find_symbols(&SymbolSearchOptions {
         query: query.to_string(),
@@ -107,11 +117,11 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         limit: args::bounded(args, "limit", 20, 1, 100),
     });
     if matches.is_empty() {
-        return Ok(ToolResult::text(format!("No symbol definitions found for {}. Try a shorter query, remove kind/language filters, or use search_codebase.", quote(query))));
+        return Ok(ToolResult::text(format!("{note}No symbol definitions found for {}. Try a shorter query, remove kind/language filters, or use search_codebase.", quote(query))));
     }
 
     let mut out = format!(
-        "Found {} symbol definition(s) for {}:\n",
+        "{note}Found {} symbol definition(s) for {}:\n",
         matches.len(),
         quote(query)
     );
@@ -143,7 +153,7 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     Ok(ToolResult::text(out))
 }
 
-/// `  - file:line [kind in caller -> target]: text`
+/// `  - file:line [kind in caller -> target, as alias, matched by name only]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -151,6 +161,12 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     }
     if !hit.target.is_empty() {
         let _ = write!(caller, " -> {}", hit.target);
+    }
+    if !hit.alias.is_empty() {
+        let _ = write!(caller, ", as {}", hit.alias);
+    }
+    if hit.by_name {
+        caller.push_str(", matched by name only");
     }
     let _ = writeln!(
         out,
@@ -205,7 +221,15 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         let _ = writeln!(out, "Note: {note}");
     }
     if !result.definitions.is_empty() {
-        let _ = writeln!(out, "\nDefinitions ({}):", result.definitions.len());
+        let (listed, total) = (result.definitions.len(), result.definitions_total);
+        let _ = if listed < total {
+            writeln!(
+                out,
+                "\nDefinitions (showing {listed} of {total}; pass scope or Type.name to narrow):"
+            )
+        } else {
+            writeln!(out, "\nDefinitions ({listed}):")
+        };
         for d in &result.definitions {
             let _ = writeln!(out, "  - {}:{}: {}", d.file_path, d.line, d.text);
         }
@@ -275,6 +299,26 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let _ = writeln!(out, "Impact analysis for {target}");
     let _ = writeln!(out, "Risk level: {}", report.risk_level.to_uppercase());
+    let undefined = report
+        .symbol_references
+        .as_ref()
+        .is_some_and(|refs| refs.definitions.is_empty());
+    if undefined {
+        let symbol = quote(&report.target_symbol);
+        let mut line = if report.symbol_missing {
+            format!("Symbol {symbol} was not found: the index has no definition or use of it.")
+        } else {
+            format!("No definition of {symbol} is indexed; its references are matched by name.")
+        };
+        if !report.similar_symbols.is_empty() {
+            let _ = write!(
+                line,
+                " Did you mean: {}?",
+                report.similar_symbols.join(", ")
+            );
+        }
+        let _ = writeln!(out, "{line}");
+    }
     let _ = writeln!(
         out,
         "Direct dependents: {} | Transitive dependents: {} | Affected tests: {}",
@@ -330,7 +374,8 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             let _ = writeln!(out, "  ... +{} more", transitive.len() - 25);
         }
     }
-    if let Some(refs) = &report.symbol_references {
+    let found = report.symbol_references.as_ref();
+    if let Some(refs) = found.filter(|_| !report.symbol_missing) {
         let _ = writeln!(
             out,
             "\nSymbol callers & references for {} ({} non-test, {} test):",
@@ -405,6 +450,12 @@ fn search(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let query = args::string(args, "query", "");
     let scope = scope(runtime, args)?;
     let regex = args::flag(args, "regex", false);
+    // A pattern cannot be shortened; its compiled size is limited instead.
+    let (_, shown, note) = if regex {
+        (query.into(), query.to_string(), String::new())
+    } else {
+        limited_query(query)
+    };
     let options = SearchOptions {
         query: query.to_string(),
         scope: scope.to_string(),
@@ -425,9 +476,13 @@ fn search(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         index.search(&options)
     };
     if results.is_empty() {
-        return Ok(ToolResult::text(format!("No results for {}. Try fewer or different words, adjust filters, or use semantic_search for concepts.", quote(query))));
+        return Ok(ToolResult::text(format!("{note}No results for {}. Try fewer or different words, adjust filters, or use semantic_search for concepts.", quote(&shown))));
     }
-    let title = format!("Found {} results for {}", results.len(), quote(query));
+    let title = format!(
+        "{note}Found {} results for {}",
+        results.len(),
+        quote(&shown)
+    );
     Ok(ToolResult::text(format_results(&title, &results)))
 }
 
@@ -472,10 +527,11 @@ fn task_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
     if task.is_empty() {
         context.task = anchor.to_string();
     }
+    let (_, _, note) = limited_query(task);
     // The budget already bounds the size; only cap pathological cases.
     Ok(ToolResult {
         text: cap_output(
-            contextpack::render(&context),
+            note + &contextpack::render(&context),
             contextpack::MAX_BUDGET * 5,
             "",
         ),
@@ -642,11 +698,32 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             result.failed
         );
     }
-    if result.truncated {
-        let _ = writeln!(out, "Warning: the project has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    if result.truncated && !target.is_empty() {
+        let _ = writeln!(out, "Warning: {target} alone has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    }
+    let note = index.truncation_note();
+    if !note.is_empty() {
+        let _ = writeln!(out, "{note}");
+    }
+    let partly = index.partly_parsed();
+    if !partly.is_empty() {
+        let shown = &partly[..partly.len().min(MAX_PARTLY_PARSED_SHOWN)];
+        let more = match partly.len() - shown.len() {
+            0 => String::new(),
+            more => format!(", +{more} more"),
+        };
+        let _ = writeln!(
+            out,
+            "Partly parsed (the parser ran out of time, so symbols may be missing): {}{more}",
+            shown.join(", ")
+        );
     }
     if !status.persistent {
-        let _ = writeln!(out, "Note: the on-disk index is unavailable ({}), so this index lasts for this session only.", status.persist_reason);
+        let _ = writeln!(
+            out,
+            "Note: the index is not saved to disk ({}), so it lasts for this session only.",
+            status.persist_reason
+        );
     }
     Ok(ToolResult::text(out))
 }

@@ -6,6 +6,7 @@
 
 mod cfamily;
 mod cmacros;
+mod component;
 mod csharp;
 mod declaration;
 mod ecmascript;
@@ -35,6 +36,7 @@ use crate::model::ParseResult;
 use crate::util::ext;
 use tree::{Builder, Source};
 
+pub use component::is_component;
 pub use testpath::is_test_path;
 
 /// How long the grammar may take on one file.
@@ -141,7 +143,8 @@ impl Lang {
 pub fn detect_language(path: &str) -> &'static str {
     match ext(path).to_lowercase().as_str() {
         ".go" => "go",
-        ".js" | ".jsx" | ".mjs" | ".cjs" => "js",
+        // A component's `lang="ts"` is only known once it is read.
+        ".js" | ".jsx" | ".mjs" | ".cjs" | ".vue" | ".svelte" => "js",
         ".ts" | ".tsx" | ".mts" | ".cts" => "ts",
         ".py" | ".pyi" => "py",
         ".rs" => "rs",
@@ -183,6 +186,9 @@ pub fn parse_source(path: &str, content: &[u8]) -> Option<ParseResult> {
         return None;
     }
     let text = String::from_utf8_lossy(content).replace("\r\n", "\n");
+    if is_component(path) {
+        return Some(component::parse(path, &text));
+    }
     Some(match Lang::for_path(path) {
         Some(lang) => parse_with_grammar(lang, path, &text),
         None => sql::parse(path, &text),
@@ -210,6 +216,11 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
             masked
         }
         Lang::Swift => swift::mask_selectors(text),
+        Lang::Python => {
+            let (masked, comments) = python::mask_comment_runs(text);
+            hidden = comments;
+            masked
+        }
         _ => Cow::Borrowed(text),
     };
     let mut out = Builder::new(path, language_name(path));
@@ -217,7 +228,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
         matches!(lang, Lang::C | Lang::Cpp | Lang::Java) && cmacros::pile_up(&buffer) > MAX_NESTING;
     if piles_up || nests_too_deep(&buffer) {
         out.result.parse_error = PARSE_ERROR.to_string();
-        return out.result;
+        return out.finish();
     }
     let deadline = Instant::now() + PARSE_TIMEOUT;
     let Some(tree) = tree::parse(lang, &buffer, &[], deadline) else {
@@ -230,7 +241,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
             out.clear_imports();
             cfamily::includes(&source, &[], &mut out);
         }
-        return out.result;
+        return out.finish();
     };
     let root = tree.root_node();
     if lang == Lang::Go && !golang::has_package(root) {
@@ -269,7 +280,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     }
     out.result.lexed = true;
     out.result.non_code = spans;
-    out.result
+    out.finish()
 }
 
 /// The symbols of one parsed tree.

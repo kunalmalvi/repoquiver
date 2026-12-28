@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Location {
+    /// Set by the parsers. The index leaves it empty: a symbol is in the file
+    /// named by [`FileSnapshot::path`].
     pub file: String,
     pub line: usize,
     pub column: usize,
@@ -50,6 +52,11 @@ pub struct ParseResult {
     /// Names that may be modules rather than symbols, such as `app.models`
     /// for `from app import models`.
     pub sub_imports: Vec<String>,
+    /// Those of `imports` and `sub_imports` that are only needed by a type
+    /// checker, such as `import type`.
+    pub type_imports: Vec<String>,
+    /// Modules whose exports are all passed on, as in `export * from './x'`.
+    pub star_exports: Vec<String>,
     /// `non_code` holds the positions of all comments and literal text.
     pub lexed: bool,
     /// Start and end byte offsets, in pairs, into the CRLF-normalized source.
@@ -78,8 +85,48 @@ pub struct FileSnapshot {
     /// Distinguishes "no local dependencies" from "not yet resolved".
     pub relationships_resolved: bool,
     pub sub_imports: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub type_imports: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub star_exports: Vec<String>,
+    /// The positions in `resolved_imports`, ascending, of those that cannot be
+    /// part of an import cycle.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub weak_imports: Vec<u32>,
+    /// The files behind `star_exports`, "" where unresolved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub star_sources: Vec<String>,
     pub lexed: bool,
     pub non_code: Vec<u32>,
     pub degraded: bool,
     pub parser_version: u32,
+}
+
+impl FileSnapshot {
+    /// Gives back what reading, parsing and decoding over-allocate, and drops
+    /// the path the parsers copy into every symbol. The index holds every file
+    /// for as long as the server runs.
+    pub(crate) fn compact(&mut self) {
+        for symbol in &mut self.symbols {
+            symbol.location.file = String::new();
+        }
+        fit(&mut self.imports);
+        fit(&mut self.exports);
+        fit(&mut self.symbols);
+        fit(&mut self.sub_imports);
+        fit(&mut self.non_code);
+        if self.content.capacity() - self.content.len() > self.content.len() / 8 {
+            // `shrink_to_fit` may leave the block in place.
+            self.content = self.content.as_str().to_owned();
+        }
+    }
+}
+
+/// Moves the items to a buffer of their size when much of this one is unused.
+fn fit<T>(items: &mut Vec<T>) {
+    if items.capacity() - items.len() > items.len() / 8 {
+        let mut exact = Vec::with_capacity(items.len());
+        exact.append(items);
+        *items = exact;
+    }
 }

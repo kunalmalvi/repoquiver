@@ -244,11 +244,11 @@ impl EventLoop {
                     && is_indexable(entry.path())
                     && !is_editor_temp_file(entry.path())
                 {
-                    self.pending.insert(entry.into_path(), Change::Created);
+                    note(&mut self.pending, entry.into_path(), Change::Created);
                 }
             }
         }
-        self.pending.insert(path.to_path_buf(), change);
+        note(&mut self.pending, path.to_path_buf(), change);
         true
     }
 
@@ -314,12 +314,22 @@ fn change_of(event: &Event) -> Option<(&Path, Change)> {
     Some((path, change))
 }
 
+/// Adds a change to those waiting. A later write does not hide that something
+/// was created or removed under this name.
+fn note(pending: &mut BTreeMap<PathBuf, Change>, path: PathBuf, change: Change) {
+    let kept = pending.entry(path).or_insert(change);
+    if change != Change::Written {
+        *kept = change;
+    }
+}
+
 fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
     let mut changed = Vec::new();
     let mut removed = Vec::new();
+    let mut replaced = Vec::new();
     // What is on disk decides: macOS reports a creation and a removal of the
     // same path in either order.
-    for path in batch.keys() {
+    for (path, change) in batch {
         match path.symlink_metadata() {
             Err(error) => {
                 if error.kind() == ErrorKind::NotFound {
@@ -333,7 +343,17 @@ fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
                 if info.is_file() && is_indexable(path) {
                     changed.push(path);
                 }
+                // Something else may have had this name before: what was
+                // indexed below it has to be looked for.
+                if *change != Change::Written {
+                    replaced.push(path);
+                }
             }
+        }
+    }
+    if !replaced.is_empty() {
+        if let Err(error) = indexer.prune(&replaced) {
+            log_warn!("failed to remove replaced paths from index: {error}");
         }
     }
     if !removed.is_empty() {
@@ -445,6 +465,8 @@ fn is_indexable(path: &Path) -> bool {
             | ".cjs"
             | ".mts"
             | ".cts"
+            | ".vue"
+            | ".svelte"
             | ".py"
             | ".rs"
             | ".java"
@@ -575,6 +597,64 @@ mod tests {
         wait_for("a removed directory", || {
             !indexed(&indexer, "lib/sub/a.go") && !indexed(&indexer, "lib/sub/b.go")
         });
+    }
+
+    #[test]
+    fn a_directory_name_that_is_reused_keeps_nothing_of_the_old_one() {
+        let (root, indexer) = project(&[("pkg/a.py", "def moved():\n    pass\n")]);
+        let _watcher = started(root.path(), &indexer);
+        let at = |name: &str| root.path().join(name);
+
+        // `mv pkg pkg_old; mkdir pkg`
+        fs::rename(at("pkg"), at("pkg_old")).expect("rename");
+        fs::create_dir(at("pkg")).expect("mkdir");
+        wait_for("the old directory to be emptied", || {
+            indexed(&indexer, "pkg_old/a.py") && !indexed(&indexer, "pkg/a.py")
+        });
+        write(root.path(), "pkg/b.py", "def new():\n    pass\n");
+        wait_for("a file in the new directory", || {
+            indexed(&indexer, "pkg/b.py")
+        });
+
+        // A file takes the directory's name.
+        fs::rename(at("pkg"), at("pkg_new")).expect("rename");
+        fs::write(at("pkg"), "not a directory\n").expect("write");
+        wait_for("the directory that became a file", || {
+            indexed(&indexer, "pkg_new/b.py") && !indexed(&indexer, "pkg/b.py")
+        });
+    }
+
+    /// FSEvents may report only that the name exists again.
+    #[test]
+    fn a_created_event_alone_drops_what_was_below_the_name() {
+        let (root, indexer) = project(&[
+            ("pkg/a.py", "x = 1\n"),
+            ("pkg/sub/b.py", "x = 2\n"),
+            ("pkg/kept.py", "x = 3\n"),
+            ("pkg.py", "x = 4\n"),
+        ]);
+        let watcher = FileWatcher::new(indexer.clone()).expect("watcher");
+        fs::remove_file(root.path().join("pkg/a.py")).expect("remove");
+        fs::remove_dir_all(root.path().join("pkg/sub")).expect("remove");
+        watcher.on_change(
+            &Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.path().join("pkg")),
+        );
+        assert!(!indexed(&indexer, "pkg/a.py"));
+        assert!(!indexed(&indexer, "pkg/sub/b.py"));
+        assert!(indexed(&indexer, "pkg/kept.py"));
+        assert!(indexed(&indexer, "pkg.py"));
+    }
+
+    #[test]
+    fn a_later_write_keeps_that_a_name_was_created_or_removed() {
+        let mut pending = BTreeMap::new();
+        let path = PathBuf::from("pkg");
+        note(&mut pending, path.clone(), Change::Removed);
+        note(&mut pending, path.clone(), Change::Written);
+        assert_eq!(pending[&path], Change::Removed);
+        note(&mut pending, path.clone(), Change::Created);
+        note(&mut pending, path.clone(), Change::Written);
+        assert_eq!(pending[&path], Change::Created);
     }
 
     #[test]

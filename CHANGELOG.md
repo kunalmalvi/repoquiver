@@ -4,10 +4,44 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.2.0] - 2026-12-28
+
+### Added
+- One-command install of a release binary, with SHA-256 verification: `get.sh` (Linux, macOS) and `get.ps1` (Windows).
+- The `<script>` blocks of `.vue` and `.svelte` files are indexed, including their imports.
+- `find_symbol` finds C typedef names, `#define` macros and Go interface methods.
+- `find_references` follows aliased imports and exports in JavaScript, TypeScript and Python.
+- `review_changes` reviews new files that git does not track yet, and reports removed or renamed functions and exports with the code that still names them.
+- `review_changes` and `sync_after_edit` report imports broken by deleting or renaming a file.
 
 ### Fixed
-- Files named `tests.rs` or `tests.py` were not counted as tests, so `analyze_impact` left them out of the affected tests.
+- Impact analysis missed dependents: npm, pnpm and yarn workspace packages; `use` of another Cargo workspace crate; Java wildcard imports and same-package classes; Go files of one package; C and C++ implementation files.
+- Type-only TypeScript imports, `if TYPE_CHECKING:` imports and Python package re-exports were reported as circular imports.
+- Barrel files and `__init__.py` re-exports showed no exports.
+- `find_references` and `analyze_impact` listed other types' methods as uses of `Type.method`. Uses whose type cannot be told are marked "matched by name only".
+- `analyze_impact` reported "low risk" for a symbol that does not exist.
+- Hard-coded passwords shorter than 16 characters, several injection patterns and multi-line empty `catch` blocks were missed; returned Go resources and non-security hashes were flagged.
+- `review_changes` marked untouched neighbouring functions as modified, and showed the base branch's new files as deleted.
+- Renamed files appeared twice in hotspots and as added plus deleted in commits.
+- `init` could delete text between RepoQuiver markers quoted in a code block, corrupted UTF-16 rule files and dropped your additions to its server entry.
+- A session over 64 MiB could not be read again. An index too large to load was still saved.
+- The server did not start when it could not create `.repoquiver`.
+- With `--refresh-interval off`, renaming a directory could leave its old files in the index.
+- Large Python comment blocks made later symbols disappear.
+- `notifications/cancelled` was ignored, and one slow call blocked all others.
+
+### Security
+- Hard-coded secrets are redacted in symbol signatures and doc comments, such as in the repository map.
+- `review_changes`, searches with very long queries and `find_references` on very common names could run out of memory.
+
+### Performance
+- On 9,000 files: peak memory after queries fell from about 1,030 MB to 600 MB, the CPU cost of one edit from 7.3 s to 0.44 s, a restart from 0.8 s to 0.6 s and the first index from 8.4 s to 6.4 s. Some reference and context queries are 5 to 30 ms slower.
+- `repoquiver sync` no longer parses the whole project again while a server is running.
+
+### Changed
+- Existing indexes are parsed again once.
+- Running `init` again keeps `--lsp` and `--tools core` in an existing entry.
+- Replies can arrive in a different order from requests, and say when a result was cut short or the project has more than 50,000 source files.
 
 ## [2.1.0] - 2026-12-28
 

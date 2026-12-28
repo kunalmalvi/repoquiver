@@ -13,11 +13,10 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::discover::{detect_language, discover_files, excluded, linked_parent};
-use super::{
-    format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILES, MAX_FILE_SIZE,
-};
+use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILE_SIZE};
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, Symbol};
+use crate::smartsearch::redact_secrets;
 use crate::{log_debug, log_info, log_warn, parser, util};
 
 /// A file modified this recently is re-read even when its size and mtime
@@ -25,7 +24,7 @@ use crate::{log_debug, log_info, log_warn, parser, util};
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 4;
+const PARSER_VERSION: u32 = 5;
 
 /// What happened to one file.
 enum Outcome {
@@ -41,13 +40,15 @@ enum Outcome {
 
 impl Indexer {
     /// Scans the project, or one directory inside it, and persists any changes
-    /// immediately. An empty target means the whole project.
+    /// immediately. An empty target means the whole project. When they cannot
+    /// be saved the index in memory is current all the same, and
+    /// [`Indexer::status`] says why it is not persistent.
     pub fn index(&self, target: &str) -> Result<IndexResult> {
         let _guard = lock(&self.store.index_lock);
         let result = self.scan_locked(target)?;
-        self.store
-            .persist()
-            .map_err(|e| anyhow!("index updated in memory but could not be saved: {e}"))?;
+        if let Err(error) = self.store.persist() {
+            log_warn!("failed to save index: {error:#}");
+        }
         Ok(result)
     }
 
@@ -83,7 +84,16 @@ impl Indexer {
         let started = Instant::now();
         let started_at = Local::now();
         let (dir, prefix) = self.resolve_dir(target)?;
-        let (files, truncated) = discover_files(&self.root, &dir)
+        let pinned = {
+            let mut pinned = lock(&self.pinned);
+            // A directory asked for by name stays indexed, over the cap too.
+            if !prefix.is_empty() {
+                pinned.retain(|dir| *dir != prefix);
+                pinned.insert(0, prefix.clone());
+            }
+            pinned.clone()
+        };
+        let (files, over_cap) = discover_files(&self.root, &dir, &pinned, self.max_files)
             .map_err(|e| anyhow!("failed to list project files: {e}"))?;
 
         let mut graph = self.store.current().graph.clone();
@@ -100,7 +110,7 @@ impl Indexer {
         };
 
         let mut result = IndexResult {
-            truncated,
+            truncated: over_cap.is_some(),
             ..IndexResult::default()
         };
         let previous: Vec<String> = graph.files().iter().map(|f| f.path.clone()).collect();
@@ -156,9 +166,13 @@ impl Indexer {
             let mut state = lock(&self.scan_state);
             state.scanned = true;
             state.last = Some((started, started_at));
+            state.over_cap = over_cap;
         }
-        if truncated {
-            log_warn!("project has more than {MAX_FILES} indexable files; only the first {MAX_FILES} are indexed");
+        if let Some(found) = over_cap {
+            log_warn!(
+                "found {found} indexable files, of which only {} are indexed",
+                self.max_files
+            );
         }
         result.duration = started.elapsed();
         if result.changed() {
@@ -183,7 +197,7 @@ impl Indexer {
             None => resolve(),
         };
         drop(files);
-        graph.set_resolved(&resolved);
+        graph.set_resolved(resolved);
         self.store.replace(graph);
     }
 
@@ -230,6 +244,43 @@ impl Indexer {
         }
         if !errors.is_empty() {
             bail!("{}", errors.join("\n"));
+        }
+        Ok(())
+    }
+
+    /// Drops the indexed files below `paths` that are no longer there. A
+    /// directory that was renamed away leaves them behind when something else
+    /// has taken its name, as after `mv pkg old; mkdir pkg`.
+    pub fn prune<P: AsRef<Path>>(&self, paths: &[P]) -> Result<()> {
+        let _guard = lock(&self.store.index_lock);
+        self.ensure_open()?;
+        let snapshot = self.store.snapshot();
+        let dirs = Mutex::new(HashMap::new());
+        let mut gone = Vec::new();
+        for path in paths {
+            let Ok(rel) = self.resolve_path(&path.as_ref().to_string_lossy()) else {
+                continue;
+            };
+            let prefix = match rel.as_str() {
+                "." => String::new(),
+                rel => format!("{rel}/"),
+            };
+            // The files are in path order, so those below `rel` are together.
+            let start = snapshot.files.partition_point(|file| file.path < prefix);
+            let below = snapshot.files[start..]
+                .iter()
+                .take_while(|file| file.path.starts_with(&prefix));
+            gone.extend(below.filter(|file| {
+                linked_parent(&self.root, &file.path, Some(&dirs))
+                    || !fs::symlink_metadata(self.root.join(&file.path)).is_ok_and(|m| m.is_file())
+            }));
+        }
+        if !gone.is_empty() {
+            let mut graph = self.store.current().graph.clone();
+            for file in gone {
+                graph.remove(&file.path);
+            }
+            self.install_locked(graph);
         }
         Ok(())
     }
@@ -388,10 +439,15 @@ impl Indexer {
             if !parsed.parse_error.is_empty() {
                 log_debug!("partial parse of {rel}: {}", parsed.parse_error);
             }
+            if parser::is_component(rel) {
+                file.language = parsed.language;
+            }
             file.imports = parsed.imports;
             file.exports = parsed.exports;
-            file.symbols = convert_symbols(rel, parsed.symbols);
+            file.symbols = convert_symbols(parsed.symbols);
             file.sub_imports = parsed.sub_imports;
+            file.type_imports = parsed.type_imports;
+            file.star_exports = parsed.star_exports;
             file.lexed = parsed.lexed;
             file.non_code = parsed.non_code;
             file.degraded = parsed.degraded;
@@ -399,6 +455,7 @@ impl Indexer {
                 lock(&self.retried).insert(rel.to_string());
             }
         }
+        file.compact();
         if previous.is_some() {
             Outcome::Updated(Box::new(file))
         } else {
@@ -448,18 +505,24 @@ fn decode(bytes: Vec<u8>) -> String {
     })
 }
 
-fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
+/// Signatures and docs are shown apart from their files, in maps, briefs, and
+/// symbol lists, so their secrets are masked as they are indexed.
+pub(super) fn convert_symbols(symbols: Vec<Symbol>) -> Vec<Symbol> {
     symbols
         .into_iter()
         .map(|mut symbol| {
-            symbol.location.file = rel.to_string();
             symbol.location.end_line = symbol.location.end_line.max(symbol.location.line);
+            for text in [&mut symbol.signature, &mut symbol.doc] {
+                if let Some(redacted) = redact_secrets(text) {
+                    *text = redacted;
+                }
+            }
             symbol
         })
         .collect()
 }
 
-fn is_binary(content: &[u8]) -> bool {
+pub(crate) fn is_binary(content: &[u8]) -> bool {
     content[..content.len().min(8000)].contains(&0)
 }
 

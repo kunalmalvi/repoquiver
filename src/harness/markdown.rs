@@ -77,23 +77,157 @@ struct Block {
     end: usize,
 }
 
-/// Finds the managed blocks. A marker counts only when it is alone on its line,
-/// so prose that mentions one is left alone. A marker without its partner is an
-/// error, because guessing where the block ends could delete text.
-fn marker_blocks(content: &[u8]) -> Result<Vec<Block>, String> {
+/// The managed blocks of a file, and where text appended to it would go wrong.
+struct Document {
+    blocks: Vec<Block>,
+    /// The offset of the line opening a code block that is never closed.
+    open_fence: Option<usize>,
+}
+
+/// An open fenced code block.
+struct Fence {
+    mark: u8,
+    length: usize,
+    /// The column of the list item the fence opened in, or 0.
+    column: usize,
+    /// Offset of the opening line.
+    start: usize,
+}
+
+/// The columns of white space a line starts with, and the text after them.
+fn indented(line: &[u8]) -> (usize, &[u8]) {
+    let mut column = 0;
+    for (at, &c) in line.iter().enumerate() {
+        match c {
+            b' ' => column += 1,
+            b'\t' => column += 4 - column % 4,
+            _ => return (column, &line[at..]),
+        }
+    }
+    (column, &[])
+}
+
+/// The length of the list marker, with its space, that a line starts with.
+fn list_marker(text: &[u8]) -> usize {
+    let digits = text.iter().take_while(|c| c.is_ascii_digit()).count();
+    let mark = match text.get(digits) {
+        Some(b'-' | b'*' | b'+') if digits == 0 => 1,
+        Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+        _ => return 0,
+    };
+    let spaces = text[mark..].iter().take_while(|&&c| c == b' ').count();
+    if spaces == 0 {
+        0
+    } else {
+        mark + spaces
+    }
+}
+
+/// The fence a line opens, as CommonMark defines it.
+fn opening_fence(line: &[u8], start: usize) -> Option<Fence> {
+    let (indent, mut text) = indented(line);
+    if indent > 3 {
+        return None;
+    }
+    let mut column = 0;
+    loop {
+        let skip = list_marker(text);
+        if skip == 0 {
+            break;
+        }
+        column = if column == 0 { indent } else { column } + skip;
+        text = &text[skip..];
+    }
+    let mark = *text.first().filter(|&&c| c == b'`' || c == b'~')?;
+    let length = text.iter().take_while(|&&c| c == mark).count();
+    if length < 3 || (mark == b'`' && text[length..].contains(&b'`')) {
+        return None;
+    }
+    Some(Fence {
+        mark,
+        length,
+        column,
+        start,
+    })
+}
+
+impl Fence {
+    fn is_closed_by(&self, line: &[u8]) -> bool {
+        let (indent, text) = indented(line);
+        let text = trim_space(text);
+        indent < self.column + 4
+            && text.len() >= self.length
+            && text.iter().all(|&c| c == self.mark)
+    }
+}
+
+fn closes_comment(line: &[u8]) -> bool {
+    let mut ends = line.iter().enumerate().filter(|&(_, &c)| c == b'>');
+    ends.any(|(at, _)| line[..at].ends_with(b"--"))
+}
+
+/// Whether the text between two markers is a rule exactly as RepoQuiver wrote it.
+fn is_generated_block(block: &[u8]) -> bool {
+    let text = normalize_text(block);
+    [AUTONOMOUS_RULES, WORKBENCH_RULES]
+        .into_iter()
+        .any(|rules| text == normalize_text(marked(rules).as_bytes()))
+}
+
+/// Finds the managed blocks. A marker counts only when it is alone on its line
+/// and not in a code block, so prose and examples that show one are left alone.
+/// A marker without its partner is an error, because guessing where the block
+/// ends could delete text.
+fn scan(content: &[u8]) -> Result<Document, String> {
     let mut blocks = Vec::new();
     let mut offset = 0;
     let mut open: Option<(usize, usize)> = None; // offset and line number
+    let mut fence: Option<Fence> = None;
+    let mut in_comment = false;
+    // A block of ours inside a fence, kept in case the fence is never closed.
+    let mut fenced_start = None;
+    let mut fenced = Vec::new();
     for (number, line) in content.split_inclusive(|&c| c == b'\n').enumerate() {
-        let marker = trim_space(line.strip_prefix("\u{feff}".as_bytes()).unwrap_or(line));
-        if marker == MARKER_START.as_bytes() {
+        let text = line.strip_prefix("\u{feff}".as_bytes()).unwrap_or(line);
+        let marker = trim_space(text);
+        let (indent, rest) = indented(text);
+        // A fence in a list item ends with the item.
+        if fence
+            .as_ref()
+            .is_some_and(|f| indent < f.column && !marker.is_empty())
+        {
+            fence = None;
+            fenced_start = None;
+            fenced.clear();
+        }
+        if let Some(current) = &fence {
+            if current.is_closed_by(text) {
+                fence = None;
+                fenced_start = None;
+                fenced.clear();
+            } else if marker == MARKER_START.as_bytes() {
+                fenced_start = Some(offset);
+            } else if marker == MARKER_END.as_bytes() {
+                if let Some(start) = fenced_start.take() {
+                    fenced.push(Block {
+                        start,
+                        end: offset + line.len(),
+                    });
+                }
+            }
+            offset += line.len();
+            continue;
+        }
+        let is_code = indent > 3;
+        if !is_code && marker == MARKER_START.as_bytes() {
             if let Some((_, start_line)) = open {
                 return Err(format!(
                     "line {start_line}: {MARKER_START} has no end marker"
                 ));
             }
             open = Some((offset, number + 1));
-        } else if marker == MARKER_END.as_bytes() {
+            in_comment = false;
+        } else if !is_code && marker == MARKER_END.as_bytes() {
             let Some((start, _)) = open.take() else {
                 return Err(format!(
                     "line {}: {MARKER_END} has no start marker",
@@ -104,6 +238,13 @@ fn marker_blocks(content: &[u8]) -> Result<Vec<Block>, String> {
                 start,
                 end: offset + line.len(),
             });
+            in_comment = false;
+        } else if in_comment {
+            in_comment = !closes_comment(line);
+        } else if !is_code && rest.starts_with(b"<!--") {
+            in_comment = !closes_comment(rest);
+        } else {
+            fence = opening_fence(text, offset);
         }
         offset += line.len();
     }
@@ -112,7 +253,45 @@ fn marker_blocks(content: &[u8]) -> Result<Vec<Block>, String> {
             "line {start_line}: {MARKER_START} has no end marker"
         ));
     }
-    Ok(blocks)
+    let open_fence = fence.filter(|f| f.column == 0).map(|f| f.start);
+    if open_fence.is_some() {
+        // Earlier versions appended inside such a block; that text is ours.
+        blocks.extend(
+            fenced
+                .into_iter()
+                .filter(|b| is_generated_block(&content[b.start..b.end])),
+        );
+    }
+    Ok(Document { blocks, open_fence })
+}
+
+fn marker_blocks(content: &[u8]) -> Result<Vec<Block>, String> {
+    scan(content).map(|document| document.blocks)
+}
+
+/// The encoding of a file that UTF-8 text cannot be added to.
+fn foreign_encoding(content: &[u8]) -> Option<&'static str> {
+    match content {
+        [0xff, 0xfe, 0, 0, ..] | [0, 0, 0xfe, 0xff, ..] => Some("UTF-32"),
+        [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => Some("UTF-16"),
+        _ if content.contains(&0) => Some("UTF-16 or binary (it contains NUL bytes)"),
+        _ => None,
+    }
+}
+
+/// Removes the blank lines a text starts with, keeping the indentation of the
+/// first line that has text, which in Markdown can make it a code block.
+fn trim_blank_lines(text: &[u8]) -> &[u8] {
+    let first = text.len() - trim_start(text, BLANK).len();
+    let line = text[..first]
+        .iter()
+        .rposition(|&c| c == b'\n')
+        .map_or(0, |at| at + 1);
+    if first == text.len() {
+        &[]
+    } else {
+        &text[line..]
+    }
 }
 
 pub(super) fn marked(body: &str) -> String {
@@ -121,11 +300,17 @@ pub(super) fn marked(body: &str) -> String {
 
 /// Replaces the first managed block, or appends one.
 pub(super) fn merge_marked(existing: &[u8], incoming: &str) -> Result<Vec<u8>, String> {
-    let blocks = marker_blocks(existing)?;
+    if let Some(encoding) = foreign_encoding(existing) {
+        return Err(format!(
+            "the file is {encoding}, and adding UTF-8 text would corrupt it; \
+             save it as UTF-8 and run init again"
+        ));
+    }
+    let document = scan(existing)?;
     let block = incoming.trim().as_bytes();
-    if let Some(first) = blocks.first() {
+    if let Some(first) = document.blocks.first() {
         let before = trim_end(&existing[..first.start], BLANK);
-        let after = trim_start(&existing[first.end..], BLANK);
+        let after = trim_blank_lines(&existing[first.end..]);
         let parts: Vec<&[u8]> = [before, block, after]
             .into_iter()
             .filter(|p| !p.is_empty())
@@ -135,6 +320,19 @@ pub(super) fn merge_marked(existing: &[u8], incoming: &str) -> Result<Vec<u8>, S
         out.push(b'\n');
         return Ok(out);
     }
+    // Appended after a code block that is never closed, the rules would be
+    // part of it, so they go before it.
+    if let Some(at) = document.open_fence {
+        let before = trim_end(&existing[..at], BLANK);
+        let mut out = before.to_vec();
+        if !out.is_empty() {
+            out.extend_from_slice(b"\n\n");
+        }
+        out.extend_from_slice(block);
+        out.extend_from_slice(b"\n\n");
+        out.extend_from_slice(&existing[at..]);
+        return Ok(out);
+    }
     let trimmed = trim_end(existing, BLANK);
     if trimmed.is_empty() {
         return Ok(incoming.as_bytes().to_vec());
@@ -142,8 +340,39 @@ pub(super) fn merge_marked(existing: &[u8], incoming: &str) -> Result<Vec<u8>, S
     Ok([trimmed, b"\n\n", block, b"\n"].concat())
 }
 
+/// Removes from a UTF-16 or binary file the block an earlier version appended to
+/// it as UTF-8, restoring what was there. Nothing else in such a file is edited.
+fn strip_foreign(existing: &[u8], encoding: &str) -> Result<Stripped, String> {
+    let appended = marker_blocks(existing)?
+        .into_iter()
+        .find(|block| block.end == existing.len() && existing[..block.start].ends_with(b"\n\n"));
+    if let Some(block) = appended {
+        let mut rest = existing[..block.start - 2].to_vec();
+        // Appending trimmed the last byte of a big-endian newline.
+        if rest.starts_with(&[0xfe, 0xff]) && rest.len() % 2 == 1 {
+            rest.push(b'\n');
+        }
+        return Ok(Stripped::Changed(rest));
+    }
+    // ASCII text in UTF-16 or UTF-32 is readable once the zero bytes are gone.
+    let ascii: Vec<u8> = existing
+        .iter()
+        .copied()
+        .filter(|&c| !matches!(c, 0 | 0xfe | 0xff))
+        .collect();
+    if marker_blocks(&ascii).map_or(true, |blocks| !blocks.is_empty()) {
+        return Err(format!(
+            "the file is {encoding}; save it as UTF-8 and run uninstall again"
+        ));
+    }
+    Ok(Stripped::Unchanged)
+}
+
 /// Removes every managed block.
 pub(super) fn strip_marked(existing: &[u8]) -> Result<Stripped, String> {
+    if let Some(encoding) = foreign_encoding(existing) {
+        return strip_foreign(existing, encoding);
+    }
     let blocks = marker_blocks(existing)?;
     if blocks.is_empty() {
         return Ok(Stripped::Unchanged);
@@ -153,14 +382,14 @@ pub(super) fn strip_marked(existing: &[u8]) -> Result<Stripped, String> {
     for block in blocks {
         let mut segment = trim_end(&existing[previous..block.start], BLANK);
         if previous > 0 {
-            segment = trim_start(segment, BLANK);
+            segment = trim_blank_lines(segment);
         }
         if !segment.is_empty() {
             parts.push(segment);
         }
         previous = block.end;
     }
-    let after = trim_start(&existing[previous..], BLANK);
+    let after = trim_blank_lines(&existing[previous..]);
     if !after.is_empty() {
         parts.push(trim_end(after, b"\r\n"));
     }

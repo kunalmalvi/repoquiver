@@ -9,38 +9,83 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::navigation::label;
-use super::{git_unavailable, truncate};
-use crate::git::FileDiffHunks;
+use super::{describe_removed, git_unavailable, truncate};
+use crate::git::{FileDiffHunks, GitAnalyzer};
 use crate::indexer::{
-    symbols_touching_lines, ImpactOptions, Indexer, ReferenceOptions, ReferenceResult,
+    parse_version, symbols_touching_lines, BrokenImport, ImpactOptions, Indexer, ReferenceOptions,
+    ReferenceResult, RemovedSymbol,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
 use crate::model::{FileSnapshot, Symbol};
+use crate::parser::{detect_language, is_test_path};
 
 /// How long language servers have, all together, to report callers.
 const REFERENCE_DEADLINE: Duration = Duration::from_secs(30);
 /// The changed symbols listed, and checked for callers, in each file.
 const SYMBOLS_PER_FILE: usize = 12;
+/// The changed symbols whose callers one review looks up. Each lookup reads
+/// every file that names the symbol.
+const MAX_CALLER_LOOKUPS: usize = 300;
+/// The lookups given to language servers at once: all of their matches are
+/// held until the servers answer.
+const LOOKUPS_AT_ONCE: usize = 32;
 
 /// One file of the diff as the index sees it.
 struct Changed<'a> {
     hunk: &'a FileDiffHunks,
     /// Absent for a deleted or unindexed file.
     file: Option<Arc<FileSnapshot>>,
+    /// The old version, where the change removed lines or the file.
+    before: Option<FileSnapshot>,
 }
 
 impl Changed<'_> {
+    /// The symbols with added or changed lines, and those lines were removed
+    /// from.
     fn touched(&self) -> Vec<&Symbol> {
-        self.file.as_deref().map_or_else(Vec::new, |file| {
-            symbols_touching_lines(file, &self.hunk.ranges)
-        })
+        let Some(file) = self.file.as_deref() else {
+            return Vec::new();
+        };
+        let changed = symbols_touching_lines(file, &self.hunk.ranges);
+        let shrunk: HashSet<String> = self.before.as_ref().map_or_else(HashSet::new, |before| {
+            symbols_touching_lines(before, &self.hunk.removed)
+                .into_iter()
+                .map(Symbol::qualified_name)
+                .collect()
+        });
+        file.symbols
+            .iter()
+            .filter(|&symbol| {
+                changed.iter().any(|&c| std::ptr::eq(c, symbol))
+                    || shrunk.contains(&symbol.qualified_name())
+            })
+            .collect()
+    }
+
+    /// The definitions the change took away, and who still names them.
+    fn removed(&self, index: &Indexer, broken: &[BrokenImport]) -> Vec<RemovedSymbol> {
+        let Some(before) = &self.before else {
+            return Vec::new();
+        };
+        // Judged by the files on disk, which must show the change too.
+        let now = self.file.as_deref();
+        let present = match self.hunk.status.as_str() {
+            "deleted" => index.get_file_info(&before.path).is_none(),
+            _ => now.is_some(),
+        };
+        if !present {
+            return Vec::new();
+        }
+        let importers: Vec<&str> = broken.iter().map(|b| b.importer.as_str()).collect();
+        index.removed_symbols(before, now, &self.hunk.removed, &importers)
     }
 
     /// Whether a finding on `line` is about changed code.
     fn is_changed_line(&self, line: usize) -> bool {
         self.hunk.status == "added"
-            || self.hunk.ranges.is_empty()
+            // Nothing to go by, as for a pure rename.
+            || self.hunk.additions + self.hunk.deletions == 0
             || self
                 .hunk
                 .ranges
@@ -49,11 +94,26 @@ impl Changed<'_> {
     }
 }
 
-/// Callers of every listed exported symbol, in listing order. Language servers
-/// are asked in one batch so that they share a deadline.
-fn callers(index: &Indexer, changed: &[Changed], type_aware: bool) -> Vec<ReferenceResult> {
+/// The old version of a file the change removed lines from, moved or deleted.
+fn old_version(git: &GitAnalyzer, base: &str, hunk: &FileDiffHunks) -> Option<FileSnapshot> {
+    let unchanged = hunk.removed.is_empty() && !matches!(&*hunk.status, "deleted" | "renamed");
+    if hunk.status == "added" || unchanged || detect_language(&hunk.old_path).is_empty() {
+        return None;
+    }
+    let content = git.get_file_at(base, &hunk.old_path).ok()?;
+    parse_version(&hunk.old_path, &content)
+}
+
+/// Callers of the listed exported symbols, in listing order, up to
+/// [`MAX_CALLER_LOOKUPS`], and how many symbols there were. Language servers
+/// are asked in batches that share a deadline.
+fn callers(
+    index: &Indexer,
+    changed: &[Changed],
+    type_aware: bool,
+) -> (Vec<ReferenceResult>, usize) {
     let deadline = Some(Instant::now() + REFERENCE_DEADLINE);
-    let requests: Vec<ReferenceOptions> = changed
+    let mut requests: Vec<ReferenceOptions> = changed
         .iter()
         .flat_map(|change| {
             let path = change.file.as_ref().map(|f| f.path.clone());
@@ -72,12 +132,18 @@ fn callers(index: &Indexer, changed: &[Changed], type_aware: bool) -> Vec<Refere
                 })
         })
         .collect();
-    if type_aware {
-        index.find_references_batch(&requests)
+    let wanted = requests.len();
+    requests.truncate(MAX_CALLER_LOOKUPS);
+    let found = if type_aware {
+        requests
+            .chunks(LOOKUPS_AT_ONCE)
+            .flat_map(|some| index.find_references_batch(some))
+            .collect()
     } else {
         // One at a time, so that only one symbol's matches are held at once.
         requests.iter().map(|r| index.find_references(r)).collect()
-    }
+    };
+    (found, wanted)
 }
 
 pub(crate) fn review_changes(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -94,9 +160,10 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let to = args::string(args, "to", "");
     let include_analysis = args::flag(args, "include_analysis", true);
 
-    let hunks = git
-        .get_changed_hunks(from, to)
+    let changes = git
+        .get_changes(from, to)
         .map_err(|e| ToolResult::error(format!("Failed to inspect changes: {e:#}")))?;
+    let hunks = &changes.files;
     if hunks.is_empty() {
         return Ok(ToolResult::text(
             "No diff changes found for the requested range.",
@@ -116,10 +183,17 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             file: (hunk.status != "deleted")
                 .then(|| index.get_file_info(&hunk.path))
                 .flatten(),
+            before: old_version(git, &changes.base, hunk),
         })
         .collect();
+    let gone: Vec<FileSnapshot> = changed
+        .iter()
+        .filter(|c| matches!(&*c.hunk.status, "deleted" | "renamed"))
+        .filter_map(|c| c.before.clone())
+        .collect();
+    let broken = index.broken_imports(&gone);
     let changed_paths: HashSet<&str> = hunks.iter().map(|h| h.path.as_str()).collect();
-    let references = callers(index, &changed, runtime.servers.is_some());
+    let (references, exported) = callers(index, &changed, runtime.servers.is_some());
 
     let mut out = format!("# Change Review ({range})\n\n");
     let _ = writeln!(
@@ -144,14 +218,25 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     if !engines.is_empty() {
         let _ = writeln!(out, "Type-aware results from {}.", engines.join(", "));
     }
-    for note in notes {
+    for note in notes
+        .into_iter()
+        .chain(changes.notes.iter().map(String::as_str))
+    {
         let _ = writeln!(out, "Note: {note}");
+    }
+    if references.len() < exported {
+        let _ = writeln!(
+            out,
+            "Note: report truncated: callers were checked for only the first {} of {exported} changed exported symbols; use find_references for the others.",
+            references.len()
+        );
     }
 
     let mut references = references.iter();
     let mut affected_tests: BTreeSet<String> = BTreeSet::new();
     let mut dependents: BTreeSet<String> = BTreeSet::new();
     let mut findings = Vec::new();
+    let mut breakage = Vec::new();
     out.push_str("\n## Modified Files & Symbols\n");
     for change in &changed {
         let hunk = change.hunk;
@@ -160,10 +245,11 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             "\n- {} [{}, +{}/-{}]",
             hunk.path, hunk.status, hunk.additions, hunk.deletions
         );
-        let Some(file) = &change.file else {
-            continue;
-        };
-
+        let lost: Vec<BrokenImport> = broken
+            .iter()
+            .filter(|b| b.target == hunk.old_path)
+            .cloned()
+            .collect();
         let touched = change.touched();
         if !touched.is_empty() {
             out.push_str("  Modified symbols:\n");
@@ -173,6 +259,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                     continue;
                 }
                 let Some(refs) = references.next() else {
+                    out.push_str("      callers not checked\n");
                     continue;
                 };
                 let external = refs
@@ -216,6 +303,55 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             }
         }
 
+        let mut removed = change.removed(index, &lost);
+        // Those still in use first, so that the limit does not hide them.
+        removed.sort_by_key(|r| r.uses.is_empty());
+        if !removed.is_empty() {
+            out.push_str("  Removed symbols:\n");
+            for symbol in removed.iter().take(SYMBOLS_PER_FILE) {
+                let text = describe_removed(symbol);
+                let _ = writeln!(out, "    * {text}");
+                if !symbol.uses.is_empty() {
+                    breakage.push(format!("[warning/removed-symbol] {} {text}", hunk.path));
+                }
+            }
+            if removed.len() > SYMBOLS_PER_FILE {
+                let _ = writeln!(
+                    out,
+                    "    ... +{} more symbols",
+                    removed.len() - SYMBOLS_PER_FILE
+                );
+            }
+        }
+        if !lost.is_empty() {
+            out.push_str("  Broken imports:\n");
+            for import in &lost {
+                let place = match import.line {
+                    0 => import.importer.clone(),
+                    line => format!("{}:{line}", import.importer),
+                };
+                let _ = writeln!(out, "    * {place} still imports {}", import.target);
+                breakage.push(format!(
+                    "[warning/broken-import] {place} imports {}, which no longer exists",
+                    import.target
+                ));
+            }
+        }
+        let users = removed
+            .iter()
+            .flat_map(|r| r.uses.iter().map(|(path, _)| path))
+            .chain(lost.iter().map(|b| &b.importer));
+        for user in users.filter(|u| !changed_paths.contains(u.as_str())) {
+            if is_test_path(user) {
+                affected_tests.insert(user.clone());
+            } else {
+                dependents.insert(user.clone());
+            }
+        }
+
+        let Some(file) = &change.file else {
+            continue;
+        };
         // Blast radius of this changed file.
         if let Some(impact) = index.analyze_impact(&ImpactOptions {
             file_path: file.path.clone(),
@@ -234,7 +370,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         if !include_analysis {
             continue;
         }
-        for m in PatternDetector::new().analyze_file(&file.content) {
+        for m in PatternDetector::new().analyze_source(&file.path, &file.content) {
             if (m.category == "security" || m.severity == "warning")
                 && change.is_changed_line(m.line)
             {
@@ -283,6 +419,8 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         }
     }
     if include_analysis {
+        // What the change breaks comes before what merely looks wrong.
+        findings.splice(0..0, breakage);
         out.push_str("\n## Static Analysis Findings on Changed Code\n");
         if findings.is_empty() {
             out.push_str("  No security or warning-level issues detected on modified lines.\n");

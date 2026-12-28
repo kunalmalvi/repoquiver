@@ -4,7 +4,9 @@ mod re2;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
@@ -25,6 +27,17 @@ const DEFAULT_REGEX_LINE_MATCHES: usize = 5;
 const MAX_SNIPPET_CHARS: usize = 200;
 /// Results scoring below this fraction of the best one are dropped.
 const MIN_RELATIVE_SCORE: f64 = 0.12;
+/// The words of a query that are searched for, common ones included.
+pub const MAX_QUERY_WORDS: usize = 400;
+/// The different words, common ones aside, that are searched for. Each costs a
+/// pass over every file.
+pub const MAX_DISTINCT_QUERY_WORDS: usize = 128;
+/// Longer words are cut: each is compared with every name and line.
+const MAX_WORD_BYTES: usize = 256;
+/// Parts of identifiers are no longer added as terms past this many.
+const MAX_QUERY_TERMS: usize = 256;
+/// A longer query is not read as a glob, which is matched against every path.
+const MAX_GLOB_BYTES: usize = 1024;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 
@@ -86,16 +99,50 @@ pub struct SearchResult {
     pub terms: Vec<String>,
 }
 
-/// What ranking needs of every indexed file, rebuilt when the index changes.
+/// What ranking needs of every indexed file. Entries of unchanged files are
+/// kept when the index changes. It holds no lower-cased copy of the content,
+/// which would be as large as the sources.
 pub(super) struct SearchCache {
-    files: Vec<PreparedFile>,
+    /// In path order.
+    files: Vec<Arc<PreparedFile>>,
+}
+
+impl SearchCache {
+    /// Prepares `files`, which are in path order, taking over what `previous`
+    /// holds for the same snapshots.
+    fn build(previous: Option<&SearchCache>, files: &[Arc<FileSnapshot>]) -> SearchCache {
+        SearchCache {
+            files: parallel_map(files, |file| {
+                previous
+                    .and_then(|previous| previous.find(file))
+                    .unwrap_or_else(|| Arc::new(PreparedFile::new(file)))
+            }),
+        }
+    }
+
+    /// The entry made for exactly this snapshot.
+    fn find(&self, file: &Arc<FileSnapshot>) -> Option<Arc<PreparedFile>> {
+        let at = self
+            .files
+            .binary_search_by(|known| known.file.path.cmp(&file.path))
+            .ok()?;
+        // Holding the snapshot keeps its address from being used again.
+        Arc::ptr_eq(&self.files[at].file, file).then(|| self.files[at].clone())
+    }
 }
 
 struct PreparedFile {
     file: Arc<FileSnapshot>,
     lower_path: String,
-    lowered: String,
-    /// In the order of `file.symbols`.
+    /// The length of the lower-cased content.
+    lowered_len: usize,
+    /// Whether lower-casing the content changes ASCII letters only, as it does
+    /// for nearly every source file, including most with other characters.
+    ascii_case: bool,
+    /// The lower-cased symbol names, each followed by its squashed form where
+    /// that differs.
+    names: String,
+    /// Where those are, in the order of `file.symbols`.
     symbols: Vec<PreparedSymbol>,
     squashed_name: String,
     is_test: bool,
@@ -103,34 +150,75 @@ struct PreparedFile {
 }
 
 struct PreparedSymbol {
-    lower: String,
-    /// The identifier parts of the name, as written and stemmed.
-    parts: HashSet<String>,
-    squashed: String,
+    lower: Range<u32>,
+    squashed: Range<u32>,
 }
 
 impl PreparedFile {
     fn new(file: &Arc<FileSnapshot>) -> PreparedFile {
-        let symbols = file.symbols.iter().map(|symbol| {
-            let mut parts = HashSet::new();
-            for part in identifier_parts(&symbol.name) {
-                parts.insert(stem(&part));
-                parts.insert(part);
-            }
-            PreparedSymbol {
-                lower: symbol.name.to_lowercase(),
-                parts,
-                squashed: squash(&symbol.name),
-            }
-        });
+        let mut names = String::new();
+        let mut push = |text: &str| {
+            let start = names.len() as u32;
+            names.push_str(text);
+            start..names.len() as u32
+        };
+        let symbols = file
+            .symbols
+            .iter()
+            .map(|symbol| {
+                let lower = symbol.name.to_lowercase();
+                let squashed = squash(&symbol.name);
+                let same = squashed == lower;
+                let lower = push(&lower);
+                PreparedSymbol {
+                    squashed: if same { lower.clone() } else { push(&squashed) },
+                    lower,
+                }
+            })
+            .collect();
+        names.shrink_to_fit();
+        let ascii_case = file
+            .content
+            .chars()
+            .all(|c| c.is_ascii() || c.to_lowercase().eq([c]));
         PreparedFile {
             file: file.clone(),
             lower_path: file.path.to_lowercase(),
-            lowered: file.content.to_lowercase(),
-            symbols: symbols.collect(),
+            lowered_len: if ascii_case {
+                file.content.len()
+            } else {
+                file.content.to_lowercase().len()
+            },
+            ascii_case,
+            names,
+            symbols,
             squashed_name: squash(util::base(&file.path)),
             is_test: is_test_path(&file.path),
             is_generated: is_generated(&file.content),
+        }
+    }
+
+    /// Each symbol with its lower-cased and squashed names.
+    fn symbols(&self) -> impl Iterator<Item = (&Symbol, &str, &str)> {
+        let text = |range: &Range<u32>| &self.names[range.start as usize..range.end as usize];
+        self.file
+            .symbols
+            .iter()
+            .zip(&self.symbols)
+            .map(move |(symbol, known)| (symbol, text(&known.lower), text(&known.squashed)))
+    }
+}
+
+impl PreparedFile {
+    /// Puts the lower-cased content into `text`, whose buffer is reused from
+    /// file to file.
+    fn lower_into(&self, text: &mut String) {
+        if self.ascii_case {
+            text.clear();
+            text.push_str(&self.file.content);
+            text.make_ascii_lowercase();
+        } else {
+            *text = self.file.content.to_lowercase();
         }
     }
 }
@@ -158,13 +246,23 @@ impl TermHit {
     }
 }
 
+/// How the query matched one file.
+struct FileMatch {
+    /// The terms found, by position and in order. Those not found are left out,
+    /// so that a long query does not cost memory for every file.
+    terms: Vec<(usize, TermHit)>,
+    /// Whether the content has all the query words in a row.
+    quotes_phrase: bool,
+}
+
 impl Indexer {
     /// Ranks indexed files against a query. Each term is scored in the file
     /// path, symbol names, and content, rare terms weigh more (BM25-style IDF),
     /// files containing more of the query are favored, and adjacent query words
     /// that appear together earn a bonus. A query that looks like a glob lists
     /// the matching files. An invalid regular expression finds nothing; use
-    /// [`Indexer::regex_search`] to learn why.
+    /// [`Indexer::regex_search`] to learn why. Only as much of a long query is
+    /// read as [`limit_query`] keeps.
     pub fn search(&self, options: &SearchOptions) -> Vec<SearchResult> {
         let limit = bounded_limit(options.limit);
         let max_lines = match options.max_lines {
@@ -180,7 +278,7 @@ impl Indexer {
         if options.regex {
             return regex_matches(&files, query, limit, max_lines).unwrap_or_default();
         }
-        if is_glob(query) {
+        if query.len() <= MAX_GLOB_BYTES && is_glob(query) {
             // Code such as map[string] or items[0] looks like a glob but matches
             // no file; it is then searched for as text.
             let found = glob_search(&files, query, limit);
@@ -188,7 +286,8 @@ impl Indexer {
                 return found;
             }
         }
-        ranked(&files, query, &options.extra_terms, limit, max_lines)
+        let query = limit_query(query);
+        ranked(&files, &query, &options.extra_terms, limit, max_lines)
     }
 
     /// Runs a regular expression over the indexed files, ranked by the number
@@ -215,8 +314,8 @@ impl Indexer {
     fn search_data(&self) -> Arc<SearchCache> {
         let snapshot = self.snapshot();
         self.search_cache
-            .get_or_build(snapshot.generation, || SearchCache {
-                files: parallel_map(&snapshot.files, PreparedFile::new),
+            .get_or_update(snapshot.generation, |previous| {
+                SearchCache::build(previous, &snapshot.files)
             })
     }
 }
@@ -239,6 +338,7 @@ fn candidates<'a>(
     cache
         .files
         .iter()
+        .map(Arc::as_ref)
         .filter(|f| in_scope(&f.file.path, scope))
         .filter(|f| language.is_empty() || f.file.language == language)
         .filter(|f| exclude.is_empty() || !path_excluded(&f.lower_path, &exclude))
@@ -256,20 +356,39 @@ fn ranked<'a>(
     if terms.is_empty() {
         return Vec::new();
     }
-    let hits: Vec<Vec<TermHit>> = parallel_map(files, |file| {
-        terms.iter().map(|t| score_term(file, &t.text)).collect()
-    });
+    let pairs = adjacent_pairs(&tokens);
+    let phrase = tokens.join(" ");
+    let matches: Vec<FileMatch> = files
+        .par_iter()
+        .map_init(String::new, |text, file| {
+            file.lower_into(text);
+            FileMatch {
+                terms: terms
+                    .iter()
+                    .enumerate()
+                    .map(|(at, t)| (at, score_term(file, text, &t.text)))
+                    .filter(|(_, hit)| hit.any())
+                    .collect(),
+                quotes_phrase: !pairs.is_empty() && text.contains(&phrase),
+            }
+        })
+        .collect();
 
     let count = files.len() as f64;
-    let total_length: usize = files.iter().map(|f| f.lowered.len()).sum();
+    let total_length: usize = files.iter().map(|f| f.lowered_len).sum();
     let average_length = if files.is_empty() {
         1.0
     } else {
         (total_length as f64 / count).max(1.0)
     };
-    let idf: Vec<f64> = (0..terms.len())
-        .map(|term| {
-            let containing = hits.iter().filter(|file| file[term].any()).count() as f64;
+    let mut containing = vec![0_usize; terms.len()];
+    for (at, _) in matches.iter().flat_map(|m| &m.terms) {
+        containing[*at] += 1;
+    }
+    let idf: Vec<f64> = containing
+        .into_iter()
+        .map(|containing| {
+            let containing = containing as f64;
             (1.0 + (count - containing + 0.5) / (containing + 0.5)).ln()
         })
         .collect();
@@ -277,14 +396,12 @@ fn ranked<'a>(
     if total_weight == 0.0 {
         total_weight = terms.iter().map(|t| t.weight).sum();
     }
-    let pairs = adjacent_pairs(&tokens);
-    let phrase = tokens.join(" ");
     let lower_query = query.to_lowercase();
     let wants_tests = lower_query.contains("test");
     let wants_generated = lower_query.contains("generated");
 
     let rank = |prepared: &'a PreparedFile,
-                file_hits: &[TermHit]|
+                found: &FileMatch|
      -> Option<(SearchResult, &'a PreparedFile)> {
         let file = &prepared.file;
         let mut score = 0.0;
@@ -292,16 +409,14 @@ fn ranked<'a>(
         let mut matched = Vec::new();
         let mut best_symbol_score = 0.0;
         let mut named_symbol = false;
-        for ((term, hit), idf) in terms.iter().zip(file_hits).zip(&idf) {
-            if !hit.any() {
-                continue;
-            }
+        for (at, hit) in &found.terms {
+            let (term, idf) = (&terms[*at], idf[*at]);
             let mut content = 0.0;
             if hit.content_count > 0 {
                 // BM25 term frequency: repeated mentions saturate, and long
                 // files need more mentions to score the same as short ones.
                 let frequency = hit.content_count as f64;
-                let length_ratio = prepared.lowered.len() as f64 / average_length;
+                let length_ratio = prepared.lowered_len as f64 / average_length;
                 content = frequency * (BM25_K1 + 1.0)
                     / (frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * length_ratio));
             }
@@ -326,7 +441,7 @@ fn ranked<'a>(
         // Linear, so that a strong path or symbol hit on some terms is not
         // buried by a file that merely mentions every term once.
         score *= 0.4 + 0.6 * coverage;
-        score += phrase_bonus(prepared, &phrase, &pairs);
+        score += phrase_bonus(prepared, found.quotes_phrase, &pairs);
         if !wants_tests && prepared.is_test {
             score *= 0.8;
         }
@@ -351,8 +466,8 @@ fn ranked<'a>(
     };
     let mut results: Vec<(SearchResult, &PreparedFile)> = files
         .par_iter()
-        .zip(&hits)
-        .filter_map(|(&prepared, file_hits)| rank(prepared, file_hits))
+        .zip(&matches)
+        .filter_map(|(&prepared, found)| rank(prepared, found))
         .collect();
 
     results.sort_by(|(a, _), (b, _)| by_score_then_path(a, b));
@@ -667,28 +782,69 @@ fn is_glob(query: &str) -> bool {
     !query.is_empty() && query.contains(['*', '?', '[']) && !query.contains([' ', '\t'])
 }
 
+/// Adds a term, or raises the weight of the one already there.
+fn add_term(terms: &mut Vec<Term>, text: &str, weight: f64, primary: bool) {
+    let text = text.trim().to_lowercase();
+    if text.len() < 2 {
+        return;
+    }
+    match terms.iter_mut().find(|t| t.text == text) {
+        Some(term) => {
+            term.weight = term.weight.max(weight);
+            term.primary |= primary;
+        }
+        None => terms.push(Term {
+            text,
+            weight: weight.max(0.0),
+            primary,
+        }),
+    }
+}
+
+/// The part of a query that [`Indexer::search`] reads: all of it, unless it
+/// holds more than [`MAX_QUERY_WORDS`] words, more than
+/// [`MAX_DISTINCT_QUERY_WORDS`] different uncommon ones, or a word too long to
+/// be a name.
+pub fn limit_query(query: &str) -> Cow<'_, str> {
+    let offset = |word: &str| word.as_ptr() as usize - query.as_ptr() as usize;
+    let mut distinct = HashSet::new();
+    let mut end = query.len();
+    // The ends of words that are too long.
+    let mut cuts = Vec::new();
+    for (count, word) in query_words(query).enumerate() {
+        let head = util::take_bytes(word, MAX_WORD_BYTES);
+        let lower = head.to_lowercase();
+        let counted = !is_stop_word(&lower) && !distinct.contains(&lower);
+        if count == MAX_QUERY_WORDS || (counted && distinct.len() == MAX_DISTINCT_QUERY_WORDS) {
+            end = offset(word);
+            break;
+        }
+        if counted {
+            distinct.insert(lower);
+        }
+        if head.len() < word.len() {
+            cuts.push(offset(word) + head.len()..offset(word) + word.len());
+        }
+    }
+    if end == query.len() && cuts.is_empty() {
+        return Cow::Borrowed(query);
+    }
+    let mut kept = String::new();
+    let mut from = 0;
+    for cut in cuts {
+        kept.push_str(&query[from..cut.start]);
+        from = cut.end;
+    }
+    kept.push_str(&query[from..end]);
+    kept.truncate(kept.trim_end().len());
+    Cow::Owned(kept)
+}
+
 /// Turns a query into weighted terms and its meaningful words. Identifiers such
 /// as handleSearch or index_project also contribute their parts at lower
 /// weight, and plain English words are lightly stemmed.
 fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<String>) {
     let mut terms: Vec<Term> = Vec::new();
-    let mut add = |text: &str, weight: f64, primary: bool| {
-        let text = text.trim().to_lowercase();
-        if text.len() < 2 {
-            return;
-        }
-        match terms.iter_mut().find(|t| t.text == text) {
-            Some(term) => {
-                term.weight = term.weight.max(weight);
-                term.primary |= primary;
-            }
-            None => terms.push(Term {
-                text,
-                weight: weight.max(0.0),
-                primary,
-            }),
-        }
-    };
 
     let words = split_query(query);
     let mut meaningful: Vec<&str> = words
@@ -705,20 +861,23 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
         if word.bytes().all(|b| b.is_ascii_lowercase()) {
             lower = stem(&lower);
         }
-        add(&lower, 1.0, true);
+        add_term(&mut terms, &lower, 1.0, true);
         tokens.push(lower);
         let parts = identifier_parts(word);
         if parts.len() > 1 {
             for part in &parts {
+                if terms.len() >= MAX_QUERY_TERMS {
+                    break;
+                }
                 if part.len() >= 3 && !is_stop_word(part) {
-                    add(part, 0.5, false);
+                    add_term(&mut terms, part, 0.5, false);
                 }
             }
         }
     }
     for term in extra_terms {
         let weight = if term.weight <= 0.0 { 0.3 } else { term.weight };
-        add(&term.text, weight, false);
+        add_term(&mut terms, &term.text, weight, false);
     }
     (terms, tokens)
 }
@@ -726,42 +885,68 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
 /// Keeps ".", "-", and "/" inside words (file.go, kebab-case, a/b) but drops
 /// them at the ends, so "limiter." still finds "limiter".
 fn split_query(query: &str) -> Vec<&str> {
+    query_words(query).collect()
+}
+
+/// The words of [`split_query`], one at a time.
+fn query_words(query: &str) -> impl Iterator<Item = &str> {
     query
         .split(|c| !is_letter_or_digit(c) && !matches!(c, '_' | '.' | '-' | '/'))
         .map(|word| word.trim_matches(['.', '-', '/']))
         .filter(|word| !word.is_empty())
-        .collect()
 }
 
 /// Splits camelCase, PascalCase, snake_case, and kebab-case into lower-case
 /// parts.
 pub(super) fn identifier_parts(token: &str) -> Vec<String> {
-    let chars: Vec<char> = token.chars().collect();
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut flush = |current: &mut String| {
-        if !current.is_empty() {
-            parts.push(current.to_lowercase());
-            current.clear();
+    part_slices(token).map(str::to_lowercase).collect()
+}
+
+/// The parts of [`identifier_parts`], as written.
+fn part_slices(token: &str) -> impl Iterator<Item = &str> {
+    token
+        .split(|c| !is_letter_or_digit(c))
+        .flat_map(camel_words)
+}
+
+/// Splits a run of letters and digits before each capital that starts a word.
+fn camel_words(mut word: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let mut chars = word.char_indices().peekable();
+        let (_, mut previous) = chars.next()?;
+        let mut end = word.len();
+        while let Some((at, c)) = chars.next() {
+            if is_upper(c)
+                && (is_lower(previous)
+                    || (is_upper(previous)
+                        && chars.peek().is_some_and(|&(_, next)| is_lower(next))))
+            {
+                end = at;
+                break;
+            }
+            previous = c;
         }
-    };
-    for (index, &c) in chars.iter().enumerate() {
-        if !is_letter_or_digit(c) {
-            flush(&mut current);
-            continue;
+        let (part, rest) = word.split_at(end);
+        word = rest;
+        Some(part)
+    })
+}
+
+/// Whether an identifier part of `name`, or its stem, is the lower-case `term`.
+fn has_part(name: &str, term: &str) -> bool {
+    part_slices(name).any(|part| {
+        if part.is_ascii() {
+            // A stem is at most three letters shorter than its word.
+            if !(term.len()..=term.len() + 3).contains(&part.len()) {
+                return false;
+            }
+            if part.eq_ignore_ascii_case(term) {
+                return true;
+            }
         }
-        if index > 0
-            && is_upper(c)
-            && (is_lower(chars[index - 1])
-                || (chars.get(index + 1).copied().is_some_and(is_lower)
-                    && is_upper(chars[index - 1])))
-        {
-            flush(&mut current);
-        }
-        current.push(c);
-    }
-    flush(&mut current);
-    parts
+        let part = part.to_lowercase();
+        part == term || stem(&part) == term
+    })
 }
 
 // Go's unicode.IsLetter, IsDigit, IsUpper and IsLower are general categories,
@@ -838,7 +1023,8 @@ pub(super) fn squash(text: &str) -> String {
         .collect()
 }
 
-fn score_term(prepared: &PreparedFile, term: &str) -> TermHit {
+/// `text` is the file's lower-cased content.
+fn score_term(prepared: &PreparedFile, text: &str, term: &str) -> TermHit {
     let mut hit = TermHit::default();
     let name = util::base(&prepared.lower_path);
     let stem = name.strip_suffix(util::ext(name)).unwrap_or(name);
@@ -851,20 +1037,29 @@ fn score_term(prepared: &PreparedFile, term: &str) -> TermHit {
     } else {
         0.0
     };
-    for (symbol, known) in prepared.file.symbols.iter().zip(&prepared.symbols) {
-        let score = if known.lower == term {
+    // An ASCII name spells out its parts and their stems, except that the stem
+    // of "entries" is "entry". Only names that pass that test are split.
+    let plural = term.strip_suffix('y').map(|root| format!("{root}ies"));
+    for (symbol, lower, _) in prepared.symbols() {
+        let score = if lower == term {
             3.0
-        } else if known.parts.contains(term) {
-            if known.lower.starts_with(term) {
-                2.0
-            } else {
-                1.5
-            }
-        } else if known.lower.contains(term) {
-            // Inside a word, like "log" in "Catalog": weak evidence.
-            0.4
         } else {
-            0.0
+            let contains = lower.contains(term);
+            let may_be_part = contains
+                || plural.as_deref().is_some_and(|p| lower.contains(p))
+                || !symbol.name.is_ascii();
+            if may_be_part && has_part(&symbol.name, term) {
+                if lower.starts_with(term) {
+                    2.0
+                } else {
+                    1.5
+                }
+            } else if contains {
+                // Inside a word, like "log" in "Catalog": weak evidence.
+                0.4
+            } else {
+                0.0
+            }
         };
         if score > hit.symbol_score {
             hit.symbol_score = score;
@@ -873,7 +1068,7 @@ fn score_term(prepared: &PreparedFile, term: &str) -> TermHit {
     }
     hit.symbol_score *= symbol_density(prepared.symbols.len());
     if term.len() >= 2 {
-        hit.content_count = prepared.lowered.matches(term).take(50).count();
+        hit.content_count = text.matches(term).take(50).count();
     }
     hit
 }
@@ -892,15 +1087,14 @@ fn best_symbol<'a>(prepared: &'a PreparedFile, terms: &[Term]) -> Option<&'a Sym
     let texts: Vec<String> = terms.iter().map(|t| squash(&t.text)).collect();
     let mut best = None;
     let mut best_score = 0.0;
-    for (symbol, known) in prepared.file.symbols.iter().zip(&prepared.symbols) {
-        let name = &known.squashed;
+    for (symbol, _, name) in prepared.symbols() {
         let mut score = 0.0;
         for (term, text) in terms.iter().zip(&texts) {
             if text.is_empty() || !name.contains(text) {
                 continue;
             }
             score += term.weight;
-            if name == text {
+            if name == text.as_str() {
                 score += 1.0;
             }
         }
@@ -915,16 +1109,16 @@ fn best_symbol<'a>(prepared: &'a PreparedFile, terms: &[Term]) -> Option<&'a Sym
     best
 }
 
-fn phrase_bonus(prepared: &PreparedFile, phrase: &str, pairs: &[String]) -> f64 {
+fn phrase_bonus(prepared: &PreparedFile, quotes_phrase: bool, pairs: &[String]) -> f64 {
     if pairs.is_empty() {
         return 0.0;
     }
     let mut bonus = 0.0;
-    if prepared.lowered.contains(phrase) {
+    if quotes_phrase {
         bonus += 3.0;
     }
     for pair in pairs {
-        if prepared.symbols.iter().any(|s| s.squashed.contains(pair)) {
+        if prepared.symbols().any(|(_, _, name)| name.contains(pair)) {
             bonus += 4.0;
         }
         if prepared.squashed_name.contains(pair) {

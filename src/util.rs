@@ -57,7 +57,8 @@ pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if meta.len() > limit {
         return Err(too_large());
     }
-    let mut data = Vec::new();
+    // Growing as it is read would leave up to half of the buffer unused.
+    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0) + 1);
     file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
         return Err(too_large());
@@ -168,6 +169,15 @@ pub fn quote(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The longest start of `text` of at most `limit` bytes.
+pub fn take_bytes(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// The first `limit` characters.

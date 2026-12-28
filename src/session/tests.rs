@@ -9,6 +9,12 @@ fn manager(root: &Path) -> SessionManager {
     SessionManager::new(root).unwrap()
 }
 
+fn stored(root: &Path, id: &str) -> PathBuf {
+    root.join(datadir::NAME)
+        .join("sessions")
+        .join(format!("{id}.json"))
+}
+
 /// Written by the Go server (v1.8.2), byte for byte.
 const GO_SESSION: &str = r#"{
   "id": "1798404814-146b4d0b4716a2708ec7dfea",
@@ -262,7 +268,7 @@ fn a_damaged_file_keeps_the_cached_copy() {
     let root = tempfile::tempdir().unwrap();
     let manager = manager(root.path());
     let id = manager.create_session("p").unwrap().id;
-    fs::write(manager.file_path(&id), "{half").unwrap();
+    fs::write(stored(root.path(), &id), "{half").unwrap();
     assert!(manager.get_session(&id).is_some());
     assert_eq!(manager.list_sessions().len(), 1);
     let error = manager
@@ -289,4 +295,174 @@ fn the_data_directory_is_gitignored() {
     manager(root.path());
     let ignore = fs::read_to_string(root.path().join(datadir::NAME).join(".gitignore")).unwrap();
     assert!(ignore.ends_with("\n*\n"));
+}
+
+fn small(root: &Path, limit: u64) -> SessionManager {
+    let mut manager = manager(root);
+    manager.set_limit(limit);
+    manager
+}
+
+#[test]
+fn a_message_past_the_limit_is_refused_and_the_session_stays_readable() {
+    let root = tempfile::tempdir().unwrap();
+    let first = small(root.path(), 4096);
+    let id = first.create_session("p").unwrap().id;
+    // Escaped as six bytes each, which the limit has to count.
+    let content = "<".repeat(200);
+    let mut kept = 0;
+    let error = loop {
+        match first.add_message(&id, "user", &content) {
+            Ok(()) => kept += 1,
+            Err(error) => break error,
+        }
+        assert!(kept < 10, "the limit is not applied");
+    };
+    assert!(error.is::<SessionFull>(), "{error}");
+    assert!(error.to_string().contains("is full"), "{error}");
+    assert!(kept > 0);
+    let size = fs::metadata(stored(root.path(), &id)).unwrap().len();
+    assert!(size <= 4096, "{size}");
+
+    let reloaded = small(root.path(), 4096);
+    assert_eq!(reloaded.get_messages(&id).len(), kept);
+    assert_eq!(reloaded.list_sessions().len(), 1);
+}
+
+#[test]
+fn an_oversized_file_is_still_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let id = {
+        let manager = manager(root.path());
+        let id = manager.create_session("p").unwrap().id;
+        for _ in 0..7 {
+            let content = "x".repeat(MAX_MESSAGE_BYTES);
+            manager.add_message(&id, "user", &content).unwrap();
+        }
+        id
+    };
+    let size = fs::metadata(stored(root.path(), &id)).unwrap().len();
+
+    // Larger than may be written, as earlier releases left them.
+    let oversized = small(root.path(), size - 100);
+    assert_eq!(oversized.list_sessions().len(), 1);
+    assert_eq!(oversized.get_messages(&id).len(), 7);
+    assert!(oversized.unreadable_sessions().is_empty());
+    let error = oversized.add_message(&id, "user", "more").unwrap_err();
+    assert!(error.is::<SessionFull>(), "{error}");
+    assert_eq!(
+        fs::metadata(stored(root.path(), &id)).unwrap().len(),
+        size,
+        "a refused message leaves the file alone"
+    );
+
+    // Too large even to read: said, not passed over.
+    let file = stored(root.path(), &id);
+    let aside = file.with_extension("aside");
+    fs::rename(&file, &aside).unwrap();
+    let far = small(root.path(), 1000);
+    fs::rename(&aside, &file).unwrap();
+    assert!(size > 1000 + READ_SLACK_BYTES);
+    assert!(far.list_sessions().is_empty());
+    let listed = far.unreadable_sessions();
+    assert_eq!(listed.len(), 1);
+    assert!(
+        listed[0].contains("larger than") && listed[0].contains(&id),
+        "{listed:?}"
+    );
+    assert!(far.load_error(&id).unwrap().contains("larger than"));
+    assert!(far.load_error("missing").is_none());
+}
+
+#[test]
+fn files_of_killed_saves_are_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let id = manager(root.path()).create_session("p").unwrap().id;
+    let dir = root.path().join(datadir::NAME).join("sessions");
+    let abandoned = dir.join(".session-123.tmp");
+    let other = dir.join("notes.tmp");
+    fs::write(&abandoned, "{half").unwrap();
+    fs::write(&other, "kept").unwrap();
+
+    // While another process writes, its file is left alone.
+    let writing = datadir::lock(&dir.join(LOCK_FILE)).unwrap();
+    manager(root.path());
+    assert!(abandoned.exists());
+    drop(writing);
+
+    let reloaded = SessionManager::open(root.path());
+    assert!(!abandoned.exists());
+    assert!(other.exists());
+    assert!(reloaded.get_session(&id).is_some());
+}
+
+/// Everything works, for as long as the process does.
+fn works_in_memory(manager: &SessionManager) {
+    let id = manager.create_session("p").unwrap().id;
+    manager.add_message(&id, "user", "remember").unwrap();
+    assert_eq!(manager.get_messages(&id)[0].content, "remember");
+    assert!(manager.list_sessions().iter().any(|s| s.id == id));
+    assert!(manager.unreadable_sessions().is_empty());
+    assert!(manager.load_error(&id).is_none());
+    manager.delete_session(&id).unwrap();
+    assert!(manager.get_session(&id).is_none());
+    assert!(manager.add_message(&id, "user", "x").is_err());
+    assert!(manager.delete_session(&id).is_err());
+}
+
+#[test]
+fn a_data_directory_that_cannot_be_made_leaves_sessions_in_memory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(datadir::NAME), "stray").unwrap();
+    assert!(SessionManager::new(root.path()).is_err());
+    let manager = SessionManager::open(root.path());
+    let reason = manager.persist_reason().unwrap();
+    assert!(reason.contains("sessions dir"), "{reason}");
+    works_in_memory(&manager);
+    assert_eq!(
+        fs::read_to_string(root.path().join(datadir::NAME)).unwrap(),
+        "stray"
+    );
+}
+
+#[test]
+fn stored_sessions_are_shown_when_nothing_can_be_written() {
+    let root = tempfile::tempdir().unwrap();
+    let id = {
+        let manager = manager(root.path());
+        let id = manager.create_session("p").unwrap().id;
+        manager.add_message(&id, "user", "before").unwrap();
+        id
+    };
+    // Stands in for a read-only mount, which the superuser cannot be shown
+    // with permissions.
+    let dir = root.path().join(datadir::NAME).join("sessions");
+    fs::remove_file(dir.join(LOCK_FILE)).unwrap();
+    fs::create_dir(dir.join(LOCK_FILE)).unwrap();
+    let stored_before = fs::read(stored(root.path(), &id)).unwrap();
+
+    let manager = SessionManager::open(root.path());
+    assert!(manager
+        .persist_reason()
+        .unwrap()
+        .contains("cannot write to"));
+    assert_eq!(manager.get_messages(&id)[0].content, "before");
+    manager.add_message(&id, "assistant", "after").unwrap();
+    assert_eq!(manager.get_messages(&id).len(), 2);
+    assert_eq!(fs::read(stored(root.path(), &id)).unwrap(), stored_before);
+    works_in_memory(&manager);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_sessions_directory_is_not_written_through() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join(".session-1.tmp"), "theirs").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.path().join(datadir::NAME)).unwrap();
+    let manager = SessionManager::open(root.path());
+    assert!(manager.persist_reason().unwrap().contains("symlink"));
+    works_in_memory(&manager);
+    let names: Vec<_> = fs::read_dir(outside.path()).unwrap().collect();
+    assert_eq!(names.len(), 1);
 }

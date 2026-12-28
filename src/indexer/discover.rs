@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::gitignore::IgnoreTree;
-use super::{lock, MAX_FILES};
+use super::{in_scope, lock};
 use crate::parser;
 
 const GIT_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,18 +36,35 @@ pub(super) fn is_skipped_dir(name: &str) -> bool {
 }
 
 /// Lists indexable files under `dir` as slash-separated paths relative to
-/// `root`, and whether the list was truncated. Inside a git repository it asks
-/// git, which applies .gitignore exactly; otherwise it walks the tree and
-/// applies .gitignore.
-pub(super) fn discover_files(root: &Path, dir: &Path) -> io::Result<(Vec<String>, bool)> {
+/// `root`. Inside a git repository it asks git, which applies .gitignore
+/// exactly; otherwise it walks the tree and applies .gitignore.
+///
+/// At most `max` are listed, those in the `pinned` directories first, in their
+/// order. When there were more, their number is returned too.
+pub(super) fn discover_files(
+    root: &Path,
+    dir: &Path,
+    pinned: &[String],
+    max: usize,
+) -> io::Result<(Vec<String>, Option<usize>)> {
     let mut files = match git_list_files(root, dir) {
         Some(files) => files,
         None => walk_files(root, dir)?,
     };
     files.sort_unstable();
-    let truncated = files.len() > MAX_FILES;
-    files.truncate(MAX_FILES);
-    Ok((files, truncated))
+    let over = (files.len() > max).then_some(files.len());
+    if over.is_some() {
+        if !pinned.is_empty() {
+            // Stable, so that files stay in name order within a directory.
+            files.sort_by_cached_key(|rel| {
+                let pin = pinned.iter().position(|dir| in_scope(rel, dir));
+                pin.unwrap_or(pinned.len())
+            });
+        }
+        files.truncate(max);
+        files.sort_unstable();
+    }
+    Ok((files, over))
 }
 
 /// Runs git in `root` and returns its output, or `None` when git is missing,
@@ -238,6 +255,12 @@ fn walk_files(root: &Path, dir: &Path) -> io::Result<Vec<String>> {
 }
 
 pub use crate::git::is_secret_file;
+
+/// Whether the index never reads a project-relative path: a sensitive file, one
+/// in a hidden or dependency directory, or one behind a link.
+pub(crate) fn never_read(root: &Path, rel: &str) -> bool {
+    skip_path(rel) || linked_parent(root, rel, None)
+}
 
 /// Whether a project-relative path is inside an excluded directory or names a
 /// sensitive file.

@@ -85,7 +85,7 @@ fn audit(runtime: &Runtime) -> Result<String, String> {
     let (mut security, mut quality, mut style) = (0, 0, 0);
     let scanned = index.files(250);
     for file in &scanned {
-        for m in PatternDetector::new().analyze_file(&file.content) {
+        for m in PatternDetector::new().analyze_source(&file.path, &file.content) {
             match m.category {
                 "security" => security += 1,
                 "quality" => quality += 1,
@@ -177,14 +177,18 @@ pub(super) fn read(runtime: &Runtime, uri: &str) -> Result<(&'static str, String
         .find(|r| r.uri == uri)
         .ok_or_else(|| format!("unknown resource: {uri}"))?;
     let text = match uri {
-        "repoquiver://brief" => brief_text(runtime, 2800)?,
+        "repoquiver://brief" => {
+            let brief = brief_text(runtime, 2800)?;
+            runtime.noting_truncation(brief)
+        }
         "repoquiver://repo-map" => {
             let options = RepoMapOptions {
                 max_tokens: 3500,
                 max_files: 40,
                 ..RepoMapOptions::default()
             };
-            runtime.fresh_index()?.build_repo_map(options).rendered
+            let map = runtime.fresh_index()?.build_repo_map(options).rendered;
+            runtime.noting_truncation(map)
         }
         "repoquiver://audit" => audit(runtime)?,
         "repoquiver://sync-history" => sync_history(runtime),

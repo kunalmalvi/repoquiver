@@ -488,6 +488,32 @@ fn parse_state_survives_the_graph() {
 }
 
 #[test]
+fn a_file_the_parser_gave_up_on_says_so() {
+    let root = project(&[("a.py", "def f():\n    pass\n")]);
+    let storage = MemoryStorage::default();
+    let file = |path: &str, degraded| {
+        Arc::new(FileSnapshot {
+            path: path.to_string(),
+            degraded,
+            ..FileSnapshot::default()
+        })
+    };
+    storage
+        .save(&[file("a.py", true), file("b.py", false)])
+        .unwrap();
+    let indexer = Indexer::new(root.path(), 2, Box::new(storage));
+    assert_eq!(indexer.partly_parsed(), ["a.py"]);
+    let context = indexer.get_file_context("a.py", "all");
+    assert!(context.contains("Only partly parsed"), "{context}");
+    let context = indexer.get_file_context("b.py", "all");
+    assert!(!context.contains("partly"), "{context}");
+
+    // Read again, it parses.
+    indexer.index("").unwrap();
+    assert!(indexer.partly_parsed().is_empty());
+}
+
+#[test]
 fn helpers() {
     assert_eq!(estimate_tokens(""), 0);
     assert_eq!(estimate_tokens("héllo"), 2);
@@ -629,4 +655,274 @@ fn non_git_project_honors_gitignore() {
 fn indexer_is_shared_between_threads() {
     fn shared<T: Send + Sync>() {}
     shared::<Indexer>();
+}
+
+fn cycles_of(files: &[(&str, &str)]) -> Vec<String> {
+    let root = project(files);
+    let cycles = indexed(root.path()).find_import_cycles(0);
+    cycles.iter().map(|c| c.join(" -> ")).collect()
+}
+
+#[test]
+fn imports_that_cannot_cycle_are_not_reported_as_cycles() {
+    let found = cycles_of(&[
+        // A package re-exports from a module that imports a sibling.
+        ("pkg/__init__.py", "from .a import run\n"),
+        (
+            "pkg/a.py",
+            "from . import b\ndef run():\n    return b.val()\n",
+        ),
+        ("pkg/b.py", "def val():\n    return 1\n"),
+        // The same written with absolute imports.
+        ("abs/__init__.py", "from abs.a import run\n"),
+        ("abs/a.py", "from abs import b\ndef run(): pass\n"),
+        ("abs/b.py", ""),
+        // Only the type checker follows one direction.
+        ("models.py", "import views\n"),
+        (
+            "views.py",
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from models import User\n    import models\n",
+        ),
+        (
+            "x.ts",
+            "import type { Y } from './y';\nexport interface X { y?: Y }\n",
+        ),
+        (
+            "y.ts",
+            "import { type X } from './x';\nexport type { X } from './x';\nexport interface Y { x?: X }\n",
+        ),
+        (
+            "z.ts",
+            "export const load = (w: typeof import('./w')) => w;\n",
+        ),
+        ("w.ts", "import { load } from './z';\nexport const w = load;\n"),
+        // Files of one package use each other.
+        ("go.mod", "module ex.com/m\n"),
+        ("g/a.go", "package g\n\ntype A struct{ b *B }\n"),
+        ("g/b.go", "package g\n\ntype B struct{ a *A }\n"),
+        ("j/Node.java", "package j;\nclass Node { Edge e; }\n"),
+        ("j/Edge.java", "package j;\nclass Edge { Node n; }\n"),
+        // Two C files that call each other include only headers.
+        ("c/a.h", "void a(void);\n"),
+        ("c/b.h", "void b(void);\n"),
+        ("c/a.c", "#include \"b.h\"\nvoid a(void) { b(); }\n"),
+        ("c/b.c", "#include \"a.h\"\nvoid b(void) { a(); }\n"),
+    ]);
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn real_import_cycles_are_still_reported() {
+    let found = cycles_of(&[
+        // The package itself is needed, not just a submodule of it.
+        ("pkg/__init__.py", "from .a import run\nNAME = 1\n"),
+        ("pkg/a.py", "from . import NAME, b\ndef run(): pass\n"),
+        ("pkg/b.py", ""),
+        ("star/__init__.py", "from .a import run\n"),
+        ("star/a.py", "from . import *\ndef run(): pass\n"),
+        // From outside, importing a submodule runs the package first.
+        ("outer/__init__.py", "import user\n"),
+        ("outer/mod.py", ""),
+        ("user.py", "from outer import mod\n"),
+        // A value import beside the type import.
+        (
+            "x.ts",
+            "import type { Y } from './y';\nimport { y } from './y';\nexport const x = 1;\n",
+        ),
+        (
+            "y.ts",
+            "import { x, type X } from './x';\nexport const y = x;\n",
+        ),
+    ]);
+    assert_eq!(
+        found,
+        [
+            "outer/__init__.py -> user.py -> outer/__init__.py",
+            "pkg/__init__.py -> pkg/a.py -> pkg/__init__.py",
+            "star/__init__.py -> star/a.py -> star/__init__.py",
+            "x.ts -> y.ts -> x.ts",
+        ]
+    );
+}
+
+#[test]
+fn file_context_lists_what_a_module_passes_on() {
+    let root = project(&[
+        ("money.ts", "export function formatMoney() {}\nexport default 1;\n"),
+        ("dates/index.ts", "export * from './day';\n"),
+        (
+            "dates/day.ts",
+            "export const day = 1;\nexport * from '.';\n",
+        ),
+        (
+            "index.ts",
+            "export * from './money';\nexport * from './dates';\nexport * as text from './text';\nexport * from 'lodash';\n",
+        ),
+        ("text.ts", "export const trim = 1;\n"),
+        (
+            "pkg/__init__.py",
+            "from typing import List\nfrom .m import Order\n__all__ = [\"Order\"]\n__all__ += (\"Extra\",)\n",
+        ),
+        ("pkg/m.py", "class Order: pass\nclass Hidden: pass\n"),
+        (
+            "lib/__init__.py",
+            "from typing import List\nfrom .m import Order as Purchase, _private\nfrom lib.n import thing\nfrom . import m\nfrom .n import *\n",
+        ),
+        ("lib/m.py", "class Order: pass\n"),
+        ("lib/n.py", "def thing(): pass\ndef more(): pass\n"),
+    ]);
+    let indexer = indexed(root.path());
+    let exports = |file: &str| {
+        let context = indexer.get_file_context(file, "exports");
+        let (_, listed) = context.split_once("\nExports:\n").unwrap_or_default();
+        listed.replace("  - ", "").trim_end().replace('\n', " ")
+    };
+    assert_eq!(exports("index.ts"), "text * from lodash formatMoney day");
+    assert_eq!(exports("dates/index.ts"), "day");
+    assert_eq!(exports("pkg/__init__.py"), "Order Extra");
+    assert_eq!(exports("lib/__init__.py"), "Purchase thing m more");
+
+    // A change to the module behind a barrel shows up.
+    write_file(
+        root.path(),
+        "money.ts",
+        "export function formatPrice() {}\n",
+    );
+    indexer.index("").unwrap();
+    assert_eq!(exports("index.ts"), "text * from lodash formatPrice day");
+}
+
+#[test]
+fn links_without_imports_follow_edits() {
+    let root = project(&[
+        ("go.mod", "module ex.com/m\n"),
+        ("s/item.go", "package s\n\ntype Item struct{}\n"),
+        ("s/use.go", "package s\n\nfunc use() {}\n"),
+    ]);
+    let indexer = indexed(root.path());
+    assert!(related(&indexer, "s/item.go", "dependents").is_empty());
+    write_file(
+        root.path(),
+        "s/use.go",
+        "package s\n\nfunc use(i Item) {}\n",
+    );
+    indexer
+        .update_files(&[root.path().join("s/use.go")])
+        .unwrap();
+    assert_eq!(related(&indexer, "s/item.go", "dependents"), ["s/use.go"]);
+    write_file(
+        root.path(),
+        "s/item.go",
+        "package s\n\ntype Other struct{}\n",
+    );
+    indexer
+        .update_files(&[root.path().join("s/item.go")])
+        .unwrap();
+    assert!(related(&indexer, "s/item.go", "dependents").is_empty());
+}
+
+#[test]
+fn links_without_imports_are_saved() {
+    let root = project(&[
+        ("go.mod", "module ex.com/m\n"),
+        ("s/a.go", "package s\n\ntype A struct{ b *B }\n"),
+        ("s/b.go", "package s\n\ntype B struct{ a *A }\n"),
+    ]);
+    let storage = Shared::default();
+    let first = Indexer::new(root.path(), 2, Box::new(storage.clone()));
+    first.index("").unwrap();
+    first.close().unwrap();
+    // Loaded without a scan, the edges and what they may not do are intact.
+    let second = Indexer::new(root.path(), 2, Box::new(storage));
+    assert_eq!(related(&second, "s/a.go", "dependencies"), ["s/b.go"]);
+    assert!(second.find_import_cycles(0).is_empty());
+}
+
+#[test]
+fn secrets_are_masked_wherever_signatures_are_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let long = "k".repeat(300);
+    let files = [
+        (
+            "a.ts",
+            format!(
+                "export const API_KEY = 'sk_live_4eC39HqLyjWZpGfa1';\n\
+                 export function login(user, password = 'hunter2hunter2') {{}}\n\
+                 export const SECRET = '{long}';\n\
+                 export const KEY_NAME = 'name';\n"
+            ),
+        ),
+        (
+            "b.py",
+            "# Log in with password = 'Sup3r!pass'.\ndef login():\n    pass\nDB_PASSWORD = 'qwerty123'\n"
+                .to_string(),
+        ),
+    ];
+    for (name, content) in &files {
+        fs::write(root.path().join(name), content).unwrap();
+    }
+    let index = Indexer::new(root.path(), 2, Box::new(MemoryStorage::default()));
+    index.index("").unwrap();
+
+    let mut shown = index.build_repo_map(RepoMapOptions::default()).rendered;
+    shown.push_str(&index.get_file_context("a.ts", "all"));
+    shown.push_str(&index.get_file_context("b.py", "all"));
+    let found = index.find_symbols(&SymbolSearchOptions {
+        query: "login".to_string(),
+        ..SymbolSearchOptions::default()
+    });
+    for symbol in found.iter().map(|m| &m.symbol) {
+        shown.push_str(&format!("{} {}\n", symbol.signature, symbol.doc));
+    }
+    for secret in [
+        "sk_live_4eC",
+        "hunter2",
+        "kkkkkkkk",
+        "Sup3r!pass",
+        "qwerty123",
+    ] {
+        assert!(!shown.contains(secret), "{secret} in:\n{shown}");
+    }
+    assert!(
+        shown.contains("export const API_KEY = '[REDACTED]'"),
+        "{shown}"
+    );
+    assert!(shown.contains("export const KEY_NAME = 'name'"), "{shown}");
+    // The file itself is indexed as written.
+    let file = index.get_file_info("a.ts").unwrap();
+    assert!(file.content.contains("hunter2hunter2"));
+}
+
+#[test]
+fn directories_indexed_by_name_are_kept_over_the_cap() {
+    let root = project(&[
+        ("a/one.py", "def one():\n    pass\n"),
+        ("a/two.py", "def two():\n    pass\n"),
+        ("b/three.py", "def three():\n    pass\n"),
+        ("z/last.py", "def the_entrypoint():\n    pass\n"),
+    ]);
+    let mut indexer = new_indexer(root.path());
+    indexer.max_files = 2;
+    assert!(indexer.index("").unwrap().truncated);
+    assert_eq!(paths(&indexer), ["a/one.py", "a/two.py"]);
+    let note = indexer.truncation_note();
+    assert!(note.contains("4 source files and only 2"), "{note}");
+
+    let rescan = |indexer: &Indexer| indexer.ensure_fresh(Some(Duration::ZERO)).unwrap();
+    assert!(!indexer.index("z").unwrap().truncated);
+    rescan(&indexer);
+    assert_eq!(paths(&indexer), ["a/one.py", "z/last.py"]);
+    // The directory named last comes first.
+    indexer.index("b").unwrap();
+    rescan(&indexer);
+    assert_eq!(paths(&indexer), ["b/three.py", "z/last.py"]);
+    indexer.index("z").unwrap();
+    assert!(!indexer.index("a").unwrap().truncated);
+    rescan(&indexer);
+    assert_eq!(paths(&indexer), ["a/one.py", "a/two.py"]);
+
+    indexer.max_files = 4;
+    rescan(&indexer);
+    assert_eq!(indexer.node_count(), 4);
+    assert_eq!(indexer.truncation_note(), "");
 }

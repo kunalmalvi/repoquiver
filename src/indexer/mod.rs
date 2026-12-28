@@ -8,6 +8,7 @@
 //! demand instead of trusting a stale snapshot.
 
 mod audit;
+mod changes;
 mod discover;
 mod gitignore;
 mod precise;
@@ -19,7 +20,7 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
@@ -38,14 +39,20 @@ use crate::model::FileSnapshot;
 use crate::storage::{self, Storage};
 use crate::{log_info, log_warn};
 
+pub use changes::{parse_version, BrokenImport, RemovedSymbol};
 pub use discover::is_secret_file;
+pub(crate) use discover::never_read;
 pub use repomap::{RepoMapEntry, RepoMapOptions, RepoMapResult};
 pub use resolver::{dependency_note, dependents_unknown, language_resolved};
-pub use search::{LineMatch, SearchOptions, SearchResult, WeightedTerm};
+pub(crate) use scan::is_binary;
+pub use search::{
+    limit_query, LineMatch, SearchOptions, SearchResult, WeightedTerm, MAX_DISTINCT_QUERY_WORDS,
+    MAX_QUERY_WORDS,
+};
 pub use symbols::{
     enclosing_symbol, extract_symbol_body, symbols_touching_lines, ImpactOptions, ImpactReport,
     ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch, SymbolSearchOptions,
-    MAX_SYMBOL_BODY_LINES,
+    MAX_SYMBOL_BODY_LINES, MAX_SYMBOL_QUERY_BYTES,
 };
 
 /// The largest source file that is indexed. Larger files are almost always
@@ -55,6 +62,8 @@ pub const MAX_FILE_SIZE: u64 = 1 << 20;
 pub const MAX_FILES: usize = 50_000;
 
 const MAX_RELATED_RESULTS: usize = 500;
+/// Bounds the names listed for a file that passes on other modules' exports.
+const MAX_PASSED_ON_EXPORTS: usize = 500;
 /// Bounds how often background changes are written to disk.
 const PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 /// Parsing may recurse over deeply nested syntax.
@@ -90,7 +99,7 @@ pub struct Status {
     /// When the last full scan started; `None` before the first one.
     pub last_scan: Option<DateTime<Local>>,
     pub persistent: bool,
-    /// Why persistence is unavailable, or empty.
+    /// Why persistence is unavailable or the last save failed, or empty.
     pub persist_reason: String,
 }
 
@@ -140,11 +149,21 @@ impl<T> Default for Derived<T> {
 impl<T> Derived<T> {
     /// The cached value for `generation`, building it first when needed.
     pub(crate) fn get_or_build(&self, generation: u64, build: impl FnOnce() -> T) -> Arc<T> {
+        self.get_or_update(generation, |_| build())
+    }
+
+    /// As [`Derived::get_or_build`], handing `build` the value of an earlier
+    /// generation so that it can keep what has not changed.
+    pub(crate) fn get_or_update(
+        &self,
+        generation: u64,
+        build: impl FnOnce(Option<&T>) -> T,
+    ) -> Arc<T> {
         let mut cached = lock(&self.0);
         match cached.as_ref() {
             Some((built_for, value)) if *built_for == generation => value.clone(),
-            _ => {
-                let value = Arc::new(build());
+            previous => {
+                let value = Arc::new(build(previous.map(|(_, value)| value.as_ref())));
                 *cached = Some((generation, value.clone()));
                 value
             }
@@ -172,6 +191,8 @@ struct Store {
     persistent: bool,
     dirty: AtomicBool,
     closed: AtomicBool,
+    /// Why the last save failed, until one succeeds.
+    save_error: Mutex<Option<String>>,
 }
 
 impl Store {
@@ -200,7 +221,16 @@ impl Store {
         }
         if self.persistent {
             if let Some(storage) = lock(&self.storage).as_ref() {
-                storage.save(&self.snapshot().files)?;
+                if let Err(error) = storage.save(&self.snapshot().files) {
+                    *lock(&self.save_error) = Some(format!("{error:#}"));
+                    // It cannot be stored as it is: try again after a change.
+                    if error.is::<storage::TooLarge>() {
+                        self.dirty.store(false, Ordering::SeqCst);
+                    }
+                    return Err(error);
+                }
+                *lock(&self.save_error) = None;
+                release_free_memory();
             }
         }
         self.dirty.store(false, Ordering::SeqCst);
@@ -208,11 +238,21 @@ impl Store {
     }
 }
 
+/// Hands the memory that indexing, saving or loading has freed back to the
+/// system. The allocator does that when it is next used, which an idle server
+/// may not be for hours.
+fn release_free_memory() {
+    // SAFETY: may be called from any thread at any time.
+    unsafe { libmimalloc_sys::mi_collect(true) }
+}
+
 #[derive(Default)]
 struct ScanState {
     scanned: bool,
     /// The start of the last full scan, for freshness and for display.
     last: Option<(Instant, DateTime<Local>)>,
+    /// How many files the last full scan found, when more than it indexes.
+    over_cap: Option<usize>,
 }
 
 type Flusher = (Sender<()>, JoinHandle<()>);
@@ -225,10 +265,16 @@ pub struct Indexer {
     store: Arc<Store>,
     scan_state: Mutex<ScanState>,
     persist_reason: String,
+    /// Another process holds the on-disk index and keeps it current.
+    held_elsewhere: bool,
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
-    rank_cache: Derived<Vec<RepoMapEntry>>,
+    /// `MAX_FILES`, lowered by tests.
+    max_files: usize,
+    /// Directories scanned by name, the latest first.
+    pinned: Mutex<Vec<String>>,
+    rank_cache: Derived<Vec<repomap::Ranked>>,
     search_cache: Derived<search::SearchCache>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
@@ -250,6 +296,28 @@ impl Indexer {
         let mut indexer = Indexer::new(&root, config.workers, storage);
         indexer.persist_reason = reason.unwrap_or_default();
         Ok(indexer)
+    }
+
+    /// As [`Indexer::new_indexer`], for a short-lived command. When another
+    /// process (normally the server) holds the on-disk index, what it last
+    /// saved is loaded and [`Indexer::held_elsewhere`] says so: the command
+    /// need not scan a project that the holder already watches.
+    pub fn new_beside_server(config: &Config) -> Result<Indexer> {
+        let root = crate::config::absolute(&config.project_path)
+            .context("failed to resolve project path")?;
+        let (storage, reason, held) = storage::open_beside(&root, config.history_dir.as_deref());
+        if let Some(reason) = reason.as_ref().filter(|_| !held) {
+            log_warn!("persistent index unavailable, using memory for this session: {reason}");
+        }
+        let mut indexer = Indexer::new(&root, config.workers, storage);
+        indexer.persist_reason = reason.unwrap_or_default();
+        indexer.held_elsewhere = held;
+        Ok(indexer)
+    }
+
+    /// Whether another process holds the on-disk index of this project.
+    pub fn held_elsewhere(&self) -> bool {
+        self.held_elsewhere
     }
 
     /// An indexer for `root` with explicit storage.
@@ -278,12 +346,14 @@ impl Indexer {
             Ok(files) if !files.is_empty() => {
                 graph = Graph::from_files(files);
                 log_info!("loaded {} files from the persisted index", graph.len());
+                release_free_memory();
             }
             Ok(_) => {}
         }
 
         let persistent = storage.persistent();
         let files = graph.files();
+        storage.loaded(&files);
         let store = Arc::new(Store {
             index_lock: Mutex::new(()),
             current: RwLock::new(Current {
@@ -297,6 +367,7 @@ impl Indexer {
             persistent,
             dirty: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            save_error: Mutex::default(),
         });
         let flusher = persistent.then(|| spawn_flusher(store.clone())).flatten();
         Indexer {
@@ -306,8 +377,11 @@ impl Indexer {
             store,
             scan_state: Mutex::default(),
             persist_reason: String::new(),
+            held_elsewhere: false,
             retried: Mutex::default(),
             facts: Mutex::default(),
+            max_files: MAX_FILES,
+            pinned: Mutex::default(),
             rank_cache: Derived::default(),
             search_cache: Derived::default(),
             cycle_cache: Mutex::default(),
@@ -357,14 +431,53 @@ impl Indexer {
             let state = lock(&self.scan_state);
             (state.scanned, state.last.map(|(_, at)| at))
         };
+        let save_error = lock(&self.store.save_error).clone();
         Status {
             root: self.root.clone(),
             files: self.node_count(),
             scanned,
             last_scan,
-            persistent: self.store.persistent,
-            persist_reason: self.persist_reason.clone(),
+            persistent: self.store.persistent && save_error.is_none(),
+            persist_reason: save_error.unwrap_or_else(|| self.persist_reason.clone()),
         }
+    }
+
+    /// The files whose parser ran out of time, in path order: they can be
+    /// searched, but symbols and imports may be missing.
+    pub fn partly_parsed(&self) -> Vec<String> {
+        let snapshot = self.snapshot();
+        let partly = snapshot.files.iter().filter(|f| f.degraded);
+        partly.map(|f| f.path.clone()).collect()
+    }
+
+    /// Writes pending changes to disk now rather than at the next flush. Once
+    /// closed there is nothing left to write.
+    pub fn save(&self) -> Result<()> {
+        let _guard = lock(&self.store.index_lock);
+        if self.store.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.store.persist()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_files(&mut self, max: usize) {
+        self.max_files = max;
+    }
+
+    /// What a reply should say when the project has more files than the index
+    /// holds, so that "not found" is not taken for "does not exist". Empty
+    /// otherwise.
+    pub fn truncation_note(&self) -> String {
+        let Some(found) = lock(&self.scan_state).over_cap else {
+            return String::new();
+        };
+        format!(
+            "Note: the index is incomplete: the project has {found} source files and only {} \
+             of them are indexed, so what is reported as missing may exist. \
+             index_project(path) adds a directory.",
+            self.max_files
+        )
     }
 
     /// The number of indexed files.
@@ -478,6 +591,9 @@ impl Indexer {
             file.size,
             estimate_tokens(&file.content)
         );
+        if file.degraded {
+            out.push_str("Only partly parsed: the parser ran out of time, so symbols and imports may be missing.\n");
+        }
         let mut section = |title: &str, items: &[String]| {
             if items.is_empty() {
                 return;
@@ -492,7 +608,7 @@ impl Indexer {
             section("Imports", &file.imports);
         }
         if wants("exports") {
-            section("Exports", &file.exports);
+            section("Exports", &self.exports_of(&file));
         }
         if wants("dependencies") {
             section("Depends on (local files)", &file.resolved_imports);
@@ -525,6 +641,39 @@ impl Indexer {
             }
         }
         out
+    }
+
+    /// The names a file exports, with those it passes on wholesale, as by
+    /// `export * from './x'`. A module that was not found is listed as such.
+    fn exports_of(&self, file: &Arc<FileSnapshot>) -> Vec<String> {
+        if file.star_exports.is_empty() {
+            return file.exports.clone();
+        }
+        let current = self.store.current();
+        let mut names = Vec::new();
+        let mut listed = HashSet::new();
+        let mut visited = HashSet::from([file.path.clone()]);
+        let mut pending = VecDeque::from([file.clone()]);
+        while let Some(module) = pending.pop_front() {
+            // `export *` leaves a default export behind.
+            let own = module.path == file.path;
+            let exports = module.exports.iter().filter(|n| own || *n != "default");
+            let mut found: Vec<String> = exports.cloned().collect();
+            for (spec, source) in module.star_exports.iter().zip(&module.star_sources) {
+                if source.is_empty() {
+                    found.push(format!("* from {spec}"));
+                } else if visited.insert(source.clone()) {
+                    pending.extend(current.graph.get(source));
+                }
+            }
+            names.extend(found.into_iter().filter(|n| listed.insert(n.clone())));
+        }
+        let extra = names.len().saturating_sub(MAX_PASSED_ON_EXPORTS);
+        if extra > 0 {
+            names.truncate(MAX_PASSED_ON_EXPORTS);
+            names.push(format!("... and {extra} more"));
+        }
+        names
     }
 
     /// Summarizes the indexed content.

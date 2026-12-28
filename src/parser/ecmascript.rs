@@ -86,10 +86,15 @@ fn collect_imports(source: &Source, root: Node, out: &mut Builder) {
                 let from = field(node, "source").or_else(|| {
                     child_of_kind(node, "import_require_clause").and_then(|c| field(c, "source"))
                 });
-                out.add_import(string_value(source, from));
+                add_import(out, string_value(source, from), type_only(node));
             }
-            "export_statement" => out.add_import(string_value(source, field(node, "source"))),
-            "import_type" => out.add_import(string_value(source, child_of_kind(node, "string"))),
+            "export_statement" => {
+                let from = string_value(source, field(node, "source"));
+                add_import(out, from, type_only(node));
+            }
+            "import_type" => {
+                out.add_type_import(string_value(source, child_of_kind(node, "string")));
+            }
             "call_expression" => {
                 let function = field(node, "function");
                 if source.text_of(function) == "require"
@@ -97,13 +102,59 @@ fn collect_imports(source: &Source, root: Node, out: &mut Builder) {
                 {
                     let argument = field(node, "arguments")
                         .and_then(|a| named(a).into_iter().find(|n| n.kind() != "comment"));
-                    out.add_import(string_value(source, argument));
+                    add_import(out, string_value(source, argument), in_type_query(node));
                 }
             }
             _ => {}
         }
         true
     });
+}
+
+fn add_import(out: &mut Builder, from: &str, type_only: bool) {
+    if type_only {
+        out.add_type_import(from);
+    } else {
+        out.add_import(from);
+    }
+}
+
+/// Whether an import or re-export is erased with the types: `import type`, or a
+/// list in which every name is marked `type`.
+fn type_only(statement: Node) -> bool {
+    let marked = |node: Node| children(node).iter().any(|c| c.kind() == "type");
+    if marked(statement) {
+        return true;
+    }
+    let list = if let Some(clause) = child_of_kind(statement, "import_clause") {
+        // A default or namespace import beside the list is a value.
+        match named(clause)[..] {
+            [only] if only.kind() == "named_imports" => only,
+            _ => return false,
+        }
+    } else if let Some(clause) = child_of_kind(statement, "export_clause") {
+        clause
+    } else {
+        return false;
+    };
+    let specifiers: Vec<Node> = named(list)
+        .into_iter()
+        .filter(|c| c.kind() != "comment")
+        .collect();
+    !specifiers.is_empty() && specifiers.into_iter().all(marked)
+}
+
+/// `typeof import("./x")` in a type.
+fn in_type_query(call: Node) -> bool {
+    let mut at = call.parent();
+    while let Some(node) = at {
+        match node.kind() {
+            "type_query" => return true,
+            "member_expression" | "call_expression" | "subscript_expression" => at = node.parent(),
+            _ => break,
+        }
+    }
+    false
 }
 
 /// The contents of a plain string literal.
@@ -411,6 +462,16 @@ fn export<'t>(
     next: &mut Queue<'t>,
     out: &mut Builder,
 ) {
+    if let Some(from) = field(node, "source") {
+        // `export * from "./x"` passes on whatever that module exports.
+        if children(node).iter().any(|c| c.kind() == "*") {
+            out.add_star_export(string_value(source, Some(from)));
+        }
+        if let Some(namespace) = child_of_kind(node, "namespace_export") {
+            let name = named(namespace).into_iter().next();
+            out.add_export(source.text_of(name).trim_matches(['"', '\'']));
+        }
+    }
     if let Some(clause) = child_of_kind(node, "export_clause") {
         for spec in named(clause) {
             let name = field(spec, "alias").or_else(|| field(spec, "name"));

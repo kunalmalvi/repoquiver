@@ -2,13 +2,16 @@
 //! summaries, and context advice. Everything here is lexical.
 
 mod advisor;
+mod calls;
 mod lines;
 mod pattern;
 mod refactor;
+mod secrets;
 mod semantic;
 mod summarizer;
 
 pub use advisor::{ContextAdvisor, ContextSuggestion};
+pub(crate) use pattern::redact_secrets;
 pub use pattern::{PatternDetector, PatternMatch};
 pub use refactor::{
     compute_cyclomatic_complexity, FunctionComplexity, Refactoring, RefactoringDetector,

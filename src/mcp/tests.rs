@@ -558,9 +558,10 @@ fn type_aware_references_end_to_end() {
     write_file(
         &root,
         "b/b.go",
-        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n",
+        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n\nfunc New() B { return B{} }\n",
     );
-    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.B{}.Close()\n}\n");
+    // The text does not tell what `b.New()` is, so only gopls can.
+    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.New().Close()\n}\n");
     git(&root, &["init", "-q"]);
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "add"]);
@@ -627,4 +628,463 @@ fn the_core_tools_are_real_and_listed_alone() {
     };
     assert_eq!(names(false), 40);
     assert_eq!(names(true), tools::CORE_TOOLS.len());
+}
+
+/// A project whose files are committed, ready to be changed.
+fn committed(files: &[(&str, &str)]) -> Project {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    for (path, content) in files {
+        write_file(&root, path, content);
+    }
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "initial"]);
+    Project::open(dir, "", false)
+}
+
+impl Project {
+    fn git(&self, args: &[&str]) {
+        // Not `root`, which on Windows is a "\\?\" path that git cannot run in.
+        git(self._dirs.0.path(), args);
+    }
+
+    fn remove(&self, rel: &str) {
+        std::fs::remove_file(self.root.join(rel)).unwrap();
+    }
+
+    fn review(&self) -> String {
+        self.ok("review_changes", json!({}))
+    }
+
+    fn sync(&self, files: &str) -> String {
+        self.ok(
+            "sync_after_edit",
+            json!({"files": files, "record_memory": false}),
+        )
+    }
+}
+
+fn lacks(text: &str, unwanted: &[&str]) {
+    for part in unwanted {
+        assert!(!text.contains(part), "unexpected {part:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn review_reads_untracked_files() {
+    let project = committed(&[("a.py", "x = 1\n"), (".gitignore", "skip.py\n")]);
+    project.write(
+        "new.py",
+        "import os\ndef f(x):\n    os.system(\"rm \" + x)\n",
+    );
+    project.write(
+        "skip.py",
+        "import os\ndef g(x):\n    os.system(\"rm \" + x)\n",
+    );
+    project.write(".env", "password = \"hunter2secret\"\n");
+    let review = project.review();
+    contains_all(
+        &review,
+        &[
+            "new.py [added, +3/-0]",
+            "[warning/security] new.py:3 CommandInjection",
+        ],
+    );
+    lacks(&review, &["skip.py", ".env", "hunter2secret"]);
+}
+
+#[test]
+fn review_reports_removed_and_renamed_definitions() {
+    let project = committed(&[
+        (
+            "lib.py",
+            "def area(w, h):\n    return w * h\n\ndef keep():\n    pass\n",
+        ),
+        ("main.py", "from lib import area, keep\nprint(area(1, 2))\n"),
+        ("own.py", "def area():\n    pass\narea()\n"),
+    ]);
+    project.write(
+        "lib.py",
+        "def surface(w, h):\n    return w * h\n\ndef keep():\n    pass\n",
+    );
+    let review = project.review();
+    contains_all(
+        &review,
+        &[
+            "`area` removed; still referenced in main.py:1, main.py:2",
+            "[warning/removed-symbol] lib.py `area` removed",
+            "def surface(w, h)",
+        ],
+    );
+    lacks(&review, &["own.py:", "def keep", "`keep`"]);
+
+    // Moved, and the importer updated: nothing is left behind.
+    project.write("geo.py", "def area(w, h):\n    return w * h\n");
+    project.write(
+        "main.py",
+        "from lib import keep\nfrom geo import area\nprint(area(1, 2))\n",
+    );
+    lacks(&project.review(), &["still referenced"]);
+
+    // Still offered under the old name.
+    project.remove("geo.py");
+    project.write("main.py", "from lib import area, keep\nprint(area(1, 2))\n");
+    project.write(
+        "lib.py",
+        "def surface(w, h):\n    return w * h\n\narea = surface\n\ndef keep():\n    pass\n",
+    );
+    lacks(&project.review(), &["`area` removed"]);
+}
+
+#[test]
+fn review_reports_removed_methods_and_package_functions() {
+    let project = committed(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        (
+            "store/a.go",
+            "package store\n\nfunc Save() {}\n\nfunc helper() {}\n",
+        ),
+        ("store/b.go", "package store\n\nfunc use() { helper() }\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/app/store\"\n\nfunc main() { store.Save() }\n",
+        ),
+        (
+            "web/cart.ts",
+            "export class Cart {\n  total() { return 0; }\n  add() {}\n}\n",
+        ),
+        (
+            "web/app.ts",
+            "import { Cart } from './cart';\nnew Cart().total();\n",
+        ),
+        (
+            "jobs.py",
+            "class A:\n    def run(self):\n        return 1\n\n    def keep(self):\n        pass\n\nclass B:\n    pass\n\ndef _unused():\n    pass\n",
+        ),
+        ("start.py", "from jobs import A\nA().run()\n"),
+    ]);
+    // A method moved to another class is gone from the first.
+    project.write(
+        "jobs.py",
+        "class A:\n    def keep(self):\n        pass\n\nclass B:\n    def run(self):\n        return 1\n",
+    );
+    let moved = project.review();
+    contains_all(&moved, &["`A.run` removed; still referenced in start.py:2"]);
+    lacks(&moved, &["_unused"]);
+    project.write("web/cart.ts", "export class Cart {\n  add() {}\n}\n");
+    project.remove("store/a.go");
+    let review = project.review();
+    contains_all(
+        &review,
+        &[
+            "`Save` removed; still referenced in main.go:5",
+            "`helper` removed; still referenced in store/b.go:3",
+            "`Cart.total` removed; still referenced in web/app.ts:2",
+        ],
+    );
+    // No import breaks while the package has another file.
+    lacks(&review, &["Broken imports"]);
+    let sync = project.sync("");
+    contains_all(
+        &sync,
+        &["[warning/removed-symbol] store/a.go `helper` removed; still referenced in store/b.go:3"],
+    );
+
+    // Moved within the package.
+    project.write(
+        "store/c.go",
+        "package store\n\nfunc Save() {}\n\nfunc helper() {}\n",
+    );
+    lacks(&project.review(), &["`Save` removed", "`helper` removed"]);
+}
+
+#[test]
+fn deleted_files_leave_broken_imports() {
+    let files: [(&str, &str); 6] = [
+        ("util.js", "export function helper() {}\n"),
+        (
+            "app.js",
+            "// start\nimport { helper } from './util';\nhelper();\n",
+        ),
+        ("app.test.js", "import './util';\n"),
+        ("pkg/__init__.py", ""),
+        ("pkg/mod.py", "def f():\n    pass\n"),
+        ("run.py", "from pkg import mod\n"),
+    ];
+    let project = committed(&files);
+    project.remove("util.js");
+    project.remove("pkg/mod.py");
+    for listed in ["", "util.js,pkg/mod.py"] {
+        let sync = project.sync(listed);
+        contains_all(
+            &sync,
+            &[
+                "[warning/broken-import] app.js:2 imports util.js, which no longer exists",
+                "[warning/broken-import] run.py:1 imports pkg/mod.py",
+                "Affected test files: 1",
+            ],
+        );
+        lacks(&sync, &["No issues detected"]);
+    }
+    let review = project.review();
+    contains_all(
+        &review,
+        &[
+            "app.js:2 still imports util.js",
+            "[warning/broken-import] run.py:1 imports pkg/mod.py",
+            "## Recommended Tests To Run",
+        ],
+    );
+
+    // A committed deletion, reviewed as a range.
+    project.git(&["commit", "-q", "-a", "-m", "delete"]);
+    let range = project.ok("review_changes", json!({"from": "HEAD~1", "to": "HEAD"}));
+    contains_all(&range, &["app.js:2 still imports util.js"]);
+}
+
+#[test]
+fn renaming_a_file_breaks_its_old_imports() {
+    let project = committed(&[
+        ("util.js", "export function helper() {}\n"),
+        ("app.js", "import { helper } from './util';\nhelper();\n"),
+    ]);
+    project.git(&["mv", "util.js", "tools.js"]);
+    contains_all(
+        &project.sync(""),
+        &["[warning/broken-import] app.js:1 imports util.js"],
+    );
+    contains_all(
+        &project.review(),
+        &[
+            "tools.js [renamed, +0/-0]",
+            "app.js:1 still imports util.js",
+        ],
+    );
+    // With the import updated there is nothing to report.
+    project.write("app.js", "import { helper } from './tools';\nhelper();\n");
+    lacks(&project.review(), &["still imports", "still referenced"]);
+    contains_all(&project.sync(""), &["No issues detected"]);
+}
+
+#[test]
+fn review_marks_only_the_changed_definitions() {
+    let base = "def one():\n    return 1\ndef two():\n    return 2\ndef three():\n    return 3\n";
+    let project = committed(&[("lib.py", base)]);
+    let review = |content: &str| {
+        project.write("lib.py", content);
+        project.review()
+    };
+    let changed = review(&base.replace("return 2", "return 22"));
+    contains_all(&changed, &["def two()"]);
+    lacks(&changed, &["def one()", "def three()"]);
+
+    // A whole function removed leaves its neighbours alone.
+    let changed = review(&base.replace("def two():\n    return 2\n", ""));
+    lacks(&changed, &["def one()", "def three()"]);
+
+    // A removed last line and a removed decorator belong to their function.
+    let decorated = "def one():\n    x = 1\n    return x\n@login\ndef two():\n    return 2\n";
+    project.write("lib.py", decorated);
+    project.git(&["commit", "-q", "-a", "-m", "decorate"]);
+    let changed = review(&decorated.replace("    return x\n", ""));
+    contains_all(&changed, &["def one()"]);
+    lacks(&changed, &["def two()"]);
+    let changed = review(&decorated.replace("@login\n", ""));
+    contains_all(&changed, &["def two()"]);
+    lacks(&changed, &["def one()"]);
+
+    // Committed and edited with CRLF endings.
+    let crlf = base.replace('\n', "\r\n");
+    project.write("lib.py", &crlf);
+    project.git(&["commit", "-q", "-a", "-m", "crlf"]);
+    let changed = review(&crlf.replace("return 2", "return 22"));
+    contains_all(&changed, &["def two()", "+1/-1"]);
+    lacks(&changed, &["def one()", "def three()"]);
+}
+
+#[test]
+fn renames_show_as_renames_in_git_tools() {
+    let project = committed(&[("old.js", "export const a = 1;\nexport const b = 2;\n")]);
+    project.git(&["mv", "old.js", "new.js"]);
+    project.git(&["commit", "-q", "-m", "rename"]);
+    contains_all(
+        &project.ok("get_changed_files", json!({"commit_hash": "HEAD"})),
+        &["(1):", "renamed: new.js"],
+    );
+    let hotspots = project.ok("get_code_hotspots", json!({}));
+    contains_all(&hotspots, &["1. new.js", "churn: 2 commit(s), +2/-0 lines"]);
+    lacks(&hotspots, &["old.js"]);
+}
+
+#[test]
+fn review_of_a_branch_ignores_what_the_base_gained() {
+    let project = committed(&[("base.js", "export const a = 1;\n")]);
+    project.git(&["checkout", "-q", "-b", "feature"]);
+    project.write("feature.js", "export const f = 1;\n");
+    project.git(&["add", "-A"]);
+    project.git(&["commit", "-q", "-m", "f"]);
+    project.git(&["checkout", "-q", "main"]);
+    project.write("mainonly.js", "export const m = 1;\n");
+    project.git(&["add", "-A"]);
+    project.git(&["commit", "-q", "-m", "m"]);
+    let arguments = json!({"from": "main", "to": "feature"});
+    let review = project.ok("review_changes", arguments.clone());
+    contains_all(&review, &["Changed files: 1", "feature.js [added"]);
+    lacks(&review, &["mainonly.js"]);
+    contains_all(
+        &project.ok("get_diff", arguments),
+        &["mainonly.js", "deleted file mode"],
+    );
+}
+
+#[test]
+fn definitions_that_only_move_or_stop_parsing_are_not_called_removed() {
+    let module =
+        "export function one() {\n  return 1;\n}\nexport function two() {\n  return 2;\n}\n";
+    let project = committed(&[
+        ("a.js", module),
+        ("b.js", "import { one, two } from './a';\none(); two();\n"),
+        ("a/Repo.kt", "package a\nclass Repo\n"),
+        (
+            "b/S.kt",
+            "package b\nimport a.Repo\nclass S { val r = Repo() }\n",
+        ),
+    ]);
+    // A syntax error hides the definition from the parser.
+    project.write("a.js", &module.replace("return 1", "return (1"));
+    project.remove("a/Repo.kt");
+    project.write("a/Models.kt", "package a\nclass Repo\n");
+    lacks(&project.review(), &["removed;", "still imports"]);
+    lacks(&project.sync(""), &["broken-import", "removed-symbol"]);
+
+    // Commented out is removed.
+    project.write(
+        "a.js",
+        "/*\nexport function one() {\n*/\nexport function two() {\n  return 2;\n}\n",
+    );
+    contains_all(
+        &project.review(),
+        &["`one` removed; still referenced in b.js:1, b.js:2"],
+    );
+}
+
+#[test]
+fn review_of_many_changed_symbols_checks_a_bounded_number_and_says_so() {
+    let module = |value: &str| -> String {
+        (0..12)
+            .map(|i| format!("def name{i}():\n    return {value}\n\n"))
+            .collect()
+    };
+    let paths: Vec<String> = (0..30).map(|i| format!("p{i:02}.py")).collect();
+    let original = module("1");
+    let files: Vec<(&str, &str)> = paths.iter().map(|p| (&**p, &*original)).collect();
+    let project = committed(&files);
+    for path in &paths[..25] {
+        project.write(path, &module("2"));
+    }
+    let review = project.review();
+    lacks(&review, &["report truncated", "callers not checked"]);
+
+    for path in &paths {
+        project.write(path, &module("2"));
+    }
+    contains_all(
+        &project.review(),
+        &[
+            "Note: report truncated: callers were checked for only the first 300 of 360 changed exported symbols",
+            "def name11()",
+            "callers not checked",
+        ],
+    );
+    contains_all(
+        &project.ok("find_references", json!({"symbol": "name0", "limit": 1})),
+        &["Definitions (30):"],
+    );
+}
+
+#[test]
+fn a_removed_definition_with_very_many_uses_keeps_every_file() {
+    let calls = "area(1)\n".repeat(1500);
+    let main = format!("from lib import area\n{calls}");
+    let project = committed(&[
+        ("lib.py", "def area(w):\n    return w\n"),
+        ("main.py", &main),
+        ("other.py", "from lib import area\narea(2)\n"),
+    ]);
+    project.write("lib.py", "");
+    let review = project.review();
+    // 1501 lines of main.py and two of other.py, six of them shown.
+    contains_all(
+        &review,
+        &[
+            "main.py:5, main.py:6 +1497 more",
+            "  - main.py\n",
+            "  - other.py\n",
+        ],
+    );
+}
+
+#[test]
+fn long_free_text_is_shortened_and_the_reply_says_so() {
+    let project = Project::sample();
+    let words: String = (0..12_000).map(|i| format!("err{i} ")).collect();
+    let task = format!("save record {words}");
+    for (tool, argument) in [
+        ("search_codebase", "query"),
+        ("semantic_search", "query"),
+        ("get_task_context", "task"),
+    ] {
+        let reply = project.ok(tool, json!({ argument: task }));
+        contains_all(&reply, &["the query was long", "store/store.go"]);
+        assert!(reply.len() < 5_000, "{tool}: {}", reply.len());
+        lacks(
+            &project.ok(tool, json!({argument: "save record"})),
+            &["the query was long"],
+        );
+    }
+    let name = "Save_".repeat(20_000);
+    contains_all(
+        &project.ok("find_symbol", json!({ "query": name })),
+        &["only its first 256 bytes"],
+    );
+    lacks(
+        &project.ok("find_symbol", json!({"query": "Save"})),
+        &["bytes"],
+    );
+}
+
+#[test]
+fn replies_say_when_the_index_does_not_hold_every_file() {
+    let mut project = Project::sample();
+    let complete = project.ok("find_symbol", json!({"query": "Save"}));
+    assert!(!complete.contains("incomplete"), "{complete}");
+
+    let runtime = Arc::get_mut(&mut project.runtime).unwrap();
+    Arc::get_mut(&mut runtime.indexer).unwrap().set_max_files(1);
+    let note = "Note: the index is incomplete: the project has 2 source files and only 1";
+    let missing = project.fails("get_file_context", json!({"file_path": "store/store.go"}));
+    let want = format!("File not found in index: store/store.go\n\n{note}");
+    assert!(missing.starts_with(&want), "{missing}");
+    for (tool, arguments) in [
+        ("find_symbol", json!({"query": "Save"})),
+        ("find_references", json!({"symbol": "Save"})),
+        ("search_codebase", json!({"query": "persists"})),
+        ("get_project_graph", json!({})),
+        ("get_harness_brief", json!({})),
+        ("index_project", json!({})),
+    ] {
+        let reply = project.ok(tool, arguments);
+        assert_eq!(reply.matches(note).count(), 1, "{tool}: {reply}");
+    }
+    for uri in ["repoquiver://brief", "repoquiver://repo-map"] {
+        let (_, text) = resources::read(&project.runtime, uri).unwrap();
+        assert!(text.contains(note), "{uri}: {text}");
+    }
+
+    // Named directories stay, although queries rescan every time.
+    project.ok("index_project", json!({"path": "store"}));
+    let found = project.ok("get_file_context", json!({"file_path": "store/store.go"}));
+    assert!(found.contains(note), "{found}");
 }

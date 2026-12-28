@@ -624,3 +624,250 @@ fn errors_name_what_was_wrong() {
         "{error}"
     );
 }
+
+#[test]
+fn markers_in_code_blocks_are_the_users_text() {
+    let example = format!("{MARKER_START}\nMY OWN NOTES\n{MARKER_END}\n");
+    for (name, content) in [
+        ("backticks", format!("# doc\n```\n{example}```\n")),
+        ("tildes", format!("# doc\n~~~markdown\n{example}~~~\n")),
+        (
+            "longer fence",
+            format!("````\n```\n{example}```\n````\ntail\n"),
+        ),
+        (
+            "in a list",
+            format!("- ```\n  {MARKER_START}\n  x\n  ```\n"),
+        ),
+        (
+            "indented block",
+            format!("text\n\n    {MARKER_START}\n    x\n"),
+        ),
+        ("start only", format!("```\n{MARKER_START}\n```\n")),
+    ] {
+        let root = temp();
+        let root = root.path();
+        put(root, "AGENTS.md", &content);
+        for _ in 0..2 {
+            install(&options(root, "universal")).unwrap();
+        }
+        let got = get(root, "AGENTS.md");
+        assert!(got.starts_with(content.trim_end()), "{name}: {got}");
+        assert_eq!(got.matches("sync_after_edit(files").count(), 1, "{name}");
+        remove(root).unwrap();
+        assert_eq!(get(root, "AGENTS.md"), content, "{name}");
+    }
+}
+
+#[test]
+fn rules_are_not_appended_into_an_unclosed_code_block() {
+    let content = "# doc\n\n```sh\nmake test\n";
+    let root = temp();
+    let root = root.path();
+    put(root, "AGENTS.md", content);
+    for _ in 0..2 {
+        install(&options(root, "universal")).unwrap();
+    }
+    assert_eq!(
+        get(root, "AGENTS.md"),
+        format!("# doc\n\n{}\n```sh\nmake test\n", marked(AUTONOMOUS_RULES))
+    );
+    remove(root).unwrap();
+    assert_eq!(get(root, "AGENTS.md"), content);
+
+    // Where earlier versions put them, they are still found and removed.
+    put(
+        root,
+        "AGENTS.md",
+        &format!("{content}\n{}", marked(AUTONOMOUS_RULES)),
+    );
+    install(&options(root, "universal")).unwrap();
+    assert_eq!(get(root, "AGENTS.md").matches(MARKER_START).count(), 1);
+    remove(root).unwrap();
+    assert_eq!(get(root, "AGENTS.md"), content);
+}
+
+#[test]
+fn indentation_after_a_block_is_kept() {
+    let root = temp();
+    let root = root.path();
+    put(
+        root,
+        "AGENTS.md",
+        &format!("{}\n    code\n", marked("old rules")),
+    );
+    install(&options(root, "universal")).unwrap();
+    assert!(get(root, "AGENTS.md").ends_with(&format!("{MARKER_END}\n\n    code\n")));
+    remove(root).unwrap();
+    assert_eq!(get(root, "AGENTS.md"), "    code\n");
+}
+
+fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(|unit| match big_endian {
+            true => unit.to_be_bytes(),
+            false => unit.to_le_bytes(),
+        })
+        .collect()
+}
+
+#[test]
+fn utf16_rule_files_are_not_edited() {
+    for big_endian in [false, true] {
+        let root = temp();
+        let root = root.path();
+        fs::write(root.join("CLAUDE.md"), utf16("# Mine\n", big_endian)).unwrap();
+        let before = snapshot(root);
+        let error = install(&options(root, "claude")).unwrap_err().to_string();
+        assert!(
+            error.starts_with("CLAUDE.md: the file is UTF-16"),
+            "{error}"
+        );
+        assert!(error.ends_with("(no files were changed)"), "{error}");
+        assert_eq!(before, snapshot(root));
+        remove(root).unwrap();
+        assert_eq!(before, snapshot(root));
+
+        // A block saved as UTF-16 is not silently left behind.
+        let saved = utf16(&marked(AUTONOMOUS_RULES), big_endian);
+        fs::write(root.join("CLAUDE.md"), saved).unwrap();
+        let error = remove(root).unwrap_err().to_string();
+        assert!(
+            error.contains("UTF-16; save it as UTF-8 and run uninstall"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_repairs_a_utf16_file_an_earlier_version_appended_to() {
+    for big_endian in [false, true] {
+        let root = temp();
+        let root = root.path();
+        let original = utf16("# Mine\n", big_endian);
+        // What 2.1.0 wrote: trailing white space bytes trimmed, then UTF-8.
+        let mut broken = original.clone();
+        if big_endian {
+            broken.pop();
+        }
+        broken.extend_from_slice(b"\n\n");
+        broken.extend_from_slice(marked(AUTONOMOUS_RULES).as_bytes());
+        fs::write(root.join("CLAUDE.md"), &broken).unwrap();
+        remove(root).unwrap();
+        assert_eq!(fs::read(root.join("CLAUDE.md")).unwrap(), original);
+    }
+}
+
+/// The server entry of a config file.
+fn server(root: &Path, rel: &str) -> serde_json::Value {
+    let config: serde_json::Value = serde_json::from_str(&get(root, rel)).unwrap();
+    config["mcpServers"]["repoquiver"].clone()
+}
+
+#[test]
+fn users_additions_to_the_server_entry_are_kept() {
+    let root = temp();
+    let root = root.path();
+    put(
+        root,
+        ".mcp.json",
+        r#"{"mcpServers":{"repoquiver":{"command":"/opt/my/repoquiver","disabled":true,
+            "args":["--lsp","--project","/old","--refresh-interval","5s"],
+            "env":{"REPOQUIVER_TOOLS":"core","WATCH":"false","TOKEN":"s3cret"}}}}"#,
+    );
+    let options = Options {
+        binary_path: "/new/repoquiver".to_string(),
+        ..options(root, "all")
+    };
+    let dry = install(&Options {
+        dry_run: true,
+        ..options.clone()
+    })
+    .unwrap();
+    let first = install(&options).unwrap();
+    assert_eq!(dry.warnings, first.warnings);
+    let report = first.warnings.join("\n");
+    for want in [
+        ".mcp.json: changed the command from /opt/my/repoquiver to /new/repoquiver",
+        ".mcp.json: changed --project from /old to ",
+        ".mcp.json: kept your settings: --lsp, --refresh-interval, 5s, \
+         REPOQUIVER_TOOLS=core, TOKEN, WATCH=false, disabled",
+    ] {
+        assert!(report.contains(want), "missing {want:?} in {report}");
+    }
+    assert!(!report.contains("s3cret"), "{report}");
+    assert!(first.to_json().contains("\"warnings\""));
+
+    let project = root.to_str().unwrap();
+    let entry = server(root, ".mcp.json");
+    assert_eq!(entry["command"], "/new/repoquiver");
+    assert_eq!(
+        entry["args"],
+        serde_json::json!(["--lsp", "--project", project, "--refresh-interval", "5s"])
+    );
+    assert_eq!(
+        entry["env"],
+        serde_json::json!({"PROJECT_PATH": project, "REPOQUIVER_TOOLS": "core",
+            "TOKEN": "s3cret", "WATCH": "false"})
+    );
+    assert_eq!(entry["disabled"], true);
+
+    let before = snapshot(root);
+    install(&options).unwrap();
+    assert_eq!(before, snapshot(root), "a second run changes nothing");
+}
+
+#[test]
+fn project_flag_is_added_to_arguments_that_lack_it() {
+    let root = temp();
+    let root = root.path();
+    put(
+        root,
+        ".mcp.json",
+        r#"{"mcpServers":{"repoquiver":{"command":"C:\\tools\\repoquiver.EXE","args":["serve","--lsp"]}}}"#,
+    );
+    install(&options(root, "universal")).unwrap();
+    assert_eq!(
+        server(root, ".mcp.json")["args"],
+        serde_json::json!(["serve", "--project", root.to_str().unwrap(), "--lsp"])
+    );
+}
+
+#[test]
+fn a_server_entry_of_another_program_is_left_alone() {
+    for entry in [
+        r#"{"command":"docker","args":["run","-i","repoquiver"]}"#,
+        r#"{"type":"http","url":"https://me:s3cret@example.com/mcp","headers":{}}"#,
+        r#""disabled""#,
+    ] {
+        let root = temp();
+        let root = root.path();
+        let config = format!("{{\"mcpServers\": {{\"repoquiver\": {entry}}}}}");
+        put(root, ".mcp.json", &config);
+        let result = install(&options(root, "all")).unwrap();
+        assert_eq!(get(root, ".mcp.json"), config);
+        assert_eq!(result.skipped_files, [".mcp.json"], "{entry}");
+        assert!(!result.written_files.contains(&".mcp.json"), "{entry}");
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(
+            result.warnings[0].contains("left your repoquiver entry unchanged"),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            !result.warnings[0].contains("s3cret"),
+            "{:?}",
+            result.warnings
+        );
+    }
+}
+
+#[test]
+fn a_fresh_install_has_nothing_to_warn_about() {
+    let root = temp();
+    for _ in 0..2 {
+        let result = install(&options(root.path(), "all")).unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+}
