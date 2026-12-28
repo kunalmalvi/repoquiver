@@ -2109,3 +2109,31 @@ fn thousands_of_python_comment_lines_parse_quickly() {
         assert_eq!(describe(&result), "function:first function:tail");
     }
 }
+
+#[test]
+fn long_signatures_are_cut_as_if_read_whole() {
+    let whole = |raw: &str| {
+        let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = joined.chars().take(179).collect();
+        format!("{cut}…")
+    };
+    // Openers, which are dropped from the end, around the cut.
+    for filler in 150..230 {
+        for tail in ["{", ": {", "=> :  {", "é é é"] {
+            let raw = format!("function f({}) {tail}", "a ".repeat(filler / 2));
+            let kept = super::text::normalize_signature(&raw);
+            let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut trimmed = trimmed.as_str();
+            for opener in ["{", ":", "=>"] {
+                trimmed = trimmed.strip_suffix(opener).unwrap_or(trimmed).trim();
+            }
+            if trimmed.chars().count() > 180 {
+                assert_eq!(kept, whole(trimmed), "{raw}");
+            } else {
+                assert_eq!(kept, trimmed, "{raw}");
+            }
+        }
+    }
+    let long = format!("fn f() {}", "x ".repeat(5_000));
+    assert_eq!(super::text::normalize_signature(&long), whole(&long));
+}
