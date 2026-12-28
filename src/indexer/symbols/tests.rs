@@ -255,3 +255,158 @@ fn parts_and_stems_still_match() {
     assert_eq!(find("queries_cache"), ["query_cache"]);
     assert_eq!(find("run_parsers"), ["Parser.run"]);
 }
+
+/// `file:line` of the usages, with a `?` on those matched by name only.
+fn marked(hits: &[ReferenceHit]) -> String {
+    let places: Vec<String> = hits
+        .iter()
+        .map(|h| {
+            let mark = if h.by_name { "?" } else { "" };
+            format!("{}:{}{mark}", h.file_path, h.line)
+        })
+        .collect();
+    places.join(" ")
+}
+
+fn with_tests(index: &Indexer, symbol: &str) -> ReferenceResult {
+    index.find_references(&ReferenceOptions {
+        symbol: symbol.to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    })
+}
+
+#[test]
+fn another_types_definition_is_never_a_usage() {
+    let (_root, index) = project(&[
+        ("go.mod", "module ex.com/q\n\ngo 1.22\n"),
+        (
+            "cache/cache.go",
+            "package cache\n\ntype Cache struct{}\n\nfunc (c *Cache) Save() {}\n\nfunc use(c *Cache) { c.Save() }\n",
+        ),
+        (
+            "store/store.go",
+            "package store\n\ntype Mem struct{}\n\nfunc (m *Mem) Save() {}\n",
+        ),
+        (
+            "store/store_test.go",
+            "package store\n\nimport \"testing\"\n\nfunc TestSave(t *testing.T) { (&Mem{}).Save() }\n",
+        ),
+    ]);
+    let found = with_tests(&index, "Cache.Save");
+    assert_eq!(lines(&found.definitions), "cache/cache.go:5");
+    assert_eq!(marked(&found.references), "cache/cache.go:7");
+    assert_eq!(marked(&found.test_refs), "");
+
+    let found = with_tests(&index, "Mem.Save");
+    assert_eq!(lines(&found.definitions), "store/store.go:5");
+    assert_eq!(marked(&found.references), "");
+    assert_eq!(marked(&found.test_refs), "store/store_test.go:5");
+
+    let report = index
+        .analyze_impact(&ImpactOptions {
+            file_path: "cache/cache.go".to_string(),
+            symbol: "Cache.Save".to_string(),
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    assert!(report.affected_tests.is_empty(), "{report:?}");
+
+    // Without the qualifier every definition and use still counts.
+    let found = with_tests(&index, "Save");
+    assert_eq!(found.definitions.len(), 2);
+    assert_eq!(marked(&found.references), "cache/cache.go:7");
+    assert_eq!(marked(&found.test_refs), "store/store_test.go:5");
+}
+
+#[test]
+fn receivers_are_told_apart_only_when_the_text_is_certain() {
+    let (_root, index) = project(&[
+        (
+            "types.ts",
+            "export class Cache {\n  save() {}\n  flush() { this.save() }\n}\nexport class Mem {\n  save() {}\n  flush() { this.save() }\n}\nexport interface Saver {\n  save(): void\n}\n",
+        ),
+        (
+            "use.ts",
+            "import { Cache, Mem, Saver } from './types'\n\
+             export function a() { const c = new Cache(); c.save() }\n\
+             export function b() { const m = new Mem(); m.save() }\n\
+             export function c(x: Saver) { x.save() }\n\
+             export function d(x) { x.save() }\n\
+             export function e() { new Mem().save() }\n\
+             export function f(x: Mem) { x.save() }\n\
+             export function g() { Cache.save() }\n\
+             export function h() { Mem.save() }\n\
+             export function i(all) { const x = new Mem(); all.forEach(x => x.save()) }\n\
+             export function j() { new Mem().save(); new Cache().save() }\n\
+             export function k(y) { let x = new Mem(); x = y; x.save() }\n",
+        ),
+        (
+            "go/a.go",
+            "package a\n\ntype Cache struct{}\n\nfunc (c *Cache) Put() {}\n\ntype Mem struct{}\n\nfunc (m *Mem) Put() {}\n\nfunc typed(m *Mem) {\n\tm.Put()\n}\n\nfunc built() {\n\tm := &Mem{}\n\tm.Put()\n\tc := Cache{}\n\tc.Put()\n}\n\nfunc unknown() {\n\tm := open()\n\tm.Put()\n\tPut()\n}\n",
+        ),
+        (
+            "p.py",
+            "class Cache:\n    def load(self):\n        pass\n\n    def again(self):\n        self.load()\n\nclass Mem:\n    def load(self):\n        pass\n\n    def again(self):\n        self.load()\n\ndef run(c: Cache, other):\n    c.load()\n    other.load()\n    Mem().load()\n    m = Mem()\n    m.load()\n",
+        ),
+    ]);
+    let found = with_tests(&index, "Cache.save");
+    assert_eq!(lines(&found.definitions), "types.ts:2");
+    assert_eq!(
+        marked(&found.references),
+        // The interface's `save(): void` is a declaration; `this.save` in Mem,
+        // a subclass of which could override it, is kept but doubtful.
+        "types.ts:3 types.ts:7? use.ts:2 use.ts:4? use.ts:5? use.ts:7? use.ts:8 use.ts:10? use.ts:11 use.ts:12?"
+    );
+
+    let found = with_tests(&index, "Cache.Put");
+    assert_eq!(
+        marked(&found.references),
+        "go/a.go:19 go/a.go:24? go/a.go:25?"
+    );
+
+    let found = with_tests(&index, "Cache.load");
+    assert_eq!(
+        marked(&found.references),
+        "p.py:6 p.py:13? p.py:16 p.py:17?"
+    );
+}
+
+#[test]
+fn module_qualified_functions_keep_their_definition() {
+    let (_root, index) = sample();
+    let found = with_tests(&index, "lib.Add");
+    assert_eq!(lines(&found.definitions), "lib/util.go:4");
+    assert_eq!(marked(&found.references), "main.go:5");
+
+    let (_root, index) = project(&[
+        (
+            "a.py",
+            "def load():\n    pass\n\nclass Mem:\n    def load(self):\n        pass\n",
+        ),
+        ("b.py", "import a\nfrom a import load\na.load()\nload()\n"),
+    ]);
+    let found = with_tests(&index, "a.load");
+    assert_eq!(lines(&found.definitions), "a.py:1");
+    assert_eq!(marked(&found.references), "b.py:2? b.py:3 b.py:4?");
+}
+
+/// Odd receivers must not panic, whatever the bytes around them.
+#[test]
+fn no_receiver_panics() {
+    let pieces = [
+        "é", "日", ").", "}.", "(", ")", "{", "}", "[", "]", ".", "::", "->", "?.", "=", ":=", ":",
+        "new ", "&", "*", "$", " ", "x", "T", "save", "def ", "for ", "|", "=>",
+    ];
+    let mut source = String::from("class T {\n  save() {}\n}\n");
+    for a in pieces {
+        for b in pieces {
+            for c in pieces {
+                source.push_str(&format!("{a}{b}{c}.save() x{c}{a} {b}x.save\n"));
+            }
+        }
+    }
+    let go = format!("package p\ntype T struct{{}}\nfunc (t T) save() {{}}\n{source}");
+    let (_root, index) = project(&[("a.ts", &source), ("b.go", &go), ("c.py", &source)]);
+    assert!(with_tests(&index, "T.save").total_hits > 0);
+}

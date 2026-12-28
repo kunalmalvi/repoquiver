@@ -1,0 +1,472 @@
+//! Whose member a `receiver.name` occurrence is, as far as the text of one file
+//! shows. There is no type inference: only what the text makes certain rules an
+//! occurrence out, and anything else stays, matched by name only.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use super::{find_identifier, line_span};
+use crate::model::{FileSnapshot, Symbol};
+
+/// How many lines above an occurrence are searched for its receiver's type.
+const MAX_LOOKBACK_LINES: usize = 300;
+
+/// Whose member an occurrence is, for a `Type.name` query. Ordered by how much
+/// it says for listing the occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Receiver {
+    /// Certainly another type's.
+    Other,
+    Unknown,
+    /// The type asked for.
+    Target,
+}
+
+/// What a `Type.name` query is about.
+pub(super) struct Member<'a> {
+    parent: &'a str,
+    /// The types declaring a member of the name, and whether each is concrete:
+    /// not an interface, trait, or protocol.
+    owners: HashMap<&'a str, bool>,
+    /// Whether `parent` names a type, rather than a package or module.
+    pub parent_is_type: bool,
+}
+
+impl<'a> Member<'a> {
+    pub(super) fn collect(files: &'a [Arc<FileSnapshot>], parent: &'a str, name: &str) -> Self {
+        let mut owners = HashMap::new();
+        let mut parent_is_type = false;
+        let mut abstract_types = HashSet::new();
+        for symbol in files.iter().flat_map(|f| &f.symbols) {
+            if symbol.name == name && !symbol.parent.is_empty() {
+                owners.insert(symbol.parent.as_str(), true);
+            }
+            if matches!(symbol.kind.as_str(), "interface" | "trait" | "protocol") {
+                abstract_types.insert(symbol.name.as_str());
+            }
+            parent_is_type |= symbol.name == parent && is_type(symbol);
+        }
+        for (owner, concrete) in &mut owners {
+            *concrete = !abstract_types.contains(owner);
+        }
+        parent_is_type |= owners.contains_key(parent);
+        Member {
+            parent,
+            owners,
+            parent_is_type,
+        }
+    }
+
+    /// Whether any type declares a member of the name. Without one there is no
+    /// receiver to tell apart.
+    pub(super) fn is_member(&self) -> bool {
+        !self.owners.is_empty()
+    }
+
+    /// Classifies the occurrence at byte `column` of `lines[index]`; `lines`
+    /// are the file's, with comments and literals blanked.
+    pub(super) fn classify(
+        &self,
+        file: &FileSnapshot,
+        lines: &[&str],
+        index: usize,
+        column: usize,
+    ) -> Receiver {
+        let before = lines[index][..column].trim_end();
+        let language = file.language.as_str();
+        let receiver = ["?.", "->", "::", "."]
+            .iter()
+            .find_map(|separator| before.strip_suffix(separator));
+        let Some(receiver) = receiver else {
+            // `name()` inside a class means `this.name()` in some languages.
+            let implicit = matches!(language, "java" | "cs" | "cpp" | "kt" | "swift" | "rb");
+            return if implicit && enclosing_type(file, index + 1) == Some(self.parent) {
+                Receiver::Target
+            } else {
+                Receiver::Unknown
+            };
+        };
+        let receiver = receiver.trim_end().trim_end_matches(['?', '!']).trim_end();
+        match receiver.as_bytes().last() {
+            Some(b')') => self.after_parentheses(language, receiver),
+            Some(b'}') => literal_type(receiver)
+                .filter(|t| self.knows(t))
+                .map_or(Receiver::Unknown, |t| self.judge(t, true)),
+            Some(&byte) if is_word(byte) => self.after_name(file, lines, index, column, receiver),
+            _ => Receiver::Unknown,
+        }
+    }
+
+    fn knows(&self, name: &str) -> bool {
+        name == self.parent || self.owners.contains_key(name)
+    }
+
+    /// The verdict on a receiver of type `found`; `exact` when it cannot be a
+    /// subtype or implementation of it.
+    fn judge(&self, found: &str, exact: bool) -> Receiver {
+        if found == self.parent {
+            Receiver::Target
+        } else if exact && self.owners.get(found) == Some(&true) {
+            Receiver::Other
+        } else {
+            Receiver::Unknown
+        }
+    }
+
+    /// `(&T{}).name`, `new T().name`, `T().name`, or `T::new().name`.
+    fn after_parentheses(&self, language: &str, receiver: &str) -> Receiver {
+        let Some(open) = opening(receiver, b'(', b')') else {
+            return Receiver::Unknown;
+        };
+        let head = receiver[..open].trim_end();
+        let callee = trailing_word(head);
+        let found = if callee.is_empty() {
+            constructed_type(&receiver[open + 1..receiver.len() - 1])
+        } else {
+            let rest = &head[..head.len() - callee.len()];
+            if follows_new(rest) || constructs_by_call(language) && self.knows(callee) {
+                Some(callee)
+            } else if language == "rs" && matches!(callee, "new" | "default") {
+                rest.strip_suffix("::").map(trailing_word)
+            } else {
+                None
+            }
+        };
+        found.map_or(Receiver::Unknown, |t| self.judge(t, true))
+    }
+
+    /// `this.name`, `Type.name`, or `variable.name`.
+    fn after_name(
+        &self,
+        file: &FileSnapshot,
+        lines: &[&str],
+        index: usize,
+        column: usize,
+        receiver: &str,
+    ) -> Receiver {
+        let word = trailing_word(receiver);
+        let prior = receiver[..receiver.len() - word.len()].trim_end();
+        if matches!(word, "self" | "this" | "Self" | "static") {
+            // A subclass may override the method, so no other type is certain.
+            return if enclosing_type(file, index + 1) == Some(self.parent) {
+                Receiver::Target
+            } else {
+                Receiver::Unknown
+            };
+        }
+        // A `$name` is a variable, even when a type is named like it.
+        if !prior.ends_with('$') {
+            if word == self.parent {
+                return Receiver::Target;
+            }
+            // A static call, or an embedded field named after its type.
+            if self.owners.contains_key(word) {
+                return self.judge(word, true);
+            }
+        }
+        // A field of something else.
+        if prior.ends_with(['.', ':']) || prior.ends_with("->") {
+            return Receiver::Unknown;
+        }
+        match self.binding(file, lines, index, column, word) {
+            Some((found, exact)) => self.judge(found, exact),
+            None => Receiver::Unknown,
+        }
+    }
+
+    /// The one type every declaration and assignment of `variable` above the
+    /// occurrence gives it, and whether that type is exact.
+    fn binding<'l>(
+        &self,
+        file: &FileSnapshot,
+        lines: &[&'l str],
+        index: usize,
+        column: usize,
+        variable: &str,
+    ) -> Option<(&'l str, bool)> {
+        // The outermost function, so that a closure sees what it captures.
+        let function_start = file
+            .symbols
+            .iter()
+            .filter(|s| is_function(s))
+            .map(line_span)
+            .filter(|(start, end)| (*start..=*end).contains(&(index + 1)))
+            .map(|(start, _)| start - 1)
+            .min();
+        let first = function_start
+            .unwrap_or(0)
+            .max(index.saturating_sub(MAX_LOOKBACK_LINES));
+        // Go and Rust structs have no subtypes, so a declared type is exact.
+        let sealed = matches!(file.language.as_str(), "go" | "rs");
+        let mut found: Option<(&'l str, bool)> = None;
+        for (at, &line) in lines.iter().enumerate().take(index + 1).skip(first) {
+            let line = if at == index { &line[..column] } else { line };
+            let mut from = 0;
+            while let Some(position) = line.get(from..).and_then(|l| find_identifier(l, variable)) {
+                let start = from + position;
+                from = start + variable.len();
+                let (before, after) = (&line[..start], &line[from..]);
+                match self.bound_by(&file.language, before, after) {
+                    Binding::None => {}
+                    Binding::Untyped => return None,
+                    Binding::Typed(name, exact) => {
+                        let exact = exact || sealed && self.owners.get(name) == Some(&true);
+                        if found.is_some_and(|(other, _)| other != name) {
+                            return None;
+                        }
+                        let exact = exact && found.is_none_or(|(_, before)| before);
+                        found = Some((name, exact));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// What one occurrence of a variable says about its type.
+    fn bound_by<'l>(&self, language: &str, before: &'l str, after: &'l str) -> Binding<'l> {
+        // A member of something else that happens to share the name.
+        if before.ends_with('.') || before.ends_with("->") || before.ends_with("::") {
+            return Binding::None;
+        }
+        let before = before.trim_end();
+        let after = after.trim_start();
+        let previous = trailing_word(before);
+        if matches!(previous, "for" | "as") || before.ends_with('|') {
+            return Binding::Untyped;
+        }
+        // A closure parameter.
+        let arrow = matches!(language, "java" | "kt") && after.starts_with("->");
+        if arrow || after.starts_with("=>") || after.starts_with(')') && after.contains("=>") {
+            return Binding::Untyped;
+        }
+        let in_list = before.ends_with(['(', ',']);
+        if language == "go" && (in_list || previous == "var") {
+            let declared = after.trim_start_matches('*');
+            let path = leading_path(declared);
+            if !path.is_empty() && !after.starts_with('.') {
+                return self.typed(last_segment(path), false);
+            }
+        }
+        if let Some(annotation) = after
+            .strip_prefix(':')
+            .filter(|rest| !rest.starts_with([':', '=']))
+        {
+            let mut declared = annotation.trim_start().trim_start_matches(['&', '*']);
+            declared = declared.strip_prefix("mut ").unwrap_or(declared);
+            let path = leading_path(declared);
+            if declared[path.len()..].trim_start().starts_with('|') {
+                return Binding::Untyped;
+            }
+            return self.typed(last_segment(path), false);
+        }
+        // `Type name`, `Type *name`, `Type& name`.
+        let declarator = matches!(language, "java" | "cs" | "c" | "cpp")
+            && (after.is_empty() || after.starts_with(['=', ';', ',', ')', ':', '{']))
+            && !after.starts_with("==");
+        let declared = if declarator {
+            let stripped = before.trim_end_matches(['*', '&', ' ']);
+            if stripped.ends_with(['>', ']']) {
+                return Binding::Untyped;
+            }
+            let word = trailing_word(stripped);
+            let keyword = matches!(
+                word,
+                "" | "return" | "throw" | "case" | "await" | "yield" | "new" | "delete"
+            );
+            (!keyword).then_some(word)
+        } else {
+            None
+        };
+        let value = after.strip_prefix(":=").or_else(|| {
+            after
+                .strip_prefix('=')
+                .filter(|v| !v.starts_with(['=', '>']))
+        });
+        if let Some(value) = value {
+            let value = value.trim_start();
+            if let Some(found) = self.value_type(language, value) {
+                return self.typed(found, true);
+            }
+        }
+        if let Some(declared) = declared {
+            return self.typed(declared, false);
+        }
+        // Assigned something whose type the text does not show, unpacked, or
+        // declared as a parameter without a type.
+        let unpacked = after.starts_with([',', '}', ']'])
+            && (after.contains(":=") || after.contains(" = ") || after.contains(" in "));
+        let parameter = in_list
+            && after.starts_with([',', ')', '='])
+            && ["def ", "function", "func ", "fn "]
+                .iter()
+                .any(|keyword| before.contains(keyword));
+        if value.is_some() || unpacked || parameter {
+            Binding::Untyped
+        } else {
+            Binding::None
+        }
+    }
+
+    /// A type the project knows; any other is as good as none.
+    fn typed<'l>(&self, name: &'l str, exact: bool) -> Binding<'l> {
+        if self.knows(name) {
+            Binding::Typed(name, exact)
+        } else {
+            Binding::Untyped
+        }
+    }
+
+    /// The type of the value starting `text`, when it names it.
+    fn value_type<'l>(&self, language: &str, text: &'l str) -> Option<&'l str> {
+        let text = text.trim_start_matches('&').trim_start();
+        if let Some(rest) = text.strip_prefix("new ") {
+            let path = leading_path(rest.trim_start());
+            return Some(last_segment(path)).filter(|t| !t.is_empty());
+        }
+        let path = leading_path(text);
+        let rest = text[path.len()..].trim_start();
+        if rest.starts_with('{') && matches!(language, "go" | "rs") {
+            return Some(last_segment(path));
+        }
+        if !rest.starts_with('(') {
+            return None;
+        }
+        if language == "rs" {
+            let (owner, function) = path.rsplit_once("::")?;
+            return matches!(function, "new" | "default").then(|| last_segment(owner));
+        }
+        let name = last_segment(path);
+        (constructs_by_call(language) && self.knows(name)).then_some(name)
+    }
+}
+
+enum Binding<'l> {
+    /// The occurrence only uses the variable.
+    None,
+    /// It gives it a value or declaration of unknown type.
+    Untyped,
+    Typed(&'l str, bool),
+}
+
+/// Languages where `T()` builds a `T`.
+fn constructs_by_call(language: &str) -> bool {
+    matches!(language, "py" | "kt" | "swift")
+}
+
+/// The type built by `&T{}`, `T{}`, or `new T()`, or named by Go's `(*T)`.
+fn constructed_type(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let text = text.strip_prefix('&').unwrap_or(text).trim_start();
+    if let Some(rest) = text.strip_prefix("new ") {
+        let path = leading_path(rest.trim_start());
+        return Some(last_segment(path)).filter(|t| !t.is_empty());
+    }
+    if let Some(rest) = text.strip_prefix('*') {
+        let path = leading_path(rest);
+        return (path.len() == rest.len()).then(|| last_segment(path));
+    }
+    text.ends_with('}').then(|| literal_type(text)).flatten()
+}
+
+/// The `T` of a composite literal `T{…}` that ends `text`.
+fn literal_type(text: &str) -> Option<&str> {
+    let open = opening(text, b'{', b'}')?;
+    let mut head = text[..open].trim_end();
+    if head.ends_with(']') {
+        head = &head[..opening(head, b'[', b']')?];
+    }
+    Some(trailing_word(head)).filter(|t| !t.is_empty())
+}
+
+/// Where the bracket closing `text` opens.
+fn opening(text: &str, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().rev() {
+        if byte == close {
+            depth += 1;
+        } else if byte == open {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `new`, perhaps with a package path after it, ends `text`.
+fn follows_new(text: &str) -> bool {
+    let text = text.trim_end_matches(|c: char| !c.is_ascii() || is_path_char(c as u8));
+    trailing_word(text.trim_end()) == "new"
+}
+
+/// A byte of a name. Every non-ASCII byte counts, so words are never cut inside
+/// a character.
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii()
+}
+
+fn is_path_char(byte: u8) -> bool {
+    is_word(byte) || matches!(byte, b'.' | b':' | b'\\')
+}
+
+fn trailing_word(text: &str) -> &str {
+    let start = text
+        .bytes()
+        .rposition(|b| !is_word(b))
+        .map_or(0, |at| at + 1);
+    &text[start..]
+}
+
+/// The `a.b::c` path that starts `text`.
+fn leading_path(text: &str) -> &str {
+    let end = text
+        .bytes()
+        .position(|b| !(is_word(b) || b == b'.' || b == b':'))
+        .unwrap_or(text.len());
+    text[..end].trim_end_matches(['.', ':'])
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit(['.', ':']).next().unwrap_or(path)
+}
+
+fn is_type(symbol: &Symbol) -> bool {
+    matches!(
+        symbol.kind.as_str(),
+        "class"
+            | "struct"
+            | "interface"
+            | "type"
+            | "enum"
+            | "trait"
+            | "record"
+            | "protocol"
+            | "object"
+            | "actor"
+    )
+}
+
+fn is_function(symbol: &Symbol) -> bool {
+    matches!(
+        symbol.kind.as_str(),
+        "function" | "method" | "async_function" | "async_method" | "export"
+    )
+}
+
+/// The type whose member holds a 1-based line.
+fn enclosing_type(file: &FileSnapshot, line: usize) -> Option<&str> {
+    file.symbols
+        .iter()
+        .filter(|s| !s.parent.is_empty())
+        .filter(|s| {
+            let (start, end) = line_span(s);
+            (start..=end).contains(&line)
+        })
+        .min_by_key(|s| {
+            let (start, end) = line_span(s);
+            end - start
+        })
+        .map(|s| s.parent.as_str())
+}

@@ -1,13 +1,15 @@
 //! Symbol definitions, references to them, and the blast radius of a change.
 
+mod receiver;
 #[cfg(test)]
 mod tests;
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use self::receiver::{Member, Receiver};
 use super::precise::{FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
@@ -93,6 +95,9 @@ pub struct ReferenceHit {
     pub is_test: bool,
     /// The definition used, when a server tells them apart.
     pub target: String,
+    /// For a `Type.name` query: the receiver here cannot be told, so only the
+    /// name matches.
+    pub by_name: bool,
 }
 
 /// The definitions of a symbol and its uses across the project.
@@ -319,7 +324,14 @@ impl Indexer {
         search.parent = parent.to_string();
         search.scope = scope;
 
-        let defines = |s: &Symbol| s.name == name && (parent.is_empty() || s.parent == parent);
+        let member = (!parent.is_empty()).then(|| Member::collect(files, parent, name));
+        // In "lib.Add" the qualifier may name a package or module instead.
+        let module = member.as_ref().is_some_and(|m| !m.parent_is_type);
+        let member = member.filter(Member::is_member);
+        let defines = |s: &Symbol| {
+            s.name == name
+                && (parent.is_empty() || s.parent == parent || module && s.parent.is_empty())
+        };
         // The defining files and their importers are listed first.
         let definers: HashSet<&str> = if search.def_file.is_empty() {
             files
@@ -351,18 +363,22 @@ impl Indexer {
             } else {
                 1
             };
-            let definition_lines: HashSet<usize> = file
-                .symbols
-                .iter()
-                .filter(|s| defines(s))
-                .map(|s| s.location.line)
-                .collect();
+            let mut declared = Declared::default();
+            for symbol in file.symbols.iter().filter(|s| s.name == name) {
+                let line = symbol.location.line;
+                if defines(symbol) {
+                    declared.definitions.insert(line);
+                } else {
+                    let value = matches!(symbol.kind.as_str(), "constant" | "variable");
+                    declared.others.insert(line, value);
+                }
+            }
             let mut hits = FileHits {
                 file_path: file.path.clone(),
                 priority,
                 ..FileHits::default()
             };
-            scan_lines(file, name, &definition_lines, &mut hits);
+            scan_lines(file, name, &declared, member.as_ref(), &mut hits);
             hits
         });
         search.buckets = buckets;
@@ -672,18 +688,31 @@ impl<'a> CodeText<'a> {
     }
 }
 
+/// The lines of one file that declare the name searched for.
+#[derive(Default)]
+struct Declared {
+    /// Definitions of the symbol asked for.
+    definitions: HashSet<usize>,
+    /// Declarations of something else, such as another type's method, and
+    /// whether each declares a constant or variable.
+    others: HashMap<usize, bool>,
+}
+
 /// Sorts the occurrences of `name` in a file into definitions, usages, and test
-/// usages.
+/// usages. Declaring something else of that name is not a usage. With `member`,
+/// uses of another type's member are left out and doubtful ones are marked.
 fn scan_lines(
     file: &FileSnapshot,
     name: &str,
-    definition_lines: &HashSet<usize>,
+    declared: &Declared,
+    member: Option<&Member>,
     hits: &mut FileHits,
 ) {
     let is_test = is_test_path(&file.path);
     let text = CodeText::new(file);
-    let lines = text.raw().split('\n').zip(text.code().split('\n'));
-    for (index, (raw, code)) in lines.enumerate() {
+    let code_lines: Vec<&str> = text.code().split('\n').collect();
+    let lines = text.raw().split('\n').zip(&code_lines);
+    for (index, (raw, &code)) in lines.enumerate() {
         let line = index + 1;
         let mut hit = ReferenceHit {
             file_path: file.path.clone(),
@@ -691,21 +720,60 @@ fn scan_lines(
             is_test,
             ..ReferenceHit::default()
         };
-        if definition_lines.contains(&line) {
+        if declared.definitions.contains(&line) {
             hit.column = raw.find(name).map_or(0, |at| at + 1);
             hit.kind = "definition";
             hit.text = snippet(raw);
             hits.defs.push(hit);
             continue;
         }
-        let Some(column) = find_identifier(code, name) else {
+        let Some(mut column) = find_identifier(code, name) else {
             continue;
         };
+        let own = declared.others.get(&line).and_then(|&value| {
+            if value {
+                Some(column)
+            } else {
+                declared_column(code, name)
+            }
+        });
+        let mut verdict = None;
+        let mut from = column;
+        while let Some(found) = code.get(from..).and_then(|c| find_identifier(c, name)) {
+            let at = from + found;
+            from = at + name.len();
+            if Some(at) == own {
+                continue;
+            }
+            let found = member.map_or(Receiver::Target, |member| {
+                member.classify(file, &code_lines, index, at)
+            });
+            // The line is listed for its most telling occurrence.
+            if verdict.is_none_or(|best| found > best) {
+                (column, verdict) = (at, Some(found));
+            }
+            if found == Receiver::Target {
+                break;
+            }
+        }
+        let enclosing = enclosing_symbol(file, line);
+        match verdict {
+            None | Some(Receiver::Other) => continue,
+            Some(Receiver::Unknown) => {
+                // `save(): void` inside another interface declares, not uses.
+                let elsewhere = member.is_some_and(|_| {
+                    enclosing.is_some_and(|s| declares_member(s, code, column, name))
+                });
+                if elsewhere {
+                    continue;
+                }
+                hit.by_name = true;
+            }
+            Some(Receiver::Target) => {}
+        }
         hit.column = column + 1;
         hit.kind = classify_reference(code, column, name);
-        hit.enclosing_symbol = enclosing_symbol(file, line)
-            .map(Symbol::qualified_name)
-            .unwrap_or_default();
+        hit.enclosing_symbol = enclosing.map(Symbol::qualified_name).unwrap_or_default();
         hit.text = snippet(raw);
         if is_test {
             hits.tests.push(hit);
@@ -713,6 +781,39 @@ fn scan_lines(
             hits.refs.push(hit);
         }
     }
+}
+
+/// Whether the line declares a member of an interface or object type.
+fn declares_member(enclosing: &Symbol, code: &str, column: usize, name: &str) -> bool {
+    matches!(enclosing.kind.as_str(), "interface" | "type")
+        && code[..column].trim().is_empty()
+        && code[column + name.len()..]
+            .trim_start()
+            .starts_with(['?', '(', ':', '<'])
+}
+
+/// The declared name on a definition line. In `func (e *Error) Error()` that is
+/// the one followed by a parameter list, not the receiver type.
+pub(super) fn declared_column(line: &str, name: &str) -> Option<usize> {
+    let mut first = None;
+    let mut generic = None;
+    let mut from = 0;
+    while from < line.len() {
+        let Some(found) = find_identifier(&line[from..], name) else {
+            break;
+        };
+        let at = from + found;
+        from = at + name.len();
+        first.get_or_insert(at);
+        let rest = line[from..].trim_start_matches([' ', '\t']);
+        if rest.starts_with('(') {
+            return Some(at);
+        }
+        if generic.is_none() && rest.starts_with(['[', '<']) {
+            generic = Some(at);
+        }
+    }
+    generic.or(first)
 }
 
 /// Orders the files of a search and applies its limits.
