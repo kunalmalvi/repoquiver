@@ -207,7 +207,7 @@ fn detect_lists_nested_projects_in_walk_order() {
         .iter()
         .map(|p| (p.path.as_str(), p.kind.as_str(), p.language.as_str()))
         .collect();
-    let at = |rel: &str| text(root.path().join(rel));
+    let at = |rel: &str| text(under(&root.path(), rel));
     let (a, z, b, c) = (at("a"), at("a/z"), at("b"), at("c"));
     let top = text(root.path().to_path_buf());
     assert_eq!(
