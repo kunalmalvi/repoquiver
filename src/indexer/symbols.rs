@@ -29,6 +29,8 @@ const DEFAULT_REFERENCE_LIMIT: usize = 60;
 const MAX_REFERENCE_LIMIT: usize = 300;
 const DEFAULT_IMPACT_DEPTH: usize = 3;
 const MAX_IMPACT_DEPTH: usize = 6;
+/// How far above a symbol its decorators are looked for.
+const MAX_DECORATOR_LINES: usize = 40;
 
 /// What [`Indexer::find_symbols`] looks for.
 #[derive(Clone, Debug, Default)]
@@ -634,15 +636,75 @@ pub fn enclosing_symbol(file: &FileSnapshot, line: usize) -> Option<&Symbol> {
         })
 }
 
-/// Every symbol whose lines overlap one of the changed ranges, in file order.
+/// Every symbol whose lines, with the decorators above them, overlap one of the
+/// changed ranges, in file order. An empty range, where lines were removed,
+/// only touches the symbols that contain the lines on both sides of it.
 pub fn symbols_touching_lines<'a>(file: &'a FileSnapshot, ranges: &[LineRange]) -> Vec<&'a Symbol> {
+    let text = CodeText::new(file);
+    let code: Vec<&str> = text.code().split('\n').collect();
     file.symbols
         .iter()
         .filter(|s| {
-            let (start, end) = line_span(s);
-            ranges.iter().any(|r| start <= r.end && end >= r.start)
+            let (line, end) = line_span(s);
+            let reached = |start| ranges.iter().any(|r| start <= r.end && end >= r.start);
+            // Looked for only when a change is just above.
+            let above =
+                |r: &LineRange| r.start < line && r.end.saturating_add(MAX_DECORATOR_LINES) >= line;
+            reached(line) || (ranges.iter().any(above) && reached(decorated_start(file, &code, s)))
         })
         .collect()
+}
+
+/// The first line of a symbol's decorators, annotations, attributes, template
+/// header or separate C return type, or of the symbol itself.
+fn decorated_start(file: &FileSnapshot, code: &[&str], symbol: &Symbol) -> usize {
+    let language = file.language.as_str();
+    let (mut first, mut open) = (symbol.location.line, 0_isize);
+    let top = symbol
+        .location
+        .line
+        .saturating_sub(MAX_DECORATOR_LINES)
+        .max(1);
+    for number in (top..symbol.location.line).rev() {
+        let Some(&line) = code.get(number - 1) else {
+            break;
+        };
+        // Lines of an unrelated symbol are its own.
+        let taken = file.symbols.iter().any(|other| {
+            let (start, end) = line_span(other);
+            (start..=end).contains(&number) && !(start..=end).contains(&symbol.location.line)
+        });
+        if taken {
+            break;
+        }
+        let trimmed = line.trim();
+        let count = |set: &str| line.chars().filter(|&c| set.contains(c)).count() as isize;
+        open += count(")]}") - count("([{");
+        // Inside a decorator that spans lines.
+        if open > 0 {
+            continue;
+        }
+        let decorates = match language {
+            "c" | "cpp" => {
+                trimmed.starts_with("template")
+                    || (!trimmed.is_empty()
+                        && trimmed
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || " _*&:<>,".contains(c)))
+            }
+            "cs" => trimmed.starts_with('['),
+            _ => trimmed.starts_with('@') || trimmed.starts_with("#["),
+        };
+        if open < 0 {
+            break;
+        }
+        if decorates {
+            first = number;
+        } else if !trimmed.is_empty() {
+            break;
+        }
+    }
+    first
 }
 
 /// A file's text with CRLF endings normalized, and the same text with comments

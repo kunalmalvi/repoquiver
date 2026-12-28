@@ -9,6 +9,7 @@ pub(super) mod review;
 pub(super) mod sessions;
 
 use super::{Runtime, ToolResult};
+use crate::indexer::RemovedSymbol;
 
 /// Keeps unrelated same-named matches from crowding out confirmed ones.
 const MAX_UNCONFIRMED_SHOWN: usize = 25;
@@ -36,4 +37,32 @@ fn git_unavailable(runtime: &Runtime) -> ToolResult {
         "Git tools are unavailable: {} is not inside a git repository, or git is not installed.",
         runtime.project_path()
     ))
+}
+
+/// The places listed that still use a removed symbol.
+const USES_PER_SYMBOL: usize = 6;
+
+/// "`name` removed; still referenced in a.py:3".
+fn describe_removed(removed: &RemovedSymbol) -> String {
+    let (name, uses) = (&removed.name, &removed.uses);
+    if uses.is_empty() {
+        return format!("`{name}` removed; no remaining references found");
+    }
+    let places: Vec<String> = uses
+        .iter()
+        .take(USES_PER_SYMBOL)
+        .map(|(path, line)| format!("{path}:{line}"))
+        .collect();
+    let mut text = format!(
+        "`{name}` removed; still referenced in {}",
+        places.join(", ")
+    );
+    if uses.len() > USES_PER_SYMBOL {
+        text.push_str(&format!(" +{} more", uses.len() - USES_PER_SYMBOL));
+    }
+    if removed.ambiguous {
+        let bare = name.rsplit('.').next().unwrap_or(name);
+        text.push_str(&format!(" (by name; another `{bare}` exists)"));
+    }
+    text
 }

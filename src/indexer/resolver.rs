@@ -17,11 +17,14 @@ mod swift;
 mod tests;
 mod tsconfig;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::changes::defines;
+use super::BrokenImport;
 use crate::model::FileSnapshot;
+use crate::util::{base, ext};
 use paths::PathResolver;
 
 /// Dependencies by file, collected from all resolvers.
@@ -179,6 +182,118 @@ pub(super) fn resolve_all(
         .into_iter()
         .map(|(from, targets)| (from, targets.into_iter().collect()))
         .collect()
+}
+
+/// The imports of `files` that pointed at one of `gone` and now point nowhere.
+/// `before` is both together, in path order.
+pub(super) fn broken_imports(
+    root: &Path,
+    files: &[Arc<FileSnapshot>],
+    before: &[Arc<FileSnapshot>],
+    gone: &[Arc<FileSnapshot>],
+    cache: &mut FactsCache,
+) -> Vec<BrokenImport> {
+    let targets: HashSet<&str> = gone.iter().map(|f| f.path.as_str()).collect();
+    let modules = manifest::scan(root).go_modules;
+    let mut old = PathResolver::new(root, before, modules.clone());
+    let mut new = PathResolver::new(root, files, modules);
+    let mut broken = Vec::new();
+    for file in files {
+        let (from, language) = (file.path.as_str(), file.language.as_str());
+        let mut check = |spec: &str, had: Vec<String>, has: Vec<String>| {
+            let Some(target) = had.iter().find(|f| targets.contains(f.as_str())) else {
+                return;
+            };
+            // Kotlin finds its own classes in any file of the package.
+            if language == "kt" && target.ends_with(".kt") {
+                return;
+            }
+            // A Rust path names every module along it. Other imports name one
+            // thing, which the remaining files may still provide.
+            if has.is_empty() || (language == "rs" && has.len() < had.len()) {
+                broken.push(BrokenImport {
+                    importer: from.to_string(),
+                    line: import_line(&file.content, spec, target),
+                    target: target.clone(),
+                });
+            }
+        };
+        for spec in &file.imports {
+            let had = old.resolve_one(from, language, spec);
+            check(spec, had, new.resolve_one(from, language, spec));
+        }
+        if language == "py" {
+            for spec in &file.sub_imports {
+                let had = old.py_sub_import(from, spec);
+                check(spec, had, new.py_sub_import(from, spec));
+            }
+        }
+    }
+
+    // The others link files by the names they declare.
+    let by_name = |f: &&Arc<FileSnapshot>| {
+        matches!(f.language.as_str(), "cs" | "php" | "kt" | "swift" | "rb")
+    };
+    let declaring: Vec<&Arc<FileSnapshot>> = gone.iter().filter(by_name).collect();
+    if declaring.is_empty() {
+        return broken;
+    }
+    let links = resolve_all(root, before, cache);
+    for file in files {
+        let found = links.get(&file.path).into_iter().flatten();
+        for target in found {
+            let Some(deleted) = declaring.iter().find(|f| f.path == *target) else {
+                continue;
+            };
+            let name = base(target);
+            let stem = name.strip_suffix(ext(name)).unwrap_or(name);
+            // Ruby requires name files, as do some of PHP's.
+            let named = file.imports.iter().find(|spec| {
+                let path = file.language == "rb" || spec.ends_with(".php");
+                path && spec
+                    .rsplit(['/', '.'])
+                    .find(|part| !matches!(*part, "rb" | "php"))
+                    == Some(stem)
+            });
+            // Unless imported as a file, what is used may only have moved.
+            let moved = deleted
+                .symbols
+                .iter()
+                .filter(|symbol| file.content.contains(&symbol.name))
+                .all(|symbol| files.iter().any(|f| defines(f, symbol)));
+            if named.is_none() && moved && !deleted.symbols.is_empty() {
+                continue;
+            }
+            let spec = named.map_or(stem, String::as_str);
+            broken.push(BrokenImport {
+                importer: file.path.clone(),
+                line: import_line(&file.content, spec, target),
+                target: target.clone(),
+            });
+        }
+    }
+    broken
+}
+
+/// The line that imports `spec`, which resolved to `target`; 0 if none is seen.
+fn import_line(content: &str, spec: &str, target: &str) -> usize {
+    let name = base(target);
+    let stem = name.strip_suffix(ext(name)).unwrap_or(name);
+    let importing = |line: &str| {
+        let line = line.trim_start();
+        [
+            "import", "from", "use ", "pub ", "mod ", "#", "require", "export", "using",
+        ]
+        .iter()
+        .any(|word| line.starts_with(word))
+            || line.contains("require(")
+            || line.contains("import(")
+    };
+    let find = |wanted: &dyn Fn(&str) -> bool| content.lines().position(wanted).map(|at| at + 1);
+    find(&|line| importing(line) && line.contains(spec))
+        .or_else(|| find(&|line| line.contains(spec)))
+        .or_else(|| find(&|line| importing(line) && line.contains(stem)))
+        .unwrap_or(0)
 }
 
 /// The languages whose dependencies can be determined.

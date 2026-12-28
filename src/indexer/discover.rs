@@ -239,6 +239,12 @@ fn walk_files(root: &Path, dir: &Path) -> io::Result<Vec<String>> {
 
 pub use crate::git::is_secret_file;
 
+/// Whether the index never reads a project-relative path: a sensitive file, one
+/// in a hidden or dependency directory, or one behind a link.
+pub(crate) fn never_read(root: &Path, rel: &str) -> bool {
+    skip_path(rel) || linked_parent(root, rel, None)
+}
+
 /// Whether a project-relative path is inside an excluded directory or names a
 /// sensitive file.
 fn skip_path(rel: &str) -> bool {
