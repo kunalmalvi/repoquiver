@@ -628,3 +628,44 @@ fn the_core_tools_are_real_and_listed_alone() {
     assert_eq!(names(false), 40);
     assert_eq!(names(true), tools::CORE_TOOLS.len());
 }
+
+/// A project whose files are committed, ready to be changed.
+fn committed(files: &[(&str, &str)]) -> Project {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    for (path, content) in files {
+        write_file(&root, path, content);
+    }
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "initial"]);
+    Project::open(dir, "", false)
+}
+
+impl Project {
+    fn git(&self, args: &[&str]) {
+        // Not `root`, which on Windows is a "\\?\" path that git cannot run in.
+        git(self._dirs.0.path(), args);
+    }
+}
+
+fn lacks(text: &str, unwanted: &[&str]) {
+    for part in unwanted {
+        assert!(!text.contains(part), "unexpected {part:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn renames_show_as_renames_in_git_tools() {
+    let project = committed(&[("old.js", "export const a = 1;\nexport const b = 2;\n")]);
+    project.git(&["mv", "old.js", "new.js"]);
+    project.git(&["commit", "-q", "-m", "rename"]);
+    contains_all(
+        &project.ok("get_changed_files", json!({"commit_hash": "HEAD"})),
+        &["(1):", "renamed: new.js"],
+    );
+    let hotspots = project.ok("get_code_hotspots", json!({}));
+    contains_all(&hotspots, &["1. new.js", "churn: 2 commit(s), +2/-0 lines"]);
+    lacks(&hotspots, &["old.js"]);
+}

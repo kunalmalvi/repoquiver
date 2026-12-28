@@ -898,3 +898,70 @@ fn a_work_tree_elsewhere_is_refused() {
     let error = GitAnalyzer::new(&project).err().expect("refused");
     assert!(error.to_string().contains("work tree"), "{error}");
 }
+
+#[test]
+fn renames_are_reported_and_churn_follows_them() {
+    let repo = Repo::new();
+    repo.write("app/old.js", "a\nb\n");
+    repo.commit("add");
+    repo.git(&["mv", "app/old.js", "app/new.js"]);
+    repo.commit("rename");
+    repo.write("app/new.js", "a\nb\nc\n");
+    repo.commit("edit");
+
+    for root in [repo.root().to_path_buf(), repo.root().join("app")] {
+        let analyzer = GitAnalyzer::new(&root).unwrap();
+        let name = |file: &str| {
+            if root.ends_with("app") {
+                file.to_string()
+            } else {
+                format!("app/{file}")
+            }
+        };
+        let changes = analyzer.get_changed_files("HEAD~1").unwrap();
+        assert_eq!(
+            (changes.len(), changes[0].kind.as_str(), &changes[0].file),
+            (1, "renamed", &name("new.js"))
+        );
+        assert_eq!(
+            analyzer.get_file_churn(30, 10).unwrap(),
+            [FileChurn {
+                path: name("new.js"),
+                commits: 3,
+                additions: 3,
+                deletions: 0
+            }]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn renames_in_a_partial_clone_are_listed_without_fetching() {
+    let tools = tempfile::tempdir().unwrap();
+    let server = Repo::new();
+    server.write("old.txt", "a\nb\nc\nd\ne\nf\ng\n");
+    server.commit("first");
+    server.git(&["mv", "old.txt", "new.txt"]);
+    server.write("new.txt", "a\nb\nc\nd\ne\nf\ng\nh\n");
+    server.commit("second");
+    server.write("other.txt", "x\n");
+    server.commit("third");
+    server.git(&["config", "uploadpack.allowFilter", "true"]);
+    let clone = tools.path().join("clone");
+    let source = format!("file://{}", server.root().display());
+    let target = clone.to_str().unwrap();
+    server.git(&["clone", "-q", "--filter=blob:none", &source, target]);
+
+    // Telling whether the file was renamed would need the old contents.
+    let changes = GitAnalyzer::new(&clone)
+        .unwrap()
+        .get_changed_files("HEAD~1")
+        .unwrap();
+    let kinds: Vec<&str> = changes.iter().map(|c| c.kind.as_str()).collect();
+    // A git that can tell without them may call it a rename.
+    assert!(
+        kinds == ["added", "deleted"] || kinds == ["renamed"],
+        "{kinds:?}"
+    );
+}

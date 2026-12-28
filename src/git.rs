@@ -1,7 +1,7 @@
 //! Read-only access to the project's git history and working tree, by running
 //! the `git` program.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -217,34 +217,41 @@ impl GitAnalyzer {
     pub fn get_changed_files(&self, commit_hash: &str) -> Result<Vec<FileChange>> {
         let commit = self.resolve_commit(commit_hash)?;
         let parents = self.run(&["rev-list", "--parents", "-n", "1", &commit])?;
-        let output = if parents.split_whitespace().count() > 2 {
-            // A merge commit: report what it brought in relative to its first parent.
-            let first_parent = format!("{commit}^1");
-            self.run(&[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--name-status",
-                "-z",
-                "--no-renames",
-                "--relative",
-                &first_parent,
-                &commit,
-                "--",
-            ])?
-        } else {
-            self.run(&[
-                "diff-tree",
-                "--root",
-                "--no-commit-id",
-                "--name-status",
-                "-r",
-                "-z",
-                "--relative",
-                &commit,
-                "--",
-            ])?
+        let merge = parents.split_whitespace().count() > 2;
+        let first_parent = format!("{commit}^1");
+        let list = |renames: &str| {
+            if merge {
+                // A merge commit: report what it brought in relative to its
+                // first parent.
+                self.run(&[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-status",
+                    "-z",
+                    renames,
+                    "--relative",
+                    &first_parent,
+                    &commit,
+                    "--",
+                ])
+            } else {
+                self.run(&[
+                    "diff-tree",
+                    "--root",
+                    "--no-commit-id",
+                    "--name-status",
+                    "-r",
+                    "-z",
+                    renames,
+                    "--relative",
+                    &commit,
+                    "--",
+                ])
+            }
         };
+        // Finding renames reads contents, which a partial clone may not have.
+        let output = list("-M").or_else(|_| list("--no-renames"))?;
         Ok(parse_name_status(&output))
     }
 
@@ -511,28 +518,44 @@ impl GitAnalyzer {
             "--no-ext-diff",
             "--no-textconv",
             "--numstat",
+            "-z",
+            "-M",
             "--relative",
             "--format=COMMIT:%H",
             &since,
         ])?;
 
         let mut by_file: BTreeMap<String, FileChurn> = BTreeMap::new();
-        for line in output.split('\n') {
-            if line.is_empty() || line.starts_with("COMMIT:") {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('\t').collect();
-            let [added, deleted, path, ..] = parts[..] else {
-                continue;
+        // Former names and what each file is called now. The log is newest
+        // first, so a rename is seen before the changes made under the old name.
+        let mut renamed: HashMap<String, String> = HashMap::new();
+        let mut fields = output.split('\0');
+        while let Some(field) = fields.next() {
+            let mut parts = field.trim_start_matches('\n').splitn(3, '\t');
+            let (Some(added), Some(deleted), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue; // a commit
+            };
+            let current = |renamed: &HashMap<String, String>, name: &str| {
+                renamed.get(name).map_or(name, String::as_str).to_string()
+            };
+            let path = if path.is_empty() {
+                // A rename: the two names follow.
+                let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+                    break;
+                };
+                let new = current(&renamed, &native_to_slash(new));
+                renamed.insert(native_to_slash(old), new.clone());
+                new
+            } else {
+                current(&renamed, &native_to_slash(path))
             };
             // Binary files show "-" instead of counts.
-            let (Ok(added), Ok(deleted)) = (
-                added.trim().parse::<usize>(),
-                deleted.trim().parse::<usize>(),
-            ) else {
+            let (Ok(added), Ok(deleted)) = (added.parse::<usize>(), deleted.parse::<usize>())
+            else {
                 continue;
             };
-            let path = native_to_slash(path.trim());
             if path.is_empty() {
                 continue;
             }
@@ -543,6 +566,17 @@ impl GitAnalyzer {
             entry.commits += 1;
             entry.additions = entry.additions.saturating_add(added);
             entry.deletions = entry.deletions.saturating_add(deleted);
+        }
+        // A parallel branch may have changed the old name "after" the rename.
+        for (old, new) in &renamed {
+            if old == new || self.repo_path.join(old).exists() || !by_file.contains_key(new) {
+                continue;
+            }
+            if let (Some(before), Some(entry)) = (by_file.remove(old), by_file.get_mut(new)) {
+                entry.commits += before.commits;
+                entry.additions = entry.additions.saturating_add(before.additions);
+                entry.deletions = entry.deletions.saturating_add(before.deletions);
+            }
         }
 
         let score = |f: &FileChurn| {
