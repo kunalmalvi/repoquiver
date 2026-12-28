@@ -82,6 +82,12 @@ fn in_use(dir: &Path) -> bool {
     [dir.join("index"), dir.join(crate::storage::LOCK_FILE)]
         .iter()
         .any(|target| {
+            // A committed link may lead to a device or a pipe, which opening
+            // could block on. The servers create neither links nor those.
+            let plain = fs::symlink_metadata(target).is_ok_and(|m| m.is_file() || m.is_dir());
+            if !plain {
+                return false;
+            }
             let Ok(file) = File::open(target) else {
                 return false;
             };

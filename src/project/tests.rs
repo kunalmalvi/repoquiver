@@ -166,6 +166,34 @@ fn a_held_lock_times_out() {
 }
 
 #[test]
+fn a_stale_lock_that_cannot_be_removed_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = index(dir.path());
+    // A directory cannot be removed as a file.
+    let lock = dir.path().join("projects.lock");
+    fs::create_dir(&lock).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(60);
+    if fs::File::open(&lock)
+        .and_then(|dir| dir.set_modified(old))
+        .is_err()
+    {
+        return; // Windows does not open directories this way.
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(index.record_session("/work/a", "Go"));
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("still waiting for the lock");
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.starts_with("timed out waiting for the project history lock "),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_corrupt_history_is_reported_not_overwritten() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("projects.json");

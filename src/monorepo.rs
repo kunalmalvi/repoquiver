@@ -48,6 +48,14 @@ const KIND_PRIORITY: [&str; 6] = ["go", "javascript", "rust", "python", "maven",
 /// Bounds the walk that counts source files.
 const MAX_EVIDENCE_ENTRIES: usize = 20000;
 
+/// Longer workspace patterns, or ones with more path elements, are ignored:
+/// matching recurses once per element.
+const MAX_PATTERN_BYTES: usize = 1024;
+const MAX_PATTERN_ELEMENTS: usize = 32;
+/// Directory listings and entries that the patterns of one `package.json` may
+/// examine, which bounds "*/*/*/..." through links back up the tree.
+const MAX_GLOB_WORK: usize = 100_000;
+
 fn kind_language(kind: &str) -> &'static str {
     match kind {
         "go" => "Go",
@@ -235,9 +243,14 @@ fn find_workspaces(root: &Path) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut workspaces = Vec::new();
     let clean_root = clean(&root.to_string_lossy());
+    let mut work = MAX_GLOB_WORK;
     for pattern in read_package_json_workspaces(root) {
         let pattern = pattern.trim();
-        if pattern.is_empty() || pattern.starts_with('!') {
+        if pattern.is_empty()
+            || pattern.starts_with('!')
+            || pattern.len() > MAX_PATTERN_BYTES
+            || pattern.split(['/', '\\']).count() > MAX_PATTERN_ELEMENTS
+        {
             continue;
         }
         // A pattern such as "../*" must not list directories outside the
@@ -247,7 +260,7 @@ fn find_workspaces(root: &Path) -> Vec<String> {
         if !within(Path::new(&clean_root), Path::new(&joined)) {
             continue;
         }
-        for found in glob(&joined) {
+        for found in glob(&joined, &mut work) {
             if resolves_within(root, Path::new(&found))
                 && Path::new(&found).is_dir()
                 && seen.insert(found.clone())
@@ -286,7 +299,8 @@ fn resolves_within(root: &Path, path: &Path) -> bool {
 
 /// The `workspaces` patterns, given as a list or as `{"packages": [...]}`.
 fn read_package_json_workspaces(root: &Path) -> Vec<String> {
-    let Ok(data) = fs::read(root.join("package.json")) else {
+    let manifest = root.join("package.json");
+    let Ok(data) = util::read_within(root, &manifest, util::MAX_NAMED_FILE_BYTES) else {
         return Vec::new();
     };
     let Ok(package) = serde_json::from_slice::<Value>(&data) else {
@@ -310,7 +324,8 @@ fn read_package_json_workspaces(root: &Path) -> Vec<String> {
 }
 
 fn has_cargo_workspace(root: &Path) -> bool {
-    fs::read(root.join("Cargo.toml"))
+    let manifest = root.join("Cargo.toml");
+    util::read_within(root, &manifest, util::MAX_NAMED_FILE_BYTES)
         .is_ok_and(|data| String::from_utf8_lossy(&data).contains("[workspace]"))
 }
 
@@ -343,8 +358,8 @@ pub fn detect_monorepo_type(root: impl AsRef<Path>) -> Option<&'static str> {
 }
 
 /// Go's `filepath.Glob`: matches in name order, nothing for a bad pattern or an
-/// unreadable directory.
-fn glob(pattern: &str) -> Vec<String> {
+/// unreadable directory. `work` is what remains of [`MAX_GLOB_WORK`].
+fn glob(pattern: &str, work: &mut usize) -> Vec<String> {
     let has_meta =
         |text: &str| text.contains(['*', '?', '[']) || (!cfg!(windows) && text.contains('\\'));
     if !has_meta(pattern) {
@@ -369,17 +384,25 @@ fn glob(pattern: &str) -> Vec<String> {
         if dir == pattern {
             return Vec::new();
         }
-        glob(dir)
+        glob(dir, work)
     } else {
         vec![dir.to_string()]
     };
 
     let mut matches = Vec::new();
     for dir in dirs {
+        if *work == 0 {
+            break;
+        }
+        *work -= 1;
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         let mut names: Vec<String> = entries
+            .map_while(|entry| {
+                *work = work.checked_sub(1)?;
+                Some(entry)
+            })
             .filter_map(Result::ok)
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| matches_tokens(&tokens, name))

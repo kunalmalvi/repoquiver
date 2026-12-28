@@ -238,11 +238,12 @@ pub struct Indexer {
 impl Indexer {
     /// An indexer for `config.project_path` backed by the on-disk index. If
     /// that cannot be opened (for example because another server process holds
-    /// its lock), it keeps the index in memory and [`Status`] says why.
+    /// its lock, or no signing key can be stored), it keeps the index in memory
+    /// and [`Status`] says why.
     pub fn new_indexer(config: &Config) -> Result<Indexer> {
         let root = crate::config::absolute(&config.project_path)
             .context("failed to resolve project path")?;
-        let (storage, reason) = storage::open(&root);
+        let (storage, reason) = storage::open(&root, config.history_dir.as_deref());
         if let Some(reason) = &reason {
             log_warn!("persistent index unavailable, using memory for this session: {reason}");
         }

@@ -33,6 +33,56 @@ fn workspaces_stay_inside_the_project() {
 }
 
 #[test]
+fn oversized_workspace_patterns_are_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "packages/a/package.json", "{}");
+    // These would recurse once per element.
+    let deep = "*/".repeat(50_000);
+    let long = "a".repeat(2000);
+    write(
+        root.path(),
+        "package.json",
+        &format!(r#"{{"workspaces":["{deep}x","{long}","packages/*"]}}"#),
+    );
+    let found = MonorepoDetector::new()
+        .detect_project(root.path(), &INDICATORS)
+        .unwrap();
+    assert_eq!(found.modules, [text(root.path().join("packages/a"))]);
+}
+
+#[cfg(unix)]
+#[test]
+fn globbing_through_links_back_up_the_tree_ends() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["a", "b", "c"] {
+        std::os::unix::fs::symlink(".", root.path().join(name)).unwrap();
+    }
+    // 3^30 directories without a limit.
+    let pattern = ["*"; 30].join("/");
+    write(
+        root.path(),
+        "package.json",
+        &format!(r#"{{"workspaces":["{pattern}"]}}"#),
+    );
+    assert!(MonorepoDetector::new()
+        .detect_project(root.path(), &INDICATORS)
+        .is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn manifests_that_link_to_devices_are_not_read() {
+    for name in ["package.json", "Cargo.toml"] {
+        for target in ["/dev/zero", "/dev/stdin"] {
+            let root = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(target, root.path().join(name)).unwrap();
+            MonorepoDetector::new().detect(root.path()).unwrap();
+            assert_eq!(detect_monorepo_type(root.path()), None, "{name} {target}");
+        }
+    }
+}
+
+#[test]
 fn workspace_patterns_follow_go_globs() {
     let root = tempfile::tempdir().unwrap();
     for dir in [

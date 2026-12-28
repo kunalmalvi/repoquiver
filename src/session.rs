@@ -21,10 +21,13 @@ use crate::datadir::files::{
     zero_time,
 };
 use crate::logger::{self, Level};
+use crate::util;
 
 /// Caps one stored message so a runaway client cannot fill the disk or the next
 /// response.
 pub const MAX_MESSAGE_BYTES: usize = 256 << 10;
+/// Caps how much of one session file is read.
+const MAX_SESSION_BYTES: u64 = 64 << 20;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -241,7 +244,9 @@ impl SessionManager {
             return Err(ReadError::Missing);
         }
         let path = self.file_path(id);
-        let data = fs::read(&path).map_err(|error| match error.kind() {
+        // Session files live in the project, where a repository can ship them.
+        let data = util::read_within(&self.storage, &path, MAX_SESSION_BYTES);
+        let data = data.map_err(|error| match error.kind() {
             ErrorKind::NotFound => ReadError::Missing,
             _ => ReadError::Failed(path_error("open", &path, &error)),
         })?;

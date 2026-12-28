@@ -2,10 +2,12 @@
 //! words of the task description.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use serde::Serialize;
 
 use super::{lower, SemanticSearch};
+use crate::util;
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ContextSuggestion {
@@ -246,7 +248,7 @@ impl ContextAdvisor {
 
 /// The text of a file, or "" when it cannot be read.
 fn read(path: &str) -> String {
-    std::fs::read(path)
+    util::read_regular(Path::new(path), util::MAX_NAMED_FILE_BYTES)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default()
 }

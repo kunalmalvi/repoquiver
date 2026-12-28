@@ -6,7 +6,13 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::util::{clean, dir, ext, join};
+use crate::util::{self, clean, dir, ext, join};
+
+/// How many parents deep an `extends` chain is followed.
+const MAX_DEPTH: usize = 8;
+/// How many files one chain may try to read. A file can name many parents, and
+/// each of those as many again.
+const MAX_READS: usize = 64;
 
 pub(super) struct Alias {
     pub prefix: String,
@@ -48,7 +54,7 @@ struct CompilerOptions {
 pub(super) fn load(root: &Path, at: &str) -> Option<TsConfig> {
     let options = ["tsconfig.json", "jsconfig.json"]
         .iter()
-        .find_map(|name| read_options(root, &join(&[at, name]), 0))?;
+        .find_map(|name| read_options(root, &join(&[at, name]), &mut Chain::default()))?;
     // paths are relative to baseUrl, else to the file that declares them.
     let mut base = options.paths_dir;
     let mut base_url = String::new();
@@ -84,13 +90,27 @@ pub(super) fn load(root: &Path, at: &str) -> Option<TsConfig> {
     Some(TsConfig { base_url, aliases })
 }
 
+/// What following one `extends` chain has used so far.
+#[derive(Default)]
+struct Chain {
+    /// The files whose parents are being read, to stop at a cycle.
+    open: Vec<String>,
+    reads: usize,
+}
+
 /// Reads a config file (tolerating JSONC) and the relative files it extends.
 /// Package presets in node_modules are not followed.
-fn read_options(root: &Path, rel: &str, depth: usize) -> Option<Options> {
-    if depth > 8 || rel == ".." || rel.starts_with("../") {
+fn read_options(root: &Path, rel: &str, chain: &mut Chain) -> Option<Options> {
+    if chain.open.len() > MAX_DEPTH
+        || chain.reads >= MAX_READS
+        || rel == ".."
+        || rel.starts_with("../")
+        || chain.open.iter().any(|open| open == rel)
+    {
         return None;
     }
-    let data = std::fs::read(root.join(rel)).ok()?;
+    chain.reads += 1;
+    let data = util::read_within(root, &root.join(rel), util::MAX_NAMED_FILE_BYTES).ok()?;
     let json: Value = serde_json::from_str(&strip_jsonc(&data)).ok()?;
     let config = Option::<RawConfig>::deserialize(json)
         .ok()?
@@ -105,11 +125,12 @@ fn read_options(root: &Path, rel: &str, depth: usize) -> Option<Options> {
         _ => Vec::new(),
     };
     let mut options = Options::default();
+    chain.open.push(rel.to_string());
     for parent in parents.iter().filter(|p| p.starts_with('.')) {
         let target = join(&[&dir(rel), parent]);
-        let inherited = read_options(root, &target, depth + 1).or_else(|| {
+        let inherited = read_options(root, &target, chain).or_else(|| {
             (ext(&target) != ".json")
-                .then(|| read_options(root, &format!("{target}.json"), depth + 1))
+                .then(|| read_options(root, &format!("{target}.json"), chain))
                 .flatten()
         });
         let Some(inherited) = inherited else {
@@ -123,6 +144,7 @@ fn read_options(root: &Path, rel: &str, depth: usize) -> Option<Options> {
             options.paths_dir = inherited.paths_dir;
         }
     }
+    chain.open.pop();
     let own = config.compiler_options.unwrap_or_default();
     if let Some(base) = own.base_url {
         options.base_url = Some(join(&[&dir(rel), &crate::util::to_slash(Path::new(&base))]));
@@ -183,4 +205,68 @@ fn strip_jsonc(source: &[u8]) -> String {
         out.push(c);
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(files: &[(&str, String)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            std::fs::write(root.path().join(name), content).unwrap();
+        }
+        root
+    }
+
+    fn extends(parents: &[&str], count: usize) -> String {
+        let list: Vec<&str> = parents.iter().copied().cycle().take(count).collect();
+        serde_json::json!({ "extends": list, "compilerOptions": { "baseUrl": "src" } }).to_string()
+    }
+
+    /// Without a limit these take 30^8 reads or more.
+    #[test]
+    fn files_that_extend_many_times_are_read_a_bounded_number_of_times() {
+        let itself = project(&[("tsconfig.json", extends(&["./tsconfig.json"], 1000))]);
+        assert_eq!(load(itself.path(), ".").unwrap().base_url, "src");
+
+        let ring = project(&[
+            ("tsconfig.json", extends(&["./a.json", "./missing"], 1000)),
+            ("a.json", extends(&["./b.json", "./tsconfig.json"], 1000)),
+            ("b.json", extends(&["./a.json", "./c.json"], 1000)),
+            ("c.json", extends(&["./b.json", "./a.json"], 1000)),
+        ]);
+        assert_eq!(load(ring.path(), ".").unwrap().base_url, "src");
+    }
+
+    #[test]
+    fn a_base_shared_by_two_parents_is_applied_for_both() {
+        let root = project(&[
+            (
+                "base.json",
+                r#"{"compilerOptions":{"baseUrl":"base"}}"#.to_string(),
+            ),
+            (
+                "a.json",
+                r#"{"extends":"./base","compilerOptions":{"baseUrl":"a"}}"#.to_string(),
+            ),
+            ("b.json", r#"{"extends":"./base"}"#.to_string()),
+            (
+                "tsconfig.json",
+                r#"{"extends":["./a.json","./b.json"]}"#.to_string(),
+            ),
+        ]);
+        assert_eq!(load(root.path(), ".").unwrap().base_url, "base");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_devices_and_out_of_the_project_are_not_read() {
+        let outside = project(&[("c.json", extends(&[], 0))]);
+        for target in ["/dev/zero".into(), outside.path().join("c.json")] {
+            let root = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&target, root.path().join("tsconfig.json")).unwrap();
+            assert!(load(root.path(), ".").is_none(), "{}", target.display());
+        }
+    }
 }

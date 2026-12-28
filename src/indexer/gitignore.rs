@@ -7,6 +7,7 @@ use std::path::Path;
 use regex::Regex;
 
 use super::MAX_FILE_SIZE;
+use crate::util;
 
 struct Rule {
     /// Matches a path relative to the rule's directory.
@@ -31,7 +32,7 @@ impl<'a> IgnoreTree<'a> {
 
     fn load(&mut self, dir: &str) -> &[Rule] {
         if !self.rules.contains_key(dir) {
-            let rules = read_rules(&self.root.join(dir).join(".gitignore"));
+            let rules = read_rules(self.root, &self.root.join(dir).join(".gitignore"));
             self.rules.insert(dir.to_string(), rules);
         }
         &self.rules[dir]
@@ -65,14 +66,13 @@ impl<'a> IgnoreTree<'a> {
     }
 }
 
-fn read_rules(file: &Path) -> Vec<Rule> {
+fn read_rules(root: &Path, file: &Path) -> Vec<Rule> {
     // Like git, do not follow a .gitignore that is a symbolic link.
-    let readable = std::fs::symlink_metadata(file)
-        .is_ok_and(|info| info.is_file() && info.len() <= MAX_FILE_SIZE);
-    if !readable {
+    let linked = std::fs::symlink_metadata(file).is_ok_and(|info| info.is_symlink());
+    if linked {
         return Vec::new();
     }
-    std::fs::read(file).map_or_else(
+    util::read_within(root, file, MAX_FILE_SIZE).map_or_else(
         |_| Vec::new(),
         |data| {
             String::from_utf8_lossy(&data)

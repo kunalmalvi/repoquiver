@@ -37,7 +37,7 @@ AI tool ── MCP over stdio ──> repoquiver ──> project files and git (
 
 ## Storage
 
-The index is one file, `.repoquiver/index.bin`: a magic number, a format version and gzipped JSON, replaced atomically. A file of another format version is ignored and the project is indexed again. `index.lock` is held while a server runs, so only one process writes the index; a second one works from memory and says so in `doctor` and in `get_harness_brief`.
+The index is one file, `.repoquiver/index.bin`: a magic number, a format version, an HMAC-SHA256 tag and gzipped JSON, replaced atomically. The tag is made with a per-user key, `index.key` in `HISTORY_DIR`, so an index that a repository ships is not trusted. A file of another format version, or without a matching tag, is ignored and the project is indexed again. If no key can be stored outside the project, the index stays in memory. `index.lock` is held while a server runs, so only one process writes the index; a second one works from memory and says so in `doctor` and in `get_harness_brief`.
 
 Sessions are JSON files in `.repoquiver/sessions`. Cross-project history is `projects.json` in `HISTORY_DIR` (default: `repoquiver/` in the user configuration directory).
 

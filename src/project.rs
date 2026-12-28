@@ -270,8 +270,8 @@ impl Index {
                     path_error("open", path, &error)
                 );
             }
-            if is_stale(path) {
-                let _ = fs::remove_file(path);
+            // One that cannot be removed counts against the deadline.
+            if is_stale(path) && fs::remove_file(path).is_ok() {
                 continue;
             }
             if Instant::now() > deadline {

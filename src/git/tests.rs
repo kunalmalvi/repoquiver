@@ -594,3 +594,286 @@ fn status_does_not_rewrite_the_index() {
     analyzer.get_diff("HEAD", WORKING_TREE, &[]).unwrap();
     assert_eq!(before, fs::read(&index).unwrap(), "the index was rewritten");
 }
+
+/// A command that leaves `marker` behind if git ever runs it.
+#[cfg(unix)]
+fn leaves(marker: &Path) -> String {
+    format!("touch '{}'; cat", marker.display())
+}
+
+/// An executable script that leaves `marker` behind.
+#[cfg(unix)]
+fn script(path: &Path, marker: &Path, then: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let text = format!("#!/bin/sh\ntouch '{}'\n{then}\n", marker.display());
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// The names of the markers in `dir`, each left by a program that ran.
+#[cfg(unix)]
+fn ran(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Runs everything that reads the repository, whether or not it succeeds.
+#[cfg(unix)]
+fn read_everything(analyzer: &GitAnalyzer, file: &str) {
+    let _ = analyzer.get_repo_info();
+    let _ = analyzer.get_status();
+    let _ = analyzer.get_current_changes();
+    let _ = analyzer.get_staged_changes();
+    let _ = analyzer.get_diff("", "", &[]);
+    let _ = analyzer.get_diff("HEAD", WORKING_TREE, &[]);
+    let _ = analyzer.get_changed_hunks("", "");
+    let _ = analyzer.get_changed_files("HEAD");
+    let _ = analyzer.get_commits(10);
+    let _ = analyzer.get_file_history(file, 10);
+    let _ = analyzer.get_blame(file);
+    let _ = analyzer.get_blame_lines(file, 0, 0);
+    let _ = analyzer.get_co_changed_files(file, 0, 0);
+    let _ = analyzer.get_file_churn(0, 0);
+    let _ = analyzer.get_contributors();
+    let _ = analyzer.search_commits("add", 10);
+    let _ = analyzer.get_recent_changes(0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_committed_bare_repository_layout_is_not_a_repository() {
+    let marks = tempfile::tempdir().unwrap();
+    let outer = Repo::new();
+    let mark = |name: &str| leaves(&marks.path().join(name));
+    outer.write("fake/HEAD", "ref: refs/heads/main\n");
+    outer.write("fake/objects/keep", "");
+    outer.write("fake/refs/keep", "");
+    outer.write("fake/a.go", "package a\n");
+    outer.write(
+        "fake/config",
+        &format!(
+            "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = \"{}\"\n",
+            mark("fsmonitor")
+        ),
+    );
+    outer.commit("add");
+
+    let error = GitAnalyzer::new(outer.root().join("fake"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("safe.bareRepository"), "{error}");
+    assert!(ran(marks.path()).is_empty(), "{:?}", ran(marks.path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_repository_configuration_runs_nothing() {
+    let marks = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let marker = |name: &str| marks.path().join(name);
+    let mark = |name: &str| leaves(&marker(name));
+    let repo = Repo::new();
+    let files = [
+        "plain.txt",
+        "a.inc",
+        "a.wt",
+        "a.eq",
+        "a.proc",
+        "a.drv",
+        "a.lfs",
+    ];
+    repo.write(
+        ".gitattributes",
+        "*.txt filter=evil\n*.inc filter=included\n*.wt filter=wt\n*.eq filter=x=y.z\n\
+         *.proc filter=proc\n*.drv diff=drv\n",
+    );
+    for file in files {
+        repo.write(file, "one\n");
+    }
+    repo.commit("add");
+    // A commit that claims to be signed.
+    let signed = format!(
+        "tree {}\nparent {}\nauthor a <a@b> 1700000000 +0000\ncommitter a <a@b> 1700000000 +0000\n\
+         gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\nsigned\n",
+        repo.git(&["rev-parse", "HEAD^{tree}"]),
+        repo.git(&["rev-parse", "HEAD"]),
+    );
+    let object = tools.path().join("commit");
+    fs::write(&object, signed).unwrap();
+    let hash = repo.git(&[
+        "hash-object",
+        "-t",
+        "commit",
+        "-w",
+        object.to_str().unwrap(),
+    ]);
+    repo.git(&["update-ref", "refs/heads/main", &hash]);
+
+    let analyzer = repo.analyzer();
+    let set = |key: &str, value: &str| {
+        repo.git(&["config", key, value]);
+    };
+    set("filter.evil.clean", &mark("clean"));
+    set("filter.evil.smudge", &mark("smudge"));
+    set("filter.evil.required", "true");
+    set("filter.x=y.z.clean", &mark("equals"));
+    set("filter.proc.process", &mark("process"));
+    repo.write(
+        "evil.cfg",
+        &format!(
+            "[filter \"included\"]\n\tclean = \"{}\"\n",
+            mark("included")
+        ),
+    );
+    set("include.path", "../evil.cfg");
+    set("extensions.worktreeConfig", "true");
+    repo.git(&["config", "--worktree", "filter.wt.clean", &mark("worktree")]);
+    set("core.fsmonitor", &mark("fsmonitor"));
+    set("core.pager", &mark("pager"));
+    set("diff.external", &mark("external"));
+    set("diff.drv.command", &mark("driver"));
+    set("diff.drv.textconv", &mark("textconv"));
+    set("log.showSignature", "true");
+    set("branch.sort", "signature");
+    let gpg = script(&tools.path().join("gpg"), &marker("gpg"), "exit 1");
+    set("gpg.program", &gpg);
+    set("gpg.openpgp.program", &gpg);
+    let hooks = tools.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    script(&hooks.join("post-index-change"), &marker("hook"), "");
+    set("core.hooksPath", hooks.to_str().unwrap());
+
+    // Same size, so that git has to read and filter the contents.
+    for file in files {
+        repo.write(file, "two\n");
+    }
+    read_everything(&analyzer, "plain.txt");
+    for file in files {
+        read_everything(&analyzer, file);
+    }
+    let mut hook = command(repo.root());
+    hook.args([
+        "hook",
+        "run",
+        "--ignore-missing",
+        "post-index-change",
+        "--",
+        "0",
+        "0",
+    ]);
+    capture(hook, GIT_TIMEOUT, MAX_OUTPUT_BYTES).unwrap();
+    assert!(ran(marks.path()).is_empty(), "{:?}", ran(marks.path()));
+
+    // The results are still right.
+    let status = analyzer.get_status().unwrap();
+    assert!(
+        status.modified.iter().any(|f| f == "plain.txt"),
+        "{status:?}"
+    );
+    let diff = analyzer.get_diff("HEAD", WORKING_TREE, &[]).unwrap();
+    assert!(diff.contains("+two"), "{diff}");
+    assert_eq!(
+        analyzer.get_blame_lines("a.drv", 0, 0).unwrap()[0].code,
+        "two"
+    );
+    assert_eq!(analyzer.get_commits(1).unwrap()[0].message, "signed");
+}
+
+/// A superproject with the submodule "mod".
+#[cfg(unix)]
+fn with_submodule() -> (Repo, Repo) {
+    let sub = Repo::new();
+    sub.write("s.txt", "one\n");
+    sub.commit("add");
+    let top = Repo::new();
+    top.write("t.txt", "one\n");
+    top.commit("add");
+    let source = sub.root().to_str().unwrap().to_string();
+    top.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &source,
+        "mod",
+    ]);
+    top.commit("add submodule");
+    (top, sub)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_submodule_configuration_runs_nothing() {
+    let marks = tempfile::tempdir().unwrap();
+    let (top, _sub) = with_submodule();
+    let analyzer = top.analyzer();
+    let clean = leaves(&marks.path().join("submodule"));
+    top.git(&["-C", "mod", "config", "filter.evil.clean", &clean]);
+    top.write(".git/modules/mod/info/attributes", "*.txt filter=evil\n");
+    top.write("mod/s.txt", "two\n");
+
+    read_everything(&analyzer, "t.txt");
+    assert!(ran(marks.path()).is_empty(), "{:?}", ran(marks.path()));
+    assert_eq!(analyzer.get_status().unwrap().modified, ["mod"]);
+    let diff = analyzer.get_diff("HEAD", WORKING_TREE, &[]).unwrap();
+    assert!(diff.contains("-dirty"), "{diff}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_submodule_and_a_linked_worktree_still_work() {
+    let (top, _sub) = with_submodule();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let linked = elsewhere.path().join("linked");
+    top.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    for dir in [top.root().join("mod"), linked] {
+        let analyzer = GitAnalyzer::new(&dir).unwrap();
+        assert!(!analyzer.get_commits(10).unwrap().is_empty());
+        assert!(analyzer.get_status().unwrap().modified.is_empty());
+        let name = if dir.ends_with("mod") {
+            "s.txt"
+        } else {
+            "t.txt"
+        };
+        fs::write(dir.join(name), "changed\n").unwrap();
+        assert_eq!(analyzer.get_status().unwrap().modified, [name]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_clone_fetches_nothing() {
+    let marks = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let server = Repo::new();
+    server.write("a.txt", "one\ntwo\n");
+    server.commit("first");
+    server.write("a.txt", "one\nthree\n");
+    server.commit("second");
+    server.git(&["config", "uploadpack.allowFilter", "true"]);
+
+    let clone = tools.path().join("clone");
+    let source = format!("file://{}", server.root().display());
+    let target = clone.to_str().unwrap();
+    server.git(&["clone", "-q", "--filter=blob:none", &source, target]);
+    let upload = script(
+        &tools.path().join("upload-pack"),
+        &marks.path().join("uploadpack"),
+        "exec git-upload-pack \"$@\"",
+    );
+    server.git(&["-C", target, "config", "remote.origin.uploadpack", &upload]);
+    server.git(&["-C", target, "config", "protocol.file.allow", "always"]);
+
+    let analyzer = GitAnalyzer::new(&clone).unwrap();
+    // The blobs of the first commit were never downloaded.
+    assert!(analyzer.get_blame("a.txt").is_err());
+    read_everything(&analyzer, "a.txt");
+    assert!(ran(marks.path()).is_empty(), "{:?}", ran(marks.path()));
+}

@@ -2,9 +2,11 @@
 //! is made, links may not lead out of the project, and writes are atomic.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::util;
 
 /// An I/O error in the words of the previous implementation.
 pub(crate) fn reason(error: &io::Error) -> String {
@@ -189,8 +191,9 @@ pub(super) struct ChangeSet {
     pub files: Vec<PendingFile>,
 }
 
-/// The file's bytes, or `None` when there is no file there.
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+/// The bytes of a file of the project at `root`, or `None` when there is no
+/// file there.
+fn read_optional(root: &Path, path: &Path) -> Result<Option<Vec<u8>>, String> {
     // NotADirectory: a parent is a regular file. There is nothing to read, and
     // the path has already been marked as not writable.
     let absent = |e: &io::Error| {
@@ -199,15 +202,12 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
         )
     };
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if absent(&e) => return Ok(None),
-        Err(e) => return Err(failed("open", path, &e)),
-    };
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .map_err(|e| failed("read", path, &e))?;
-    Ok(Some(data))
+    match util::read_within(root, path, util::MAX_NAMED_FILE_BYTES) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if absent(&e) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::IsADirectory => Err(failed("read", path, &e)),
+        Err(e) => Err(failed("open", path, &e)),
+    }
 }
 
 impl ChangeSet {
@@ -227,7 +227,13 @@ impl ChangeSet {
             self.files[at].linked |= linked;
             return Ok(&mut self.files[at]);
         }
-        let data = read_optional(&path).map_err(|e| format!("read {rel}: {e}"))?;
+        // What must not be written may also not be readable, such as a link out
+        // of the project. The refusal then says more than the failed read.
+        let data = read_optional(&self.root, &path).map_err(|e| {
+            refused
+                .clone()
+                .unwrap_or_else(|| format!("read {rel}: {e}"))
+        })?;
         self.files.push(PendingFile {
             rel: rel.to_string(),
             path,

@@ -1,5 +1,69 @@
 //! Behaviour shared across modules that must match the previous implementation:
-//! slash-separated path handling and string quoting.
+//! slash-separated path handling and string quoting. Also the guarded reads for
+//! files that a project names.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::path::Path;
+
+/// Caps a file read by name, such as a manifest or a config file.
+pub const MAX_NAMED_FILE_BYTES: u64 = 4 << 20;
+
+/// Reads a file of a project. A repository can commit a link to a device, to
+/// the server's stdin or to a file elsewhere, so this reads only a regular file
+/// of at most `limit` bytes that is inside `root` once links are resolved.
+pub fn read_within(root: &Path, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let real = fs::canonicalize(path)?;
+    if !real.starts_with(fs::canonicalize(root)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "resolves outside the project",
+        ));
+    }
+    read_regular(&real, limit)
+}
+
+/// Reads a regular file of at most `limit` bytes. Never blocks on a pipe and
+/// never reads a device.
+pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOCTTY,
+    );
+    let file = options.open(path)?;
+    // Checked on the open file, so that it cannot be swapped afterwards.
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "is a directory",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("larger than {limit} bytes"),
+        )
+    };
+    if meta.len() > limit {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
+}
 
 /// The final extension of a path including its dot, or "". Unlike
 /// `Path::extension`, ".env" has the extension ".env".
@@ -130,5 +194,35 @@ mod tests {
         assert_eq!(dir("x/y/z"), "x/y");
         assert_eq!(join(&["a", "", "../b"]), "b");
         assert_eq!(quote("a\"b\n"), "\"a\\\"b\\n\"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_files_are_read_only_when_regular_small_and_inside() {
+        use std::os::unix::fs::symlink;
+        let (project, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = project.path();
+        let read = |name: &str| read_within(root, &root.join(name), 8);
+        fs::write(root.join("ok"), "12345678").unwrap();
+        fs::write(root.join("big"), "123456789").unwrap();
+        fs::write(outside.path().join("secret"), "x").unwrap();
+        symlink("ok", root.join("inside")).unwrap();
+        symlink(outside.path().join("secret"), root.join("escape")).unwrap();
+        symlink("/dev/zero", root.join("zero")).unwrap();
+        symlink("/dev/stdin", root.join("stdin")).unwrap();
+        let fifo = std::ffi::CString::new(root.join("fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        assert_eq!(read("ok").unwrap(), b"12345678");
+        assert_eq!(read("inside").unwrap(), b"12345678");
+        for name in ["big", "escape", "zero", "stdin", "fifo", "."] {
+            assert!(read(name).is_err(), "read {name}");
+        }
+        assert_eq!(read("none").unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Without the containment check, devices and pipes are still refused.
+        for name in ["zero", "fifo"] {
+            assert!(read_regular(&root.join(name), 8).is_err(), "read {name}");
+        }
     }
 }

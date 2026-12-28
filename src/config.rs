@@ -53,7 +53,10 @@ impl Default for Config {
 
 impl Config {
     pub fn load(file: &Path) -> Result<Config> {
-        let data = std::fs::read_to_string(file).context("failed to read config file")?;
+        // The file may be one that a repository ships, or links to a device.
+        let data = crate::util::read_regular(file, crate::util::MAX_NAMED_FILE_BYTES)
+            .and_then(|data| String::from_utf8(data).map_err(std::io::Error::other))
+            .context("failed to read config file")?;
         let parsed: FileConfig = if data.trim().is_empty() {
             FileConfig::default()
         } else {

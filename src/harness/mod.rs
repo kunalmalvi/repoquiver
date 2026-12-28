@@ -17,6 +17,7 @@ use regex::Regex;
 use self::files::{lexical_clean, ChangeSet};
 use self::json::{object, Map, Value};
 use self::markdown::{Stripped, AUTONOMOUS_RULES, CURSOR_RULE_PATH};
+use crate::util;
 
 /// What to install or uninstall, and where.
 #[derive(Clone, Debug, Default)]
@@ -172,7 +173,8 @@ pub fn installed(project_root: &Path) -> Vec<&'static str> {
         ("universal", &["AGENTS.md", ".mcp.json"]),
     ];
     let configured = |rel: &&str| {
-        std::fs::read(lexical_clean(&project_root.join(rel))).is_ok_and(|raw| {
+        let file = lexical_clean(&project_root.join(rel));
+        util::read_within(project_root, &file, util::MAX_NAMED_FILE_BYTES).is_ok_and(|raw| {
             let lower = String::from_utf8_lossy(&raw).to_lowercase();
             // The second mark is the hook of the removed HTTP transport.
             lower.contains("repoquiver") || lower.contains("/api/harness/sync")

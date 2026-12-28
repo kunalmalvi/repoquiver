@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::indexer::discover::is_skipped_dir;
+use crate::util;
 
 pub(super) struct GoModule {
     pub path: String,
@@ -30,15 +31,16 @@ static MSBUILD_USING: LazyLock<Regex> =
 pub(super) fn scan(root: &Path) -> Manifests {
     let mut found = Manifests::default();
     let mut seen = HashSet::new();
+    let read = |file: &Path| util::read_within(root, file, util::MAX_NAMED_FILE_BYTES);
     let mut add_module = |file: &Path, found: &mut Manifests| {
         let Some(dir) = file.parent().and_then(|d| d.strip_prefix(root).ok()) else {
             return;
         };
-        let dir = crate::util::to_slash(dir);
+        let dir = util::to_slash(dir);
         if seen.contains(&dir) {
             return;
         }
-        let Ok(data) = std::fs::read(file) else {
+        let Ok(data) = read(file) else {
             return;
         };
         let module = String::from_utf8_lossy(&data).split('\n').find_map(|line| {
@@ -74,7 +76,7 @@ pub(super) fn scan(root: &Path) -> Manifests {
         } else if (name.ends_with(".csproj") || name.ends_with(".props"))
             && entry.file_type().is_file()
         {
-            if let Ok(data) = std::fs::read(entry.path()) {
+            if let Ok(data) = read(entry.path()) {
                 let text = String::from_utf8_lossy(&data);
                 let usings = MSBUILD_USING.captures_iter(&text);
                 found.csharp_usings.extend(usings.map(|c| c[1].to_string()));

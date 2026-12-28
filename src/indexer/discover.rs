@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -58,14 +58,12 @@ fn run_git(
     input: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Option<Vec<u8>> {
-    let mut child = Command::new("git")
+    let mut command = crate::git::command(root);
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
         .args(args)
-        .current_dir(root)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

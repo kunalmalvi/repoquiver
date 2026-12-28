@@ -15,6 +15,9 @@ use chrono::{DateTime, Local, TimeZone};
 
 use crate::util;
 
+mod harden;
+pub(crate) use harden::command;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
 /// Keeps one command line under the Windows 32k limit.
@@ -190,6 +193,8 @@ impl GitAnalyzer {
         let limit = normalize_limit(limit).to_string();
         let output = self.run(&[
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
             "--follow",
             COMMIT_FORMAT,
             "-n",
@@ -208,6 +213,8 @@ impl GitAnalyzer {
             let first_parent = format!("{commit}^1");
             self.run(&[
                 "diff",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--name-status",
                 "-z",
                 "--no-renames",
@@ -353,12 +360,25 @@ impl GitAnalyzer {
     }
 
     pub fn get_staged_changes(&self) -> Result<String> {
-        self.run(&["diff", "--cached", "--stat", "--relative"])
+        self.run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--stat",
+            "--relative",
+        ])
     }
 
     pub fn get_blame(&self, file_path: &str) -> Result<String> {
         let file_path = visible_path(file_path)?;
-        self.run(&["blame", "--line-porcelain", "--", &file_path])
+        self.run(&[
+            "blame",
+            "--no-textconv",
+            "--line-porcelain",
+            "--",
+            &file_path,
+        ])
     }
 
     /// Per-line blame, optionally bounded to `[start_line, end_line]` (1-based
@@ -371,7 +391,7 @@ impl GitAnalyzer {
     ) -> Result<Vec<BlameLine>> {
         let file_path = visible_path(file_path)?;
         let range = format!("-L{start_line},{}", end_line.max(start_line));
-        let mut args = vec!["blame", "--line-porcelain"];
+        let mut args = vec!["blame", "--no-textconv", "--line-porcelain"];
         if start_line > 0 {
             args.push(&range);
         }
@@ -397,6 +417,8 @@ impl GitAnalyzer {
         let window = window.to_string();
         let hashes = self.run(&[
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
             "--follow",
             "--format=%H",
             "-n",
@@ -416,6 +438,8 @@ impl GitAnalyzer {
         // A single log over those commits.
         let mut args = vec![
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-walk",
             "--name-only",
             "--relative",
@@ -475,6 +499,8 @@ impl GitAnalyzer {
         let since = format!("--since={days}.days.ago");
         let output = self.run_scoped(&[
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
             "--numstat",
             "--relative",
             "--format=COMMIT:%H",
@@ -978,34 +1004,27 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    // core.quotePath=false reports non-ASCII names as they are instead of as
-    // octal escapes. "diff" ignores GIT_OPTIONAL_LOCKS when it refreshes the
-    // index, so that is turned off separately.
-    let mut command = Command::new("git");
-    command
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "-c",
-            "diff.autoRefreshIndex=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        // Stops read commands such as status from rewriting the index, which
-        // could make the user's own git command fail on the lock.
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        // Our stdin carries the protocol and must not reach git.
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let args: Vec<S> = args.into_iter().collect();
+    // Both look into the working trees of submodules.
+    let submodules = args
+        .iter()
+        .any(|arg| matches!(arg.as_ref().to_str(), Some("status" | "diff")));
+    let mut command = command(dir);
+    harden::override_repository(&mut command, dir, submodules, timeout)?;
+    command.args(args);
+    capture(command, timeout, MAX_OUTPUT_BYTES)
+}
+
+/// Runs a prepared git command and returns at most `limit` bytes of its output.
+fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
 
     let deadline = Instant::now() + timeout;
     let (sender, receiver) = mpsc::channel();
     if let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) {
-        read_capped(stdout, true, sender.clone());
-        read_capped(stderr, false, sender);
+        read_capped(stdout, true, limit, sender.clone());
+        read_capped(stderr, false, limit, sender);
     }
 
     let (mut output, mut errors) = (Ok(Vec::new()), Vec::new());
@@ -1035,17 +1054,18 @@ where
 
 type PipeResult = (bool, io::Result<Vec<u8>>);
 
-/// Reads a pipe on its own thread, keeping at most [`MAX_OUTPUT_BYTES`] and
-/// draining the rest so that git is not blocked.
+/// Reads a pipe on its own thread, keeping at most `limit` bytes and draining
+/// the rest so that git is not blocked.
 fn read_capped(
     mut pipe: impl Read + Send + 'static,
     is_stdout: bool,
+    limit: usize,
     sender: mpsc::Sender<PipeResult>,
 ) {
     thread::spawn(move || {
         let mut data = Vec::new();
         let result = (&mut pipe)
-            .take(MAX_OUTPUT_BYTES as u64)
+            .take(limit as u64)
             .read_to_end(&mut data)
             .and_then(|_| io::copy(&mut pipe, &mut io::sink()))
             .map(|_| data);

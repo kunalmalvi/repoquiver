@@ -18,7 +18,7 @@ use super::{
 };
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, Symbol};
-use crate::{log_debug, log_info, log_warn, parser};
+use crate::{log_debug, log_info, log_warn, parser, util};
 
 /// A file modified this recently is re-read even when its size and mtime
 /// match, because coarse timestamps can hide a second write.
@@ -331,7 +331,8 @@ impl Indexer {
             {
                 return Outcome::Unchanged;
             }
-            let bytes = match fs::read(&abs) {
+            // The file may have been replaced since it was looked at.
+            let bytes = match util::read_regular(&abs, MAX_FILE_SIZE) {
                 Ok(bytes) => bytes,
                 Err(e) => return missing_or_failed(e),
             };
