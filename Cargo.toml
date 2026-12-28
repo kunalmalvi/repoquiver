@@ -21,7 +21,7 @@ regex = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 serde_yaml_ng = "0.10"
-sha2 = "0.10"
+sha2 = "0.11"
 signal-hook = "0.3"
 url = "2"
 walkdir = "2"
