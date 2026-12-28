@@ -2062,3 +2062,50 @@ fn vue_and_svelte_scripts_are_parsed_in_place() {
         parse("x.vue", broken);
     }
 }
+
+/// Long comment runs are partly blanked before parsing; what is read from the
+/// file must be what an unblanked parse reads.
+#[test]
+fn python_comment_runs_read_as_before_when_blanked() {
+    let run = |indent: usize| format!("{}# x = old(a)\n", " ".repeat(indent)).repeat(100);
+    let blank = "\n".repeat(3);
+    let (deep, mid, top) = (run(8), run(4), run(0));
+    let sources = [
+        // Trailing comments of a method, then of its class, then of the module.
+        format!("class A:\n    def f(self):\n        pass\n{deep}{blank}{mid}{top}def g():\n    pass\n"),
+        format!("class A:\n    def f(self):\n        pass\n{deep}{mid}    def h(self):\n        pass\n{top}"),
+        // Comments that outdent and come back, before the block goes on.
+        format!("def f():\n    a = 1\n{mid}{top}{deep}    return a\n\nX = 1\n"),
+        format!("def f():\n{top}{mid}    return 1\n{mid}# tail\n{mid}"),
+        // Comments lead a block, sit in brackets, and look like strings.
+        format!("class B:\n{mid}    \"\"\"Doc.\"\"\"\n{mid}    Y = [\n{deep}        1,\n    ]\n"),
+        format!("def f():\n    s = \"\"\"\n{top}\"\"\"\n{mid}    return s\n# end\ndef g():\n    pass\n"),
+        format!("if x:\n\tdef f():\n\t\tpass\n{deep}{top}def g():\n    pass\n"),
+    ];
+    for text in &sources {
+        let (masked, blanked) = super::python::mask_comment_runs(text);
+        assert_eq!(masked.len(), text.len());
+        assert!(!blanked.is_empty(), "{text}");
+        let source = super::tree::Source::new(super::Lang::Python, text);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let tree = super::tree::parse(super::Lang::Python, text, &[], deadline).unwrap();
+        let mut plain = super::tree::Builder::new("a.py", "python");
+        super::extract(&source, tree.root_node(), &mut plain);
+        let spans = super::tree::non_code_spans(&source, tree.root_node());
+
+        let result = parse("a.py", text);
+        assert_eq!(result.symbols, plain.result.symbols, "{text}");
+        assert_eq!(result.non_code, spans, "{text}");
+    }
+}
+
+#[test]
+fn thousands_of_python_comment_lines_parse_quickly() {
+    for indent in ["", "    "] {
+        let comments = format!("{indent}# x = old_call(a, b, c)\n").repeat(8_000);
+        let source = format!("def first():\n    pass\n{comments}\ndef tail():\n    return 1\n");
+        let result = parse("big.py", &source);
+        assert!(!result.degraded && result.parse_error.is_empty());
+        assert_eq!(describe(&result), "function:first function:tail");
+    }
+}

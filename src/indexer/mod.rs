@@ -397,6 +397,14 @@ impl Indexer {
         }
     }
 
+    /// The files whose parser ran out of time, in path order: they can be
+    /// searched, but symbols and imports may be missing.
+    pub fn partly_parsed(&self) -> Vec<String> {
+        let snapshot = self.snapshot();
+        let partly = snapshot.files.iter().filter(|f| f.degraded);
+        partly.map(|f| f.path.clone()).collect()
+    }
+
     /// The number of indexed files.
     pub fn node_count(&self) -> usize {
         self.store.current().graph.len()
@@ -508,6 +516,9 @@ impl Indexer {
             file.size,
             estimate_tokens(&file.content)
         );
+        if file.degraded {
+            out.push_str("Only partly parsed: the parser ran out of time, so symbols and imports may be missing.\n");
+        }
         let mut section = |title: &str, items: &[String]| {
             if items.is_empty() {
                 return;

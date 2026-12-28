@@ -15,6 +15,9 @@ use crate::mcp::{cap_output, Runtime, ToolResult};
 use crate::model::Symbol;
 use crate::util::{quote, take_bytes};
 
+/// The partly parsed files that `index_project` names.
+const MAX_PARTLY_PARSED_SHOWN: usize = 10;
+
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
     ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
@@ -697,6 +700,19 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     if result.truncated {
         let _ = writeln!(out, "Warning: the project has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    }
+    let partly = index.partly_parsed();
+    if !partly.is_empty() {
+        let shown = &partly[..partly.len().min(MAX_PARTLY_PARSED_SHOWN)];
+        let more = match partly.len() - shown.len() {
+            0 => String::new(),
+            more => format!(", +{more} more"),
+        };
+        let _ = writeln!(
+            out,
+            "Partly parsed (the parser ran out of time, so symbols may be missing): {}{more}",
+            shown.join(", ")
+        );
     }
     if !status.persistent {
         let _ = writeln!(out, "Note: the on-disk index is unavailable ({}), so this index lasts for this session only.", status.persist_reason);

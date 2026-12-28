@@ -488,6 +488,32 @@ fn parse_state_survives_the_graph() {
 }
 
 #[test]
+fn a_file_the_parser_gave_up_on_says_so() {
+    let root = project(&[("a.py", "def f():\n    pass\n")]);
+    let storage = MemoryStorage::default();
+    let file = |path: &str, degraded| {
+        Arc::new(FileSnapshot {
+            path: path.to_string(),
+            degraded,
+            ..FileSnapshot::default()
+        })
+    };
+    storage
+        .save(&[file("a.py", true), file("b.py", false)])
+        .unwrap();
+    let indexer = Indexer::new(root.path(), 2, Box::new(storage));
+    assert_eq!(indexer.partly_parsed(), ["a.py"]);
+    let context = indexer.get_file_context("a.py", "all");
+    assert!(context.contains("Only partly parsed"), "{context}");
+    let context = indexer.get_file_context("b.py", "all");
+    assert!(!context.contains("partly"), "{context}");
+
+    // Read again, it parses.
+    indexer.index("").unwrap();
+    assert!(indexer.partly_parsed().is_empty());
+}
+
+#[test]
 fn helpers() {
     assert_eq!(estimate_tokens(""), 0);
     assert_eq!(estimate_tokens("héllo"), 2);

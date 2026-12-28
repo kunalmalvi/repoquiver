@@ -216,6 +216,11 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
             masked
         }
         Lang::Swift => swift::mask_selectors(text),
+        Lang::Python => {
+            let (masked, comments) = python::mask_comment_runs(text);
+            hidden = comments;
+            masked
+        }
         _ => Cow::Borrowed(text),
     };
     let mut out = Builder::new(path, language_name(path));
