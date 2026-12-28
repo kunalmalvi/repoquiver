@@ -12,11 +12,13 @@
 //! random key of this user, stored outside the project next to the project
 //! history, and a file without a matching tag is indexed again.
 
+use std::borrow::Cow;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{anyhow, bail, Result};
 use flate2::read::GzDecoder;
@@ -92,8 +94,22 @@ pub struct DiskStorage {
     project: PathBuf,
     dir: PathBuf,
     signer: Signer,
-    writing: Mutex<()>,
+    /// The chunks of the file as this process last wrote it.
+    writing: Mutex<Vec<Written>>,
     lock: File,
+}
+
+/// A chunk as written, so that it need not be compressed again while it holds
+/// the same files.
+struct Written {
+    /// A weak reference keeps the address of a replaced file from being used
+    /// again, so equal addresses mean an unchanged file.
+    files: Vec<Weak<FileSnapshot>>,
+    /// The path of the last file, which stays the end of this chunk.
+    last: String,
+    /// Where it lies in the body.
+    range: Range<usize>,
+    hash: [u8; 32],
 }
 
 impl Drop for DiskStorage {
@@ -139,40 +155,95 @@ impl DiskStorage {
             project: project.to_path_buf(),
             dir,
             signer,
-            writing: Mutex::new(()),
+            writing: Mutex::default(),
             lock,
         })
     }
 
-    fn write_temp(&self, temp: &Path, files: &[&FileSnapshot]) -> Result<()> {
-        let body = encode(files)?;
+    /// Writes a new index to `temp`, copying from the current one the chunks
+    /// that `written` shows to be unchanged.
+    fn write_temp(
+        &self,
+        temp: &Path,
+        files: &[&Arc<FileSnapshot>],
+        written: &[Written],
+    ) -> Result<Vec<Written>> {
+        let current = (!written.is_empty())
+            .then(|| {
+                let path = self.dir.join(INDEX_FILE);
+                util::read_within(&self.project, &path, MAX_INDEX_BYTES).ok()
+            })
+            .flatten();
+        let old_body = current
+            .as_deref()
+            .and_then(|data| data.get(HEADER_BYTES..))
+            .unwrap_or_default();
+        let groups = regroup(files, written);
+        let chunks = groups
+            .par_iter()
+            .map(|group| match unchanged(group, written, old_body) {
+                Some((bytes, hash)) => Ok((Cow::Borrowed(bytes), hash)),
+                None => compress(group).map(|bytes| {
+                    let hash = Sha256::digest(&bytes).into();
+                    (Cow::Owned(bytes), hash)
+                }),
+            })
+            .collect::<Result<Vec<(Cow<[u8]>, [u8; 32])>>>()?;
 
+        // The parts of the body are signed and written without joining them.
+        let table = chunk_table(chunks.iter().map(|(bytes, _)| bytes.len()));
+        let mut body = vec![table.as_slice()];
+        body.extend(chunks.iter().map(|(bytes, _)| &**bytes));
         let mut header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes()].concat();
         let tag = self.signer.tag(&header, &body);
         header.extend(tag);
         let mut file = create_private(temp)?;
         file.write_all(&header)?;
-        file.write_all(&body)?;
+        for part in &body {
+            file.write_all(part)?;
+        }
         file.sync_all()?;
-        Ok(())
+
+        let mut end = table.len();
+        Ok(groups
+            .iter()
+            .zip(&chunks)
+            .map(|(group, (bytes, hash))| {
+                let range = end..end + bytes.len();
+                end = range.end;
+                Written {
+                    files: group.iter().map(|file| Arc::downgrade(file)).collect(),
+                    last: group.last().map_or_else(String::new, |f| f.path.clone()),
+                    range,
+                    hash: *hash,
+                }
+            })
+            .collect())
     }
 }
 
 impl Storage for DiskStorage {
     fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()> {
-        let mut sorted: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        let mut sorted: Vec<&Arc<FileSnapshot>> = files.iter().collect();
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
 
-        let _guard = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut written = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let temp = self.dir.join(TEMP_FILE);
         let _ = fs::remove_file(&temp);
-        let saved = self.write_temp(&temp, &sorted).and_then(|()| {
-            rename_with_retry(&temp, &self.dir.join(INDEX_FILE)).map_err(Into::into)
+        let saved = self.write_temp(&temp, &sorted, &written).and_then(|next| {
+            rename_with_retry(&temp, &self.dir.join(INDEX_FILE))?;
+            Ok(next)
         });
-        if saved.is_err() {
-            let _ = fs::remove_file(&temp);
+        match saved {
+            Ok(next) => {
+                *written = next;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temp);
+                Err(anyhow!("failed to write graph data: {error}"))
+            }
         }
-        saved.map_err(|error| anyhow!("failed to write graph data: {error}"))
     }
 
     /// Nothing saved yet is an empty list. A damaged file, one this user did
@@ -201,7 +272,7 @@ impl Storage for DiskStorage {
             bail!("unsupported graph snapshot version {version}");
         }
         // Checked before anything in the body is interpreted.
-        if !same(&self.signer.tag(signed, body), tag) {
+        if !same(&self.signer.tag(signed, &[body]), tag) {
             bail!(
                 "failed to load graph data: {} is damaged or was not written by this user",
                 path.display()
@@ -216,7 +287,7 @@ impl Storage for DiskStorage {
 }
 
 /// Consecutive files holding about `CHUNK_CONTENT_BYTES` of content each.
-fn chunks<'a>(mut files: &'a [&'a FileSnapshot]) -> Vec<&'a [&'a FileSnapshot]> {
+fn chunks<'a, 'f>(mut files: &'a [&'f Arc<FileSnapshot>]) -> Vec<&'a [&'f Arc<FileSnapshot>]> {
     let mut chunks = Vec::new();
     while !files.is_empty() {
         let mut bytes = 0;
@@ -234,30 +305,88 @@ fn chunks<'a>(mut files: &'a [&'a FileSnapshot]) -> Vec<&'a [&'a FileSnapshot]> 
     chunks
 }
 
-/// The body of an index file: the number of chunks, the length of each, then
-/// the chunks.
-fn encode(files: &[&FileSnapshot]) -> Result<Vec<u8>> {
-    let compressed = chunks(files)
-        .into_par_iter()
-        .map(|chunk| {
-            let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::new(4)));
-            serde_json::to_writer(&mut out, chunk)?;
-            Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
-        })
-        .collect::<Result<Vec<Vec<u8>>>>()?;
-    Ok(frame(&compressed))
+/// The files of each chunk, in path order. The ends of the chunks last written
+/// are kept, so that editing a file does not move every boundary after it.
+fn regroup<'a, 'f>(
+    mut files: &'a [&'f Arc<FileSnapshot>],
+    written: &[Written],
+) -> Vec<&'a [&'f Arc<FileSnapshot>]> {
+    let Some((_, ended)) = written.split_last() else {
+        return chunks(files);
+    };
+    let mut groups = Vec::new();
+    // The last chunk takes whatever follows the others.
+    for last in ended.iter().map(|chunk| Some(&chunk.last)).chain([None]) {
+        let end = last.map_or(files.len(), |last| {
+            files.partition_point(|file| file.path <= *last)
+        });
+        let (group, rest) = files.split_at(end);
+        files = rest;
+        let bytes: usize = group.iter().map(|file| file.content.len()).sum();
+        if bytes > 2 * CHUNK_CONTENT_BYTES {
+            groups.extend(chunks(group));
+        } else if !group.is_empty() {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
+/// The bytes and hash of the chunk already in `body` that holds exactly these
+/// files.
+fn unchanged<'a>(
+    group: &[&Arc<FileSnapshot>],
+    written: &[Written],
+    body: &'a [u8],
+) -> Option<(&'a [u8], [u8; 32])> {
+    let last = &group.last()?.path;
+    let at = written
+        .binary_search_by(|chunk| chunk.last.cmp(last))
+        .ok()?;
+    let chunk = &written[at];
+    let same = chunk.files.len() == group.len()
+        && chunk
+            .files
+            .iter()
+            .zip(group)
+            .all(|(old, new)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)));
+    if !same {
+        return None;
+    }
+    let bytes = body.get(chunk.range.clone())?;
+    // The file may have been changed since: only what this process wrote may be
+    // signed again.
+    (<[u8; 32]>::from(Sha256::digest(bytes)) == chunk.hash).then_some((bytes, chunk.hash))
+}
+
+fn compress(chunk: &[&Arc<FileSnapshot>]) -> Result<Vec<u8>> {
+    let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::new(4)));
+    serde_json::to_writer(&mut out, chunk)?;
+    Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
+}
+
+/// The start of an index body: the number of chunks, then the length of each.
+/// The chunks follow.
+fn chunk_table(lengths: impl ExactSizeIterator<Item = usize>) -> Vec<u8> {
+    let count = lengths.len();
+    std::iter::once(count)
+        .chain(lengths)
+        .flat_map(|n| (n as u64).to_le_bytes())
+        .collect()
+}
+
+#[cfg(test)]
 fn frame(chunks: &[Vec<u8>]) -> Vec<u8> {
-    let length = |n: usize| (n as u64).to_le_bytes();
-    let mut body = length(chunks.len()).to_vec();
-    for chunk in chunks {
-        body.extend(length(chunk.len()));
-    }
-    for chunk in chunks {
-        body.extend_from_slice(chunk);
-    }
-    body
+    [chunk_table(chunks.iter().map(Vec::len)), chunks.concat()].concat()
+}
+
+#[cfg(test)]
+fn encode(files: &[&Arc<FileSnapshot>]) -> Result<Vec<u8>> {
+    let compressed = chunks(files)
+        .into_iter()
+        .map(compress)
+        .collect::<Result<Vec<Vec<u8>>>>()?;
+    Ok(frame(&compressed))
 }
 
 /// The chunks of a body, or `None` when its lengths do not add up.
@@ -339,10 +468,13 @@ impl Signer {
         Ok(Self { key, project })
     }
 
-    fn tag(&self, header: &[u8], body: &[u8]) -> [u8; TAG_BYTES] {
+    /// Signs `header` and the body made of `parts`.
+    fn tag(&self, header: &[u8], parts: &[&[u8]]) -> [u8; TAG_BYTES] {
         let project = self.project.as_os_str().as_encoded_bytes();
         let length = (project.len() as u64).to_le_bytes();
-        hmac_sha256(&self.key, &[header, &length, project, body])
+        let mut signed = vec![header, &length, project];
+        signed.extend_from_slice(parts);
+        hmac_sha256(&self.key, &signed)
     }
 }
 
@@ -560,7 +692,7 @@ mod tests {
 
     /// An index in the right format, tagged with something other than our key.
     fn forged(tag: [u8; TAG_BYTES], files: &[Arc<FileSnapshot>]) -> Vec<u8> {
-        let files: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        let files: Vec<&Arc<FileSnapshot>> = files.iter().collect();
         let header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes(), &tag].concat();
         [header, encode(&files).unwrap()].concat()
     }
@@ -646,11 +778,11 @@ mod tests {
         let files: Vec<Arc<FileSnapshot>> = (0..20)
             .map(|i| snapshot(&format!("f{i:02}.go"), &"x".repeat(1 << 20)))
             .collect();
-        let refs: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        let refs: Vec<&Arc<FileSnapshot>> = files.iter().collect();
         assert_eq!(chunks(&refs).len(), 5);
         let body = encode(&refs).unwrap();
         let decoded = decode(&body, MAX_DECODED_BYTES).unwrap();
-        assert!(decoded.iter().eq(refs.iter().copied()));
+        assert!(decoded.iter().eq(files.iter().map(Arc::as_ref)));
         for damaged in [
             &body[..4],
             &body[..body.len() - 1],
@@ -659,6 +791,67 @@ mod tests {
         ] {
             assert!(decode(damaged, MAX_DECODED_BYTES).is_err());
         }
+    }
+
+    /// The compressed chunks of the stored index.
+    fn stored_chunks(project: &Path) -> Vec<Vec<u8>> {
+        let data = fs::read(project.join(".repoquiver").join(INDEX_FILE)).unwrap();
+        let chunks = unframe(&data[HEADER_BYTES..]).unwrap();
+        chunks.into_iter().map(<[u8]>::to_vec).collect()
+    }
+
+    #[test]
+    fn only_the_chunks_that_changed_are_written_anew() {
+        let (project, keys) = (temp(), temp());
+        let store = disk(project.path(), keys.path());
+        let large = |path: &str, fill: &str| snapshot(path, &fill.repeat(1 << 20));
+        let mut files: Vec<Arc<FileSnapshot>> = (0..20)
+            .map(|i| large(&format!("f{i:02}.go"), "x"))
+            .collect();
+        let saved = |files: &[Arc<FileSnapshot>]| {
+            store.save(files).unwrap();
+            let loaded = store.load().unwrap();
+            let mut expected: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+            expected.sort_by(|a, b| a.path.cmp(&b.path));
+            assert!(loaded.iter().eq(expected));
+            stored_chunks(project.path())
+        };
+        let first = saved(&files);
+        assert_eq!(first.len(), 5);
+        assert_eq!(saved(&files), first);
+
+        // An edit that shrinks a file leaves the other chunks where they were.
+        files[5] = snapshot("f05.go", "edited");
+        let second = saved(&files);
+        assert_eq!(second.len(), 5);
+        for (at, chunk) in second.iter().enumerate() {
+            assert_eq!(*chunk == first[at], at != 1, "chunk {at}");
+        }
+        // Added and removed files, at both ends and on a boundary.
+        files.remove(3);
+        files.push(large("a.go", "a"));
+        files.push(large("z.go", "z"));
+        saved(&files);
+        // A chunk that has grown to more than twice its size is divided.
+        files.extend((0..12).map(|i| large(&format!("f10-{i:02}.go"), "y")));
+        assert!(saved(&files).len() > 7);
+        files.clear();
+        assert!(saved(&files).is_empty());
+    }
+
+    #[test]
+    fn a_chunk_changed_on_disk_is_not_signed_again() {
+        let (project, keys) = (temp(), temp());
+        let store = disk(project.path(), keys.path());
+        let files = [snapshot("a.go", "package a")];
+        store.save(&files).unwrap();
+        let path = project.path().join(".repoquiver").join(INDEX_FILE);
+        let mut data = fs::read(&path).unwrap();
+        let last = data.len() - 1;
+        data[last] ^= 0xff;
+        fs::write(&path, data).unwrap();
+        store.save(&files).unwrap();
+        assert_eq!(store.load().unwrap()[0].content, "package a");
     }
 
     #[test]
