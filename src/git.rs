@@ -131,6 +131,15 @@ impl GitAnalyzer {
         let repo_path = repo_path.as_ref().to_path_buf();
         run_git(&repo_path, ["rev-parse", "--git-dir"])
             .map_err(|error| anyhow!("not a git repository: {error}"))?;
+        // A repository's `core.worktree` can point somewhere else, and diffs
+        // would then show files that are not part of the project.
+        let inside = run_git(&repo_path, ["rev-parse", "--is-inside-work-tree"])
+            .map_err(|error| anyhow!("not a git repository: {error}"))?;
+        if inside.trim() != "true" {
+            return Err(anyhow!(
+                "not a git repository: its work tree does not contain the project"
+            ));
+        }
         let prefix = run_git_raw(&repo_path, ["rev-parse", "--show-prefix"])
             .map_err(|error| anyhow!("locate project in repository: {error}"))?;
         let prefix = lossy(prefix).trim_end_matches(['\r', '\n']).to_string();

@@ -290,7 +290,12 @@ impl Mirror {
             if self.files.get(rel).is_some_and(|f| f.hash == *hash) {
                 continue;
             }
-            let content = fs::read(project.join(rel)).ok();
+            let content = crate::util::read_within(
+                project,
+                &project.join(rel),
+                crate::util::MAX_NAMED_FILE_BYTES,
+            )
+            .ok();
             let at = content
                 .as_deref()
                 .and_then(|content| self.place(rel, content));

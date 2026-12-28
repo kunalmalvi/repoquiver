@@ -337,8 +337,13 @@ impl Manager {
 
     fn read_lines(&self, path: &str) -> Result<Vec<Vec<u8>>> {
         let full = lexical_clean(&self.state.project.root.join(path));
-        let data =
-            std::fs::read(&full).map_err(|e| anyhow!("open {}: {}", full.display(), reason(&e)))?;
+        // The file may have become a link since it was indexed.
+        let data = crate::util::read_within(
+            &self.state.project.root,
+            &full,
+            crate::util::MAX_NAMED_FILE_BYTES,
+        )
+        .map_err(|e| anyhow!("open {}: {}", full.display(), reason(&e)))?;
         Ok(split_lines(&data))
     }
 

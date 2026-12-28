@@ -877,3 +877,24 @@ fn a_partial_clone_fetches_nothing() {
     read_everything(&analyzer, "a.txt");
     assert!(ran(marks.path()).is_empty(), "{:?}", ran(marks.path()));
 }
+
+#[test]
+fn a_work_tree_elsewhere_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q"]);
+    git(&["config", "core.worktree", other.to_str().unwrap()]);
+    let error = GitAnalyzer::new(&project).err().expect("refused");
+    assert!(error.to_string().contains("work tree"), "{error}");
+}

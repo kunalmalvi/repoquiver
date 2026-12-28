@@ -132,7 +132,11 @@ fn a_stop_ends_a_server_whose_output_is_not_read() {
 #[test]
 fn a_stop_does_not_wait_for_the_first_scan() {
     // A git that takes far longer than the test to list the files.
-    let git = "#!/bin/sh\ncase \"$1\" in\n  \
+    // The server puts safety options in front of the subcommand.
+    let git = "#!/bin/sh\n\
+               while [ \"$1\" = --no-pager ] || [ \"$1\" = -c ]; do \
+               [ \"$1\" = -c ] && shift; shift; done\n\
+               case \"$1\" in\n  \
                rev-parse) echo true ;;\n  \
                ls-files) : > @ROOT@/listing; exec sleep 25 ;;\n  \
                *) exit 1 ;;\nesac\n";
