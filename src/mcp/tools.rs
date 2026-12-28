@@ -430,6 +430,21 @@ pub(super) fn find(name: &str) -> Option<&'static str> {
     TOOLS.iter().map(|t| t.name).find(|known| *known == name)
 }
 
+/// The tools listed with `--tools core`: what the instructions and the harness
+/// rules ask an agent to use. The others still answer when called.
+pub const CORE_TOOLS: [&str; 10] = [
+    "analyze_impact",
+    "find_references",
+    "find_symbol",
+    "get_file_context",
+    "get_harness_brief",
+    "get_task_context",
+    "review_changes",
+    "search_codebase",
+    "semantic_search",
+    "sync_after_edit",
+];
+
 /// The `tools/list` entries, sorted by name.
 pub(super) fn listing() -> Vec<(&'static str, Json)> {
     let mut tools: Vec<&Tool> = TOOLS.iter().collect();

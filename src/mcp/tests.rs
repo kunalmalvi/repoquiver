@@ -1,3 +1,4 @@
+use super::protocol;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -613,4 +614,17 @@ fn type_aware_references_end_to_end() {
         replies[0].contains("\"id\":2"),
         "the quick call waited: {replies:?}"
     );
+}
+
+#[test]
+fn the_core_tools_are_real_and_listed_alone() {
+    let all: Vec<&str> = tools::listing().iter().map(|t| t.0).collect();
+    assert!(tools::CORE_TOOLS.iter().all(|core| all.contains(core)));
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let names = |core_only| match protocol::receive(list.as_bytes(), core_only) {
+        protocol::Action::Send(replies) => replies[0].encode().matches(r#""inputSchema""#).count(),
+        _ => panic!("deferred"),
+    };
+    assert_eq!(names(false), 40);
+    assert_eq!(names(true), tools::CORE_TOOLS.len());
 }

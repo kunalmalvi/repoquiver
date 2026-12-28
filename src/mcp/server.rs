@@ -231,6 +231,8 @@ struct Workers {
     done: Receiver<()>,
     /// Makes workers drop the jobs still queued.
     cancel: Arc<AtomicBool>,
+    /// List only the core tools.
+    core_only: bool,
 }
 
 fn spawn_workers(runtime: &Arc<Runtime>, replies: &Replies) -> io::Result<Workers> {
@@ -269,6 +271,7 @@ fn spawn_workers(runtime: &Arc<Runtime>, replies: &Replies) -> io::Result<Worker
         waiting,
         done,
         cancel,
+        core_only: runtime.config().core_tools,
     })
 }
 
@@ -322,7 +325,7 @@ impl Workers {
 
 /// Acts on one message, returning the replies that need no worker.
 fn handle(workers: &Workers, line: &[u8]) -> Vec<Json> {
-    let (request, work) = match protocol::receive(line) {
+    let (request, work) = match protocol::receive(line, workers.core_only) {
         Action::Nothing => return Vec::new(),
         Action::Send(replies) => return replies,
         Action::ReadResource { request, uri } => (request, Work::Resource { uri }),
@@ -667,6 +670,7 @@ mod tests {
             waiting: Arc::default(),
             done,
             cancel: Arc::default(),
+            core_only: false,
         };
         let answer = |line: String| -> Vec<String> {
             handle(&workers, line.trim_end().as_bytes())

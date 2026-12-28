@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use repoquiver::config::{parse_refresh_interval, Config};
+use repoquiver::config::{parse_refresh_interval, parse_toolset, Config};
 use repoquiver::harness;
 use repoquiver::lsp;
 use repoquiver::mcp::{self, Args, Runtime};
@@ -99,6 +99,11 @@ const SERVE_FLAGS: &[Spec] = &[
         "",
         "max index staleness before a query rescans, e.g. 2s, 0, off",
     ),
+    text(
+        "tools",
+        "",
+        "tools to offer: core (10, less agent context) or all (default)",
+    ),
     flag(
         "verbose",
         false,
@@ -174,6 +179,9 @@ fn serve_config(flags: &Parsed) -> Result<Config> {
         config.lsp = flags.flag("lsp");
     }
     let invalid = |e: anyhow::Error| anyhow!("invalid configuration: {e:#}");
+    if flags.given("tools") {
+        config.core_tools = parse_toolset(flags.text("tools")).map_err(invalid)?;
+    }
     if !flags.text("refresh-interval").trim().is_empty() {
         config.refresh_interval =
             parse_refresh_interval(flags.text("refresh-interval")).map_err(invalid)?;
@@ -349,6 +357,11 @@ const INIT_FLAGS: &[Spec] = &[
     text("project", ".", "target repository directory"),
     text("server-url", "http://localhost:3000", "ignored; the http transport was removed"),
     text(
+        "tools",
+        "all",
+        "tools the configured server offers: core (10) or all",
+    ),
+    text(
         "transport",
         "stdio-go",
         "stdio-go (http was removed in 2.0.0)",
@@ -364,6 +377,13 @@ fn init(args: &[String]) -> i32 {
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repoquiver".to_string());
+    let core_tools = match parse_toolset(flags.text("tools")) {
+        Ok(core) => core,
+        Err(e) => {
+            err(format_args!("init failed: {e:#}"));
+            return 1;
+        }
+    };
     let result = harness::install(&harness::Options {
         project_root: PathBuf::from(flags.text("project")),
         harness: flags.text("harness").to_string(),
@@ -371,6 +391,7 @@ fn init(args: &[String]) -> i32 {
         binary_path: binary,
         dry_run: flags.flag("dry-run"),
         lsp: flags.flag("lsp"),
+        core_tools,
         ..harness::Options::default()
     });
     let result = match result {

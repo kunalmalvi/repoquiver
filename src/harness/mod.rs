@@ -37,6 +37,8 @@ pub struct Options {
     pub dry_run: bool,
     /// Start the server with type-aware references enabled.
     pub lsp: bool,
+    /// Configure the server to offer only the core tools.
+    pub core_tools: bool,
 }
 
 /// What install wrote, or would write in a dry run.
@@ -322,6 +324,9 @@ fn install_files(options: &Options) -> Result<InstallResult> {
     ]);
     if options.lsp {
         env.insert("REPOQUIVER_LSP".to_string(), Value::from("1"));
+    }
+    if options.core_tools {
+        env.insert("REPOQUIVER_TOOLS".to_string(), Value::from("core"));
     }
     let entry = object([
         ("command", binary.into()),

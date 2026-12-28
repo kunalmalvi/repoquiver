@@ -23,6 +23,8 @@ pub struct Config {
     /// Ask installed language servers about references. Off by default because
     /// they can execute code from the project.
     pub lsp: bool,
+    /// Offer agents only the core tools, which costs less of their context.
+    pub core_tools: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -35,6 +37,7 @@ struct FileConfig {
     refresh_interval: Option<serde_yaml_ng::Value>,
     history_dir: Option<String>,
     lsp: Option<bool>,
+    tools: Option<String>,
 }
 
 impl Default for Config {
@@ -47,6 +50,7 @@ impl Default for Config {
             refresh_interval: Some(DEFAULT_REFRESH_INTERVAL),
             history_dir: None,
             lsp: false,
+            core_tools: false,
         }
     }
 }
@@ -70,6 +74,9 @@ impl Config {
         config.watch = parsed.watch.unwrap_or(config.watch);
         config.verbose = parsed.verbose.unwrap_or(config.verbose);
         config.lsp = parsed.lsp.unwrap_or(config.lsp);
+        if let Some(tools) = parsed.tools {
+            config.core_tools = parse_toolset(&tools)?;
+        }
         if let Some(workers) = parsed.workers {
             config.workers = workers.max(0) as usize;
         }
@@ -112,6 +119,9 @@ impl Config {
                 *target = parse_bool(&value)
                     .map_err(|e| anyhow!("invalid {name} {}: {e}", crate::util::quote(&value)))?;
             }
+        }
+        if let Some(value) = var("REPOQUIVER_TOOLS") {
+            self.core_tools = parse_toolset(&value)?;
         }
         if let Some(value) = var("WORKERS") {
             let workers: i64 = value.parse().map_err(|e: std::num::ParseIntError| {
@@ -240,6 +250,18 @@ pub fn parse_refresh_interval(value: &str) -> Result<Option<Duration>> {
         .map_err(|_| invalid())
 }
 
+/// "core" or "all": which tools `tools/list` offers.
+pub fn parse_toolset(value: &str) -> Result<bool> {
+    match value.trim().to_lowercase().as_str() {
+        "core" => Ok(true),
+        "all" | "" => Ok(false),
+        _ => bail!(
+            "invalid tools {}: use core or all",
+            crate::util::quote(value)
+        ),
+    }
+}
+
 pub fn parse_bool(value: &str) -> Result<bool> {
     match value.trim().to_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
@@ -271,6 +293,9 @@ mod tests {
         assert!(parse_refresh_interval("soon").is_err());
         assert!(parse_bool("On").unwrap());
         assert!(parse_bool("maybe").is_err());
+        assert!(parse_toolset("Core").unwrap());
+        assert!(!parse_toolset("all").unwrap());
+        assert!(parse_toolset("some").is_err());
     }
 
     #[test]

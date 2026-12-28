@@ -201,7 +201,7 @@ pub(crate) fn busy_reply(request: Request) -> Json {
 }
 
 /// Decides what to do with one line.
-pub(crate) fn receive(line: &[u8]) -> Action {
+pub(crate) fn receive(line: &[u8], core_only: bool) -> Action {
     let Some(message) = json::parse(line) else {
         return refuse(Json::Null, PARSE_ERROR, "Parse error");
     };
@@ -254,7 +254,7 @@ pub(crate) fn receive(line: &[u8]) -> Action {
             Some(_) => refuse(Json::Null, PARSE_ERROR, "Failed to parse notification"),
         },
         Some(Json::Null) => refuse(Json::Null, INVALID_REQUEST, "Invalid request id"),
-        Some(id) => match request(id.clone(), method, params) {
+        Some(id) => match request(id.clone(), method, params, core_only) {
             Ok(action) => action,
             Err(refusal) => Action::Send(vec![failure(id, refusal)]),
         },
@@ -376,7 +376,12 @@ fn stateless_version(params: Option<&Json>) -> Option<&str> {
     (dated && version >= STATELESS_VERSION).then_some(version)
 }
 
-fn request(id: Json, method: &str, params: Option<&Json>) -> Result<Action, Refusal> {
+fn request(
+    id: Json,
+    method: &str,
+    params: Option<&Json>,
+    core_only: bool,
+) -> Result<Action, Refusal> {
     let version = stateless_version(params);
     let request = Request {
         id,
@@ -438,7 +443,11 @@ fn request(id: Json, method: &str, params: Option<&Json>) -> Result<Action, Refu
         }
         "tools/list" => {
             check(&schema::LIST_TOOLS)?;
-            let tools = page(tools::listing(), text_param("cursor"))?;
+            let mut listed = tools::listing();
+            if core_only {
+                listed.retain(|(name, _)| tools::CORE_TOOLS.contains(name));
+            }
+            let tools = page(listed, text_param("cursor"))?;
             send(cacheable(&request, vec![("tools", Json::Array(tools))]))
         }
         "resources/list" => {
@@ -733,7 +742,7 @@ mod tests {
     use super::*;
 
     fn replies(line: &str) -> Vec<String> {
-        match receive(line.as_bytes()) {
+        match receive(line.as_bytes(), false) {
             Action::Send(replies) => replies.iter().map(Json::encode).collect(),
             Action::Nothing => Vec::new(),
             Action::CallTool { .. } | Action::ReadResource { .. } => panic!("deferred: {line}"),
