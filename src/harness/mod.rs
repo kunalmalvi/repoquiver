@@ -257,8 +257,27 @@ fn shell_word(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
+/// Writing and dropping a deeply nested document recurse, and a thread's default
+/// stack (1 MiB for the main thread on Windows) is too small for the depth the
+/// parser accepts.
+fn on_deep_stack<T: Send>(run: impl FnOnce() -> T + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn_scoped(scope, run)?;
+        match thread.join() {
+            Ok(value) => Ok(value),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 /// Writes, or merges into what exists, RepoQuiver's configs, rules, and hooks.
 pub fn install(options: &Options) -> Result<InstallResult> {
+    on_deep_stack(|| install_files(options))?
+}
+
+fn install_files(options: &Options) -> Result<InstallResult> {
     let root = project_dir(&options.project_root)?;
     if options.transport.trim().to_lowercase() == "http" {
         bail!(
@@ -364,6 +383,10 @@ pub fn install(options: &Options) -> Result<InstallResult> {
 /// PostToolUse hooks, and its marked markdown blocks. Everything the user wrote
 /// stays.
 pub fn uninstall(options: &Options) -> Result<UninstallResult> {
+    on_deep_stack(|| uninstall_files(options))?
+}
+
+fn uninstall_files(options: &Options) -> Result<UninstallResult> {
     let root = project_dir(&options.project_root)?;
     let target = match options.harness.trim().to_lowercase() {
         target if target.is_empty() || target == "auto" => "all".to_string(),

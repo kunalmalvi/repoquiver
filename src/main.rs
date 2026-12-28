@@ -20,7 +20,6 @@ use repoquiver::watcher::FileWatcher;
 use repoquiver::{log_info, log_warn};
 use serde_json::{json, Value};
 use signal_hook::consts::{SIGINT, SIGTERM};
-use signal_hook::iterator::Signals;
 
 use flags::{flag, text, FlagSet, Parsed, Spec, Stop};
 
@@ -175,9 +174,10 @@ fn serve_config(flags: &Parsed) -> Result<Config> {
 }
 
 /// Delivers when the process is asked to stop. A second signal ends it at once.
+#[cfg(unix)]
 fn stop_signals() -> io::Result<Receiver<()>> {
     let (sender, stop) = unbounded();
-    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
     thread::Builder::new()
         .name("signals".to_string())
         .spawn(move || {
@@ -187,6 +187,34 @@ fn stop_signals() -> io::Result<Receiver<()>> {
                 }
                 let _ = sender.send(());
             }
+        })?;
+    Ok(stop)
+}
+
+/// Windows has no signal iterator, so a flag is polled instead.
+#[cfg(not(unix))]
+fn stop_signals() -> io::Result<Receiver<()>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (sender, stop) = unbounded();
+    let received = std::sync::Arc::new(AtomicUsize::new(0));
+    for signal in [SIGINT, SIGTERM] {
+        let received = received.clone();
+        // SAFETY: the handler only increments an atomic and may exit.
+        unsafe {
+            signal_hook::low_level::register(signal, move || {
+                if received.fetch_add(1, Ordering::SeqCst) > 0 {
+                    signal_hook::low_level::exit(128 + signal);
+                }
+            })?;
+        }
+    }
+    thread::Builder::new()
+        .name("signals".to_string())
+        .spawn(move || {
+            while received.load(Ordering::SeqCst) == 0 {
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let _ = sender.send(());
         })?;
     Ok(stop)
 }

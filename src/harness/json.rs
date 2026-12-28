@@ -655,9 +655,12 @@ mod tests {
 
     #[test]
     fn deep_nesting_is_bounded() {
-        let deep = format!("{{\"a\":{}{}}}", "[".repeat(9_999), "]".repeat(9_999));
-        assert!(parse_object(deep.as_bytes()).is_ok());
-        let deeper = format!("{{\"a\":{}", "[".repeat(10_000));
-        assert!(error(&deeper).ends_with("invalid character '[' exceeded max depth"));
+        super::super::on_deep_stack(|| {
+            let deep = format!("{{\"a\":{}{}}}", "[".repeat(9_999), "]".repeat(9_999));
+            assert!(parse_object(deep.as_bytes()).is_ok());
+            let deeper = format!("{{\"a\":{}", "[".repeat(10_000));
+            assert!(error(&deeper).ends_with("invalid character '[' exceeded max depth"));
+        })
+        .unwrap();
     }
 }

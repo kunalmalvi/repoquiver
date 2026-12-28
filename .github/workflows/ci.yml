@@ -177,7 +177,7 @@ jobs:
             "https://github.com/clangd/clangd/releases/download/${CLANGD_VERSION}/clangd-${CLANGD}-${CLANGD_VERSION}.zip"
           if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
           echo "${SHA256}  clangd.zip" | $sum -c -
-          unzip -q clangd.zip
+          if [ "$RUNNER_OS" = Windows ]; then 7z x -y clangd.zip >/dev/null; else unzip -q clangd.zip; fi
           bin="$temp/clangd_${CLANGD_VERSION}/bin"
           if [ "$RUNNER_OS" = Windows ]; then bin="$(cygpath -w "$bin")"; fi
           echo "$bin" >> "$GITHUB_PATH"
