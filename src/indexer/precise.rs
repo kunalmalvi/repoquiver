@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,20 @@ pub(super) struct FileHits {
     pub tests: Vec<ReferenceHit>,
     /// Name matches that a server did not report.
     pub unconfirmed: Vec<ReferenceHit>,
+    /// Hits of each sort beyond those kept above, which are only counted.
+    pub more_defs: usize,
+    pub more_refs: usize,
+    pub more_tests: usize,
+}
+
+impl FileHits {
+    pub(super) fn dropped(&self) -> usize {
+        self.more_defs + self.more_refs + self.more_tests
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.defs.len() + self.refs.len() + self.tests.len() + self.dropped()
+    }
 }
 
 /// One reference request and what has been found for it.
@@ -47,8 +61,9 @@ pub(super) struct NameSearch {
     pub limit: usize,
     pub deadline: Option<Instant>,
     pub names_only: bool,
-    /// One per indexed file, in path order.
-    pub buckets: Vec<FileHits>,
+    /// The files with hits (all those searched when a server is to be asked),
+    /// by position in the index.
+    pub buckets: BTreeMap<usize, FileHits>,
     pub engines: Vec<String>,
     pub notes: Vec<String>,
 }
@@ -105,13 +120,12 @@ impl Indexer {
     /// every language whose server can answer. Where one cannot, the name
     /// matches stay and a note says why. Different servers are queried in
     /// parallel; `files` are those the buckets were built from.
-    pub(super) fn refine(&self, files: &[Arc<FileSnapshot>], searches: &mut [NameSearch]) {
-        let provider = self
-            .precise
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(provider) = provider else { return };
+    pub(super) fn refine(
+        &self,
+        provider: Arc<dyn ReferenceProvider>,
+        files: &[Arc<FileSnapshot>],
+        searches: &mut [NameSearch],
+    ) {
         let mut servers = Servers {
             provider,
             by_language: HashMap::new(),
@@ -282,10 +296,8 @@ fn apply(
         .iter()
         .map(|(at, _)| (at.path.as_str(), at.line))
         .collect();
-    for (bucket, file) in search.buckets.iter_mut().zip(files) {
-        if bucket.file_path.is_empty() {
-            continue;
-        }
+    for (&at, bucket) in &mut search.buckets {
+        let file = &files[at];
         let server = servers.name(&file.language, &mut search.notes);
         if !server.is_some_and(|name| search.engines.contains(&name)) {
             continue;
@@ -348,20 +360,34 @@ fn apply(
             by_name: false,
             alias: String::new(),
         };
-        let bucket = &mut search.buckets[index];
-        if bucket.file_path.is_empty() {
-            *bucket = FileHits {
-                file_path: file.path.clone(),
-                priority: 2,
-                ..FileHits::default()
-            };
-        }
+        let bucket = search.buckets.entry(index).or_insert_with(|| FileHits {
+            file_path: file.path.clone(),
+            priority: 2,
+            ..FileHits::default()
+        });
         if is_test {
             bucket.tests.push(hit);
         } else {
             bucket.refs.push(hit);
         }
     }
+}
+
+/// Whether [`Indexer::refine`] would ask a server about a search: it has
+/// definitions, and not too many.
+pub(super) fn may_be_asked(files: &[Arc<FileSnapshot>], search: &NameSearch) -> bool {
+    let definitions = files
+        .iter()
+        .filter(|file| search.def_file.is_empty() || file.path == search.def_file)
+        .flat_map(|file| &file.symbols)
+        .filter(|symbol| names(search, symbol))
+        .take(MAX_PRECISE_DEFINITIONS + 1)
+        .count();
+    (1..=MAX_PRECISE_DEFINITIONS).contains(&definitions)
+}
+
+fn names(search: &NameSearch, symbol: &Symbol) -> bool {
+    symbol.name == search.name && (search.parent.is_empty() || symbol.parent == search.parent)
 }
 
 /// The definitions a search names; same-named ones are told apart by file.
@@ -373,9 +399,7 @@ fn definitions_of<'a>(files: &'a [Arc<FileSnapshot>], search: &NameSearch) -> Ve
             continue;
         }
         for symbol in &file.symbols {
-            if symbol.name != search.name
-                || (!search.parent.is_empty() && symbol.parent != search.parent)
-            {
+            if !names(search, symbol) {
                 continue;
             }
             let label = symbol.qualified_name();

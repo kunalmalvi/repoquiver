@@ -335,3 +335,61 @@ fn content_is_lower_cased_as_str_does_it() {
         assert_eq!(prepared.lowered_len, text.len(), "{content:?}");
     }
 }
+
+#[test]
+fn a_long_query_is_cut_to_a_bounded_number_of_words() {
+    for whole in ["", "add retry to the HTTP client", "the the the"] {
+        assert!(matches!(limit_query(whole), Cow::Borrowed(q) if q == whole));
+    }
+    let words = |count: usize| -> Vec<String> { (0..count).map(|i| format!("w{i}")).collect() };
+    let most = words(MAX_DISTINCT_QUERY_WORDS).join(" ");
+    assert!(matches!(limit_query(&most), Cow::Borrowed(_)));
+    // Common words and repeats do not count as different ones.
+    let again = format!("{most} the and {most}.");
+    assert!(matches!(limit_query(&again), Cow::Borrowed(_)));
+    assert_eq!(limit_query(&words(20_000).join(" ")), most);
+
+    let repeated = "alpha beta ".repeat(MAX_QUERY_WORDS);
+    let kept = limit_query(&repeated);
+    assert_eq!(split_query(&kept).len(), MAX_QUERY_WORDS);
+
+    // A word too long to be a name is cut; the words after it are still read.
+    let long = format!("start {} end", "é".repeat(100_000));
+    let kept = limit_query(&long);
+    assert_eq!(
+        kept,
+        format!("start {} end", "é".repeat(MAX_WORD_BYTES / 2))
+    );
+}
+
+#[test]
+fn a_query_of_thousands_of_words_matches_by_its_first_ones() {
+    let prepared: Vec<Arc<FileSnapshot>> = (0..50)
+        .map(|i| {
+            Arc::new(FileSnapshot {
+                path: format!("m{i:02}.py"),
+                content: format!("def handler_{i}(request):\n    return err1{i}\n"),
+                ..FileSnapshot::default()
+            })
+        })
+        .collect();
+    let cache = SearchCache::build(None, &prepared);
+    let files: Vec<&PreparedFile> = cache.files.iter().map(Arc::as_ref).collect();
+    let query: String = (0..20_000).map(|i| format!("err{i} ")).collect();
+    let kept = limit_query(&query);
+    let found = ranked(&files, &kept, &[], 10, 3);
+    assert_eq!(found.len(), 10);
+    assert!(found[0].terms.len() <= MAX_DISTINCT_QUERY_WORDS);
+    let (terms, tokens) = build_terms(&kept, &[]);
+    assert_eq!(tokens.len(), MAX_DISTINCT_QUERY_WORDS);
+    assert!(terms.len() <= MAX_QUERY_TERMS);
+
+    // Identifier parts stop being added once there are many terms.
+    let identifiers: String = (0..MAX_DISTINCT_QUERY_WORDS)
+        .map(|i| format!("aaa{i}Bbb{i}Ccc{i}Ddd{i} "))
+        .collect();
+    let (terms, tokens) = build_terms(&identifiers, &[]);
+    assert_eq!(tokens.len(), MAX_DISTINCT_QUERY_WORDS);
+    assert!(terms.len() <= MAX_QUERY_TERMS + MAX_DISTINCT_QUERY_WORDS);
+    assert_eq!(terms.iter().filter(|t| t.primary).count(), tokens.len());
+}

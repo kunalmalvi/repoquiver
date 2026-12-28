@@ -1,5 +1,6 @@
 //! Python.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use tree_sitter::Node;
@@ -12,6 +13,12 @@ use super::tree::{
 
 /// Lines read for one `def` or `class` header.
 const MAX_HEADER_LINES: usize = 40;
+
+/// Comment lines left at each end of a long run of them.
+const KEPT_COMMENT_LINES: usize = 32;
+/// How often the comments of a run may move further left and still be kept
+/// there.
+const KEPT_OUTDENTS: usize = 32;
 
 #[derive(Clone, Copy, Default)]
 struct Scope<'t> {
@@ -395,6 +402,90 @@ impl Scanner {
         self.backslash = continued && self.quote.is_none();
         end
     }
+}
+
+/// Blanks the middle of each long run of comment lines. The grammar's
+/// indentation scanner reads to the end of the run again after every comment in
+/// it, so a few thousand lines exhaust the parse timeout. The lines that decide
+/// where an indented block ends stay: both ends of a run, and those on either
+/// side of a move further left. Returns the text and the blanked comments.
+pub(super) fn mask_comment_runs(text: &str) -> (Cow<'_, str>, Vec<(usize, usize)>) {
+    let comment = |line: &str| {
+        line.trim_start_matches([' ', '\t', '\x0c'])
+            .starts_with('#')
+    };
+    let mut blanked = Vec::new();
+    if text.split('\n').filter(|line| comment(line)).count() <= 2 * KEPT_COMMENT_LINES {
+        return (text.into(), blanked);
+    }
+    let mut scanner = Scanner::default();
+    // The comment lines of the run so far.
+    let mut run: Vec<CommentLine> = Vec::new();
+    let mut offset = 0;
+    for line in text.split('\n') {
+        let in_string = scanner.quote.is_some();
+        scanner.scan(line);
+        if !in_string && comment(line) {
+            let hash = line.find('#').unwrap_or_default();
+            // Counted as the grammar does.
+            let indent = line[..hash].bytes().fold(0, |width, byte| match byte {
+                b' ' => width + 1,
+                b'\t' => width + 8,
+                _ => 0,
+            });
+            run.push(CommentLine {
+                indent,
+                start: offset + hash,
+                end: offset + line.len(),
+            });
+        } else if in_string || !line.trim().is_empty() {
+            blank_middle(&run, &mut blanked);
+            run.clear();
+        }
+        offset += line.len() + 1;
+    }
+    blank_middle(&run, &mut blanked);
+    if blanked.is_empty() {
+        return (text.into(), blanked);
+    }
+    let mut masked = String::with_capacity(text.len());
+    let mut done = 0;
+    for &(start, end) in &blanked {
+        masked.push_str(&text[done..start]);
+        masked.extend(std::iter::repeat_n(' ', end - start));
+        done = end;
+    }
+    masked.push_str(&text[done..]);
+    (masked.into(), blanked)
+}
+
+/// A line that holds only a comment: how far in, and where the comment is.
+struct CommentLine {
+    indent: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Adds the comments of a run that can go.
+fn blank_middle(run: &[CommentLine], blanked: &mut Vec<(usize, usize)>) {
+    if run.len() <= 2 * KEPT_COMMENT_LINES {
+        return;
+    }
+    let mut kept = vec![false; run.len()];
+    kept[..KEPT_COMMENT_LINES].fill(true);
+    kept[run.len() - KEPT_COMMENT_LINES..].fill(true);
+    let mut least = run[0].indent;
+    let mut outdents = 0;
+    for (at, line) in run.iter().enumerate().skip(1) {
+        if line.indent < least && outdents < KEPT_OUTDENTS {
+            least = line.indent;
+            outdents += 1;
+            kept[at - 1] = true;
+            kept[at] = true;
+        }
+    }
+    let rest = run.iter().zip(kept).filter(|(_, kept)| !kept);
+    blanked.extend(rest.map(|(line, _)| (line.start, line.end)));
 }
 
 /// The lines that lie inside a triple-quoted string that does close.

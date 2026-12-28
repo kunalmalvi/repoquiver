@@ -202,23 +202,17 @@ fn check_god_object(lines: &[&str], results: &mut Vec<Refactoring>) {
     };
     let mut functions = 0;
     let mut found_type = false;
+    let mut types = Vec::new();
     for (start, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if is_brace_function(trimmed) || is_python_function(trimmed) {
             functions += 1;
         }
-        if !TYPE_BLOCK_START.is_match(line) || brace_delta(line).0 == 0 {
-            continue;
+        if TYPE_BLOCK_START.is_match(line) && brace_delta(line).0 > 0 {
+            types.push(start);
         }
-        let mut depth = 0i64;
-        let end = lines[start..]
-            .iter()
-            .position(|line| {
-                let (open, close) = brace_delta(line);
-                depth += open as i64 - close as i64;
-                depth <= 0
-            })
-            .map_or(lines.len() - 1, |at| start + at);
+    }
+    for (start, end) in block_ends(lines, &types) {
         let span = end - start + 1;
         if span > 200 {
             found_type = true;
@@ -238,6 +232,49 @@ fn check_god_object(lines: &[&str], results: &mut Vec<Refactoring>) {
             1,
         ));
     }
+}
+
+/// For each of the `starts`, which are in order, the line that closes the
+/// braces opened from it on, or the last line. One pass for all of them:
+/// searching from each is quadratic in nested blocks.
+fn block_ends(lines: &[&str], starts: &[usize]) -> Vec<(usize, usize)> {
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    // The braces open after each line.
+    let mut depth = 0i64;
+    let depths: Vec<i64> = lines
+        .iter()
+        .map(|line| {
+            let (open, close) = brace_delta(line);
+            depth += open as i64 - close as i64;
+            depth
+        })
+        .collect();
+    let mut ends = Vec::with_capacity(starts.len());
+    // Going back from the end: the line reached and each later line that is
+    // less deep than all those before it, nearest last.
+    let mut lower: Vec<usize> = Vec::new();
+    let mut reached = lines.len();
+    for &start in starts.iter().rev() {
+        while reached > start {
+            reached -= 1;
+            while lower
+                .last()
+                .is_some_and(|&at| depths[at] >= depths[reached])
+            {
+                lower.pop();
+            }
+            lower.push(reached);
+        }
+        let outside = start.checked_sub(1).map_or(0, |before| depths[before]);
+        // `depths` rises along `lower`; the last one not above `outside`.
+        let closed = lower.partition_point(|&at| depths[at] <= outside);
+        let end = closed.checked_sub(1).map_or(lines.len() - 1, |i| lower[i]);
+        ends.push((start, end));
+    }
+    ends.reverse();
+    ends
 }
 
 fn complexity_of(lines: &[&str]) -> Vec<FunctionComplexity> {

@@ -633,3 +633,49 @@ fn the_best_occurrence_on_a_line_counts() {
     assert_eq!(marked(&found.references), "a.ts:7");
     assert_eq!(found.references[0].column, 46);
 }
+
+#[test]
+fn hits_past_the_limit_are_counted_and_the_listed_ones_do_not_change() {
+    // More definers than are read at once, a file with many calls, and a
+    // renaming import among them.
+    let module = "export function load() {}\n";
+    let mut files: Vec<(String, String)> = (0..300)
+        .map(|i| (format!("m{i:03}.js"), module.to_string()))
+        .collect();
+    let calls = "load();\n".repeat(200);
+    files.push((
+        "a.js".into(),
+        format!("import {{ load as fetch }} from './m000';\nfetch();\n{calls}"),
+    ));
+    files.push((
+        "z.js".into(),
+        format!("import {{ load }} from './m001';\n{calls}"),
+    ));
+    files.push(("z.test.js".into(), calls.clone()));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
+    let (_root, index) = project(&files);
+    let search = |limit| {
+        index.find_references(&ReferenceOptions {
+            symbol: "load".to_string(),
+            include_tests: true,
+            limit,
+            ..ReferenceOptions::default()
+        })
+    };
+
+    let (few, many) = (search(3), search(300));
+    assert_eq!(few.definitions.len(), MIN_DEFINITION_LIMIT);
+    assert_eq!(many.definitions.len(), 300);
+    assert_eq!(
+        few.definitions[..],
+        many.definitions[..MIN_DEFINITION_LIMIT]
+    );
+    assert_eq!((few.definitions_total, many.definitions_total), (300, 300));
+    assert_eq!(few.references[..], many.references[..3]);
+    assert_eq!(few.test_refs[..], many.test_refs[..11]);
+    // 300 definitions, 200 calls in each of three files, and the two imports
+    // and one call that name the alias or the symbol.
+    assert_eq!((few.total_hits, many.total_hits), (903, 903));
+    assert_eq!((few.total_files, many.total_files), (303, 303));
+    assert!(few.truncated && many.truncated);
+}

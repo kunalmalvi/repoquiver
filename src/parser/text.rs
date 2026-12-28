@@ -19,7 +19,22 @@ fn truncate(text: String, limit: usize) -> String {
 
 /// Collapses whitespace, drops a trailing block opener, and bounds the length.
 pub(super) fn normalize_signature(raw: &str) -> String {
-    let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    // No more than is kept, with room for the openers dropped below: for
+    // thousands of declarations on one line, reading all of each is slow.
+    let enough = MAX_SIGNATURE_CHARS + 16;
+    let mut joined = String::new();
+    let mut length = 0;
+    for word in raw.split_whitespace() {
+        if !joined.is_empty() {
+            joined.push(' ');
+            length += 1;
+        }
+        joined.push_str(word);
+        length += word.chars().count();
+        if length > enough {
+            break;
+        }
+    }
     let mut signature = joined.as_str();
     for opener in ["{", ":", "=>"] {
         signature = signature.strip_suffix(opener).unwrap_or(signature).trim();

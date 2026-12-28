@@ -4,6 +4,7 @@ mod re2;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
@@ -26,6 +27,17 @@ const DEFAULT_REGEX_LINE_MATCHES: usize = 5;
 const MAX_SNIPPET_CHARS: usize = 200;
 /// Results scoring below this fraction of the best one are dropped.
 const MIN_RELATIVE_SCORE: f64 = 0.12;
+/// The words of a query that are searched for, common ones included.
+pub const MAX_QUERY_WORDS: usize = 400;
+/// The different words, common ones aside, that are searched for. Each costs a
+/// pass over every file.
+pub const MAX_DISTINCT_QUERY_WORDS: usize = 128;
+/// Longer words are cut: each is compared with every name and line.
+const MAX_WORD_BYTES: usize = 256;
+/// Parts of identifiers are no longer added as terms past this many.
+const MAX_QUERY_TERMS: usize = 256;
+/// A longer query is not read as a glob, which is matched against every path.
+const MAX_GLOB_BYTES: usize = 1024;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 
@@ -236,8 +248,9 @@ impl TermHit {
 
 /// How the query matched one file.
 struct FileMatch {
-    /// In the order of the terms.
-    terms: Vec<TermHit>,
+    /// The terms found, by position and in order. Those not found are left out,
+    /// so that a long query does not cost memory for every file.
+    terms: Vec<(usize, TermHit)>,
     /// Whether the content has all the query words in a row.
     quotes_phrase: bool,
 }
@@ -248,7 +261,8 @@ impl Indexer {
     /// files containing more of the query are favored, and adjacent query words
     /// that appear together earn a bonus. A query that looks like a glob lists
     /// the matching files. An invalid regular expression finds nothing; use
-    /// [`Indexer::regex_search`] to learn why.
+    /// [`Indexer::regex_search`] to learn why. Only as much of a long query is
+    /// read as [`limit_query`] keeps.
     pub fn search(&self, options: &SearchOptions) -> Vec<SearchResult> {
         let limit = bounded_limit(options.limit);
         let max_lines = match options.max_lines {
@@ -264,7 +278,7 @@ impl Indexer {
         if options.regex {
             return regex_matches(&files, query, limit, max_lines).unwrap_or_default();
         }
-        if is_glob(query) {
+        if query.len() <= MAX_GLOB_BYTES && is_glob(query) {
             // Code such as map[string] or items[0] looks like a glob but matches
             // no file; it is then searched for as text.
             let found = glob_search(&files, query, limit);
@@ -272,7 +286,8 @@ impl Indexer {
                 return found;
             }
         }
-        ranked(&files, query, &options.extra_terms, limit, max_lines)
+        let query = limit_query(query);
+        ranked(&files, &query, &options.extra_terms, limit, max_lines)
     }
 
     /// Runs a regular expression over the indexed files, ranked by the number
@@ -350,7 +365,9 @@ fn ranked<'a>(
             FileMatch {
                 terms: terms
                     .iter()
-                    .map(|t| score_term(file, text, &t.text))
+                    .enumerate()
+                    .map(|(at, t)| (at, score_term(file, text, &t.text)))
+                    .filter(|(_, hit)| hit.any())
                     .collect(),
                 quotes_phrase: !pairs.is_empty() && text.contains(&phrase),
             }
@@ -364,9 +381,14 @@ fn ranked<'a>(
     } else {
         (total_length as f64 / count).max(1.0)
     };
-    let idf: Vec<f64> = (0..terms.len())
-        .map(|term| {
-            let containing = matches.iter().filter(|m| m.terms[term].any()).count() as f64;
+    let mut containing = vec![0_usize; terms.len()];
+    for (at, _) in matches.iter().flat_map(|m| &m.terms) {
+        containing[*at] += 1;
+    }
+    let idf: Vec<f64> = containing
+        .into_iter()
+        .map(|containing| {
+            let containing = containing as f64;
             (1.0 + (count - containing + 0.5) / (containing + 0.5)).ln()
         })
         .collect();
@@ -387,10 +409,8 @@ fn ranked<'a>(
         let mut matched = Vec::new();
         let mut best_symbol_score = 0.0;
         let mut named_symbol = false;
-        for ((term, hit), idf) in terms.iter().zip(&found.terms).zip(&idf) {
-            if !hit.any() {
-                continue;
-            }
+        for (at, hit) in &found.terms {
+            let (term, idf) = (&terms[*at], idf[*at]);
             let mut content = 0.0;
             if hit.content_count > 0 {
                 // BM25 term frequency: repeated mentions saturate, and long
@@ -762,28 +782,69 @@ fn is_glob(query: &str) -> bool {
     !query.is_empty() && query.contains(['*', '?', '[']) && !query.contains([' ', '\t'])
 }
 
+/// Adds a term, or raises the weight of the one already there.
+fn add_term(terms: &mut Vec<Term>, text: &str, weight: f64, primary: bool) {
+    let text = text.trim().to_lowercase();
+    if text.len() < 2 {
+        return;
+    }
+    match terms.iter_mut().find(|t| t.text == text) {
+        Some(term) => {
+            term.weight = term.weight.max(weight);
+            term.primary |= primary;
+        }
+        None => terms.push(Term {
+            text,
+            weight: weight.max(0.0),
+            primary,
+        }),
+    }
+}
+
+/// The part of a query that [`Indexer::search`] reads: all of it, unless it
+/// holds more than [`MAX_QUERY_WORDS`] words, more than
+/// [`MAX_DISTINCT_QUERY_WORDS`] different uncommon ones, or a word too long to
+/// be a name.
+pub fn limit_query(query: &str) -> Cow<'_, str> {
+    let offset = |word: &str| word.as_ptr() as usize - query.as_ptr() as usize;
+    let mut distinct = HashSet::new();
+    let mut end = query.len();
+    // The ends of words that are too long.
+    let mut cuts = Vec::new();
+    for (count, word) in query_words(query).enumerate() {
+        let head = util::take_bytes(word, MAX_WORD_BYTES);
+        let lower = head.to_lowercase();
+        let counted = !is_stop_word(&lower) && !distinct.contains(&lower);
+        if count == MAX_QUERY_WORDS || (counted && distinct.len() == MAX_DISTINCT_QUERY_WORDS) {
+            end = offset(word);
+            break;
+        }
+        if counted {
+            distinct.insert(lower);
+        }
+        if head.len() < word.len() {
+            cuts.push(offset(word) + head.len()..offset(word) + word.len());
+        }
+    }
+    if end == query.len() && cuts.is_empty() {
+        return Cow::Borrowed(query);
+    }
+    let mut kept = String::new();
+    let mut from = 0;
+    for cut in cuts {
+        kept.push_str(&query[from..cut.start]);
+        from = cut.end;
+    }
+    kept.push_str(&query[from..end]);
+    kept.truncate(kept.trim_end().len());
+    Cow::Owned(kept)
+}
+
 /// Turns a query into weighted terms and its meaningful words. Identifiers such
 /// as handleSearch or index_project also contribute their parts at lower
 /// weight, and plain English words are lightly stemmed.
 fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<String>) {
     let mut terms: Vec<Term> = Vec::new();
-    let mut add = |text: &str, weight: f64, primary: bool| {
-        let text = text.trim().to_lowercase();
-        if text.len() < 2 {
-            return;
-        }
-        match terms.iter_mut().find(|t| t.text == text) {
-            Some(term) => {
-                term.weight = term.weight.max(weight);
-                term.primary |= primary;
-            }
-            None => terms.push(Term {
-                text,
-                weight: weight.max(0.0),
-                primary,
-            }),
-        }
-    };
 
     let words = split_query(query);
     let mut meaningful: Vec<&str> = words
@@ -800,20 +861,23 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
         if word.bytes().all(|b| b.is_ascii_lowercase()) {
             lower = stem(&lower);
         }
-        add(&lower, 1.0, true);
+        add_term(&mut terms, &lower, 1.0, true);
         tokens.push(lower);
         let parts = identifier_parts(word);
         if parts.len() > 1 {
             for part in &parts {
+                if terms.len() >= MAX_QUERY_TERMS {
+                    break;
+                }
                 if part.len() >= 3 && !is_stop_word(part) {
-                    add(part, 0.5, false);
+                    add_term(&mut terms, part, 0.5, false);
                 }
             }
         }
     }
     for term in extra_terms {
         let weight = if term.weight <= 0.0 { 0.3 } else { term.weight };
-        add(&term.text, weight, false);
+        add_term(&mut terms, &term.text, weight, false);
     }
     (terms, tokens)
 }
@@ -821,11 +885,15 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
 /// Keeps ".", "-", and "/" inside words (file.go, kebab-case, a/b) but drops
 /// them at the ends, so "limiter." still finds "limiter".
 fn split_query(query: &str) -> Vec<&str> {
+    query_words(query).collect()
+}
+
+/// The words of [`split_query`], one at a time.
+fn query_words(query: &str) -> impl Iterator<Item = &str> {
     query
         .split(|c| !is_letter_or_digit(c) && !matches!(c, '_' | '.' | '-' | '/'))
         .map(|word| word.trim_matches(['.', '-', '/']))
         .filter(|word| !word.is_empty())
-        .collect()
 }
 
 /// Splits camelCase, PascalCase, snake_case, and kebab-case into lower-case

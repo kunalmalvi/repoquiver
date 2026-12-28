@@ -45,11 +45,14 @@ pub(crate) use discover::never_read;
 pub use repomap::{RepoMapEntry, RepoMapOptions, RepoMapResult};
 pub use resolver::{dependency_note, dependents_unknown, language_resolved};
 pub(crate) use scan::is_binary;
-pub use search::{LineMatch, SearchOptions, SearchResult, WeightedTerm};
+pub use search::{
+    limit_query, LineMatch, SearchOptions, SearchResult, WeightedTerm, MAX_DISTINCT_QUERY_WORDS,
+    MAX_QUERY_WORDS,
+};
 pub use symbols::{
     enclosing_symbol, extract_symbol_body, symbols_touching_lines, ImpactOptions, ImpactReport,
     ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch, SymbolSearchOptions,
-    MAX_SYMBOL_BODY_LINES,
+    MAX_SYMBOL_BODY_LINES, MAX_SYMBOL_QUERY_BYTES,
 };
 
 /// The largest source file that is indexed. Larger files are almost always
@@ -394,6 +397,14 @@ impl Indexer {
         }
     }
 
+    /// The files whose parser ran out of time, in path order: they can be
+    /// searched, but symbols and imports may be missing.
+    pub fn partly_parsed(&self) -> Vec<String> {
+        let snapshot = self.snapshot();
+        let partly = snapshot.files.iter().filter(|f| f.degraded);
+        partly.map(|f| f.path.clone()).collect()
+    }
+
     /// The number of indexed files.
     pub fn node_count(&self) -> usize {
         self.store.current().graph.len()
@@ -505,6 +516,9 @@ impl Indexer {
             file.size,
             estimate_tokens(&file.content)
         );
+        if file.degraded {
+            out.push_str("Only partly parsed: the parser ran out of time, so symbols and imports may be missing.\n");
+        }
         let mut section = |title: &str, items: &[String]| {
             if items.is_empty() {
                 return;

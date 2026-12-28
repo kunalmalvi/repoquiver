@@ -171,6 +171,15 @@ pub fn quote(text: &str) -> String {
     out
 }
 
+/// The longest start of `text` of at most `limit` bytes.
+pub fn take_bytes(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The first `limit` characters.
 pub fn take_chars(text: &str, limit: usize) -> &str {
     match text.char_indices().nth(limit) {
