@@ -173,8 +173,9 @@ fn response_file(arguments: &[String]) -> String {
         .collect()
 }
 
-/// Runs a build, stopping it and what it started at `deadline`.
-fn run(mut command: Command, deadline: Instant) -> io::Result<bool> {
+/// Runs a build, stopping it and what it started at `deadline` or once
+/// `cancelled`. Whether it ran to its end.
+fn run(mut command: Command, deadline: Instant, cancelled: &dyn Fn() -> bool) -> io::Result<bool> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -183,7 +184,7 @@ fn run(mut command: Command, deadline: Instant) -> io::Result<bool> {
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command.spawn()?;
     while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || cancelled() {
             #[cfg(unix)]
             if let Ok(group) = libc::pid_t::try_from(child.id()) {
                 // SAFETY: the child leads a group of its own and is not reaped.
@@ -281,7 +282,7 @@ pub(super) fn workspace(
             .arg(&list)
             .current_dir(scratch)
             .envs(compiler.environment.iter().map(|(k, v)| (k, v)));
-        if !run(command, deadline).map_err(failed)? {
+        if !run(command, deadline, &launch.cancelled).map_err(failed)? {
             return Err("compiling the Swift sources took too long".to_string());
         }
 
@@ -353,5 +354,20 @@ mod tests {
             response_file(&["a b.swift".to_string(), "q\"\\.swift".to_string()]),
             "\"a b.swift\"\n\"q\\\"\\\\.swift\"\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_build_is_stopped_with_what_it_started() {
+        let sleep = || {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 30 & wait"]);
+            command
+        };
+        let started = Instant::now();
+        let later = started + Duration::from_secs(60);
+        assert!(!run(sleep(), later, &|| true).unwrap());
+        assert!(!run(sleep(), started, &|| false).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

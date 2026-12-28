@@ -255,6 +255,8 @@ impl Manager {
                 let mut copy = Mirror::new(private.path.join("mirror"), layout)?;
                 copy.update(&project.root, known)?;
                 run.deadline = Some(deadline);
+                let state = Arc::clone(&self.state);
+                run.cancelled = Box::new(move || state.closed.load(Ordering::SeqCst));
                 if let Err(e) = stage(&mut run, &private.path, &project.root, known) {
                     let failure = format!("{}: {e}", spec.name);
                     // It would fail the same way again, after as long a wait.

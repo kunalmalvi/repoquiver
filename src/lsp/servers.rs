@@ -30,6 +30,8 @@ pub(super) struct Launch {
     pub compiler: Option<swift::Compiler>,
     /// When the workspace must be ready.
     pub deadline: Option<Instant>,
+    /// Whether to give up on the workspace because servers are shutting down.
+    pub cancelled: Box<dyn Fn() -> bool>,
 }
 
 impl Launch {
@@ -44,6 +46,7 @@ impl Launch {
             after_initialize: None,
             compiler: None,
             deadline: None,
+            cancelled: Box::new(|| false),
         }
     }
 }
