@@ -50,6 +50,11 @@ pub struct ParseResult {
     /// Names that may be modules rather than symbols, such as `app.models`
     /// for `from app import models`.
     pub sub_imports: Vec<String>,
+    /// Those of `imports` and `sub_imports` that are only needed by a type
+    /// checker, such as `import type`.
+    pub type_imports: Vec<String>,
+    /// Modules whose exports are all passed on, as in `export * from './x'`.
+    pub star_exports: Vec<String>,
     /// `non_code` holds the positions of all comments and literal text.
     pub lexed: bool,
     /// Start and end byte offsets, in pairs, into the CRLF-normalized source.
@@ -78,6 +83,17 @@ pub struct FileSnapshot {
     /// Distinguishes "no local dependencies" from "not yet resolved".
     pub relationships_resolved: bool,
     pub sub_imports: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub type_imports: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub star_exports: Vec<String>,
+    /// The positions in `resolved_imports`, ascending, of those that cannot be
+    /// part of an import cycle.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub weak_imports: Vec<u32>,
+    /// The files behind `star_exports`, "" where unresolved.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub star_sources: Vec<String>,
     pub lexed: bool,
     pub non_code: Vec<u32>,
     pub degraded: bool,

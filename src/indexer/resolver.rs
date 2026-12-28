@@ -19,11 +19,13 @@ mod swift;
 mod tests;
 mod tsconfig;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::graph::Resolution;
 use crate::model::FileSnapshot;
+use crate::util::{base, dir};
 use paths::PathResolver;
 
 /// Dependencies by file, collected from all resolvers.
@@ -129,29 +131,72 @@ fn collect_facts<'a>(
         .collect()
 }
 
+/// Whether an import is of an enclosing Python package, which the importing
+/// module is already part of.
+fn enclosing_package(from: &str, target: &str) -> bool {
+    let package = dir(target);
+    base(target) == "__init__.py"
+        && (package == "."
+            || from
+                .strip_prefix(&package)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
 /// The resolved local dependencies of every file that has any, sorted.
 pub(super) fn resolve_all(
     root: &Path,
     files: &[Arc<FileSnapshot>],
     cache: &mut FactsCache,
-) -> BTreeMap<String, Vec<String>> {
+) -> Resolution {
     let manifests = manifest::scan(root);
     let mut paths = PathResolver::new(root, files, manifests.go_modules);
     let mut links = Links::new();
+    // Dependencies that cannot be part of an import cycle: type-only imports,
+    // and a submodule's import of its own package.
+    let mut weak = Links::new();
+    let mut star_sources = BTreeMap::new();
     for file in files {
         // Ruby and Kotlin imports are handled with their declarations below.
         if matches!(file.language.as_str(), "rb" | "kt") {
             continue;
         }
+        let from = file.path.as_str();
+        let type_only: HashSet<&str> = file.type_imports.iter().map(String::as_str).collect();
+        // Worked out only for a module that imports a package it is part of.
+        let mut submodules_only = None;
         for imported in &file.imports {
-            let found = paths.resolve_one(&file.path, &file.language, imported);
-            link(&mut links, &file.path, found.iter().map(String::as_str));
+            for target in paths.resolve_one(from, &file.language, imported) {
+                let cannot_cycle = type_only.contains(imported.as_str())
+                    || (file.language == "py"
+                        && enclosing_package(from, &target)
+                        && submodules_only
+                            .get_or_insert_with(|| paths.py_submodule_packages(file))
+                            .contains(imported.as_str()));
+                let into = if cannot_cycle { &mut weak } else { &mut links };
+                link(into, from, [target.as_str()]);
+            }
         }
         if file.language == "py" {
             for imported in &file.sub_imports {
-                let found = paths.py_sub_import(&file.path, imported);
-                link(&mut links, &file.path, found.iter().map(String::as_str));
+                let found = paths.py_sub_import(from, imported);
+                let into = if type_only.contains(imported.as_str()) {
+                    &mut weak
+                } else {
+                    &mut links
+                };
+                link(into, from, found.iter().map(String::as_str));
             }
+        }
+        if !file.star_exports.is_empty() {
+            let sources = file
+                .star_exports
+                .iter()
+                .map(|spec| {
+                    let found = paths.resolve_one(from, &file.language, spec);
+                    found.into_iter().next().unwrap_or_default()
+                })
+                .collect();
+            star_sources.insert(file.path.clone(), sources);
         }
     }
 
@@ -177,10 +222,31 @@ pub(super) fn resolve_all(
     swift::link_all(&swift, &mut links);
     ruby::link_all(&ruby, &paths.files, &mut links);
 
-    links
-        .into_iter()
-        .map(|(from, targets)| (from, targets.into_iter().collect()))
-        .collect()
+    // An import that also exists in a form that can cycle counts as that.
+    let mut weak_positions = BTreeMap::new();
+    for (from, mut targets) in weak {
+        let all = links.entry(from.clone()).or_default();
+        targets.retain(|t| !all.contains(t));
+        all.append(&mut targets.clone());
+        let positions: Vec<u32> = all
+            .iter()
+            .zip(0..)
+            .filter(|(t, _)| targets.contains(*t))
+            .map(|(_, at)| at)
+            .collect();
+        if !positions.is_empty() {
+            weak_positions.insert(from, positions);
+        }
+    }
+
+    Resolution {
+        imports: links
+            .into_iter()
+            .map(|(from, targets)| (from, targets.into_iter().collect()))
+            .collect(),
+        weak: weak_positions,
+        star_sources,
+    }
 }
 
 /// The languages whose dependencies can be determined.

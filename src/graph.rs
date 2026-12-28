@@ -59,14 +59,34 @@ impl Graph {
     }
 
     /// Replaces the resolved dependencies of every file.
-    pub fn set_resolved(&mut self, resolved: &BTreeMap<String, Vec<String>>) {
+    pub fn set_resolved(&mut self, mut resolved: Resolution) {
         for (path, file) in self.files.iter_mut() {
-            let next = resolved.get(path).cloned().unwrap_or_default();
-            if !file.relationships_resolved || file.resolved_imports != next {
+            let imports = resolved.imports.remove(path).unwrap_or_default();
+            let weak = resolved.weak.remove(path).unwrap_or_default();
+            let star_sources = resolved.star_sources.remove(path).unwrap_or_default();
+            if !file.relationships_resolved
+                || file.resolved_imports != imports
+                || file.weak_imports != weak
+                || file.star_sources != star_sources
+            {
                 let file = Arc::make_mut(file);
-                file.resolved_imports = next;
+                file.resolved_imports = imports;
+                file.weak_imports = weak;
+                file.star_sources = star_sources;
                 file.relationships_resolved = true;
             }
         }
     }
+}
+
+/// What resolving found, by file path. Files without an entry have nothing.
+#[derive(Default, Debug)]
+pub struct Resolution {
+    /// The local files each file depends on, sorted.
+    pub imports: BTreeMap<String, Vec<String>>,
+    /// The positions in `imports` of those that cannot be part of an import
+    /// cycle.
+    pub weak: BTreeMap<String, Vec<u32>>,
+    /// The files behind each file's `star_exports`, "" where unresolved.
+    pub star_sources: BTreeMap<String, Vec<String>>,
 }

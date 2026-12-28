@@ -275,6 +275,38 @@ impl<'a> PathResolver<'a> {
         self.py_module(&join(&[&at, &rel]))
     }
 
+    /// The packages a file imports from only to reach their submodules, as in
+    /// `from . import x`, by the string that names them in its imports.
+    pub(super) fn py_submodule_packages<'f>(&self, file: &'f FileSnapshot) -> HashSet<&'f str> {
+        let from = file.path.as_str();
+        // Whether everything imported from each package is a module.
+        let mut packages: HashMap<&str, bool> = HashMap::new();
+        let mut note = |package: &'f str, module: bool| {
+            *packages.entry(package).or_insert(true) &= module;
+        };
+        // "from . import x" lists both "." and ".x".
+        for imported in &file.imports {
+            let name = imported.trim_start_matches('.');
+            let dots = imported.len() - name.len();
+            if dots > 0 && !name.is_empty() && !name.contains('.') {
+                let module = !self.py_sub_import(from, imported).is_empty();
+                note(&imported[..dots], module);
+            }
+        }
+        for imported in &file.sub_imports {
+            if let Some(package) = imported.strip_suffix(":*") {
+                note(package, false);
+            } else if let Some((package, _)) = imported.rsplit_once('.') {
+                let module = !self.py_sub_import(from, imported).is_empty();
+                note(package, module);
+            }
+        }
+        packages
+            .into_iter()
+            .filter_map(|(package, modules)| modules.then_some(package))
+            .collect()
+    }
+
     fn py_candidates(&self, at: &str) -> Vec<String> {
         let at = clean(at.strip_prefix('/').unwrap_or(at));
         if at == "." || at.starts_with("../") {

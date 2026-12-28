@@ -1,4 +1,5 @@
-//! Circular dependencies in the local import graph.
+//! Circular dependencies in the local import graph. Edges that no import
+//! statement can cycle through, `weak_imports`, are left out.
 
 use std::collections::{HashMap, HashSet};
 
@@ -36,7 +37,13 @@ impl Indexer {
             .files
             .iter()
             .map(|f| {
-                let mut deps: Vec<&str> = f.resolved_imports.iter().map(String::as_str).collect();
+                let mut deps: Vec<&str> = f
+                    .resolved_imports
+                    .iter()
+                    .zip(0..)
+                    .filter(|(_, at)| f.weak_imports.binary_search(at).is_err())
+                    .map(|(dependency, _)| dependency.as_str())
+                    .collect();
                 deps.sort_unstable();
                 (f.path.as_str(), deps)
             })

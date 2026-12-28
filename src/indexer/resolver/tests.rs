@@ -24,7 +24,7 @@ fn resolve_in(root: &Path, files: &[(&str, &str)]) -> BTreeMap<String, Vec<Strin
         })
         .collect();
     snapshots.sort_by(|a, b| a.path.cmp(&b.path));
-    resolve_all(root, &snapshots, &mut FactsCache::default())
+    resolve_all(root, &snapshots, &mut FactsCache::default()).imports
 }
 
 #[track_caller]

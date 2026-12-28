@@ -217,7 +217,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
         matches!(lang, Lang::C | Lang::Cpp | Lang::Java) && cmacros::pile_up(&buffer) > MAX_NESTING;
     if piles_up || nests_too_deep(&buffer) {
         out.result.parse_error = PARSE_ERROR.to_string();
-        return out.result;
+        return out.finish();
     }
     let deadline = Instant::now() + PARSE_TIMEOUT;
     let Some(tree) = tree::parse(lang, &buffer, &[], deadline) else {
@@ -230,7 +230,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
             out.clear_imports();
             cfamily::includes(&source, &[], &mut out);
         }
-        return out.result;
+        return out.finish();
     };
     let root = tree.root_node();
     if lang == Lang::Go && !golang::has_package(root) {
@@ -269,7 +269,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     }
     out.result.lexed = true;
     out.result.non_code = spans;
-    out.result
+    out.finish()
 }
 
 /// The symbols of one parsed tree.
