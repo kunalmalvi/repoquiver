@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 RepoQuiver is rewritten in Rust. Tool names, resources, prompts and CLI commands are unchanged. See [docs/upgrading.md](docs/upgrading.md).
 
 ### Breaking
-- `go install` cannot install 2.x. Use a release binary, `cargo install --git`, or the installer scripts. Building from source needs Rust 1.89 or newer and a C compiler.
+- `go install` cannot install 2.x. Use a release binary, `cargo install --git`, or the installer scripts. Building from source needs Rust 1.91 or newer and a C compiler.
 - The index is now one file, `.repoquiver/index.bin`. Projects are indexed once more; `.repoquiver/index/` can be deleted.
 - Removed the web workbench (`server.ts`, the React UI, Bun/npm) and `REPOQUIVER_BIN`.
 - Removed the HTTP transport. `init --transport http` is rejected.

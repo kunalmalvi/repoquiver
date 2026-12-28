@@ -43,7 +43,7 @@ fn main() {
     let out = match command {
         "install" => after("--root").join("bin"),
         "build" => after("--target-dir").join("release"),
-        _ => return println!("cargo 1.89.0 (stand-in)"),
+        _ => return println!("cargo 1.91.0 (stand-in)"),
     };
     if env::var_os("FAKE_BUILD_FAILS").is_some() {
         std::process::exit(101);

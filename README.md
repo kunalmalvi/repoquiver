@@ -31,7 +31,7 @@ gh attestation verify repoquiver-<version>-<os>-<arch> --repo kunalmalvi/repoqui
 
 ### From source with Cargo
 
-Needs Rust 1.89 or newer ([rustup](https://rustup.rs)) and a C compiler (for the tree-sitter grammars; on Windows, the Visual Studio Build Tools).
+Needs Rust 1.91 or newer ([rustup](https://rustup.rs)) and a C compiler (for the tree-sitter grammars; on Windows, the Visual Studio Build Tools).
 
 ```bash
 cargo install --git https://github.com/kunalmalvi/repoquiver --locked

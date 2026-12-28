@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- Rust 1.89 or newer (`rust-version` in `Cargo.toml`)
+- Rust 1.91 or newer (`rust-version` in `Cargo.toml`)
 - A C compiler, for the tree-sitter grammars (`build-essential`, the Xcode command line tools, or the Visual Studio Build Tools)
 - git, used by the server and by some tests
 
