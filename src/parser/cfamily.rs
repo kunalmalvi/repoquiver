@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 use tree_sitter::Node;
 
-use super::declaration::{unquote, Declaration};
+use super::declaration::Declaration;
+use super::sql::in_spans;
 use super::tree::{child_of_kind, children, field, named, preorder, Builder, Source};
 
 const COMMENTS: &[&str] = &["///", "//"];
@@ -53,11 +54,33 @@ static NAMESPACE_MACRO: LazyLock<Regex> = LazyLock::new(|| {
 /// Lines only C++ would have.
 static CPP_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?m)^[ \t]*(?:namespace\b[ \t\w:]*\{?[ \t]*$|template[ \t]*<|(?:public|private|protected):",
-        r"|class[ \t]+\w+[ \t]*(?:final[ \t]*)?(?::|\{|$))",
+        r"(?m)^[ \t]*(?:namespace\b[ \t\w:]*(?:_\w+[ \t]*\([^()\n]*\))?[ \t]*\{?[ \t]*$",
+        r"|enum[ \t]+class\b|template[ \t]*<|(?:public|private|protected):",
+        r"|class[ \t]+\w+[ \t]*(?:final[ \t]*)?(?::|\{|;|$))",
     ))
     .expect("valid pattern")
 });
+
+/// `#include <path>` and `#include "path"`.
+static INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^#\s*include\s*[<"]([^>"]+)[>"]"#).expect("valid pattern")
+});
+
+/// Every include outside comments, in source order. A line scan also finds
+/// those the grammar cannot place, such as inside a struct or initializer.
+pub(super) fn includes(source: &Source, spans: &[u32], out: &mut Builder) {
+    let mut offset = 0;
+    for line in &source.lines {
+        let code = line.trim_start();
+        let at = offset + (line.len() - code.len());
+        offset += line.len() + 1;
+        if code.starts_with('#') && !in_spans(spans, at) {
+            if let Some(found) = INCLUDE.captures(code) {
+                out.add_import(&found[1]);
+            }
+        }
+    }
+}
 
 /// Whether a `.h` file is in fact C++.
 pub(super) fn looks_like_cpp(text: &str) -> bool {
@@ -128,37 +151,73 @@ pub(super) fn flatten(text: &str) -> String {
 struct Branch {
     first_line: usize,
     end_line: usize,
-    /// Braces opened minus braces closed.
+    /// Braces and parentheses opened minus closed.
     braces: i32,
+    parens: i32,
+    /// The first and last characters of its code.
+    first: Option<char>,
+    last: Option<char>,
+}
+
+impl Branch {
+    fn at(line: usize) -> Self {
+        Branch {
+            first_line: line,
+            end_line: line,
+            braces: 0,
+            parens: 0,
+            first: None,
+            last: None,
+        }
+    }
+
+    fn add(&mut self, code: &str) {
+        let count = |open: char| code.matches(open).count() as i32;
+        self.braces += count('{') - count('}');
+        self.parens += count('(') - count(')');
+        self.first = self.first.or_else(|| code.chars().next());
+        self.last = code.chars().next_back().or(self.last);
+    }
+
+    /// Whether the branch is only a piece of a declaration, so that keeping
+    /// its alternatives as well cannot parse.
+    fn is_fragment(&self) -> bool {
+        self.braces != 0
+            || self.parens != 0
+            || matches!(self.first, Some('{' | ':' | ',' | ')' | '&' | '|'))
+            || !matches!(self.last, None | Some(';' | '{' | '}' | ':' | ')' | '/'))
+    }
 }
 
 /// Which lines the second reading leaves out.
 fn dropped_lines(lines: &[&str]) -> Vec<bool> {
     let mut dropped = vec![false; lines.len()];
     let mut open: Vec<Vec<Branch>> = Vec::new();
-    let mut continued = false;
+    // In the continuation of a directive, and whether that one is dropped.
+    let mut continued: Option<bool> = None;
     for (at, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        let directive = trimmed.strip_prefix('#').map(str::trim_start);
-        if continued || directive.is_some() {
-            let conditional = directive
-                .is_some_and(|d| ["if", "el", "endif"].iter().any(|word| d.starts_with(word)));
-            dropped[at] |= continued || conditional;
-            continued = dropped[at] && trimmed.ends_with('\\');
+        let directive = trimmed
+            .strip_prefix('#')
+            .map(str::trim_start)
+            .filter(|_| continued.is_none());
+        if continued.is_some() || directive.is_some() {
+            let drop = continued.unwrap_or_else(|| {
+                directive.is_some_and(|d| {
+                    ["if", "el", "endif"].iter().any(|word| d.starts_with(word))
+                })
+            });
+            dropped[at] |= drop;
+            continued = trimmed.ends_with('\\').then_some(drop);
         }
-        let branch = Branch {
-            first_line: at + 1,
-            end_line: at + 1,
-            braces: 0,
-        };
         match directive {
-            Some(d) if d.starts_with("if") => open.push(vec![branch]),
+            Some(d) if d.starts_with("if") => open.push(vec![Branch::at(at + 1)]),
             Some(d) if d.starts_with("el") => {
                 if let Some(group) = open.last_mut() {
                     if let Some(previous) = group.last_mut() {
                         previous.end_line = at;
                     }
-                    group.push(branch);
+                    group.push(Branch::at(at + 1));
                 }
             }
             Some(d) if d.starts_with("endif") => {
@@ -168,23 +227,30 @@ fn dropped_lines(lines: &[&str]) -> Vec<bool> {
                 if let Some(last) = group.last_mut() {
                     last.end_line = at;
                 }
-                if group.iter().any(|b| b.braces != 0) {
+                if group.iter().any(Branch::is_fragment) {
                     for other in &group[1..] {
-                        dropped[other.first_line..other.end_line].fill(true);
+                        dropped[other.first_line..other.end_line.max(other.first_line)].fill(true);
                     }
                 }
+                // What the kept branch leaves open belongs to the outer one.
                 if let Some(outer) = open.last_mut().and_then(|g| g.last_mut()) {
                     outer.braces += group[0].braces;
+                    outer.parens += group[0].parens;
+                    outer.first = outer.first.or(group[0].first);
+                    outer.last = group[0].last.or(outer.last);
                 }
             }
             Some(_) => {}
-            None => {
+            None if continued.is_none() && !trimmed.starts_with('#') => {
                 if let Some(current) = open.last_mut().and_then(|g| g.last_mut()) {
                     let code = trimmed.split("//").next().unwrap_or(trimmed);
-                    let count = |brace: char| code.matches(brace).count() as i32;
-                    current.braces += count('{') - count('}');
+                    let code = code.split("/*").next().unwrap_or(code).trim_end();
+                    if !code.is_empty() && !code.starts_with('*') {
+                        current.add(code);
+                    }
                 }
             }
+            None => {}
         }
     }
     dropped
@@ -211,14 +277,8 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, header: bool, out
             ..scope
         };
         match node.kind() {
-            "preproc_include" => {
-                if let Some(path) = field(node, "path") {
-                    if matches!(path.kind(), "string_literal" | "system_lib_string") {
-                        out.add_import(unquote(source.of(path)));
-                    }
-                }
-                return;
-            }
+            // Read by `includes`.
+            "preproc_include" => return,
             "friend_declaration" => return,
             "function_definition" => function(source, node, scope.class, out),
             "declaration" | "field_declaration" if header && scope.standalone => {
@@ -237,7 +297,10 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, header: bool, out
                 }
                 inner.standalone = true;
             }
-            "type_definition" => anonymous_typedef(source, node, scope.class, out),
+            "type_definition" => {
+                anonymous_typedef(source, node, scope.class, out);
+                function_typedef(source, node, scope.class, out);
+            }
             "translation_unit"
             | "declaration_list"
             | "field_declaration_list"
@@ -324,6 +387,37 @@ fn anonymous_typedef(source: &Source, node: Node, parent: &str, out: &mut Builde
     found.emit(source, parent.is_empty(), out);
 }
 
+/// `typedef int handler_t(int);` declares a function type under that name.
+/// Pointer typedefs, `(*name)`, are left alone.
+fn function_typedef(source: &Source, node: Node, class: &str, out: &mut Builder) {
+    let mut declarator = field(node, "declarator");
+    while let Some(wrapper) = declarator.filter(|d| d.kind() == "pointer_declarator") {
+        declarator = field(wrapper, "declarator");
+    }
+    let Some(name_node) = declarator
+        .filter(|d| d.kind() == "function_declarator")
+        .and_then(|d| field(d, "declarator"))
+        .filter(|d| d.kind() == "type_identifier")
+    else {
+        return;
+    };
+    let found = Declaration {
+        node,
+        name: source.of(name_node),
+        name_node,
+        kind: if class.is_empty() {
+            "function"
+        } else {
+            "method"
+        },
+        parent: class,
+        exported: true,
+        body: None,
+        comments: COMMENTS,
+    };
+    found.emit(source, class.is_empty(), out);
+}
+
 /// What a function declarator names.
 struct Named<'t> {
     node: Node<'t>,
@@ -334,9 +428,26 @@ struct Named<'t> {
     pointer: bool,
 }
 
+/// The `name` in `MACRO(name) (params) { … }`, as curses headers write it.
+fn macro_argument<'t>(source: &Source, invocation: Node<'t>) -> Option<Named<'t>> {
+    let parameters = named(field(invocation, "parameters")?);
+    let [only] = parameters[..] else { return None };
+    let name_node = field(only, "type").filter(|_| named(only).len() == 1)?;
+    (name_node.kind() == "type_identifier").then(|| Named {
+        node: name_node,
+        name: source.of(name_node).to_string(),
+        qualifier: None,
+        pointer: false,
+    })
+}
+
 /// Walks through pointer, reference, and parenthesized declarators. Function
 /// pointer variables are not functions.
-fn function_name<'t>(source: &Source, mut node: Node<'t>) -> Option<Named<'t>> {
+fn function_name<'t>(
+    source: &Source,
+    mut node: Node<'t>,
+    definition: bool,
+) -> Option<Named<'t>> {
     let mut function = false;
     // Parentheses directly inside the parameter list's declarator.
     let mut pointer = false;
@@ -346,6 +457,11 @@ fn function_name<'t>(source: &Source, mut node: Node<'t>) -> Option<Named<'t>> {
             "function_declarator" => {
                 function = true;
                 node = field(node, "declarator")?;
+                // Only a macro that builds the name can look like a function
+                // returning a function.
+                if node.kind() == "function_declarator" {
+                    return macro_argument(source, node).filter(|_| definition);
+                }
                 pointer = node.kind() == "parenthesized_declarator";
                 continue;
             }
@@ -392,10 +508,11 @@ fn function(source: &Source, node: Node, class: &str, out: &mut Builder) {
     {
         return;
     }
-    let Some(found) = field(node, "declarator").and_then(|d| function_name(source, d)) else {
+    let definition = node.kind() == "function_definition";
+    let declarator = field(node, "declarator");
+    let Some(found) = declarator.and_then(|d| function_name(source, d, definition)) else {
         return;
     };
-    let definition = node.kind() == "function_definition";
     if found.pointer && !definition {
         return;
     }

@@ -1461,3 +1461,333 @@ fn parses_on_many_threads() {
         }
     });
 }
+
+#[test]
+fn c_annotation_macros_after_parameters() {
+    let source = "__BEGIN_DECLS
+
+extern ssize_t process_vm_readv (pid_t __pid, const struct iovec *__lvec,
+\t\t\t\t unsigned long int __flags)
+  __THROW;
+extern int ttyname_r (int __fd, char *__buf)
+     __THROW __nonnull ((2)) __wur
+     __attr_access ((__write_only__, 2, 3));
+extern void longjmp (int __env[1], int __val)
+     __THROWNL __attribute__ ((__noreturn__));
+lzma_bool lzma_check (lzma_check_t check) lzma_nothrow lzma_attr_const;
+
+__END_DECLS
+";
+    let result = clean("a.h", source);
+    assert_eq!(
+        describe(&result),
+        "function:process_vm_readv function:ttyname_r function:longjmp function:lzma_check"
+    );
+    let first = symbol_named(&result, "process_vm_readv");
+    assert_eq!((first.location.line, first.location.end_line), (3, 5));
+    assert!(first.signature.ends_with("__THROW"), "{}", first.signature);
+}
+
+#[test]
+fn c_export_and_visibility_macros() {
+    let source = "G_BEGIN_DECLS
+
+GIO_AVAILABLE_IN_2_44
+G_DECLARE_INTERFACE(GListModel, g_list_model, G, LIST_MODEL, GObject)
+
+struct _GListModelInterface
+{
+  int size;
+};
+
+/* Counts. */
+GLIB_AVAILABLE_IN_ALL
+guint  g_list_model_get_n_items (GListModel *list);
+MODULE_SCOPE const\tTkIndex *TkGetIndex(Tcl_Interp *interp);
+extern LZMA_API(lzma_ret) lzma_block_decode(lzma_block *block)
+\t\tlzma_nothrow lzma_attr_warn_unused_result;
+U_CAPI int32_t U_EXPORT2
+uloc_getName(const char *id, char *name);
+static inline void * G_GNUC_MALLOC g_alloc (gsize n) { return 0; }
+extern __inline __m128d __attribute__((__gnu_inline__, __always_inline__))
+_mm_cmp_pd (__m128d __A, __m128d __B)
+{
+  return __A;
+}
+
+G_END_DECLS
+";
+    let result = clean("a.h", source);
+    assert_eq!(
+        describe(&result),
+        "struct:_GListModelInterface function:g_list_model_get_n_items function:TkGetIndex \
+         function:lzma_block_decode function:uloc_getName function:g_alloc function:_mm_cmp_pd"
+    );
+    let index = symbol_named(&result, "TkGetIndex");
+    assert_eq!(
+        index.signature,
+        "MODULE_SCOPE const TkIndex *TkGetIndex(Tcl_Interp *interp)"
+    );
+    let decode = symbol_named(&result, "lzma_block_decode");
+    assert!(
+        decode.signature.starts_with("extern LZMA_API(lzma_ret) lzma_block_decode("),
+        "{}",
+        decode.signature
+    );
+    assert!(!symbol_named(&result, "g_alloc").exported);
+}
+
+#[test]
+fn c_redirects_declare_the_redirected_name() {
+    let source = "extern int __REDIRECT (nftw, (const char *__dir, int __flag),
+\t\t\t      nftw64) __nonnull ((1));
+extern int __REDIRECT_NTH (getrlimit, (struct rlimit *__r), getrlimit64)
+     __nonnull ((1));
+";
+    let result = clean("a.h", source);
+    assert_eq!(describe(&result), "function:nftw function:getrlimit");
+}
+
+#[test]
+fn cpp_type_head_macros_and_function_type_typedefs() {
+    let source = "U_NAMESPACE_BEGIN
+class U_COMMON_API UnicodeSet U_FINAL : public UnicodeFilter {
+public:
+    UnicodeSet();
+    static RegexPattern * U_EXPORT2 compile(UText *regex, uint32_t flags);
+    void _S_free(__GC_CONST char* p) const U_NOEXCEPT;
+};
+U_NAMESPACE_END
+";
+    assert_eq!(
+        describe(&clean("a.hpp", source)),
+        "class:UnicodeSet method:UnicodeSet.UnicodeSet method:UnicodeSet.compile \
+         method:UnicodeSet._S_free"
+    );
+    let types = "typedef int handler_t(int fd);
+typedef char *getter_t(void);
+typedef int (*pointer_t)(int);
+";
+    assert_eq!(
+        describe(&clean("a.h", types)),
+        "function:handler_t function:getter_t"
+    );
+}
+
+#[test]
+fn c_includes_anywhere_outside_comments() {
+    let source = "#include <a.h>
+/* #include <hidden.h> */
+struct stat {
+# include <bits/helper.h>
+};
+static const char *names[] = {
+#include \"./symbols.txt\"
+};
+#include <b.h>
+";
+    assert_eq!(
+        parse("a.c", source).imports,
+        ["a.h", "bits/helper.h", "./symbols.txt", "b.h"]
+    );
+}
+
+#[test]
+fn c_masked_literals_stay_non_code() {
+    let source = "extern int f(void) __asm__ (\"hidden\") __THROW;\nint used;\n";
+    assert_masks("a.h", source, 1);
+}
+
+#[test]
+fn c_prototype_wrappers_and_calling_conventions() {
+    let source = "ZEXTERN int ZEXPORT deflate OF((z_streamp strm, int flush));
+extern DWORD WINAPI GetThing (void);
+extern NCURSES_EXPORT(int) NCURSES_SP_NAME(start_color) (SCREEN*);
+";
+    // A prototype whose name a macro builds is not guessed.
+    assert_eq!(
+        describe(&parse("a.h", source)),
+        "function:deflate function:GetThing"
+    );
+    let built = "inline int UNDEF(addch)(chtype ch) { return 0; }\n";
+    assert_eq!(describe(&parse("a.hpp", built)), "function:addch");
+}
+
+#[test]
+fn go_unfinished_header_does_not_take_the_next_declaration() {
+    let source = "package a
+
+func Broken(
+func Next(a int) error {
+\treturn nil
+}
+";
+    let result = parse("a.go", source);
+    let broken = symbol_named(&result, "Broken");
+    assert_eq!(broken.signature, "func Broken(");
+    assert_eq!((broken.location.line, broken.location.end_line), (3, 3));
+    let next = symbol_named(&result, "Next");
+    assert_eq!((next.location.line, next.location.end_line), (4, 6));
+}
+
+#[test]
+fn java_members_keep_their_class_in_broken_files() {
+    let source = "public class Pool {
+    String x = \"abc
+    public Pool(String name) {
+        this.name = name;
+    }
+
+    int size() {
+        return 0;
+    }
+}
+";
+    let result = parse("Pool.java", source);
+    assert_eq!(
+        describe(&result),
+        "class:Pool method:Pool.Pool method:Pool.size"
+    );
+    assert_eq!(symbol_named(&result, "Pool").location.end_line, 10);
+    assert!(symbol_named(&result, "Pool.Pool").exported);
+}
+
+#[test]
+fn javascript_declarations_survive_a_missing_brace() {
+    let source = "function first(a) {
+  if (a) {
+    return 1
+  }
+  return 2
+
+
+function second(b) {
+  return b
+}
+";
+    let result = parse("a.js", source);
+    assert_eq!(describe(&result), "function:first function:second");
+}
+
+#[test]
+fn python_nested_functions_in_broken_files_are_not_methods() {
+    let source = "def broken(
+class Case:
+    def test(self):
+        \"\"\"
+SELECT 1
+\"\"\"
+        def helper():
+            pass
+
+    def other(self):
+        pass
+";
+    let result = parse("a.py", source);
+    let described = describe(&result);
+    assert!(
+        described.ends_with("class:Case method:Case.test function:helper method:Case.other"),
+        "{described}"
+    );
+}
+
+#[test]
+fn rust_broken_files_list_items_inside_macros() {
+    let source = "extern_protocol!(
+    pub unsafe trait Token: NSObjectProtocol {}
+);
+
+fn broken( {
+    ??? (
+
+extern_methods!(
+    pub fn location(&self) -> usize;
+);
+";
+    let result = parse("a.rs", source);
+    symbol_named(&result, "Token");
+    symbol_named(&result, "location");
+}
+
+#[test]
+fn rust_conditional_macro_bodies_read_as_before() {
+    let source = "cfg_if! {
+    if #[cfg(unix)] {
+        pub const A: u32 = 1; // one
+    } else {
+        pub fn b() {}
+    }
+}
+";
+    let result = clean("a.rs", source);
+    assert_eq!(describe(&result), "constant:A function:b");
+    assert_eq!(result.symbols[0].signature, "pub const A: u32 = 1; // one");
+    assert_eq!(result.exports, ["A", "b"]);
+}
+
+#[test]
+fn ruby_block_comments_and_interpolated_requires() {
+    let source = "class A
+  def f(x)
+    if x
+    else
+=begin # not imported
+      y
+=end
+    end
+  end
+  require \"gems/#{name}_plugin\"
+  require \"x.#{CONFIG[\"EXT\"]}\"
+end
+
+def g
+end
+";
+    let result = parse("a.rb", source);
+    assert_eq!(describe(&result), "class:A method:A.f function:g");
+    assert_eq!(result.imports, ["gems/#{name}_plugin", "x.#{CONFIG["]);
+}
+
+#[test]
+fn php_concatenated_includes_list_their_prefix() {
+    let source = "<?php
+require_once 'PEAR/REST/' . $version . '.php';
+require __DIR__ . '/helpers.php';
+";
+    assert_eq!(parse("a.php", source).imports, ["PEAR/REST/"]);
+}
+
+#[test]
+fn swift_module_selectors() {
+    let source = "extension RegexBuilder::TryCapture {
+  public func f(x: Swift::Int) -> Swift::Bool { true }
+}
+";
+    let result = clean("a.swift", source);
+    assert_eq!(
+        describe(&result),
+        "extension:TryCapture method:TryCapture.f"
+    );
+}
+
+/// These once aborted the process or took gigabytes.
+#[test]
+fn inputs_the_grammars_cannot_take() {
+    let long = "a".repeat(5_000);
+    for (path, source) in [
+        // The Ruby scanner asserts on a terminator over 255 bytes.
+        ("a.rb", format!("x = <<'{long}\n")),
+        ("b.rb", format!("x = <<~{long}\n  body\n{long}\n")),
+        ("c.java", "(?>A_B".repeat(20_000)),
+        ("d.c", "(a, b) => ".repeat(20_000)),
+        ("e.java", "a => ".repeat(20_000)),
+        ("f.java", "a<".repeat(20_000)),
+    ] {
+        let started = Instant::now();
+        parse(path, &source);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(10), "{path} took {took:?}");
+    }
+    // Ordinary heredocs are still literals.
+    assert_masks("a.rb", "x = <<~SQL\n  hidden\nSQL\nused\n", 1);
+}
