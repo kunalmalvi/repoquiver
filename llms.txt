@@ -8,6 +8,7 @@ Ask the user before installing software or changing files.
 
 1. If `repoquiver --version` prints 2.x, go to step 3.
 2. Install one of:
+   - `curl -fsSL https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.sh | sh` (Linux, macOS) or `irm https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.ps1 | iex` (Windows PowerShell), which download a release binary and check its SHA-256;
    - a release binary `repoquiver-<version>-<os>-<arch>[.exe]` from https://github.com/kunalmalvi/repoquiver/releases, saved on PATH as `repoquiver` (check it against `checksums.txt`);
    - `cargo install --git https://github.com/kunalmalvi/repoquiver --locked` (needs Rust and a C compiler);
    - from a clone, `./install.sh --project <repo>` or `.\install.ps1 -Project <repo>`, which also does steps 3 and 4.

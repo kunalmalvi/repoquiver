@@ -36,7 +36,7 @@
   <tr>
     <td align="center" width="20%"><h2>40</h2><sub>tools for your agent</sub></td>
     <td align="center" width="20%"><h2>16</h2><sub>languages</sub></td>
-    <td align="center" width="20%"><h2>10&nbsp;ms</h2><sub>symbol lookup on<br/>11,000 files</sub></td>
+    <td align="center" width="20%"><h2>0.6&nbsp;s</h2><sub>restart on<br/>9,000 files</sub></td>
     <td align="center" width="20%"><h2>0</h2><sub>network requests,<br/>API keys or accounts</sub></td>
     <td align="center" width="20%"><h2>1</h2><sub>binary, nothing<br/>else to run</sub></td>
   </tr>
@@ -106,18 +106,18 @@ An AI agent is only as good as what it can see. Left alone, it searches for word
 
 ### 🎯 The right code, in one call
 
-Here RepoQuiver reads its own source: 121 files, about **405,000 tokens**. One `get_task_context` call picked out what matters in about **3,800**.
+Here RepoQuiver reads its own source: 134 files, about **517,000 tokens**. One `get_task_context` call picked out what matters in about **3,800**.
 
 ```text
 # Context for: stop git from running commands configured by a hostile repository
 
-~3819 of 4000 tokens used: 0 full, 5 excerpts, 0 outlines; 31 more candidates omitted.
+~3776 of 4000 tokens used: 0 full, 5 excerpts, 0 outlines; 31 more candidates omitted.
 
-1. src/git.rs (excerpt, ~693 tokens) - matches git, runn, command, repository; dependency of src/git/harden.rs
+1. src/git.rs (excerpt, ~696 tokens) - matches git, runn, command, repository; dependency of src/git/harden.rs
 2. scripts/smoke-test.py (excerpt, ~960 tokens) - matches git, command, configur, hostile
 3. src/git/harden.rs (excerpt, ~608 tokens) - matches stop, git, runn, command
-4. src/git/tests.rs (excerpt, ~571 tokens) - matches stop, git, command, configur
-5. src/main.rs (excerpt, ~667 tokens) - matches stop, git, command, configur
+4. src/main.rs (excerpt, ~854 tokens) - matches stop, git, runn, command
+5. src/lsp/client.rs (excerpt, ~356 tokens) - matches stop, runn, command, configur
 ... followed by the code of each
 ```
 
@@ -161,13 +161,12 @@ Add a `currency` parameter, then ask *"review my changes"*:
 
 ### 🧠 References that understand types
 
-Two types, two methods called `Close`. Matching by name reports both calls when you ask about `Conn.Close`:
+Two types, two methods called `Close`, and both values come from constructors: `conn := db.Open()`, `local := cache.New()`. The text alone cannot say which is which, and RepoQuiver says so:
 
 ```text
-Usages (3):
-  - main.go:11 [call in main]: defer conn.Close()
-  - main.go:12 [call in main]: local.Close()            <- belongs to another type
-  - cache/cache.go:5 [call in Cache.Close]: func (c *Cache) Close() {}
+Usages (2):
+  - main.go:11 [call in main, matched by name only]: defer conn.Close()
+  - main.go:12 [call in main, matched by name only]: local.Close()
 ```
 
 Turn on `--lsp` and the language server settles it:
@@ -211,11 +210,22 @@ Sessions, messages and notes about recent work are stored on your machine. `get_
 
 ## 🚀 Quick start
 
-**1. Install.** Download a binary for Linux or Windows from [Releases](https://github.com/kunalmalvi/repoquiver/releases/latest), or build it on any system:
+**1. Install** with one command. It downloads the release binary for your system, checks its SHA-256 and installs it for your user, without `sudo`.
 
 ```bash
-cargo install --git https://github.com/kunalmalvi/repoquiver --locked
+# Linux and macOS
+curl -fsSL https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.sh | sh
 ```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.ps1 | iex
+```
+
+Prefer to build it? `cargo install --git https://github.com/kunalmalvi/repoquiver --locked`
+
+> [!NOTE]
+> On macOS the command installs the newest version that has a Mac binary (they come with x.0.0 versions, currently 2.0.0). Build with Cargo to get the latest.
 
 **2. Connect your AI tool.** `init` detects what you use.
 
@@ -233,6 +243,10 @@ Changed your mind? `repoquiver uninstall --project /path/to/your/repo` removes w
 
 <details>
 <summary><b>📦 More ways to install</b></summary>
+
+#### Choosing a version or a folder
+
+Set `REPOQUIVER_VERSION` or `REPOQUIVER_INSTALL_DIR` for the one-command installer. The default folder is `~/.local/bin`, or `%LOCALAPPDATA%\Programs\repoquiver` on Windows.
 
 #### Release binary
 
@@ -330,7 +344,7 @@ There are also 5 resources (`repoquiver://brief`, `repo-map`, `git-status`, `syn
 | Language | Symbols | Files linked by imports | Type-aware references |
 |---|:---:|:---:|---|
 | Go | ✅ | ✅ | gopls |
-| TypeScript, JavaScript | ✅ | ✅ | typescript-language-server |
+| TypeScript, JavaScript (and Vue, Svelte scripts) | ✅ | ✅ | typescript-language-server |
 | Python | ✅ | ✅ | Pyright |
 | Rust | ✅ | ✅ | rust-analyzer |
 | C, C++ | ✅ | ✅ | clangd |
@@ -366,19 +380,18 @@ More in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## ⚡ Performance
 
-Measured with 2.0.0 on **11,086 files** (tokio, django, zod, ripgrep, gin and redis) on a 4-core GitHub Actions Linux runner:
+Measured with 2.2.0 on **9,000 files** (150 MB of Go, JavaScript, Python, Ruby and Rust) on a shared 8-CPU Linux machine:
 
-| Operation | Time or size |
-|---|---|
-| First answer on a project never indexed | 5.1 s |
-| Restart, index already on disk | **0.3 s** |
-| `find_symbol` | **10 ms** |
-| `search_codebase`, several words | **30–40 ms** |
-| `get_task_context` | **50 ms** |
-| Peak memory while answering | 361 MB |
-| Index on disk | 21 MB |
+| Operation | 2.2.0 | 2.1.0 |
+|---|---|---|
+| First answer, project never indexed | **6.4 s** | 8.4 s |
+| Restart, index already on disk | **0.6 s** | 0.8 s |
+| Edit visible to a query | **0.7 s** | 2.7 s |
+| CPU to take in one edited file | **0.44 s** | 7.3 s |
+| Peak memory after queries | **600 MB** | 1,030 MB |
+| Index on disk | 48 MB | 48 MB |
 
-2.1.0 indexes faster again: on an 8-CPU machine with 9,126 files, the first answer went from 8.8 s to 5.9 s and the index from 79 MB to 59 MB, using about 5 to 8% more memory. Results vary with your languages and hardware.
+Typical query times on the same project: `find_symbol` 45 ms, `find_references` 20 to 70 ms, `search_codebase` 110 ms, `get_task_context` 190 ms. Some reference and context queries are 5 to 30 ms slower than in 2.1.0, the price of more accurate answers. Results vary with your languages and hardware.
 
 ## 🔒 Privacy and security
 
@@ -397,13 +410,14 @@ The threat model is in [SECURITY.md](SECURITY.md).
 
 We would rather you hear these from us.
 
-- **Dependency links come from imports.** Go or Java files in the same package, npm workspace package names and Rust `use` of another workspace crate are not linked yet, so impact analysis can miss dependents there.
-- **New files** that git isn't tracking yet are not part of `review_changes`.
-- **Without `--lsp`**, references are matched by name.
-- **A secret written into source code** is redacted in security findings, but search results and the repository map can show it.
+- **Without `--lsp`**, references are matched by name. RepoQuiver drops uses that visibly belong to another type and marks the ones it cannot tell.
+- **Dependency links are read from the source text.** A Go method call does not by itself link to the file declaring the method, and names created by macros or code generators are not seen.
+- **Removed functions and broken imports** in `review_changes` are found by name, so check them before acting.
+- **Vue and Svelte:** script blocks are indexed; uses that appear only in a template are not.
+- **A secret written into source code** is redacted in findings and signatures. Search results and packed context show the file as it is.
 - **`semantic_search`** expands a topic into related words. It does not use embeddings.
 - **Token counts** are estimates, within about 5% of common tokenizers on source code on average.
-- **Size limits:** files over 1 MB, binaries and minified files are skipped, and a project is indexed up to 50,000 files.
+- **Size limits:** files over 1 MB, binaries and minified files are skipped. A project is indexed up to 50,000 files, and replies say when there are more.
 
 ## 🎛️ Configuration
 
@@ -470,7 +484,6 @@ Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explain
 
 Good places to help:
 
-- 🔗 Linking same-package and workspace dependencies
 - 🧠 Type-aware references for C#, Ruby and PHP
 - 🧱 Sandboxing language servers
 - 🔎 Search by meaning that still runs locally

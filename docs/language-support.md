@@ -21,6 +21,8 @@ All languages except SQL are parsed from [tree-sitter](https://tree-sitter.githu
 | GraphQL | `.graphql`, `.gql` | syntax tree | types, interfaces, inputs, enums, unions, scalars | no | none |
 | SQL | `.sql` | its own reader | `CREATE` of tables, views, functions, procedures, indexes, types, triggers, domains, sequences, schemas, synonyms, packages, events | no | none |
 
+In `.vue` and `.svelte` files the `<script>` blocks are read as JavaScript or TypeScript, including their imports. Uses that appear only in a template are not seen, and language servers are not asked about definitions inside components.
+
 SQL has its own reader, which looks for declarations only, because the SQL grammar loses whole files on T-SQL, MySQL `DELIMITER` blocks and trigger bodies. What a statement refers to is not tracked.
 
 ## Limits

@@ -1,6 +1,6 @@
 # Setup
 
-Install the `repoquiver` binary first ([README](README.md#install)). Then configure your AI tool for a project.
+Install the `repoquiver` binary first ([README](README.md#-quick-start)). Then configure your AI tool for a project.
 
 ## Automatic setup
 
@@ -29,7 +29,8 @@ The server entry that `init` writes uses the absolute path of the binary and of 
 ### What `init` and `uninstall` change
 
 - **JSON files:** only the `repoquiver` server entry, and in `.claude/settings.json` RepoQuiver's `PostToolUse` hook. Other servers and hooks stay. If a file cannot be parsed, no file is changed.
-- **Markdown files:** only the block between `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`.
+- **Markdown files:** only the block between `<!-- REPOQUIVER:AUTO:START -->` and `<!-- REPOQUIVER:AUTO:END -->`. Markers quoted in a code block are ignored, and files that are not UTF-8 are not edited.
+- **Your additions** to the `repoquiver` entry, such as `--lsp` or extra environment variables, are kept and reported.
 - **Cursor rule:** a rule file you have edited is left alone and reported.
 
 ```bash
