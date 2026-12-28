@@ -34,7 +34,7 @@ RepoQuiver does not install them. It finds them on `PATH`.
 
 Java is taken from `JAVA_HOME`, or else from `PATH`.
 
-CI tests gopls, typescript-language-server, Pyright, rust-analyzer and clangd on Linux, macOS and Windows, sourcekit-lsp on Linux and macOS, and jdtls and kotlin-language-server on Linux only. The pinned versions are in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+CI tests gopls, typescript-language-server, Pyright, rust-analyzer and clangd on Linux and Windows, and sourcekit-lsp, jdtls and kotlin-language-server on Linux only. macOS is tested for major releases only. The pinned versions are in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
 ## How results are reported
 

@@ -21,7 +21,7 @@ Upgrading from 1.x? See [docs/upgrading.md](docs/upgrading.md).
 
 ### Release binary
 
-Download the file for your system from [Releases](https://github.com/kunalmalvi/repoquiver/releases): `repoquiver-<version>-<os>-<arch>`, for `linux`, `darwin` and `windows` on `amd64` and `arm64` (`.exe` on Windows). Save it on your `PATH` as `repoquiver`, and make it executable on Linux and macOS.
+Download the file for your system from [Releases](https://github.com/kunalmalvi/repoquiver/releases): `repoquiver-<version>-<os>-<arch>`, for `linux` and `windows` on `amd64` and `arm64` (`.exe` on Windows). macOS (`darwin`) binaries come with major versions only, such as 2.0.0; for a newer version on macOS use `cargo install` or `install.sh` below. Save the file on your `PATH` as `repoquiver`, and make it executable on Linux and macOS.
 
 To check a download, compare it with `checksums.txt` from the same release, or verify its build provenance:
 

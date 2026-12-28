@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The first index is about a third faster on an 8-CPU machine, and the index file about a quarter smaller. The default number of parser threads is now the CPU count, at most 8, instead of 4; this uses somewhat more memory.
 
 ### Changed
+- macOS binaries are published, and macOS is tested, for major versions only. On macOS, build 2.1.0 with `cargo install --git` or `install.sh`.
 - Updated tree-sitter-c-sharp to 0.25, tree-sitter-graphql to 0.3, mimalloc to 3.7, sha2 to 0.11 and signal-hook to 0.4.
 
 ## [2.0.0] - 2026-12-28

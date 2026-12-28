@@ -73,11 +73,13 @@ docker run --rm -i -u "$(id -u):$(id -g)" \
 
 `.github/workflows/ci.yml` runs:
 
-- on Linux, macOS and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 40 tools, `doctor --json`, `init --dry-run`);
+- on Linux and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 40 tools, `doctor --json`, `init --dry-run`);
 - a check with the minimum Rust version;
 - `cargo audit`, and a check that `THIRD_PARTY_NOTICES.md` matches `Cargo.lock`;
-- the language server tests on all three systems, with pinned server versions;
+- the language server tests on the same systems, with pinned server versions;
 - on pushes, `cargo install --git` of the pushed commit.
+
+macOS runners are often unavailable for a long time, so the two jobs that test on macOS run only for major releases. To run them at another time, start the CI workflow by hand with "Also test on macOS" (`gh workflow run ci.yml -f macos=true`).
 
 After changing dependencies, regenerate the notices with `python3 scripts/third-party-notices.py` (or `make notices`).
 
@@ -97,7 +99,7 @@ After changing dependencies, regenerate the notices with `python3 scripts/third-
 | Asset | Target |
 |---|---|
 | `linux-amd64`, `linux-arm64` | `*-unknown-linux-musl`, statically linked |
-| `darwin-amd64`, `darwin-arm64` | `*-apple-darwin` |
+| `darwin-amd64`, `darwin-arm64` (major versions only) | `*-apple-darwin` |
 | `windows-amd64`, `windows-arm64` | `*-pc-windows-msvc`, static C runtime |
 
 It publishes them with `checksums.txt`, `LICENSE`, `THIRD_PARTY_NOTICES.md` and a build provenance attestation. A tag containing `-` is published as a prerelease.
