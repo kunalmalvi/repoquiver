@@ -16,7 +16,7 @@ use crate::util::quote;
 
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
-    ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
+    ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
 }
 
 /// The optional `scope` argument, checked to lie inside the project.

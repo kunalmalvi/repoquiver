@@ -656,6 +656,8 @@ fn fence_language(path: &str) -> &'static str {
         ".jsx" => "jsx",
         ".ts" | ".mts" | ".cts" => "typescript",
         ".tsx" => "tsx",
+        ".vue" => "vue",
+        ".svelte" => "svelte",
         ".py" => "python",
         ".rs" => "rust",
         ".java" => "java",

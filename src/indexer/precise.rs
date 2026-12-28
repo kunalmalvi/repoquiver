@@ -11,7 +11,7 @@ use super::symbols::{classify_reference, declared_column, enclosing_symbol, Code
 use super::{in_scope, Indexer, ReferenceHit};
 use crate::lsp::{Position, ReferenceProvider};
 use crate::model::{FileSnapshot, Symbol};
-use crate::parser::is_test_path;
+use crate::parser::{is_component, is_test_path};
 use crate::util;
 
 /// Covers a server loading a project for the first time.
@@ -139,6 +139,10 @@ impl Indexer {
             }
             let deadline = search.deadline.map_or(limit, |d| d.min(limit));
             for definition in &definitions {
+                // No server reads Vue or Svelte files.
+                if is_component(&definition.file.path) {
+                    continue;
+                }
                 let language = &definition.file.language;
                 let Some(server) = servers.name(language, &mut search.notes) else {
                     continue;

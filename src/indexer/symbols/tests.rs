@@ -531,3 +531,43 @@ fn python_and_commonjs_aliases_are_followed() {
     let found = with_tests(&index, "total");
     assert_eq!(aliased(&found.references), "v.js:1 v.js:2=sum");
 }
+
+#[test]
+fn vue_and_svelte_components_are_indexed() {
+    let (_root, index) = project(&[
+        ("fmt.ts", "export function fmt() {}\n"),
+        (
+            "App.vue",
+            "<template>\n  <p>fmt</p>\n</template>\n<script setup lang=\"ts\">\nimport { fmt } from \"./fmt\";\nfmt()\n</script>\n",
+        ),
+        (
+            "Page.svelte",
+            "<script>\n  import App from './App.vue';\n  import { fmt as show } from './fmt';\n  show();\n</script>\n",
+        ),
+    ]);
+    let report = index
+        .analyze_impact(&ImpactOptions {
+            file_path: "fmt.ts".to_string(),
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    assert_eq!(report.direct_dependents, ["App.vue", "Page.svelte"]);
+    assert_eq!(report.transitive_dependents, []);
+    let found = references(&index, "fmt");
+    assert_eq!(
+        aliased(&found.references),
+        "App.vue:5 App.vue:6 Page.svelte:3 Page.svelte:4=show"
+    );
+    let app = index.get_file_info("App.vue").unwrap();
+    assert_eq!(app.language, "ts");
+    let used = index.get_related("App.vue", 1, "dependents");
+    assert_eq!(used[0].file_path, "Page.svelte");
+
+    // A change to a component updates it in place.
+    fs::write(index.root().join("App.vue"), "<script>\n</script>\n").unwrap();
+    index.update_files(&["App.vue"]).unwrap();
+    assert_eq!(
+        lines(&references(&index, "fmt").references),
+        "Page.svelte:3 Page.svelte:4"
+    );
+}

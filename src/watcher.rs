@@ -445,6 +445,8 @@ fn is_indexable(path: &Path) -> bool {
             | ".cjs"
             | ".mts"
             | ".cts"
+            | ".vue"
+            | ".svelte"
             | ".py"
             | ".rs"
             | ".java"

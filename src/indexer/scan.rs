@@ -389,6 +389,9 @@ impl Indexer {
             if !parsed.parse_error.is_empty() {
                 log_debug!("partial parse of {rel}: {}", parsed.parse_error);
             }
+            if parser::is_component(rel) {
+                file.language = parsed.language;
+            }
             file.imports = parsed.imports;
             file.exports = parsed.exports;
             file.symbols = convert_symbols(rel, parsed.symbols);

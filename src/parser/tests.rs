@@ -2013,3 +2013,52 @@ fn c_typedef_names_and_macros_are_symbols() {
     let local = parse("a.c", "#define SIZE 4\n");
     assert!(!symbol_named(&local, "SIZE").exported && local.exports.is_empty());
 }
+
+#[test]
+fn vue_and_svelte_scripts_are_parsed_in_place() {
+    let source = "<!-- <script> in a comment -->\n<template>\n  <button @click=\"save\">Save {{ \"é\" }}</button>\n</template>\n\n<script setup lang=\"ts\" generic=\"T extends Record<string, T>\">\nimport { fmt } from \"./fmt\";\n// fmt in a comment\nconst save = (x: T) => fmt(x);\n</script>\n\n<style scoped>\n.a::after { content: \"<script>\"; }\n</style>\n";
+    let result = clean("App.vue", source);
+    assert_eq!(result.language, "ts");
+    assert_eq!(result.imports, ["./fmt"]);
+    let save = symbol_named(&result, "save");
+    assert_eq!(
+        (save.location.line, save.signature.as_str()),
+        (9, "const save = (x: T)")
+    );
+    let code = code(source, &result);
+    let kept: Vec<usize> = code
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(at, _)| at + 1)
+        .collect();
+    assert_eq!(kept, [7, 9], "{code}");
+
+    let both = "<script>\nimport a from './a';\nexport default { name: 'x' };\n</script>\n<script setup>\nimport b from './b';\nfunction run() {}\n</script>\n";
+    let result = clean("Two.vue", both);
+    assert_eq!(result.language, "js");
+    assert_eq!(result.imports, ["./a", "./b"]);
+    assert_eq!(outline("Two.vue", both), "run:7-7");
+
+    let svelte = "<script context=\"module\" lang=ts>export const A = 1;</script>\r\n<script src=\"./other.ts\" />\r\n<script type=\"application/ld+json\">{\"a\": 1}</script>\r\n<script src=./kept.js></script>\r\n<h1>{A}</h1>\r\n";
+    let result = clean("C.svelte", svelte);
+    assert_eq!(result.language, "ts");
+    assert_eq!(result.imports, ["./kept.js"]);
+    assert_eq!(describe(&result), "variable:A");
+
+    for broken in [
+        "<script",
+        "<script ",
+        "<script a=\"",
+        "<script>",
+        "<script>let é = 1",
+        "<!--",
+        "<",
+        "<script é='é'>é</script>",
+        "</script><style>",
+        "<script/",
+        "<scripté>",
+    ] {
+        parse("x.vue", broken);
+    }
+}
