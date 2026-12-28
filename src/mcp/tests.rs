@@ -558,9 +558,10 @@ fn type_aware_references_end_to_end() {
     write_file(
         &root,
         "b/b.go",
-        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n",
+        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n\nfunc New() B { return B{} }\n",
     );
-    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.B{}.Close()\n}\n");
+    // The text does not tell what `b.New()` is, so only gopls can.
+    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.New().Close()\n}\n");
     git(&root, &["init", "-q"]);
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "add"]);
