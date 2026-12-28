@@ -140,11 +140,21 @@ impl<T> Default for Derived<T> {
 impl<T> Derived<T> {
     /// The cached value for `generation`, building it first when needed.
     pub(crate) fn get_or_build(&self, generation: u64, build: impl FnOnce() -> T) -> Arc<T> {
+        self.get_or_update(generation, |_| build())
+    }
+
+    /// As [`Derived::get_or_build`], handing `build` the value of an earlier
+    /// generation so that it can keep what has not changed.
+    pub(crate) fn get_or_update(
+        &self,
+        generation: u64,
+        build: impl FnOnce(Option<&T>) -> T,
+    ) -> Arc<T> {
         let mut cached = lock(&self.0);
         match cached.as_ref() {
             Some((built_for, value)) if *built_for == generation => value.clone(),
-            _ => {
-                let value = Arc::new(build());
+            previous => {
+                let value = Arc::new(build(previous.map(|(_, value)| value.as_ref())));
                 *cached = Some((generation, value.clone()));
                 value
             }
