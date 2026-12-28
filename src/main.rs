@@ -29,6 +29,40 @@ use flags::{flag, text, FlagSet, Parsed, Spec, Stop};
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The parsers are C and allocate on their own. Sends them to the same
+/// allocator, which has to happen before the first parse.
+fn use_allocator_for_parsers() {
+    use libmimalloc_sys::{mi_free, mi_malloc, mi_realloc, mi_zalloc};
+
+    unsafe extern "C" fn zeroed(count: usize, size: usize) -> *mut std::ffi::c_void {
+        match count.checked_mul(size) {
+            // SAFETY: allocating has no requirements.
+            Some(bytes) => unsafe { mi_zalloc(bytes) },
+            None => std::ptr::null_mut(),
+        }
+    }
+    unsafe extern "C" fn allocate(size: usize) -> *mut std::ffi::c_void {
+        // SAFETY: as above.
+        unsafe { mi_malloc(size) }
+    }
+    unsafe extern "C" fn resize(
+        pointer: *mut std::ffi::c_void,
+        size: usize,
+    ) -> *mut std::ffi::c_void {
+        // SAFETY: the parser passes back only what these functions returned.
+        unsafe { mi_realloc(pointer, size) }
+    }
+    unsafe extern "C" fn release(pointer: *mut std::ffi::c_void) {
+        // SAFETY: as above.
+        unsafe { mi_free(pointer) }
+    }
+    // SAFETY: called once at the start of `main`, so nothing the parsers free
+    // was allocated elsewhere.
+    unsafe {
+        tree_sitter::set_allocator(Some(allocate), Some(zeroed), Some(resize), Some(release));
+    }
+}
+
 const VERSION: &str = mcp::VERSION;
 
 /// How long shutting down may take after a stop signal before the process is
@@ -48,6 +82,7 @@ fn err(message: impl std::fmt::Display) {
 }
 
 fn main() {
+    use_allocator_for_parsers();
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())

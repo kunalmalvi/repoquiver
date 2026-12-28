@@ -725,6 +725,7 @@ dependencies = [
  "crossbeam-channel",
  "flate2",
  "libc",
+ "libmimalloc-sys",
  "mimalloc",
  "notify",
  "percent-encoding",
