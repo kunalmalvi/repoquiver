@@ -4,7 +4,6 @@ use std::collections::HashMap;
 
 use tree_sitter::Node;
 
-use super::text::leading_doc_comment;
 use super::tree::{
     child_of_kind, children, field, named, preorder, start_line, symbol, traverse, Builder, Source,
 };
@@ -130,7 +129,7 @@ fn declare(
     body: Option<Node>,
 ) {
     let outer = outer.unwrap_or(node);
-    let doc = leading_doc_comment(&source.lines, start_line(outer) - 1, &["//"]);
+    let doc = source.doc_comment(start_line(outer) - 1, &["//"]);
     let signature = signature(source, outer, name, body);
     let entry = symbol(
         source.text_of(name),

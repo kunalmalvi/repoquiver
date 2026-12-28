@@ -3,6 +3,11 @@
 
 use std::collections::HashSet;
 
+/// The longest namespace, module path, or declared name the resolvers follow.
+/// Real ones are far shorter; a hostile file can repeat one of half its size in
+/// every result.
+pub(super) const MAX_NAME_BYTES: usize = 512;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Dialect {
     CSharp,
@@ -34,6 +39,9 @@ struct Quote {
     /// A doubled interpolation brace is literal text (C#).
     doubled_open: bool,
     multiline: bool,
+    /// The closing quote and the interpolation are runs of one byte (C# raw
+    /// strings), so a shorter run of that byte is text.
+    runs: bool,
 }
 
 impl Quote {
@@ -61,14 +69,16 @@ struct Lexer<'a> {
     source: &'a [u8],
     out: Vec<u8>,
     at: usize,
+    /// Where a line break was last searched for, and where it was found.
+    newline: (usize, usize),
 }
 
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
 }
 
-impl Lexer<'_> {
-    fn rest(&self) -> &[u8] {
+impl<'a> Lexer<'a> {
+    fn rest(&self) -> &'a [u8] {
         &self.source[self.at..]
     }
 
@@ -85,14 +95,25 @@ impl Lexer<'_> {
 
     /// Where `needle` next starts, or the end of the source.
     fn find(&self, from: usize, needle: &[u8]) -> usize {
-        self.source[from.min(self.source.len())..]
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .map_or(self.source.len(), |at| from + at)
+        self.find_before(from, self.source.len(), needle)
     }
 
-    fn line_end(&self, from: usize) -> usize {
-        self.find(from, b"\n")
+    /// Where `needle` next starts and ends before `to`, or `to`.
+    fn find_before(&self, from: usize, to: usize, needle: &[u8]) -> usize {
+        self.source[from.min(to)..to]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map_or(to, |at| from + at)
+    }
+
+    /// The next line break. Remembered, as one line may be asked about for each
+    /// of the heredocs or comments on it.
+    fn line_end(&mut self, from: usize) -> usize {
+        let (searched, found) = self.newline;
+        if from < searched || from > found {
+            self.newline = (from, self.find(from, b"\n"));
+        }
+        self.newline.1
     }
 
     /// The last byte before `at` on this line that is not a space.
@@ -155,8 +176,17 @@ impl Lexer<'_> {
     }
 }
 
-/// The string literal opening at the cursor, with the length of its opener.
-fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<(Quote, usize)> {
+/// What begins at the cursor.
+enum Opening {
+    /// A string literal, and the length of its opener.
+    Quote(Quote, usize),
+    /// String prefixes with no quote after them, and their length. None of them
+    /// starts a string, and reading the run again from each would be quadratic.
+    Prefixes(usize),
+}
+
+fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<Opening> {
+    let opened = |(quote, length)| Opening::Quote(quote, length);
     let rest = lexer.rest();
     let run = |from: usize, byte: u8| rest[from..].iter().take_while(|&&b| b == byte).count();
     let first = *rest.first()?;
@@ -175,12 +205,16 @@ fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<(Quote, usize)> {
                     close: vec![b'"'; quotes],
                     interpolation: (dollars > 0).then(|| (vec![b'{'; dollars], b'}')),
                     multiline: true,
+                    runs: true,
                     ..Quote::default()
                 };
-                return Some((quote, at + quotes));
+                return Some(Opening::Quote(quote, at + quotes));
             }
             if quotes == 0 {
-                return (at == 0 && first == b'\'').then(|| (Quote::simple(b'\'', false), 1));
+                return match at {
+                    0 => (first == b'\'').then(|| Opening::Quote(Quote::simple(b'\'', false), 1)),
+                    _ => Some(Opening::Prefixes(at)),
+                };
             }
             let mut quote = Quote::simple(b'"', verbatim);
             if verbatim {
@@ -189,7 +223,7 @@ fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<(Quote, usize)> {
             quote.doubled_close = verbatim;
             quote.doubled_open = dollars > 0;
             quote.interpolation = (dollars > 0).then(|| (b"{".to_vec(), b'}'));
-            Some((quote, at + 1))
+            Some(Opening::Quote(quote, at + 1))
         }
         Dialect::Java | Dialect::Kotlin => {
             let kotlin = dialect == Dialect::Kotlin;
@@ -204,26 +238,32 @@ fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<(Quote, usize)> {
                 if !kotlin {
                     quote.escape = b"\\".to_vec();
                 }
-                return Some((quote, 3));
+                return Some(Opening::Quote(quote, 3));
             }
             match first {
                 b'"' => {
                     let mut quote = Quote::simple(b'"', false);
                     quote.interpolation = template();
-                    Some((quote, 1))
+                    Some(Opening::Quote(quote, 1))
                 }
-                b'\'' => Some((Quote::simple(b'\'', false), 1)),
+                b'\'' => Some(Opening::Quote(Quote::simple(b'\'', false), 1)),
                 _ => None,
             }
         }
         Dialect::Swift => {
             let hashes = run(0, b'#');
-            let quotes = run(hashes, b'"');
+            // No more than three count, so that a long run is not read again for
+            // each string in it.
+            let quotes = rest[hashes..]
+                .iter()
+                .take(3)
+                .take_while(|&&b| b == b'"')
+                .count();
             if quotes == 0 {
-                return None;
+                return (hashes > 0).then_some(Opening::Prefixes(hashes));
             }
             // "" is an empty string; three quotes open a multiline one.
-            let quotes = if quotes >= 3 { 3 } else { 1 };
+            let quotes = if quotes == 3 { 3 } else { 1 };
             let mut close = vec![b'"'; quotes];
             close.resize(quotes + hashes, b'#');
             let mut escape = vec![b'\\'];
@@ -236,17 +276,16 @@ fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<(Quote, usize)> {
                 multiline: quotes == 3,
                 ..Quote::default()
             };
-            Some((quote, hashes + quotes))
+            Some(Opening::Quote(quote, hashes + quotes))
         }
-        Dialect::Php | Dialect::PhpTemplate => {
-            matches!(first, b'"' | b'\'' | b'`').then(|| (Quote::simple(first, true), 1))
-        }
+        Dialect::Php | Dialect::PhpTemplate => matches!(first, b'"' | b'\'' | b'`')
+            .then(|| Opening::Quote(Quote::simple(first, true), 1)),
         Dialect::Ruby => match first {
-            b'\'' => Some((Quote::simple(first, true), 1)),
+            b'\'' => Some(Opening::Quote(Quote::simple(first, true), 1)),
             b'"' | b'`' => {
                 let mut quote = Quote::simple(first, true);
                 quote.interpolation = Some((b"#{".to_vec(), b'}'));
-                Some((quote, 1))
+                Some(Opening::Quote(quote, 1))
             }
             b'/' => {
                 // A slash where a value is expected starts a regex.
@@ -254,9 +293,9 @@ fn opening_quote(lexer: &Lexer, dialect: Dialect) -> Option<(Quote, usize)> {
                     .previous()
                     .is_none_or(|b| b"=(,~!&|?:[{;".contains(&b));
                 (starts && !matches!(rest.get(1), Some(b' ' | b'=')))
-                    .then(|| (Quote::simple(b'/', false), 1))
+                    .then(|| Opening::Quote(Quote::simple(b'/', false), 1))
             }
-            b'%' => percent_literal(lexer),
+            b'%' => percent_literal(lexer).map(opened),
             _ => None,
         },
     }
@@ -306,6 +345,15 @@ fn heredoc_opener(rest: &[u8], dialect: Dialect) -> Option<(Vec<u8>, usize)> {
     (length > 0 && plausible).then(|| (word.to_vec(), at + length + usize::from(quoted)))
 }
 
+/// The char boundary of `text` at or before `at`.
+pub(super) fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 /// The source with comments and literal text replaced by spaces. Quotes, line
 /// breaks, byte offsets, and interpolated code are kept.
 pub(super) fn code_only(source: &str, dialect: Dialect) -> String {
@@ -313,6 +361,7 @@ pub(super) fn code_only(source: &str, dialect: Dialect) -> String {
         source: source.as_bytes(),
         out: source.as_bytes().to_vec(),
         at: 0,
+        newline: (usize::MAX, 0),
     };
     let mut frames: Vec<Frame> = Vec::new();
     let mut heredocs: Vec<Vec<u8>> = Vec::new();
@@ -365,12 +414,14 @@ pub(super) fn code_only(source: &str, dialect: Dialect) -> String {
         if dialect == Dialect::Ruby && skip_character(&mut lexer) {
             continue;
         }
-        if let Some((quote, length)) = opening_quote(&lexer, dialect) {
-            lexer.at += length;
-            frames.push(Frame::Quote(quote));
-            continue;
+        match opening_quote(&lexer, dialect) {
+            Some(Opening::Quote(quote, length)) => {
+                lexer.at += length;
+                frames.push(Frame::Quote(quote));
+            }
+            Some(Opening::Prefixes(length)) => lexer.at += length,
+            None => lexer.at += 1,
         }
-        lexer.at += 1;
     }
     // Only whole characters are blanked, so this stays valid UTF-8.
     String::from_utf8_lossy(&lexer.out).into_owned()
@@ -387,6 +438,21 @@ fn string_step(lexer: &mut Lexer, quote: &Quote) -> Step {
     let at = lexer.at;
     let rest = &lexer.source[at..];
     let open = quote.interpolation.as_ref().map(|(open, _)| open);
+    if quote.runs {
+        let wanted = match rest[0] {
+            b'"' => quote.close.len(),
+            b'{' => open.map_or(0, Vec::len),
+            _ => 0,
+        };
+        let run = rest.iter().take(wanted).take_while(|&&b| b == rest[0]);
+        let run = run.count();
+        if run < wanted {
+            // No position in the run holds the delimiter; comparing at each
+            // would be quadratic.
+            lexer.blank_to(at + run);
+            return Step::Stay;
+        }
+    }
     let doubled = [
         quote.doubled_close.then_some(&quote.close),
         open.filter(|_| quote.doubled_open),
@@ -451,7 +517,8 @@ fn skip_comment(lexer: &mut Lexer, dialect: Dialect) -> bool {
     if dialect == Dialect::Ruby {
         if line_start && rest.starts_with(b"=begin") {
             let end = lexer.find(lexer.at, b"\n=end");
-            lexer.blank_to(lexer.line_end(end + 1));
+            let end = lexer.line_end(end + 1);
+            lexer.blank_to(end);
             return true;
         }
         if line_start && rest.starts_with(b"__END__") {
@@ -459,7 +526,8 @@ fn skip_comment(lexer: &mut Lexer, dialect: Dialect) -> bool {
             return true;
         }
         if rest[0] == b'#' {
-            lexer.blank_to(lexer.line_end(lexer.at));
+            let end = lexer.line_end(lexer.at);
+            lexer.blank_to(end);
             return true;
         }
         return false;
@@ -472,12 +540,14 @@ fn skip_comment(lexer: &mut Lexer, dialect: Dialect) -> bool {
         }
         // "#[" starts an attribute, not a comment.
         if rest.starts_with(b"//") || (rest[0] == b'#' && !rest.starts_with(b"#[")) {
+            // A closing tag ends the comment before the line does.
             let end = lexer.line_end(lexer.at);
-            lexer.blank_to(end.min(lexer.find(lexer.at, b"?>")));
+            lexer.blank_to(lexer.find_before(lexer.at, end, b"?>"));
             return true;
         }
     } else if rest.starts_with(b"//") {
-        lexer.blank_to(lexer.line_end(lexer.at));
+        let end = lexer.line_end(lexer.at);
+        lexer.blank_to(end);
         return true;
     }
     if rest.starts_with(b"/*") {
@@ -610,4 +680,82 @@ pub(super) fn blank_ranges(code: &str, ranges: &[std::ops::Range<usize>]) -> Str
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Each of these made a lexer read the rest of the file from position after
+    /// position.
+    #[test]
+    fn hostile_megabytes_are_read_in_linear_time() {
+        const SIZE: usize = 1 << 20;
+        let fill = |unit: &str| unit.repeat(SIZE / unit.len());
+        let run = |unit: &str| unit.repeat(SIZE / 4 / unit.len());
+        let cases = [
+            // Each comment searched to the end of the file for "?>".
+            (Dialect::Php, format!("<?php\n{}", fill("#\n"))),
+            (Dialect::Php, format!("<?php\n{}", fill("//\n"))),
+            (Dialect::PhpTemplate, fill("/**/ // ")),
+            // Runs of prefixes with no quote after them.
+            (Dialect::CSharp, fill("$")),
+            (Dialect::CSharp, fill("@")),
+            (Dialect::CSharp, fill("$@")),
+            (Dialect::Swift, fill("#")),
+            (Dialect::Swift, fill("\"")),
+            // Raw string delimiters, and runs just too short to be them.
+            (
+                Dialect::CSharp,
+                run("\"") + &format!("x {}", &run("\"")[1..]).repeat(3),
+            ),
+            (
+                Dialect::CSharp,
+                run("$") + "\"\"\"" + &format!("x {}", &run("{")[1..]).repeat(3),
+            ),
+            // Many heredocs ending on one line.
+            (
+                Dialect::Ruby,
+                format!("{}\n{}", "<<~A ".repeat(50_000), "A ".repeat(200_000)),
+            ),
+            (Dialect::Ruby, fill("<<")),
+            (Dialect::Ruby, format!("{}{}", run(" "), fill("/ "))),
+            (Dialect::Kotlin, fill("\"${")),
+            (Dialect::Java, fill("/*")),
+        ];
+        for (dialect, source) in cases {
+            let started = Instant::now();
+            references(&code_only(&source, dialect), dialect);
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_secs(10),
+                "{dialect:?} took {took:?} on {:.20}",
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn skipping_delimiter_runs_keeps_their_meaning() {
+        let code = code_only(
+            "a = $$\"\"\"\"x \"\"\" { y {{B}} \"\"\"\"; C(); d = $@$; E();",
+            Dialect::CSharp,
+        );
+        let names = references(&code, Dialect::CSharp).names;
+        for name in ["B", "C", "E"] {
+            assert!(names.contains(name), "{name} in {code:?}");
+        }
+        assert!(!names.contains("x") && !names.contains("y"), "{code:?}");
+
+        let code = code_only("#if A\nlet s = #\"q \\#(B)\"#; C()", Dialect::Swift);
+        let names = references(&code, Dialect::Swift).names;
+        assert!(names.contains("B") && names.contains("C") && !names.contains("q"));
+
+        let code = code_only("<?php\n# a ?> b <?php C(); // d\nE();", Dialect::Php);
+        let names = references(&code, Dialect::Php).names;
+        assert!(names.contains("C") && names.contains("E"), "{code:?}");
+        assert!(!names.contains("b") && !names.contains("d"), "{code:?}");
+    }
 }

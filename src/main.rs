@@ -8,10 +8,12 @@ mod flags;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use crossbeam_channel::{unbounded, Receiver};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use repoquiver::config::{parse_refresh_interval, Config};
 use repoquiver::harness;
 use repoquiver::lsp;
@@ -24,6 +26,13 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use flags::{flag, text, FlagSet, Parsed, Spec, Stop};
 
 const VERSION: &str = mcp::VERSION;
+
+/// How long shutting down may take after a stop signal before the process is
+/// ended anyway.
+const STOP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// Set once a stop signal has arrived.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 fn out(message: impl std::fmt::Display) {
     // Not println!, which panics when the reader has gone away.
@@ -173,7 +182,29 @@ fn serve_config(flags: &Parsed) -> Result<Config> {
     Ok(config)
 }
 
-/// Delivers when the process is asked to stop. A second signal ends it at once.
+/// Ends the process without waiting for anything. Language servers are killed
+/// first, as they would outlive it. Nothing is logged: a client that is not
+/// reading could hold the exit up.
+fn force_exit(signal: i32) -> ! {
+    lsp::kill_servers();
+    std::process::exit(128 + signal)
+}
+
+/// Asks for an orderly shutdown, and limits how long it may take.
+fn request_stop(signal: i32, stop: &Sender<()>) {
+    STOPPING.store(true, Ordering::SeqCst);
+    let _ = stop.send(());
+    // Should the thread not start, a second signal still ends the process.
+    let _ = thread::Builder::new()
+        .name("deadline".to_string())
+        .spawn(move || {
+            thread::sleep(STOP_DEADLINE);
+            force_exit(signal);
+        });
+}
+
+/// Delivers when the process is asked to stop. A second signal, or a shutdown
+/// that takes too long, ends it.
 #[cfg(unix)]
 fn stop_signals() -> io::Result<Receiver<()>> {
     let (sender, stop) = unbounded();
@@ -183,38 +214,43 @@ fn stop_signals() -> io::Result<Receiver<()>> {
         .spawn(move || {
             for (number, signal) in signals.forever().enumerate() {
                 if number > 0 {
-                    std::process::exit(128 + signal);
+                    force_exit(signal);
                 }
-                let _ = sender.send(());
+                request_stop(signal, &sender);
             }
         })?;
     Ok(stop)
 }
 
-/// Windows has no signal iterator, so a flag is polled instead.
+/// Windows has no signal iterator, so counters are polled instead.
 #[cfg(not(unix))]
 fn stop_signals() -> io::Result<Receiver<()>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicUsize};
     let (sender, stop) = unbounded();
     let received = std::sync::Arc::new(AtomicUsize::new(0));
+    let last = std::sync::Arc::new(AtomicI32::new(0));
     for signal in [SIGINT, SIGTERM] {
-        let received = received.clone();
-        // SAFETY: the handler only increments an atomic and may exit.
+        let (received, last) = (received.clone(), last.clone());
+        // SAFETY: the handler only writes atomics.
         unsafe {
             signal_hook::low_level::register(signal, move || {
-                if received.fetch_add(1, Ordering::SeqCst) > 0 {
-                    signal_hook::low_level::exit(128 + signal);
-                }
+                last.store(signal, Ordering::SeqCst);
+                received.fetch_add(1, Ordering::SeqCst);
             })?;
         }
     }
     thread::Builder::new()
         .name("signals".to_string())
         .spawn(move || {
-            while received.load(Ordering::SeqCst) == 0 {
-                thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let _ = sender.send(());
+            let wait_for = |count| {
+                while received.load(Ordering::SeqCst) < count {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            };
+            wait_for(1);
+            request_stop(last.load(Ordering::SeqCst), &sender);
+            wait_for(2);
+            force_exit(last.load(Ordering::SeqCst));
         })?;
     Ok(stop)
 }
@@ -259,6 +295,10 @@ fn run_server(config: &Config) -> Result<()> {
     let runtime =
         std::sync::Arc::new(Runtime::new(config).map_err(|e| anyhow!("failed to start: {e:#}"))?);
     let stop = stop_signals().map_err(|e| anyhow!("failed to start: {e}"))?;
+    // Left by runs that were killed; not worth delaying the start for.
+    let _ = thread::Builder::new()
+        .name("cleanup".to_string())
+        .spawn(lsp::remove_stale_directories);
 
     let watcher = runtime
         .config()
@@ -283,15 +323,21 @@ fn run_server(config: &Config) -> Result<()> {
     let served = mcp::serve(&runtime, BufReader::new(io::stdin()), io::stdout(), &stop);
     log_info!("shutting down");
 
+    if STOPPING.load(Ordering::SeqCst) {
+        // Saved first, as stopping language servers politely can take a while.
+        // The first scan is not waited for, except that it may hold the index:
+        // then the deadline ends the process, leaving the index as last saved.
+        if let Err(e) = runtime.indexer().close() {
+            log_warn!("failed to close the index cleanly: {e:#}");
+        }
+    }
     if let Some(watcher) = watcher {
         let _ = watcher.close();
     }
-    if let Some(warm_up) = warm_up {
+    if let Some(warm_up) = warm_up.filter(|_| !STOPPING.load(Ordering::SeqCst)) {
         let _ = warm_up.join();
     }
-    if let Err(e) = runtime.close() {
-        log_warn!("failed to close the index cleanly: {e:#}");
-    }
+    close(&runtime);
     served.map_err(|e| anyhow!("server stopped: {e}"))
 }
 

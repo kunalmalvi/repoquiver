@@ -16,6 +16,18 @@ use std::time::Instant;
 
 pub use manager::Manager;
 
+/// Kills every language server of this process, with everything it started, for
+/// an exit that cannot wait for them. None can be started afterwards.
+pub fn kill_servers() {
+    client::kill_all();
+}
+
+/// Removes the private directories that earlier runs left in the temporary
+/// directory because they were killed.
+pub fn remove_stale_directories() {
+    mirror::remove_stale(&std::env::temp_dir());
+}
+
 /// A place in a project file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Position {

@@ -8,8 +8,16 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::lex::{self, Dialect, References};
+use super::lex::{self, Dialect, References, MAX_NAME_BYTES};
 use super::{closest, link, Links};
+
+/// How many namespaces of one file, and of a file's scope, are followed. Each is
+/// paired with every extension method or `using`.
+const MAX_NAMESPACES: usize = 64;
+/// How far a delegate's name may be from its keyword.
+const MAX_DELEGATE_BYTES: usize = 1024;
+/// How far before a type's keyword `partial` is looked for.
+const MAX_MODIFIER_BYTES: usize = 1024;
 
 struct TypeDecl {
     namespace: String,
@@ -39,10 +47,15 @@ static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
         r"\bnamespace\s+(?P<namespace>[A-Za-z_][\w.]*)\s*(?P<end>[;{])",
         r"|\b(?:class|struct|interface|enum|record)\s+(?:(?:class|struct)\s+)?(?P<type>[A-Za-z_]\w*)",
-        r"|\bdelegate\s+[\w<>\[\],.?\s]+?\s+(?P<delegate>[A-Za-z_]\w*)\s*(?:<[^<>();{}]*>)?\s*\(",
+        r"|\b(?P<delegate>delegate)\s",
         r"|[{}]",
     ))
 });
+/// What follows `delegate`. Matched on its own over a bounded stretch: as part
+/// of `DECLARATION` it would scan to the end of the file at every keyword that
+/// no parameter list follows.
+static DELEGATE: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"^[\w<>\[\],.?\s]+?\s+([A-Za-z_]\w*)\s*(?:<[^<>();{}]*>)?\s*\("));
 static MEMBER: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"[\w>\]?]\s+([A-Za-z_]\w*)\s*(?:<[^<>(){};]*>)?\s*(?:\(|\{|;|=)"));
 static EXTENSION: LazyLock<Regex> =
@@ -75,7 +88,8 @@ pub(super) fn analyze(content: &str) -> Facts {
         }
         blanked.extend(using.get(0).map(|m| m.range()));
     }
-    for alias in ALIAS.captures_iter(&code) {
+    let aliases = ALIAS.captures_iter(&code);
+    for alias in aliases.filter(|a| a[2].len() <= MAX_NAME_BYTES) {
         facts
             .aliases
             .insert(alias[1].to_string(), alias[2].to_string());
@@ -98,42 +112,66 @@ pub(super) fn analyze(content: &str) -> Facts {
 /// Finds namespaces, top-level types, and their members by following braces.
 fn scan(code: &str, facts: &mut Facts, blanked: &mut Vec<std::ops::Range<usize>>) {
     let mut file_namespace = String::new();
-    // The open braces: a namespace name, or `None` for any other block.
+    // The open braces: the full namespace of a namespace block, or `None` for
+    // any other block, which `blocks` counts.
     let mut frames: Vec<Option<String>> = Vec::new();
+    let mut blocks = 0usize;
     let mut declared: Option<usize> = None;
     // The type whose body is open, with its depth.
     let mut body: Option<(usize, usize)> = None;
     // Where each stretch directly inside a type body begins and ends.
     let mut bodies: Vec<(usize, Option<usize>)> = Vec::new();
+    // Past the last delegate declaration.
+    let mut skip = 0;
     for found in DECLARATION.captures_iter(code) {
         let Some(whole) = found.get(0) else { continue };
-        let top_level = frames.iter().all(Option::is_some);
+        if whole.start() < skip {
+            continue;
+        }
+        let top_level = blocks == 0;
         let namespace = || {
-            std::iter::once(file_namespace.as_str())
-                .chain(frames.iter().flatten().map(String::as_str))
-                .filter(|n| !n.is_empty())
-                .collect::<Vec<_>>()
-                .join(".")
+            let innermost = frames.iter().rev().flatten().next();
+            innermost.unwrap_or(&file_namespace).clone()
         };
         if let Some(name) = found.name("namespace") {
             blanked.push(whole.range());
+            let name = name.as_str();
             if &found["end"] == ";" {
-                file_namespace = name.as_str().to_string();
-                facts.namespaces.insert(file_namespace.clone());
+                if name.len() <= MAX_NAME_BYTES {
+                    file_namespace = name.to_string();
+                    add_namespace(facts, &file_namespace);
+                }
             } else {
-                frames.push(Some(name.as_str().to_string()));
-                let full = std::iter::once(file_namespace.as_str())
-                    .chain(frames.iter().flatten().map(String::as_str))
-                    .filter(|n| !n.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                facts.namespaces.insert(full);
+                let outer = namespace();
+                let full = match outer.as_str() {
+                    "" => name.to_string(),
+                    outer => format!("{outer}.{name}"),
+                };
+                let full = if full.len() > MAX_NAME_BYTES {
+                    outer
+                } else {
+                    full
+                };
+                add_namespace(facts, &full);
+                frames.push(Some(full));
             }
-        } else if let Some(name) = found.name("type").or_else(|| found.name("delegate")) {
-            if !top_level || NOT_NAMES.contains(&name.as_str()) {
+        } else if found.name("type").is_some() || found.name("delegate").is_some() {
+            let name = match found.name("type") {
+                Some(name) => Some(name),
+                None => {
+                    let to = lex::floor_boundary(code, whole.end() + MAX_DELEGATE_BYTES);
+                    let head = DELEGATE.captures(&code[whole.end()..to]);
+                    if let Some(found) = head.as_ref().and_then(|h| h.get(0)) {
+                        skip = whole.end() + found.end();
+                    }
+                    head.and_then(|h| h.get(1))
+                }
+            };
+            let Some(name) = name.filter(|n| top_level && !NOT_NAMES.contains(&n.as_str())) else {
                 continue;
-            }
-            let line = &code[..whole.start()];
+            };
+            let from = lex::floor_boundary(code, whole.start().saturating_sub(MAX_MODIFIER_BYTES));
+            let line = &code[from..whole.start()];
             let line = &line[line.rfind([';', '{', '}']).map_or(0, |at| at + 1)..];
             declared = found.name("type").map(|_| facts.types.len());
             facts.types.push(TypeDecl {
@@ -144,13 +182,16 @@ fn scan(code: &str, facts: &mut Facts, blanked: &mut Vec<std::ops::Range<usize>>
             });
         } else if whole.as_str() == "{" {
             frames.push(None);
+            blocks += 1;
             if let Some(owner) = declared.take() {
                 body = Some((owner, frames.len()));
             }
             let inside = body.filter(|&(_, depth)| depth == frames.len());
             bodies.push((whole.end(), inside.map(|(owner, _)| owner)));
         } else {
-            frames.pop();
+            if let Some(None) = frames.pop() {
+                blocks -= 1;
+            }
             if body.is_some_and(|(_, depth)| depth > frames.len()) {
                 body = None;
             }
@@ -171,6 +212,12 @@ fn scan(code: &str, facts: &mut Facts, blanked: &mut Vec<std::ops::Range<usize>>
     }
     if facts.namespaces.is_empty() {
         facts.namespaces.insert(String::new());
+    }
+}
+
+fn add_namespace(facts: &mut Facts, namespace: &str) {
+    if facts.namespaces.len() < MAX_NAMESPACES {
+        facts.namespaces.insert(namespace.to_string());
     }
 }
 
@@ -219,6 +266,7 @@ pub(super) fn link_all(files: &[(&str, &Facts)], project_usings: &[String], link
         let mut scope: Vec<&str> = facts.namespaces.iter().flat_map(|n| enclosing(n)).collect();
         scope.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
         scope.dedup();
+        scope.truncate(MAX_NAMESPACES);
 
         let usings = facts.usings.iter().map(String::as_str);
         let mut visible: Vec<String> = Vec::new();
@@ -231,6 +279,8 @@ pub(super) fn link_all(files: &[(&str, &Facts)], project_usings: &[String], link
                 visible.extend(relative.filter(|n| index.namespaces.contains(n.as_str())));
             }
         }
+        visible.sort_unstable();
+        visible.dedup();
 
         let find = |namespace: &str, name: &str| index.types.get(namespace)?.get(name);
         let lookup = |name: &str| -> Vec<&Vec<Declaration>> {
@@ -242,7 +292,12 @@ pub(super) fn link_all(files: &[(&str, &Facts)], project_usings: &[String], link
                 .filter_map(|ns| find(ns, name))
                 .collect()
         };
-        let used = |links: &mut Links, declarations: &Vec<Declaration>| {
+        // A file may name one type through thousands of qualified names.
+        let mut linked: HashSet<*const ()> = HashSet::new();
+        let mut used = |links: &mut Links, declarations: &Vec<Declaration>| {
+            if !linked.insert(std::ptr::from_ref(declarations).cast()) {
+                return;
+            }
             if declarations.iter().any(|d| d.path == from) {
                 // Another part of a type declared here is needed only for the
                 // members this file refers to.
@@ -275,6 +330,9 @@ pub(super) fn link_all(files: &[(&str, &Facts)], project_usings: &[String], link
         for chain in &facts.refs.chains {
             for split in 1..chain.len() {
                 let mut qualifier = chain[..split].join(".");
+                if qualifier.len() > MAX_NAME_BYTES {
+                    break; // no namespace is that long
+                }
                 if let Some(target) = facts.aliases.get(&chain[0]) {
                     qualifier.replace_range(..chain[0].len(), target);
                 }
@@ -293,9 +351,85 @@ pub(super) fn link_all(files: &[(&str, &Facts)], project_usings: &[String], link
                 continue;
             };
             let callable = found.iter().filter(|(ns, _)| {
-                ns.is_empty() || scope.contains(ns) || visible.iter().any(|v| v == ns)
+                ns.is_empty()
+                    || scope.contains(ns)
+                    || visible.binary_search_by(|v| v.as_str().cmp(ns)).is_ok()
             });
             link(links, from, callable.map(|&(_, path)| path));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn hostile_files_are_analyzed_and_linked_quickly() {
+        let started = Instant::now();
+        let numbered =
+            |count: usize, line: fn(usize) -> String| -> String { (0..count).map(line).collect() };
+        for source in [
+            // A full name per nested block.
+            "namespace a{\n".repeat(20_000),
+            format!(
+                "namespace {}a;\n{}",
+                "a.".repeat(100_000),
+                "using b;\n".repeat(5_000)
+            ),
+            // No brace to stop the search for `partial`, or for a parameter list.
+            "class A \n".repeat(30_000),
+            "delegate class A \n".repeat(5_000),
+        ] {
+            analyze(&source);
+        }
+
+        // Every namespace against every extension method.
+        let wide = analyze(&format!(
+            "{}{}",
+            numbered(3_000, |i| format!("namespace n{i} {{}}\n")),
+            numbered(3_000, |i| format!("static void M{i}(this int x) {{}}\n")),
+        ));
+        assert_eq!(wide.namespaces.len(), MAX_NAMESPACES);
+        // Every qualified name against every part of one type.
+        let parts = analyze(&"namespace N { partial class A { } }\n".repeat(5_000));
+        let uses = analyze(&numbered(5_000, |i| format!("N.A.x{i}();\n")));
+        let mut links = Links::new();
+        link_all(
+            &[("w.cs", &wide), ("p.cs", &parts), ("u.cs", &uses)],
+            &[],
+            &mut links,
+        );
+        assert!(links["u.cs"].contains("p.cs"));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn delegates_and_nested_namespaces_are_still_declared() {
+        let facts = analyze(
+            "namespace A { namespace B.C {\n\
+             public delegate Task<int> Handler<T>(T x);\n\
+             partial /* x */ class D { } } }\n\
+             namespace E { }",
+        );
+        let declared: Vec<(&str, &str, bool)> = facts
+            .types
+            .iter()
+            .map(|t| (t.namespace.as_str(), t.name.as_str(), t.partial))
+            .collect();
+        assert_eq!(
+            declared,
+            [("A.B.C", "Handler", false), ("A.B.C", "D", true)]
+        );
+        assert_eq!(
+            facts.namespaces.iter().collect::<Vec<_>>(),
+            ["A", "A.B.C", "E"]
+        );
     }
 }

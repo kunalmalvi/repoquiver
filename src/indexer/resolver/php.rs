@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use super::lex::{self, Dialect, References};
+use super::lex::{self, Dialect, References, MAX_NAME_BYTES};
 use super::{closest, link, Links};
 use crate::util::{dir, join};
 
@@ -111,6 +111,8 @@ pub(super) fn analyze(path: &str, content: &str) -> Facts {
 fn scan(code: &str, facts: &mut Facts) -> Vec<std::ops::Range<usize>> {
     let mut blanked = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
+    // Counted, so that the open braces are not searched at every match.
+    let (mut classes, mut blocks) = (0usize, 0usize);
     let mut opening = None;
     let mut at = 0;
     while let Some(found) = DECLARATION.captures_at(code, at) {
@@ -119,7 +121,7 @@ fn scan(code: &str, facts: &mut Facts) -> Vec<std::ops::Range<usize>> {
         // `Foo::class`, `$x->use`, and `$class` are not declarations.
         let before = &code[..whole.start()];
         let accessed = before.ends_with("::") || before.ends_with("->") || before.ends_with('$');
-        let top_level = frames.iter().all(|&f| f == Frame::Namespace);
+        let top_level = classes + blocks == 0;
         let qualified = |name: &str| {
             let name = name.to_lowercase();
             if facts.namespace.is_empty() {
@@ -129,7 +131,11 @@ fn scan(code: &str, facts: &mut Facts) -> Vec<std::ops::Range<usize>> {
             }
         };
         if let Some(name) = found.name("namespace") {
-            facts.namespace = name.as_str().to_lowercase();
+            // An absurdly long one would be copied into every name below it.
+            facts.namespace = match name.len() {
+                0..=MAX_NAME_BYTES => name.as_str().to_lowercase(),
+                _ => String::new(),
+            };
             if &found["end"] == "{" {
                 frames.push(Frame::Namespace);
             }
@@ -147,7 +153,7 @@ fn scan(code: &str, facts: &mut Facts) -> Vec<std::ops::Range<usize>> {
         } else if let Some(name) = found.name("function") {
             // A function declared outside a class is global even when a guard
             // such as `if (!function_exists(...))` surrounds it.
-            if !accessed && !frames.contains(&Frame::Class) {
+            if !accessed && classes == 0 {
                 facts.functions.push(qualified(name.as_str()));
             }
             // A declaration is not a call of a function with the same name.
@@ -162,9 +168,13 @@ fn scan(code: &str, facts: &mut Facts) -> Vec<std::ops::Range<usize>> {
                 at = end;
             }
         } else if whole.as_str() == "{" {
-            frames.push(opening.take().unwrap_or(Frame::Block));
-        } else {
-            frames.pop();
+            let frame = opening.take().unwrap_or(Frame::Block);
+            classes += usize::from(frame == Frame::Class);
+            blocks += usize::from(frame == Frame::Block);
+            frames.push(frame);
+        } else if let Some(frame) = frames.pop() {
+            classes -= usize::from(frame == Frame::Class);
+            blocks -= usize::from(frame == Frame::Block);
         }
     }
     blanked
@@ -205,6 +215,9 @@ fn parse_use(statement: &str, imports: &mut Vec<Import>) {
     match statement.split_once('{') {
         Some((prefix, group)) => {
             let prefix = prefix.trim().trim_start_matches('\\');
+            if prefix.len() > MAX_NAME_BYTES {
+                return; // no such namespace, and every item would copy it
+            }
             for item in group.trim_end().trim_end_matches('}').split(',') {
                 add(prefix, item, function);
             }
@@ -215,15 +228,24 @@ fn parse_use(statement: &str, imports: &mut Vec<Import>) {
     }
 }
 
+/// Lists each file once per name: repeating it changes no link, and every
+/// lookup goes through the list.
+fn declare<'a>(index: &mut HashMap<&'a str, Vec<&'a str>>, name: &'a str, path: &'a str) {
+    let declaring = index.entry(name).or_default();
+    if declaring.last() != Some(&path) {
+        declaring.push(path);
+    }
+}
+
 pub(super) fn link_all(files: &[(&str, &Facts)], paths: &HashSet<&str>, links: &mut Links) {
     let mut classes: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut functions: HashMap<&str, Vec<&str>> = HashMap::new();
     for &(path, facts) in files {
         for class in &facts.classes {
-            classes.entry(class).or_default().push(path);
+            declare(&mut classes, class, path);
         }
         for function in &facts.functions {
-            functions.entry(function).or_default().push(path);
+            declare(&mut functions, function, path);
         }
     }
 
@@ -304,5 +326,54 @@ pub(super) fn link_all(files: &[(&str, &Facts)], paths: &HashSet<&str>, links: &
             let found = candidates.iter().find_map(|c| paths.get(c.as_str()));
             link(links, from, found.copied());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn hostile_files_are_analyzed_and_linked_quickly() {
+        let started = Instant::now();
+        let numbered =
+            |count: usize, line: fn(usize) -> String| -> String { (0..count).map(line).collect() };
+        for source in [
+            // Every open brace was searched at each function.
+            "<?php\n".to_string() + &"{\n".repeat(50_000) + &"function f(){}\n".repeat(20_000),
+            // One long name copied into every name below it.
+            format!(
+                "<?php\nnamespace {};\n{}",
+                "a".repeat(400_000),
+                numbered(20_000, |i| format!("class c{i}{{}}\n"))
+            ),
+            format!(
+                "<?php\nuse {}\\{{\n{}}};\n",
+                "a".repeat(400_000),
+                numbered(30_000, |i| format!("b{i},\n"))
+            ),
+        ] {
+            let facts = analyze("a.php", &source);
+            assert!(facts.classes.iter().all(|c| c.len() < 1_000));
+            assert!(facts.imports.is_empty());
+        }
+
+        // Every `use` against every declaration of the name.
+        let uses = analyze("a.php", &format!("<?php\n{}", "use A;\n".repeat(20_000)));
+        let declares = analyze("b.php", &format!("<?php\n{}", "class A{}\n".repeat(20_000)));
+        let mut links = Links::new();
+        link_all(
+            &[("a.php", &uses), ("b.php", &declares)],
+            &HashSet::new(),
+            &mut links,
+        );
+        assert!(links["a.php"].contains("b.php"));
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }

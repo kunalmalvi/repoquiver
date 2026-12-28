@@ -1793,3 +1793,83 @@ fn inputs_the_grammars_cannot_take() {
     // Ordinary heredocs are still literals.
     assert_masks("a.rb", "x = <<~SQL\n  hidden\nSQL\nused\n", 1);
 }
+
+#[test]
+fn deeply_nested_c_conditionals_do_not_copy_the_brace_stack_forever() {
+    // Every open `#if` kept a copy of the brace stack: 7.7 GB for 512 KB.
+    let source = "{\n".repeat(131_072) + &"#if\n".repeat(65_536);
+    let started = Instant::now();
+    parse("a.c", &source);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+
+    // Masking stops at that depth, and works short of it.
+    let masked = |depth: usize| {
+        let source = "#if X\n".repeat(depth) + "__BEGIN_DECLS\nvoid f(void);\n";
+        !cmacros::mask(&source).text.contains("__BEGIN_DECLS")
+    };
+    assert!(masked(1_000));
+    assert!(!masked(1_001));
+}
+
+/// One long name is not copied in full into every result that refers to it.
+#[test]
+fn long_names_are_not_multiplied() {
+    let long = "A".repeat(100_000);
+    let many = |line: &str| line.repeat(2_000);
+    for (path, source) in [
+        (
+            "a.java",
+            format!("class {long} {{\n{}}}\n", many("void f(){}\n")),
+        ),
+        ("a.js", format!("class {long} {{\n{}}}\n", many("f(){}\n"))),
+        ("a.py", format!("class {long}:\n{}", many(" def f():0\n"))),
+        (
+            "a.rs",
+            format!("impl {long} {{\n{}}}\n", many("fn f(){}\n")),
+        ),
+    ] {
+        let result = parse(path, &source);
+        let methods: Vec<&Symbol> = result.symbols.iter().filter(|s| s.name == "f").collect();
+        assert_eq!(methods.len(), 2_000, "{path}");
+        assert!(methods.iter().all(|s| s.parent.len() == 512), "{path}");
+    }
+
+    let names: String = (0..2_000).map(|i| format!("b{i},\n")).collect();
+    for (path, source) in [
+        ("a.py", format!("from {long} import (\n{names})\n")),
+        ("a.rs", format!("use {long}::{{\n{names}}};\n")),
+        ("a.php", format!("<?php\nuse {long}\\{{\n{names}z}};\n")),
+    ] {
+        let result = parse(path, &source);
+        let copied = result.imports.iter().chain(&result.sub_imports);
+        let copied: usize = copied.map(String::len).sum();
+        assert!(copied <= long.len(), "{path}: {copied}");
+    }
+}
+
+/// Many declarations on one long line, or below one, read it only once.
+#[test]
+fn long_lines_are_not_reread_per_declaration() {
+    let blank = " ".repeat(200_000);
+    let short = "//\n".repeat(10_000);
+    for (path, source) in [
+        (
+            "a.c",
+            format!("{blank}{}\n{short}", "int f(){} ".repeat(10_000)),
+        ),
+        (
+            "a.js",
+            format!("{blank}\n{}\n{short}", "function f(){} ".repeat(10_000)),
+        ),
+        (
+            "a.py",
+            format!("{}\n{short}", "class A: pass;".repeat(10_000)),
+        ),
+    ] {
+        let started = Instant::now();
+        parse(path, &source);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(8), "{path} took {took:?}");
+    }
+}

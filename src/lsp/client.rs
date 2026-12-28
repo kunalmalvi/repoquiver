@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -198,16 +198,31 @@ impl Status {
     }
 }
 
+/// The ids of the servers not yet waited for, so that a forced exit can kill
+/// them all. Each leaves the list before it is waited for.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Set by [`kill_all`]; no server starts afterwards.
+static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Kills every server of this process without waiting for its client.
+pub(super) fn kill_all() {
+    let running = lock(&RUNNING);
+    SHUT_DOWN.store(true, Ordering::SeqCst);
+    running.iter().for_each(|&id| kill_group(id));
+}
+
 /// The server process, killed together with everything it started.
 struct Process {
     child: Mutex<Option<Child>>,
 }
 
-fn kill_tree(child: &mut Child) {
+/// Kills the server with this id and its children. It must not have been waited
+/// for, so that the id still refers to it.
+fn kill_group(id: u32) {
     #[cfg(unix)]
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: kill takes no pointers. The child leads its own process
-        // group and has not been waited for, so the id still refers to it.
+    if let Ok(group) = libc::pid_t::try_from(id) {
+        // SAFETY: kill takes no pointers. The server leads its own process
+        // group.
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
     #[cfg(windows)]
@@ -215,12 +230,25 @@ fn kill_tree(child: &mut Child) {
         // npm servers run behind a cmd.exe shim.
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let _ = Command::new(std::path::Path::new(&system).join(r"System32\taskkill.exe"))
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .args(["/T", "/F", "/PID", &id.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = child.kill();
     }
+}
+
+fn kill_tree(child: &mut Child) {
+    kill_group(child.id());
+    #[cfg(windows)]
+    let _ = child.kill();
+}
+
+/// Kills what is left of a server and collects it.
+fn finish(mut child: Child) {
+    kill_tree(&mut child);
+    let id = child.id();
+    lock(&RUNNING).retain(|&running| running != id);
+    let _ = child.wait();
 }
 
 impl Process {
@@ -231,9 +259,8 @@ impl Process {
     }
 
     fn reap(&self) {
-        if let Some(mut child) = lock(&self.child).take() {
-            kill_tree(&mut child);
-            let _ = child.wait();
+        if let Some(child) = lock(&self.child).take() {
+            finish(child);
         }
     }
 }
@@ -473,10 +500,18 @@ impl Client {
             .stderr(Stdio::null());
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        let mut child = command.spawn()?;
+        let mut child = {
+            // Held over the spawn, so that `kill_all` cannot miss the server.
+            let mut running = lock(&RUNNING);
+            if SHUT_DOWN.load(Ordering::SeqCst) {
+                return Err(io::Error::other("shutting down"));
+            }
+            let child = command.spawn()?;
+            running.push(child.id());
+            child
+        };
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
+            finish(child);
             return Err(io::Error::other("no pipes to the server"));
         };
         let (outgoing, incoming) = bounded(64);

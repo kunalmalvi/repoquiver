@@ -7,9 +7,9 @@ use regex::Regex;
 use tree_sitter::{Node, Point, Range};
 
 use super::rust_lines;
-use super::text::leading_doc_comment;
 use super::tree::{
-    child_of_kind, field, named, parse, preorder, start_line, symbol, Builder, Source,
+    bounded_name, child_of_kind, field, named, parse, preorder, start_line, symbol, Builder,
+    Source, MAX_NAME_BYTES,
 };
 use super::Lang;
 
@@ -147,7 +147,7 @@ fn declare<'t>(
     let header = source.snippet(node.start_byte(), end);
     let signature = header.strip_suffix(';').unwrap_or(&header).to_string();
     let exported = is_public(node);
-    let doc = leading_doc_comment(&source.lines, start_line(node) - 1, &["///", "//"]);
+    let doc = source.doc_comment(start_line(node) - 1, &["///", "//"]);
     let entry = symbol(name, kind, Some(scope.parent), exported, signature, doc);
     out.add_symbol(entry, node, name_node);
     if exported && scope.parent.is_empty() {
@@ -200,7 +200,7 @@ fn macro_items<'t>(source: &Source<'t>, node: Node, scope: Scope<'t>, out: &mut 
             s.location.line += start.row;
             s.location.end_line += start.row;
             if s.parent.is_empty() {
-                s.parent = scope.parent.to_string();
+                s.parent = bounded_name(scope.parent).to_string();
             }
         }
     } else {
@@ -284,6 +284,9 @@ fn expand_into(expression: &str, depth: usize, out: &mut Vec<String>) {
         return;
     };
     let prefix = expression[..open].trim();
+    if prefix.len() > MAX_NAME_BYTES {
+        return; // no such path, and every name in the group would copy it
+    }
     let inner = &expression[open + 1..close];
     let mut nesting = 0i32;
     let mut start = 0;

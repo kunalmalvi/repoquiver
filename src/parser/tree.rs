@@ -8,12 +8,26 @@ use std::time::Instant;
 
 use tree_sitter::{Node, ParseOptions, ParseState, Parser, Point, Range, Tree, TreeCursor};
 
-use super::text::normalize_signature;
+use super::text::{leading_doc_comment, normalize_signature};
 use super::Lang;
 use crate::model::{Location, ParseResult, Symbol};
 
 /// Bounds the text read for one signature; far above what is kept.
 pub(super) const MAX_SIGNATURE_BYTES: usize = 2048;
+
+/// The longest name copied into each of many results, such as the type of a
+/// member or the module of an imported name. A file can hold one name of half
+/// its size and tens of thousands of users of it.
+pub(super) const MAX_NAME_BYTES: usize = 512;
+
+/// `name`, cut to `MAX_NAME_BYTES`.
+pub(super) fn bounded_name(name: &str) -> &str {
+    let mut end = name.len().min(MAX_NAME_BYTES);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
 
 thread_local! {
     static PARSER: RefCell<Parser> = RefCell::new(Parser::new());
@@ -40,7 +54,15 @@ pub(super) struct Source<'a> {
     pub lang: Lang,
     pub text: &'a str,
     pub lines: Vec<&'a str>,
+    /// The last doc comment read. Many declarations can share a line, and
+    /// reading a long one again for each would be quadratic.
+    doc: RefCell<Option<Doc>>,
+    /// The last statement header read by `header`, for the same reason.
+    header: RefCell<Option<(usize, String)>>,
 }
+
+/// The line and comment markers a doc comment was read for, and its text.
+type Doc = (usize, &'static [&'static str], String);
 
 impl<'a> Source<'a> {
     pub fn new(lang: Lang, text: &'a str) -> Self {
@@ -48,7 +70,32 @@ impl<'a> Source<'a> {
             lang,
             text,
             lines: text.split('\n').collect(),
+            doc: RefCell::default(),
+            header: RefCell::default(),
         }
+    }
+
+    /// The comment above line `index`, as `leading_doc_comment` reads it.
+    pub fn doc_comment(&self, index: usize, prefixes: &'static [&'static str]) -> String {
+        match &*self.doc.borrow() {
+            Some((at, marks, doc)) if *at == index && *marks == prefixes => return doc.clone(),
+            _ => {}
+        }
+        let doc = leading_doc_comment(&self.lines, index, prefixes);
+        *self.doc.borrow_mut() = Some((index, prefixes, doc.clone()));
+        doc
+    }
+
+    /// What `read` makes of the statement starting on line `index`, computed
+    /// once for all the declarations on that line. There is one reader per file.
+    pub fn header(&self, index: usize, read: impl FnOnce() -> String) -> String {
+        match &*self.header.borrow() {
+            Some((at, header)) if *at == index => return header.clone(),
+            _ => {}
+        }
+        let header = read();
+        *self.header.borrow_mut() = Some((index, header.clone()));
+        header
     }
 
     pub fn slice(&self, start: usize, end: usize) -> &'a str {
@@ -132,7 +179,9 @@ impl<'a> Source<'a> {
     pub fn starts_line(&self, node: Node) -> bool {
         let start = node.start_byte();
         let line = self.slice(start.saturating_sub(node.start_position().column), start);
-        line.trim_start_matches('\u{feff}').trim().is_empty()
+        // From the end, which stops at once after other code: trimming the start
+        // of a long blank run for every declaration on it would be quadratic.
+        line.trim_start_matches('\u{feff}').trim_end().is_empty()
     }
 }
 
@@ -488,7 +537,7 @@ pub(super) fn symbol(
     Symbol {
         name: name.to_string(),
         kind: kind.to_string(),
-        parent: parent.unwrap_or_default().to_string(),
+        parent: bounded_name(parent.unwrap_or_default()).to_string(),
         exported,
         signature,
         doc,
