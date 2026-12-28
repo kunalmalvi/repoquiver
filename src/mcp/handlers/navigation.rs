@@ -143,7 +143,7 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     Ok(ToolResult::text(out))
 }
 
-/// `  - file:line [kind in caller -> target, matched by name only]: text`
+/// `  - file:line [kind in caller -> target, as alias, matched by name only]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -151,6 +151,9 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     }
     if !hit.target.is_empty() {
         let _ = write!(caller, " -> {}", hit.target);
+    }
+    if !hit.alias.is_empty() {
+        let _ = write!(caller, ", as {}", hit.alias);
     }
     if hit.by_name {
         caller.push_str(", matched by name only");

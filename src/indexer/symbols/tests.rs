@@ -448,3 +448,86 @@ fn impact_of_a_missing_symbol_is_unknown_and_suggests_names() {
     assert!(!external.symbol_missing);
     assert_eq!(external.symbol_references.unwrap().definitions, []);
 }
+
+/// `file:line` of the usages, with the alias each one goes by.
+fn aliased(hits: &[ReferenceHit]) -> String {
+    let places: Vec<String> = hits
+        .iter()
+        .map(|h| match h.alias.as_str() {
+            "" => format!("{}:{}", h.file_path, h.line),
+            alias => format!("{}:{}={alias}", h.file_path, h.line),
+        })
+        .collect();
+    places.join(" ")
+}
+
+#[test]
+fn typescript_aliases_are_followed() {
+    let (_root, index) = project(&[
+        ("svc.ts", "export class UserService {}\n"),
+        (
+            "index.ts",
+            "export { UserService as Users } from './svc';\n",
+        ),
+        ("barrel.ts", "export * from './index';\n"),
+        ("app.ts", "import { Users } from './index';\nnew Users();\n"),
+        (
+            "far.ts",
+            "import { Users as People } from './barrel';\nnew People();\n",
+        ),
+        (
+            "ns.ts",
+            "import * as all from './index';\nnew all.Users();\nconst Users_ = 1;\n",
+        ),
+        (
+            "local.ts",
+            "import { UserService as Svc } from './svc';\nexport const make = () => new Svc();\n",
+        ),
+        // Unrelated: it imports nothing that leads to the definition.
+        ("other.ts", "const Users = [];\nUsers.push(1);\n"),
+        (
+            "app.test.ts",
+            "import { Users } from './index';\nit('x', () => new Users());\n",
+        ),
+    ]);
+    let found = with_tests(&index, "UserService");
+    assert_eq!(
+        aliased(&found.references),
+        "app.ts:1=Users app.ts:2=Users far.ts:1=People far.ts:2=People index.ts:1 local.ts:1 \
+         local.ts:2=Svc ns.ts:2=Users"
+    );
+    assert_eq!(found.references[1].kind, "call");
+    assert_eq!(
+        aliased(&found.test_refs),
+        "app.test.ts:1=Users app.test.ts:2=Users"
+    );
+}
+
+#[test]
+fn python_and_commonjs_aliases_are_followed() {
+    let (_root, index) = project(&[
+        ("m.py", "def charge():\n    pass\n"),
+        (
+            "a.py",
+            "from m import charge as charge_order\ncharge_order()\n",
+        ),
+        (
+            "b.py",
+            "from m import (\n    charge as pay,\n)\n\ndef run():\n    pay()\n",
+        ),
+        ("c.py", "from a import charge_order\ncharge_order()\n"),
+        ("d.py", "def pay():\n    pass\npay()\n"),
+        (
+            "u.js",
+            "exports.total = function () {};\nfunction total() {}\n",
+        ),
+        ("v.js", "const { total: sum } = require('./u');\nsum();\n"),
+    ]);
+    let found = with_tests(&index, "charge");
+    assert_eq!(
+        aliased(&found.references),
+        "a.py:1 a.py:2=charge_order b.py:2 b.py:6=pay c.py:1=charge_order c.py:2=charge_order"
+    );
+    let found = with_tests(&index, "total");
+    assert_eq!(aliased(&found.references), "v.js:1 v.js:2=sum");
+}

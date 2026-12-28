@@ -1,5 +1,6 @@
 //! Symbol definitions, references to them, and the blast radius of a change.
 
+mod alias;
 mod receiver;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
 use super::precise::{FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
@@ -98,6 +100,8 @@ pub struct ReferenceHit {
     /// For a `Type.name` query: the receiver here cannot be told, so only the
     /// name matches.
     pub by_name: bool,
+    /// The other name used here, when an import or export renamed the symbol.
+    pub alias: String,
 }
 
 /// The definitions of a symbol and its uses across the project.
@@ -347,12 +351,12 @@ impl Indexer {
         } else {
             HashSet::from([search.def_file.as_str()])
         };
-        let buckets = parallel_map(files, |file| {
+        let searched = |path: &str| {
+            in_scope(path, &search.scope) && (options.include_tests || !is_test_path(path))
+        };
+        let mut buckets = parallel_map(files, |file| {
             let is_test = is_test_path(&file.path);
-            if !in_scope(&file.path, &search.scope)
-                || (is_test && !options.include_tests)
-                || !file.content.contains(name)
-            {
+            if !searched(&file.path) || !file.content.contains(name) {
                 return FileHits::default();
             }
             let priority = if definers.contains(file.path.as_str()) {
@@ -386,6 +390,15 @@ impl Indexer {
             scan_lines(file, name, &declared, member.as_ref(), &mut hits);
             hits
         });
+        // Only what is imported by name can be renamed, not a type's members.
+        if parent.is_empty() || module {
+            for (at, aliases) in aliases_of(files, name, &definers) {
+                let file = &files[at];
+                if searched(&file.path) {
+                    scan_aliases(file, &aliases, &mut buckets[at]);
+                }
+            }
+        }
         search.buckets = buckets;
         search
     }
@@ -880,6 +893,60 @@ fn scan_lines(
             hits.refs.push(hit);
         }
     }
+}
+
+/// Adds the uses of a symbol under other names to a file's hits.
+fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileHits) {
+    let is_test = is_test_path(&file.path);
+    let text = CodeText::new(file);
+    let mut listed: HashSet<usize> = hits
+        .defs
+        .iter()
+        .chain(&hits.refs)
+        .chain(&hits.tests)
+        .map(|hit| hit.line)
+        .collect();
+    let lines = text.raw().split('\n').zip(text.code().split('\n'));
+    for (index, (raw, code)) in lines.enumerate() {
+        let line = index + 1;
+        for alias in aliases {
+            // A file declaring the name itself means its own.
+            if file.symbols.iter().any(|s| s.name == alias.name) {
+                continue;
+            }
+            let Some(at) = find_identifier(code, &alias.text) else {
+                continue;
+            };
+            if !listed.insert(line) {
+                continue;
+            }
+            let column = at + alias.text.len() - alias.name.len();
+            let hit = ReferenceHit {
+                file_path: file.path.clone(),
+                line,
+                column: column + 1,
+                kind: classify_reference(code, column, &alias.name),
+                enclosing_symbol: enclosing_symbol(file, line)
+                    .map(Symbol::qualified_name)
+                    .unwrap_or_default(),
+                text: snippet(raw),
+                is_test,
+                alias: alias.name.clone(),
+                ..ReferenceHit::default()
+            };
+            if hits.file_path.is_empty() {
+                hits.file_path.clone_from(&file.path);
+                hits.priority = if is_test { 1 } else { 3 };
+            }
+            if is_test {
+                hits.tests.push(hit);
+            } else {
+                hits.refs.push(hit);
+            }
+        }
+    }
+    hits.refs.sort_by_key(|hit| hit.line);
+    hits.tests.sort_by_key(|hit| hit.line);
 }
 
 /// Whether the line declares a member of an interface or object type.

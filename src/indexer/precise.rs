@@ -342,6 +342,7 @@ fn apply(
                 String::new()
             },
             by_name: false,
+            alias: String::new(),
         };
         let bucket = &mut search.buckets[index];
         if bucket.file_path.is_empty() {
