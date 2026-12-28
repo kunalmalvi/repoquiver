@@ -45,7 +45,7 @@ Recommended Agent Workflow:
    - Live filesystem watching updates the index automatically as files change on disk.
    - After finishing code edits, call sync_after_edit(files, summary) to incrementally re-index touched files, check local import cycles, run heuristic static checks, list affected tests, and record project memory for future sessions.
 
-Notes: Token counts are fast approximations (~4 characters per token). Static findings are heuristic checks and do not replace dedicated SAST or test execution. Paths must stay inside the project and sensitive credential files (.env, private keys) are excluded.";
+Notes: Token counts are fast estimates, not exact for any model. Static findings are heuristic checks and do not replace dedicated SAST or test execution. Paths must stay inside the project and sensitive credential files (.env, private keys) are excluded.";
 
 /// Keeps any single response to roughly 25k tokens.
 const MAX_OUTPUT_CHARS: usize = 100_000;

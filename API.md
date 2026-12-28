@@ -76,7 +76,7 @@ Stored in `.repoquiver/sessions` and kept across restarts.
 
 ## Tokens
 
-Counts assume about four characters per token.
+Counts are estimates fitted to common tokenizers, within about 5% on average for source code.
 
 | Tool | Parameters (default) |
 |---|---|

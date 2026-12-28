@@ -16,28 +16,19 @@ fn optimize_text_enforces_the_budget() {
 }
 
 #[test]
-fn estimates_count_characters() {
-    let compressor = CodeCompressor::new();
-    for (text, tokens) in [
-        ("", 0),
-        ("a", 1),
-        ("abcd", 1),
-        ("abcde", 2),
-        ("日本語日本", 2),
-    ] {
-        assert_eq!(compressor.estimate_tokens(text), tokens, "{text}");
-    }
-}
-
-#[test]
 fn truncation_keeps_characters_whole_and_prefers_lines() {
     let compressor = CodeCompressor::new();
     let text = "héllo wörld 日本語 ".repeat(200);
-    assert_eq!(compressor.truncate_to_tokens(&text, 7).chars().count(), 28);
-    assert_eq!(compressor.truncate_to_tokens("abcdef\nghij", 2), "abcdef");
+    let short = compressor.truncate_to_tokens(&text, 20);
+    assert!(text.starts_with(&short) && !short.is_empty());
+    assert!(compressor.estimate_tokens(&short) <= 20);
     assert_eq!(
-        compressor.truncate_to_tokens("ab\ncdefghij", 2),
-        "ab\ncdefg"
+        compressor.truncate_to_tokens("alpha beta gamma\ndelta", 5),
+        "alpha beta gamma"
+    );
+    assert_eq!(
+        compressor.truncate_to_tokens("ab\ncd ef gh ij kl mn", 5),
+        "ab\ncd ef "
     );
 }
 
@@ -67,8 +58,8 @@ fn optimize_context_prefers_priority() {
         ..ContextItem::default()
     };
     let items = [
-        item("low", "x".repeat(400), 1),
-        item("high", "y".repeat(400), 9),
+        item("low", "x y ".repeat(30), 1),
+        item("high", "y z ".repeat(30), 9),
         item("empty", String::new(), 0),
     ];
     let kept = compressor.optimize_context(&items, 100);

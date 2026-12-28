@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
+use crate::estimate::{estimate_tokens, prefix_within};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
@@ -107,10 +108,9 @@ impl CodeCompressor {
         result.join("\n")
     }
 
-    /// About four characters per token. Real tokenizers vary; this is
-    /// deterministic and good enough for budgeting.
+    /// See [`crate::estimate`].
     pub fn estimate_tokens(&self, text: &str) -> usize {
-        text.chars().count().div_ceil(4)
+        estimate_tokens(text)
     }
 
     /// The items that fit the budget, highest priority first.
@@ -143,21 +143,14 @@ impl CodeCompressor {
 
     /// A prefix that fits within `max_tokens`.
     pub fn truncate_to_tokens(&self, content: &str, max_tokens: usize) -> String {
-        if max_tokens == 0 {
-            return String::new();
-        }
-        if self.estimate_tokens(content) <= max_tokens {
+        let end = prefix_within(content, max_tokens);
+        if end == content.len() {
             return content.to_string();
         }
-        let max_chars = max_tokens.saturating_mul(4);
-        let Some((end, _)) = content.char_indices().nth(max_chars) else {
-            return content.to_string();
-        };
         let mut truncated = &content[..end];
-        // Prefer a line boundary when it does not discard too much. (The byte
-        // offset is compared with a character count, as it always has been.)
+        // Prefer a line boundary when it does not discard too much.
         if let Some(newline) = truncated.rfind('\n') {
-            if newline >= max_chars.saturating_mul(3) / 4 {
+            if newline >= end - end / 4 {
                 truncated = &truncated[..newline];
             }
         }

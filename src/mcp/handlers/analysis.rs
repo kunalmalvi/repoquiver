@@ -27,7 +27,7 @@ pub(crate) fn estimate_tokens(_: &Runtime, args: &Args) -> ToolResult {
     }
     let text = args::raw(args, "text");
     ToolResult::text(format!(
-        "Estimated tokens: {} (characters: {}). Fast approximate heuristic (~4 characters per token; not model-specific BPE).",
+        "Estimated tokens: {} (characters: {}). Fast estimate fitted to common tokenizers; not exact for any model.",
         CodeCompressor::new().estimate_tokens(text),
         text.chars().count()
     ))
@@ -74,7 +74,7 @@ pub(crate) fn get_token_stats(runtime: &Runtime, _: &Args) -> ToolResult {
     let mut out = format!("Index for {}\n\n", status.root.display());
     let _ = writeln!(
         out,
-        "Indexed files: {}\nSource size: {} KiB\nEstimated tokens (all files): ~{} (~approx chars/4 heuristic)",
+        "Indexed files: {}\nSource size: {} KiB\nEstimated tokens (all files): ~{} (estimate)",
         stats.files,
         stats.total_bytes >> 10,
         stats.total_tokens

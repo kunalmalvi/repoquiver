@@ -530,9 +530,13 @@ impl Indexer {
             files: snapshot.files.len(),
             ..IndexStats::default()
         };
+        let counts: Vec<usize> = snapshot
+            .files
+            .par_iter()
+            .map(|file| estimate_tokens(&file.content))
+            .collect();
         let mut all = Vec::with_capacity(snapshot.files.len());
-        for file in &snapshot.files {
-            let tokens = estimate_tokens(&file.content);
+        for (file, tokens) in snapshot.files.iter().zip(counts) {
             stats.total_bytes += u64::try_from(file.size).unwrap_or_default();
             stats.total_tokens += tokens;
             let language = language_name(&file.language).to_string();
@@ -611,10 +615,7 @@ fn spawn_flusher(store: Arc<Store>) -> Option<Flusher> {
     Some((stop, thread))
 }
 
-/// Approximates model tokens as one per four characters.
-pub fn estimate_tokens(content: &str) -> usize {
-    content.chars().count().div_ceil(4)
-}
+pub use crate::estimate::estimate_tokens;
 
 /// The display name of an index language key.
 pub fn language_name(key: &str) -> &str {

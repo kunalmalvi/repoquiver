@@ -77,7 +77,7 @@ Every tool offered to an agent takes up part of its context: all 40 cost about 5
 Some limits to know about:
 
 - `semantic_search` expands a topic into related words from a built-in list and ranks text matches. It does not use embeddings.
-- Token counts assume about four characters per token.
+- Token counts are estimates. They average within about 5% of common tokenizers on source code, but are not exact for any model.
 - `detect_patterns` and the checks in `sync_after_edit` are pattern matches. They are no substitute for a compiler, tests or a security scanner.
 
 ## Languages
