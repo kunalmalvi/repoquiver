@@ -1,0 +1,630 @@
+use super::protocol;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::unbounded;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use super::*;
+use crate::config::Config;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(full, content).unwrap();
+}
+
+/// A runtime over temporary directories, which live as long as it does.
+struct Project {
+    runtime: Arc<Runtime>,
+    root: PathBuf,
+    _dirs: (TempDir, TempDir),
+}
+
+impl Project {
+    fn open(dir: TempDir, subdirectory: &str, lsp: bool) -> Project {
+        let history = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = Config {
+            project_path: root.join(subdirectory),
+            workers: 2,
+            history_dir: Some(history.path().join("history")),
+            refresh_interval: Some(Duration::ZERO),
+            lsp,
+            ..Config::default()
+        };
+        Project {
+            runtime: Arc::new(Runtime::new(&config).unwrap()),
+            root,
+            _dirs: (dir, history),
+        }
+    }
+
+    /// A two-package Go module.
+    fn sample() -> Project {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, "go.mod", "module example.com/app\n\ngo 1.23\n");
+        write_file(root, "main.go", "package main\n\nimport \"example.com/app/store\"\n\nfunc main() { store.Save(\"x\") }\n");
+        write_file(root, "store/store.go", "package store\n\n// Save persists a record to the database.\nfunc Save(record string) error { return nil }\n");
+        Project::open(dir, "", false)
+    }
+
+    fn call(&self, tool: &str, arguments: Value) -> (String, bool) {
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments must be an object");
+        };
+        let result = self.runtime.call_tool(tool, &arguments);
+        (result.text, result.is_error)
+    }
+
+    fn ok(&self, tool: &str, arguments: Value) -> String {
+        let (text, is_error) = self.call(tool, arguments);
+        assert!(!is_error, "{tool}: {text}");
+        text
+    }
+
+    fn fails(&self, tool: &str, arguments: Value) -> String {
+        let (text, is_error) = self.call(tool, arguments);
+        assert!(is_error, "{tool} succeeded: {text}");
+        text
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        write_file(&self.root, rel, content);
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let closed = self.runtime.close();
+        if !thread::panicking() {
+            closed.expect("close");
+        }
+    }
+}
+
+fn contains_all(text: &str, wanted: &[&str]) {
+    for part in wanted {
+        assert!(text.contains(part), "missing {part:?} in:\n{text}");
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let identity = [
+        "-c",
+        "user.name=Dev",
+        "-c",
+        "user.email=dev@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    let output = Command::new("git")
+        .args(identity)
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("git is needed");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn tool_surface() {
+    let names = tool_names();
+    let distinct: std::collections::HashSet<_> = names.iter().collect();
+    assert_eq!(distinct.len(), 40);
+    assert_eq!(names[0], "get_repo_map");
+    assert_eq!(names[39], "get_harness_brief");
+    let listed: Vec<&str> = tools::listing().iter().map(|t| t.0).collect();
+    assert_eq!(listed.len(), 40);
+    assert!(listed.is_sorted());
+}
+
+#[test]
+fn queries_see_file_changes_without_reindexing() {
+    let project = Project::sample();
+    contains_all(
+        &project.ok("search_codebase", json!({"query": "Save"})),
+        &["store/store.go"],
+    );
+    project.write("store/cache.go", "package store\n\nfunc WarmCache() {}\n");
+    contains_all(
+        &project.ok("search_codebase", json!({"query": "WarmCache"})),
+        &["store/cache.go"],
+    );
+    std::fs::remove_file(project.root.join("store/cache.go")).unwrap();
+    let (text, _) = project.call("search_codebase", json!({"query": "WarmCache"}));
+    assert!(!text.contains("store/cache.go"), "{text}");
+}
+
+#[test]
+fn paths_outside_the_project_are_rejected() {
+    let project = Project::sample();
+    let outside = tempfile::tempdir().unwrap();
+    write_file(outside.path(), "secret.go", "package secret\n");
+    let outside = outside.path().join("secret.go");
+    for tool in [
+        "get_code_summary",
+        "analyze_code",
+        "detect_patterns",
+        "get_file_context",
+    ] {
+        for path in ["../escape.go", outside.to_str().unwrap()] {
+            project.fails(tool, json!({"file_path": path}));
+        }
+    }
+    project.fails("search_codebase", json!({"query": "x", "scope": "../"}));
+}
+
+#[test]
+fn session_flow() {
+    let project = Project::sample();
+    let created = project.ok("create_session", json!({}));
+    let id = created
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("Created session: "))
+        .unwrap()
+        .to_string();
+    project.ok(
+        "add_message",
+        json!({"session_id": id, "role": "user", "content": "working on Save"}),
+    );
+    project.fails(
+        "add_message",
+        json!({"session_id": id, "role": "robot", "content": "x"}),
+    );
+    contains_all(
+        &project.ok("get_conversation_history", json!({"session_id": id})),
+        &["working on Save"],
+    );
+    contains_all(
+        &project.ok("list_sessions", json!({})),
+        &[&id, "working on Save"],
+    );
+    project.fails("get_session", json!({"session_id": "missing"}));
+    contains_all(&project.ok("list_projects", json!({})), &["Sessions: 1"]);
+}
+
+#[test]
+fn task_context_and_related_files() {
+    let project = Project::sample();
+    let text = project.ok(
+        "get_task_context",
+        json!({"task": "persist records to the database", "max_tokens": 2000}),
+    );
+    contains_all(&text, &["## store/store.go", "func Save"]);
+    let text = project.ok("get_task_context", json!({"file_path": "main.go"}));
+    contains_all(&text, &["1. main.go", "store/store.go"]);
+    project.fails("get_task_context", json!({}));
+    let related = project.ok("get_related_files", json!({"file_path": "store/store.go"}));
+    contains_all(&related, &["Used by:", "main.go"]);
+}
+
+#[test]
+fn other_tools_respond() {
+    let project = Project::sample();
+    for (tool, arguments, want) in [
+        ("index_project", json!({}), "Files in index: 2"),
+        ("get_project_graph", json!({}), "store/store.go"),
+        (
+            "get_file_context",
+            json!({"file_path": "store/store.go"}),
+            "Used by",
+        ),
+        (
+            "semantic_search",
+            json!({"query": "database"}),
+            "store/store.go",
+        ),
+        (
+            "get_code_summary",
+            json!({"file_path": "store/store.go"}),
+            "Save",
+        ),
+        (
+            "analyze_code",
+            json!({"file_path": "main.go"}),
+            "Analysis for: main.go",
+        ),
+        ("get_token_stats", json!({}), "Indexed files: 2"),
+        (
+            "estimate_tokens",
+            json!({"text": "abcdefgh"}),
+            "Estimated tokens: 2",
+        ),
+        (
+            "optimize_context",
+            json!({"text": "word ".repeat(400), "max_tokens": 10}),
+            "truncated to fit",
+        ),
+        ("detect_monorepo", json!({}), "Single project"),
+        (
+            "get_harness_brief",
+            json!({"max_tokens": 1500}),
+            "Autonomous RepoQuiver Brief",
+        ),
+        (
+            "sync_after_edit",
+            json!({"files": "store/store.go", "summary": "verified save"}),
+            "Post-Edit Auto-Sync",
+        ),
+    ] {
+        contains_all(&project.ok(tool, arguments), &[want]);
+    }
+    project.fails("get_commits", json!({}));
+}
+
+#[test]
+fn panics_become_tool_errors() {
+    let result = guarded("boom", || panic!("unexpected {}", 7));
+    assert!(result.is_error);
+    assert_eq!(result.text, "internal error in boom: unexpected 7");
+}
+
+#[test]
+fn output_is_capped() {
+    let capped = cap_output("é".repeat(500), 100, "narrow it");
+    assert_eq!(
+        capped,
+        format!(
+            "{}\n\n[output truncated: showing 100 of 500 characters; narrow it]",
+            "é".repeat(100)
+        )
+    );
+    assert_eq!(cap_output("short".into(), 100, ""), "short");
+}
+
+#[test]
+fn secret_files_are_blocked() {
+    let project = Project::sample();
+    project.write(".env", "API_KEY=supersecretvalue1234567890\n");
+    project.write("server.key", "-----BEGIN PRIVATE KEY-----\nabc\n");
+    for file in [".env", "server.key"] {
+        project.fails("analyze_code", json!({"file_path": file}));
+        project.fails("get_code_summary", json!({"file_path": file}));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_to_secret_files_are_not_read() {
+    let project = Project::sample();
+    project.write(".env", "password = \"hunter2secret\"\n");
+    std::os::unix::fs::symlink(".env", project.root.join("conf.txt")).unwrap();
+    for tool in ["detect_patterns", "analyze_code", "get_code_summary"] {
+        let text = project.fails(tool, json!({"file_path": "conf.txt"}));
+        assert!(!text.contains("hunter2secret"), "{text}");
+    }
+}
+
+#[test]
+fn navigation_impact_and_search_tools() {
+    let project = Project::sample();
+    project.write(
+        "store/store_test.go",
+        "package store\n\nimport \"testing\"\n\nfunc TestSave(t *testing.T) { _ = Save(\"ok\") }\n",
+    );
+    project.write("web/service.ts", "export class UserService {\n  async fetchUser(id: string): Promise<string> {\n    return id;\n  }\n}\n");
+
+    let map = project.ok("get_repo_map", json!({"max_tokens": 2000}));
+    contains_all(&map, &["store/store.go", "func Save(record string) error"]);
+    let symbol = project.ok(
+        "find_symbol",
+        json!({"query": "UserService.fetchUser", "include_body": true}),
+    );
+    contains_all(&symbol, &["UserService.fetchUser", "return id;"]);
+    let references = project.ok(
+        "find_references",
+        json!({"symbol": "Save", "file_path": "store/store.go"}),
+    );
+    contains_all(&references, &["main.go", "Test usages"]);
+    let impact = project.ok(
+        "analyze_impact",
+        json!({"file_path": "store/store.go", "symbol": "Save"}),
+    );
+    contains_all(&impact, &["main.go", "store/store_test.go"]);
+    let found = project.ok(
+        "search_codebase",
+        json!({"query": r"func\s+Save\(", "regex": true, "language": "go", "exclude": "*_test.go"}),
+    );
+    assert!(
+        found.contains("store/store.go") && !found.contains("store_test.go"),
+        "{found}"
+    );
+    project.fails(
+        "search_codebase",
+        json!({"query": "[unclosed", "regex": true}),
+    );
+    let context = project.ok(
+        "get_task_context",
+        json!({"task": "Save record", "exclude_tests": true}),
+    );
+    assert!(!context.contains("store_test.go"), "{context}");
+}
+
+#[test]
+fn git_review_blame_and_hotspots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    git(&root, &["init", "-q", "-b", "main"]);
+    write_file(&root, "go.mod", "module example.com/app\n\ngo 1.23\n");
+    write_file(
+        &root,
+        "store/store.go",
+        "package store\n\nfunc Save(v string) error {\n\treturn nil\n}\n",
+    );
+    write_file(&root, "main.go", "package main\n\nimport \"example.com/app/store\"\n\nfunc main() { _ = store.Save(\"a\") }\n");
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "initial commit"]);
+    write_file(&root, "store/store.go", "package store\n\nfunc Save(v string) error {\n\tif v == \"\" {\n\t\treturn nil\n\t}\n\treturn nil\n}\n");
+    let project = Project::open(dir, "", false);
+
+    let review = project.ok("review_changes", json!({}));
+    contains_all(
+        &review,
+        &[
+            "store/store.go",
+            "Save",
+            "main.go",
+            "external callers: 1 reference(s)",
+        ],
+    );
+    let blame = project.ok(
+        "get_git_blame",
+        json!({"file_path": "main.go", "start_line": 1, "end_line": 5}),
+    );
+    contains_all(&blame, &["Dev", "initial commit"]);
+    let hotspots = project.ok("get_code_hotspots", json!({"days": 30, "limit": 5}));
+    contains_all(&hotspots, &["store/store.go"]);
+    let brief = project.ok("get_harness_brief", json!({"max_tokens": 2000}));
+    contains_all(&brief, &["Git branch: main"]);
+    let sync = project.ok(
+        "sync_after_edit",
+        json!({"summary": "git auto-detect sync"}),
+    );
+    contains_all(&sync, &["store/store.go"]);
+}
+
+/// The project is a subdirectory of the repository and the changed file has a
+/// non-ASCII name.
+#[test]
+fn changes_are_reported_in_a_subdirectory_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().to_path_buf();
+    git(&repo, &["init", "-q"]);
+    write_file(&repo, "app/go.mod", "module example.com/app\n\ngo 1.23\n");
+    write_file(&repo, "app/café.go", "package app\n");
+    write_file(&repo, "outside.go", "package outside\n");
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "add"]);
+    write_file(
+        &repo,
+        "app/café.go",
+        "package app\n\nimport \"crypto/tls\"\n\nvar TLS = &tls.Config{InsecureSkipVerify: true}\n",
+    );
+    write_file(&repo, "outside.go", "package outside\n\nvar Changed = 1\n");
+    let project = Project::open(dir, "app", false);
+
+    let review = project.ok("review_changes", json!({}));
+    assert!(
+        review.contains("café.go") && !review.contains("outside.go"),
+        "{review}"
+    );
+    let sync = project.ok("sync_after_edit", json!({"record_memory": false}));
+    assert!(sync.contains("Touched files (1): café.go"), "{sync}");
+    assert!(
+        !sync.contains("Heuristic alerts in touched files: 0"),
+        "{sync}"
+    );
+}
+
+#[test]
+fn project_info_agrees_with_monorepo_detection() {
+    let project = Project::sample();
+    project.write("package.json", "{}");
+    contains_all(
+        &project.ok("get_project_info", json!({"path": "."})),
+        &["Type: go"],
+    );
+    contains_all(&project.ok("detect_monorepo", json!({})), &["Type: go"]);
+}
+
+/// Drives the server as a client does: JSON-RPC messages over pipes.
+#[test]
+fn stdio_protocol() {
+    let project = Project::sample();
+    let (server_input, mut client_output) = std::io::pipe().unwrap();
+    let (client_input, server_output) = std::io::pipe().unwrap();
+    let (_stop_sender, stop) = unbounded::<()>();
+    let runtime = project.runtime.clone();
+    let server =
+        thread::spawn(move || serve(&runtime, BufReader::new(server_input), server_output, &stop));
+    let mut replies = BufReader::new(client_input).lines();
+    let mut request = |id: u64, method: &str, params: Value| -> Value {
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(client_output, "{message}").unwrap();
+        let reply: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], id, "{reply}");
+        reply["result"].clone()
+    };
+
+    let init = request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    assert!(init["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("get_task_context"));
+    assert_eq!(
+        request(2, "tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        40
+    );
+    let search = request(
+        3,
+        "tools/call",
+        json!({"name": "search_codebase", "arguments": {"query": "Save"}}),
+    );
+    contains_all(
+        search["content"][0]["text"].as_str().unwrap(),
+        &["store/store.go"],
+    );
+    let resources = request(4, "resources/list", json!({}));
+    assert_eq!(resources["resources"].as_array().unwrap().len(), 5);
+    let prompts = request(5, "prompts/list", json!({}));
+    assert_eq!(prompts["prompts"].as_array().unwrap().len(), 3);
+    let prompt = request(
+        6,
+        "prompts/get",
+        json!({"name": "safe-change-workflow", "arguments": {"file_path": "store/store.go", "symbol": "Save"}}),
+    );
+    assert_eq!(prompt["messages"].as_array().unwrap().len(), 1);
+    for (id, uri) in (7..).zip(RESOURCE_URIS) {
+        let read = request(id, "resources/read", json!({"uri": uri}));
+        assert_eq!(read["contents"][0]["uri"], uri, "{read}");
+    }
+
+    drop(client_output);
+    server.join().unwrap().unwrap();
+}
+
+/// End of input lets accepted calls finish; a stop request does not wait for
+/// the input to end.
+#[test]
+fn shutdown() {
+    let project = Project::sample();
+    let calls: String = (0..50).map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"index_project\"}}}}\n")).collect();
+    let (client_input, server_output) = std::io::pipe().unwrap();
+    let (_stop_sender, stop) = unbounded::<()>();
+    let counted = thread::spawn(move || BufReader::new(client_input).lines().count());
+    serve(
+        &project.runtime,
+        std::io::Cursor::new(calls),
+        server_output,
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(counted.join().unwrap(), 50);
+
+    let (server_input, client_output) = std::io::pipe().unwrap();
+    let (stop_sender, stop) = unbounded();
+    stop_sender.send(()).unwrap();
+    let asked = Instant::now();
+    serve(
+        &project.runtime,
+        BufReader::new(server_input),
+        std::io::sink(),
+        &stop,
+    )
+    .unwrap();
+    assert!(asked.elapsed() < Duration::from_secs(4));
+    drop(client_output);
+}
+
+/// `find_references` and `review_changes` with a real gopls behind them, while
+/// other tools keep answering.
+#[test]
+fn type_aware_references_end_to_end() {
+    if Command::new("gopls").arg("version").output().is_err() {
+        assert!(
+            std::env::var_os("REQUIRE_LANGUAGE_SERVERS").is_none(),
+            "gopls is needed"
+        );
+        return;
+    }
+    // gopls ignores directories whose name starts with a dot.
+    let dir = tempfile::Builder::new().prefix("rq").tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    write_file(&root, "go.mod", "module example.com/app\n\ngo 1.22\n");
+    write_file(
+        &root,
+        "a/a.go",
+        "package a\n\ntype A struct{}\n\nfunc (A) Close() {}\n",
+    );
+    write_file(
+        &root,
+        "b/b.go",
+        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n",
+    );
+    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.B{}.Close()\n}\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "add"]);
+    let project = Project::open(dir, "", true);
+
+    let text = project.ok("find_references", json!({"symbol": "A.Close"}));
+    contains_all(
+        &text,
+        &[
+            "Type-aware results from gopls.",
+            "main.go:9 ",
+            "Matched by name only",
+        ],
+    );
+    let text = project.ok("find_references", json!({"symbol": "Close"}));
+    contains_all(&text, &["-> A.Close", "-> B.Close"]);
+
+    project.write(
+        "a/a.go",
+        "package a\n\ntype A struct{}\n\nfunc (A) Close() {\n\tprintln()\n}\n",
+    );
+    let review = project.ok("review_changes", json!({}));
+    contains_all(
+        &review,
+        &[
+            "Type-aware results from gopls.",
+            "external callers: 1 reference(s) outside changed files",
+        ],
+    );
+
+    // The calls that can wait on a server do not hold up the rest.
+    let input = concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_references\",\"arguments\":{\"symbol\":\"A.Close\"}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"estimate_tokens\",\"arguments\":{\"text\":\"abc\"}}}\n",);
+    let (client_input, server_output) = std::io::pipe().unwrap();
+    let (_stop_sender, stop) = unbounded::<()>();
+    let replies = thread::spawn(move || {
+        BufReader::new(client_input)
+            .lines()
+            .map(|line| line.unwrap())
+            .collect::<Vec<_>>()
+    });
+    serve(
+        &project.runtime,
+        std::io::Cursor::new(input),
+        server_output,
+        &stop,
+    )
+    .unwrap();
+    let replies = replies.join().unwrap();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(
+        replies[0].contains("\"id\":2"),
+        "the quick call waited: {replies:?}"
+    );
+}
+
+#[test]
+fn the_core_tools_are_real_and_listed_alone() {
+    let all: Vec<&str> = tools::listing().iter().map(|t| t.0).collect();
+    assert!(tools::CORE_TOOLS.iter().all(|core| all.contains(core)));
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let names = |core_only| match protocol::receive(list.as_bytes(), core_only) {
+        protocol::Action::Send(replies) => replies[0].encode().matches(r#""inputSchema""#).count(),
+        _ => panic!("deferred"),
+    };
+    assert_eq!(names(false), 40);
+    assert_eq!(names(true), tools::CORE_TOOLS.len());
+}

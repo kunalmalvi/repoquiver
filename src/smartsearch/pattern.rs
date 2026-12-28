@@ -1,0 +1,551 @@
+//! Line-based security and quality findings. Every echoed source line goes
+//! through [`safe_snippet`], whatever it was reported for.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use super::lines::{
+    brace_delta, classify_comment_line, detect_deep_nesting, indentation, is_brace_function,
+    is_python_function, python_body_end, strip_strings_and_comment,
+};
+use super::re2;
+
+macro_rules! patterns {
+    ($($name:ident = $pattern:expr;)*) => {
+        $(static $name: LazyLock<Regex> = LazyLock::new(|| re2($pattern));)*
+    };
+}
+
+/// One selected column, possibly a function call or a placeholder.
+macro_rules! sql_column {
+    () => {
+        r#"(\*|\$\{[^}]*\}|\{[^}]*\}|%[sv]|[\w.\[\]"\x60]+(\([^)]*\))?(\s+AS\s+\w+)?)"#
+    };
+}
+
+patterns! {
+    ERROR_ASSIGNMENT = r"(?i)\b((?:err|error)\w*)\s*:?=(?:[^=>]|$)";
+    RESOURCE_OPEN = r"(?i)\b(os\.(Open|OpenFile|Create)|sql\.Open|net\.Dial|http\.Get)\s*\(";
+    ASSIGNMENT_VAR = r"(?i)([a-z_][a-z0-9_]*)\s*,\s*[a-z_][a-z0-9_]*\s*:?=\s*";
+    SECRET_PLACEHOLDER = r"(?i)(example|placeholder|changeme|dummy|sample|test[_-]?key|your[_-]|xxxx|0000000|1111111|<[^>]+>|\$\{)";
+    MAGIC_NUMBER = r"\b([0-9]{3,}|0x[0-9A-Fa-f]{3,})\b";
+    CONST_DECL = r"(?i)^\s*(const|final|static\s+final|readonly|let\s+[A-Z0-9_]+\s*=|[A-Z][A-Z0-9_]{2,}\s*[:=])";
+    EXCEPT_HEADER = r"^except\b[^:]*:\s*(#.*)?$";
+
+    // Requires the shape of a statement or condition, so that prose such as
+    // "failed to delete user" does not count as SQL.
+    SQL_STRUCTURE = concat!(
+        "(?i)(",
+        r"\bSELECT\s+(DISTINCT\s+)?", sql_column!(), r"(\s*,\s*", sql_column!(), r")*\s+FROM\b",
+        r#"|\bSELECT\s*["']\s*\+[^\n]*\bFROM\b"#,
+        r#"|\bINSERT\s+(OR\s+\w+\s+|IGNORE\s+)?INTO\s*[\w.\[\]]*\s*(\(|VALUES\b|SELECT\b|["'\x60]\s*\+|\$\{|\{|%[sv])"#,
+        r#"|\bUPDATE\b[^\n]{0,80}?\bSET\s+[\w.\[\]"\x60]+\s*="#,
+        r#"|\bDELETE\s+FROM\s*([\w.\[\]"\x60]+\s+WHERE\b|["'\x60]\s*\+|\$\{|\{|%[sv])"#,
+        r#"|(?-i:\bDELETE\s+FROM)\s+[\w.]+\s*["'\x60]\s*\+"#,
+        r#"|\b(WHERE|AND|OR)\s+[\w.\[\]"\x60]+\s*(=|!=|<>|<=|>=|\s+LIKE\s)\s*['?$%{:]"#,
+        r#"|\bWHERE\s+[\w.\[\]"\x60]+\s*(=|!=|<>|<=|>=|<|>|\s+LIKE\b|\s+IN\s*\()"#,
+        ")"
+    );
+    // A value spliced into a string.
+    SQL_DYNAMIC = concat!(
+        "(?i)(",
+        r#"["'\x60]\s*\+\s*[A-Za-z_$(]|[\w)\]]\s*\+\s*["'\x60]"#,
+        r#"|\$\{|\bf["'][^\n]*\{|Sprintf\s*\([^\n]*%[+#]?[svdqx]|\.format\s*\(|["']\s*%\s*[\w(]|["']\s*\.\s*\$"#,
+        ")"
+    );
+
+    HARDCODED_SECRET = concat!(
+        "(?i)(",
+        r#"(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"][^'"\s]{16,}['"]"#,
+        "|AKIA[0-9A-Z]{16}",
+        "|gh[pousr]_[A-Za-z0-9]{20,}",
+        "|xox[baprs]-[0-9A-Za-z-]{10,}",
+        "|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+        ")"
+    );
+    CREDENTIAL_NAME = r#"(?i)(api[_-]?key|secret|passw(or)?d|token|private[_-]?key)\w*['"]?\s*(:=|=>|[=:])\s*['"]"#;
+
+    SECRET_TOKEN = r"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)";
+    SECRET_QUOTED = r#"([=:]>?\s*)(['"])([^'"\s]{8,})(['"])"#;
+}
+
+/// A pattern matched against single lines.
+struct Rule {
+    name: &'static str,
+    regex: Regex,
+    severity: &'static str,
+    category: &'static str,
+    /// Also fires on comments, and then only on comments.
+    match_comments: bool,
+    /// Sees the line without comments and string literals.
+    match_stripped: bool,
+}
+
+static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
+    let rule = |name, pattern, severity, category| Rule {
+        name,
+        regex: re2(pattern),
+        severity,
+        category,
+        match_comments: false,
+        match_stripped: false,
+    };
+    vec![
+        Rule {
+            regex: HARDCODED_SECRET.clone(),
+            ..rule("HardcodedSecret", "", "warning", "security")
+        },
+        Rule {
+            match_comments: true,
+            ..rule("TODO", r"(?i)\b(todo|fixme|hack|xxx)\b", "info", "quality")
+        },
+        Rule {
+            match_stripped: true,
+            ..rule(
+                "ConsoleLog",
+                r"(?i)\b(console\.(log|debug|info|warn|error)|println|fmt\.Print[a-z]*)\b",
+                "suggestion",
+                "quality",
+            )
+        },
+        rule(
+            "EmptyCatch",
+            r"(?i)(catch\s*\([^)]*\)\s*\{\s*\}|except(\s+[A-Za-z0-9_.,\s]+)?\s*:\s*pass\b)",
+            "warning",
+            "quality",
+        ),
+        // Also needs SQL_DYNAMIC.
+        Rule {
+            regex: SQL_STRUCTURE.clone(),
+            ..rule("SQLInjection", "", "warning", "security")
+        },
+        rule(
+            "CommandInjection",
+            concat!(
+                "(?i)(",
+                r#"exec\.Command\s*\(\s*"(?:sh|bash|cmd)"\s*,\s*"(?:-c|/c)""#,
+                r"|os\.system\s*\([^)]*(\+|\{|%)",
+                r"|subprocess\.(?:run|Popen|call)\s*\([^)]*shell\s*=\s*True",
+                r"|child_process\.exec\s*\([^)]*(\+|\$\{)",
+                ")"
+            ),
+            "warning",
+            "security",
+        ),
+        rule(
+            "InsecureTLS",
+            r"(?i)(InsecureSkipVerify\s*:\s*true|rejectUnauthorized\s*:\s*false|verify\s*=\s*False)",
+            "warning",
+            "security",
+        ),
+        rule(
+            "WeakCrypto",
+            r#"(?i)(\b(?:md5|sha1)\.(?:New|Sum)\b|hashlib\.(?:md5|sha1)\b|createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\))"#,
+            "warning",
+            "security",
+        ),
+    ]
+});
+
+/// One finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternMatch {
+    pub pattern: &'static str,
+    pub line: usize,
+    /// The redacted source line, or a description for whole-block findings.
+    pub content: String,
+    /// "info", "suggestion", or "warning".
+    pub severity: &'static str,
+    pub category: &'static str,
+}
+
+/// Finds security, quality, style, and maintainability problems in a file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PatternDetector;
+
+impl PatternDetector {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Findings ordered by line, then pattern name.
+    pub fn analyze_file(&self, content: &str) -> Vec<PatternMatch> {
+        let normalized = content.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        let mut matches = Vec::new();
+        let mut in_block_comment = false;
+
+        for (index, &line) in lines.iter().enumerate() {
+            let number = index + 1;
+            let trimmed = line.trim();
+            let (comment_only, next_block) = classify_comment_line(trimmed, in_block_comment);
+            in_block_comment = next_block;
+            let stripped = strip_strings_and_comment(line);
+            let mut report = |pattern, severity, category, content| {
+                matches.push(PatternMatch {
+                    pattern,
+                    line: number,
+                    content,
+                    severity,
+                    category,
+                });
+            };
+
+            for rule in RULES.iter() {
+                if comment_only && !rule.match_comments {
+                    continue;
+                }
+                let target = if rule.match_comments && !comment_only {
+                    trailing_comment(line)
+                } else if rule.match_stripped {
+                    &stripped
+                } else {
+                    line
+                };
+                if !rule.regex.is_match(target)
+                    || rule.name == "HardcodedSecret" && SECRET_PLACEHOLDER.is_match(line)
+                    || rule.name == "SQLInjection" && !SQL_DYNAMIC.is_match(line)
+                {
+                    continue;
+                }
+                report(
+                    rule.name,
+                    rule.severity,
+                    rule.category,
+                    safe_snippet(trimmed),
+                );
+            }
+
+            if comment_only {
+                continue;
+            }
+            if EXCEPT_HEADER.is_match(trimmed) && only_pass_body(&lines, index) {
+                report("EmptyCatch", "warning", "quality", safe_snippet(trimmed));
+            }
+            if is_error_not_handled_nearby(&lines, index) {
+                report(
+                    "ErrorNotReturned",
+                    "warning",
+                    "quality",
+                    safe_snippet(trimmed),
+                );
+            }
+            if is_unclosed_resource(&lines, index) {
+                report(
+                    "UnclosedResource",
+                    "suggestion",
+                    "quality",
+                    safe_snippet(trimmed),
+                );
+            }
+            if has_suspicious_magic_number(trimmed, &stripped) {
+                report("MagicNumber", "suggestion", "style", safe_snippet(trimmed));
+            }
+            if line.len() > 200 {
+                let content = "Line exceeds 200 characters".to_string();
+                report("LongLine", "suggestion", "style", content);
+            }
+        }
+
+        for (line, length) in function_lengths(&lines) {
+            if length > 100 {
+                matches.push(PatternMatch {
+                    pattern: "LongFunction",
+                    line,
+                    content: format!("Function has {length} lines (>100), consider splitting"),
+                    severity: "suggestion",
+                    category: "maintainability",
+                });
+            }
+        }
+        for (line, depth) in detect_deep_nesting(&lines, 5) {
+            matches.push(PatternMatch {
+                pattern: "NestedCallbacks",
+                line,
+                content: format!(
+                    "Nesting depth reaches {depth} levels; consider extracting helper functions"
+                ),
+                severity: "suggestion",
+                category: "maintainability",
+            });
+        }
+
+        matches.sort_by_key(|m| (m.line, m.pattern));
+        matches
+    }
+
+    pub fn get_security_issues(&self, matches: &[PatternMatch]) -> Vec<PatternMatch> {
+        in_category(matches, "security")
+    }
+
+    pub fn get_quality_issues(&self, matches: &[PatternMatch]) -> Vec<PatternMatch> {
+        in_category(matches, "quality")
+    }
+}
+
+fn in_category(matches: &[PatternMatch], category: &str) -> Vec<PatternMatch> {
+    matches
+        .iter()
+        .filter(|m| m.category == category)
+        .cloned()
+        .collect()
+}
+
+fn has_suspicious_magic_number(trimmed: &str, stripped: &str) -> bool {
+    if CONST_DECL.is_match(trimmed)
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("case ")
+    {
+        return false;
+    }
+    // Hexadecimal constants do not parse and are skipped.
+    MAGIC_NUMBER.find_iter(stripped).any(|token| {
+        token
+            .as_str()
+            .parse::<i64>()
+            .is_ok_and(|value| !is_benign_number(value))
+    })
+}
+
+fn is_benign_number(value: i64) -> bool {
+    // HTTP status codes, calendar years, and well-known sizes and ports. The
+    // ranges also cover 256, 512, and 2048.
+    matches!(
+        value,
+        200..=599
+            | 1990..=2099
+            | 100
+            | 128
+            | 1000
+            | 1024
+            | 3000
+            | 3600
+            | 4096
+            | 5432
+            | 6379
+            | 8000
+            | 8080
+            | 8192
+            | 8443
+            | 9000
+            | 16384
+            | 32768
+            | 65535
+            | 65536
+            | 86400
+    )
+}
+
+/// The first line and length of every function body.
+fn function_lengths(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut lengths = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if is_python_function(trimmed) {
+            let end = python_body_end(lines, index);
+            lengths.push((index + 1, end - index));
+            index = end;
+            continue;
+        }
+        if !is_brace_function(trimmed) {
+            index += 1;
+            continue;
+        }
+
+        let mut depth = 0i64;
+        let mut seen_brace = false;
+        let mut end = index;
+        while end < lines.len() {
+            let (open, close) = brace_delta(lines[end]);
+            seen_brace |= open > 0;
+            depth += open as i64 - close as i64;
+            if seen_brace && depth <= 0 {
+                break;
+            }
+            // A declaration ending before any brace has no body to measure.
+            if !seen_brace && strip_strings_and_comment(lines[end]).trim().ends_with(';') {
+                break;
+            }
+            end += 1;
+        }
+        if !seen_brace {
+            index += 1;
+            continue;
+        }
+        let end = end.min(lines.len() - 1);
+        lengths.push((index + 1, end - index + 1));
+        index = end + 1;
+    }
+    lengths
+}
+
+fn is_error_not_handled_nearby(lines: &[&str], index: usize) -> bool {
+    let line = lines[index].trim();
+    let code = strip_strings_and_comment(line);
+    let Some(captures) = ERROR_ASSIGNMENT.captures(&code) else {
+        return false;
+    };
+    if line.starts_with("//")
+        || line.starts_with('#')
+        || line.starts_with("if ")
+        || line.starts_with("return ")
+        || line.contains("; err != nil")
+        || line.contains("; err == nil")
+    {
+        return false;
+    }
+    let name = &captures[1];
+    // The value may span lines (a closure, or a call taking one), so look for
+    // the handling after the whole statement.
+    let last = statement_end(lines, index);
+    if last > index && uses_name(lines[last], name) {
+        return false;
+    }
+    let end = (last + 6).min(lines.len());
+    !lines[last + 1..end]
+        .iter()
+        .any(|following| following.trim() == "return" || uses_name(following, name))
+}
+
+/// The line on which the brackets opened at `index` close.
+fn statement_end(lines: &[&str], index: usize) -> usize {
+    let mut depth = 0i64;
+    for (at, line) in lines.iter().enumerate().skip(index).take(200) {
+        for c in strip_strings_and_comment(line).chars() {
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth <= 0 {
+            return at;
+        }
+    }
+    index
+}
+
+/// Whether `line` reads the variable `name`, as opposed to only assigning it.
+fn uses_name(line: &str, name: &str) -> bool {
+    // f-string or template interpolation: {err}, ${err.message}, {err!r}.
+    if line
+        .split_once(&format!("{{{name}"))
+        .is_some_and(|(_, after)| after.starts_with(['}', '.', '!', ':']))
+    {
+        return true;
+    }
+    let code = strip_strings_and_comment(line);
+    let bytes = code.as_bytes();
+    let is_word = |byte: &u8| *byte == b'_' || byte.is_ascii_alphanumeric();
+    code.match_indices(name).any(|(start, _)| {
+        let end = start + name.len();
+        if start > 0 && is_word(&bytes[start - 1]) || bytes.get(end).is_some_and(is_word) {
+            return false;
+        }
+        let after = code[end..].trim();
+        !(after.starts_with(":=") || after.starts_with('=') && !after.starts_with("=="))
+    })
+}
+
+/// Whether the block opened at `index` holds just "pass".
+fn only_pass_body(lines: &[&str], index: usize) -> bool {
+    let next_code = |from: usize| {
+        (from..lines.len()).find(|&at| {
+            let trimmed = lines[at].trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+    };
+    let Some(body) = next_code(index + 1) else {
+        return false;
+    };
+    let statement = lines[body].split('#').next().unwrap_or_default().trim();
+    (statement == "pass" || statement == "...")
+        && next_code(body + 1)
+            .is_none_or(|after| indentation(lines[after]) <= indentation(lines[index]))
+}
+
+/// The comment at the end of a line of code, or "".
+fn trailing_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let c = bytes[index];
+        if let Some(open) = quote {
+            if c == b'\\' {
+                index += 1;
+            } else if c == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        let previous = index.checked_sub(1).map(|at| bytes[at]);
+        match c {
+            // A Rust lifetime, not a string.
+            b'\'' if matches!(previous, Some(b'<' | b'&')) => {}
+            b'"' | b'\'' | b'`' => quote = Some(c),
+            _ => {
+                let rest = &bytes[index..];
+                let spaced = matches!(previous, None | Some(b' ' | b'\t'));
+                if rest.starts_with(b"//")
+                    || rest.starts_with(b"/*")
+                    || spaced && (c == b'#' || rest.starts_with(b"-- "))
+                {
+                    // `index` is at an ASCII byte, so it is a boundary.
+                    return &line[index..];
+                }
+            }
+        }
+        index += 1;
+    }
+    ""
+}
+
+fn is_unclosed_resource(lines: &[&str], index: usize) -> bool {
+    let line = lines[index].trim();
+    if !RESOURCE_OPEN.is_match(line) || line.contains("defer ") {
+        return false;
+    }
+    let close = ASSIGNMENT_VAR
+        .captures(line)
+        .map(|captures| format!("{}.Close(", &captures[1]));
+    let end = (index + 12).min(lines.len());
+    !lines[index + 1..end].iter().any(|following| {
+        // Trimmed, so a line ending in "defer" does not count.
+        let following = following.trim();
+        close
+            .as_ref()
+            .is_some_and(|close| following.contains(close))
+            || following.contains("defer ") && following.contains(".Close(")
+    })
+}
+
+/// A source line as it may be echoed in a result.
+fn safe_snippet(line: &str) -> String {
+    if HARDCODED_SECRET.is_match(line) {
+        return redact_secret_line(line);
+    }
+    let redacted = SECRET_TOKEN.replace_all(line, "[REDACTED]");
+    if CREDENTIAL_NAME.is_match(line) {
+        return redact_quoted(&redacted);
+    }
+    redacted.into_owned()
+}
+
+/// Masks literal credential values; when none can be isolated, the whole line.
+fn redact_secret_line(line: &str) -> String {
+    let redacted = redact_quoted(&SECRET_TOKEN.replace_all(line, "[REDACTED]"));
+    if redacted == line {
+        return "[REDACTED secret value]".to_string();
+    }
+    redacted
+}
+
+fn redact_quoted(line: &str) -> String {
+    SECRET_QUOTED
+        .replace_all(line, "${1}${2}[REDACTED]${4}")
+        .into_owned()
+}

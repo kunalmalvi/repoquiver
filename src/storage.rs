@@ -1,0 +1,681 @@
+//! Persists the index between runs.
+//!
+//! The index is one file, `.repoquiver/index.bin`: a magic number, a format
+//! version, an HMAC-SHA256 tag, then the file snapshots as independently
+//! gzipped JSON chunks, so that all cores can read and write it. It is
+//! replaced atomically, and `index.lock` stays locked while the storage is
+//! open so that only one server writes it. The Badger `index/` directory of
+//! earlier versions is left alone.
+//!
+//! The index holds file contents that are served in place of the files, and a
+//! repository can commit a `.repoquiver` directory. So the tag is made with a
+//! random key of this user, stored outside the project next to the project
+//! history, and a file without a matching tag is indexed again.
+
+use std::fs::{self, File, TryLockError};
+use std::io::{self, BufWriter, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{anyhow, bail, Result};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+
+use crate::datadir;
+use crate::datadir::files::{
+    create_private, io_message, path_error, rename_with_retry, write_atomic,
+};
+use crate::model::FileSnapshot;
+use crate::{project, util};
+
+const INDEX_FILE: &str = "index.bin";
+const TEMP_FILE: &str = "index.bin.tmp";
+pub(crate) const LOCK_FILE: &str = "index.lock";
+
+const MAGIC: &[u8; 4] = b"RQIX";
+/// Raise this when the stored layout changes; older files are then ignored and
+/// the project is indexed again.
+const FORMAT_VERSION: u32 = 3;
+/// The magic number, the version, and the tag.
+const HEADER_BYTES: usize = 8 + TAG_BYTES;
+const TAG_BYTES: usize = 32;
+
+const KEY_FILE: &str = "index.key";
+const KEY_LOCK_FILE: &str = "index.key.lock";
+const KEY_BYTES: usize = 32;
+
+/// Caps the index file as stored.
+const MAX_INDEX_BYTES: u64 = 1 << 30;
+/// Caps the index once decompressed, however small the file is.
+const MAX_DECODED_BYTES: u64 = 2 << 30;
+/// Caps one decompressed chunk, which bounds the memory of a parallel read.
+const MAX_CHUNK_BYTES: u64 = 256 << 20;
+/// How much file content goes into one chunk.
+const CHUNK_CONTENT_BYTES: usize = 4 << 20;
+
+pub trait Storage: Send + Sync {
+    /// Replaces everything stored with these files.
+    fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()>;
+    fn load(&self) -> Result<Vec<FileSnapshot>>;
+    /// Whether saved files survive a restart.
+    fn persistent(&self) -> bool;
+}
+
+/// Used when the on-disk index is unavailable, and in tests.
+#[derive(Default)]
+pub struct MemoryStorage {
+    files: Mutex<Vec<Arc<FileSnapshot>>>,
+}
+
+impl Storage for MemoryStorage {
+    fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()> {
+        *self.files.lock().unwrap_or_else(|e| e.into_inner()) = files.to_vec();
+        Ok(())
+    }
+
+    fn load(&self) -> Result<Vec<FileSnapshot>> {
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(files.iter().map(|f| (**f).clone()).collect())
+    }
+
+    fn persistent(&self) -> bool {
+        false
+    }
+}
+
+/// The on-disk index of one project. Dropping it releases the lock.
+pub struct DiskStorage {
+    project: PathBuf,
+    dir: PathBuf,
+    signer: Signer,
+    writing: Mutex<()>,
+    lock: File,
+}
+
+impl Drop for DiskStorage {
+    fn drop(&mut self) {
+        // As for `datadir::LockGuard`: release now, not when the last copy of
+        // the handle goes away.
+        let _ = self.lock.unlock();
+    }
+}
+
+impl DiskStorage {
+    /// Fails when the signing key cannot be stored in `history_dir` (by
+    /// default the user configuration directory), when the data directory is
+    /// unusable, or when another server holds the index.
+    pub fn open(project: &Path, history_dir: Option<&Path>) -> Result<Self> {
+        let signer = Signer::new(project, history_dir)
+            .map_err(|error| anyhow!("cannot protect the index file: {error}"))?;
+        let dir = datadir::ensure(project, &[])
+            .map_err(|error| anyhow!("failed to create storage dir: {error}"))?;
+        let lock_path = dir.join(LOCK_FILE);
+        let lock = datadir::open_lock_file(&lock_path).map_err(|error| {
+            anyhow!(
+                "failed to open index database: {}",
+                path_error("open", &lock_path, &error)
+            )
+        })?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => bail!(
+                "failed to open index database: Cannot acquire lock on \"{}\".  Another process \
+                 is using this index. err: resource temporarily unavailable",
+                lock_path.display()
+            ),
+            Err(TryLockError::Error(error)) => bail!(
+                "failed to open index database: Cannot acquire lock on \"{}\". err: {}",
+                lock_path.display(),
+                io_message(&error)
+            ),
+        }
+        // Left behind if a server died while saving.
+        let _ = fs::remove_file(dir.join(TEMP_FILE));
+        Ok(Self {
+            project: project.to_path_buf(),
+            dir,
+            signer,
+            writing: Mutex::new(()),
+            lock,
+        })
+    }
+
+    fn write_temp(&self, temp: &Path, files: &[&FileSnapshot]) -> Result<()> {
+        let body = encode(files)?;
+
+        let mut header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes()].concat();
+        let tag = self.signer.tag(&header, &body);
+        header.extend(tag);
+        let mut file = create_private(temp)?;
+        file.write_all(&header)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Storage for DiskStorage {
+    fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()> {
+        let mut sorted: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let _guard = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = self.dir.join(TEMP_FILE);
+        let _ = fs::remove_file(&temp);
+        let saved = self.write_temp(&temp, &sorted).and_then(|()| {
+            rename_with_retry(&temp, &self.dir.join(INDEX_FILE)).map_err(Into::into)
+        });
+        if saved.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        saved.map_err(|error| anyhow!("failed to write graph data: {error}"))
+    }
+
+    /// Nothing saved yet is an empty list. A damaged file, one this user did
+    /// not write, or one in another format, is an error the caller can log
+    /// before indexing again.
+    fn load(&self) -> Result<Vec<FileSnapshot>> {
+        let path = self.dir.join(INDEX_FILE);
+        let data = match util::read_within(&self.project, &path, MAX_INDEX_BYTES) {
+            Ok(data) => data,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(path_error("open", &path, &error)),
+        };
+        let Some((header, body)) = data.split_first_chunk::<HEADER_BYTES>() else {
+            bail!("failed to load graph data: {} is truncated", path.display());
+        };
+        let (signed, tag) = header.split_at(HEADER_BYTES - TAG_BYTES);
+        let (magic, version) = signed.split_at(MAGIC.len());
+        if magic != MAGIC {
+            bail!(
+                "failed to load graph data: {} is not an index file",
+                path.display()
+            );
+        }
+        if version != FORMAT_VERSION.to_le_bytes() {
+            let version = u32::from_le_bytes(version.try_into()?);
+            bail!("unsupported graph snapshot version {version}");
+        }
+        // Checked before anything in the body is interpreted.
+        if !same(&self.signer.tag(signed, body), tag) {
+            bail!(
+                "failed to load graph data: {} is damaged or was not written by this user",
+                path.display()
+            );
+        }
+        decode(body, MAX_DECODED_BYTES)
+    }
+
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+/// Consecutive files holding about `CHUNK_CONTENT_BYTES` of content each.
+fn chunks<'a>(mut files: &'a [&'a FileSnapshot]) -> Vec<&'a [&'a FileSnapshot]> {
+    let mut chunks = Vec::new();
+    while !files.is_empty() {
+        let mut bytes = 0;
+        let end = files
+            .iter()
+            .position(|file| {
+                bytes += file.content.len();
+                bytes >= CHUNK_CONTENT_BYTES
+            })
+            .map_or(files.len(), |last| last + 1);
+        let (chunk, rest) = files.split_at(end);
+        chunks.push(chunk);
+        files = rest;
+    }
+    chunks
+}
+
+/// The body of an index file: the number of chunks, the length of each, then
+/// the chunks.
+fn encode(files: &[&FileSnapshot]) -> Result<Vec<u8>> {
+    let compressed = chunks(files)
+        .into_par_iter()
+        .map(|chunk| {
+            let mut out = BufWriter::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            serde_json::to_writer(&mut out, chunk)?;
+            Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
+        })
+        .collect::<Result<Vec<Vec<u8>>>>()?;
+    Ok(frame(&compressed))
+}
+
+fn frame(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let length = |n: usize| (n as u64).to_le_bytes();
+    let mut body = length(chunks.len()).to_vec();
+    for chunk in chunks {
+        body.extend(length(chunk.len()));
+    }
+    for chunk in chunks {
+        body.extend_from_slice(chunk);
+    }
+    body
+}
+
+/// The chunks of a body, or `None` when its lengths do not add up.
+fn unframe(body: &[u8]) -> Option<Vec<&[u8]>> {
+    let (count, mut rest) = body.split_first_chunk::<8>()?;
+    let count = usize::try_from(u64::from_le_bytes(*count)).ok()?;
+    let table = count.checked_mul(8)?;
+    let (lengths, mut data) = rest.split_at_checked(table)?;
+    rest = lengths;
+    let mut chunks = Vec::with_capacity(count);
+    while let Some((length, tail)) = rest.split_first_chunk::<8>() {
+        let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+        let (chunk, after) = data.split_at_checked(length)?;
+        chunks.push(chunk);
+        (rest, data) = (tail, after);
+    }
+    data.is_empty().then_some(chunks)
+}
+
+/// The files in a body of at most `limit` decompressed bytes.
+fn decode(body: &[u8], limit: u64) -> Result<Vec<FileSnapshot>> {
+    let Some(chunks) = unframe(body) else {
+        bail!("failed to decompress graph entry: the chunk table is damaged");
+    };
+    let total = AtomicU64::new(0);
+    let decoded = chunks
+        .into_par_iter()
+        .map(|chunk| {
+            let cap = limit.min(MAX_CHUNK_BYTES);
+            let mut json = Vec::new();
+            GzDecoder::new(chunk)
+                .take(cap + 1)
+                .read_to_end(&mut json)
+                .map_err(|error| anyhow!("failed to decompress graph entry: {error}"))?;
+            let length = json.len() as u64;
+            if length > cap || total.fetch_add(length, Ordering::Relaxed) + length > limit {
+                bail!("failed to decompress graph entry: larger than {limit} bytes");
+            }
+            serde_json::from_slice::<Vec<FileSnapshot>>(&json)
+                .map_err(|error| anyhow!("failed to decode graph entry: {error}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut files: Vec<FileSnapshot> = decoded.into_iter().flatten().collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// Tags an index with the user's key, for one project.
+struct Signer {
+    key: [u8; KEY_BYTES],
+    /// With links resolved, so that the index of one project is not accepted in
+    /// another.
+    project: PathBuf,
+}
+
+impl Signer {
+    fn new(project: &Path, history_dir: Option<&Path>) -> Result<Self> {
+        let dir = match history_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => project::default_dir()?,
+        };
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&dir)
+            .map_err(|error| path_error("mkdir", &dir, &error))?;
+        let resolve =
+            |path: &Path| fs::canonicalize(path).map_err(|error| path_error("lstat", path, &error));
+        let (dir, project) = (resolve(&dir)?, resolve(project)?);
+        // A key the repository can supply protects nothing.
+        if dir.starts_with(&project) {
+            bail!("the key directory {} is inside the project", dir.display());
+        }
+        let key = user_key(&dir)?;
+        Ok(Self { key, project })
+    }
+
+    fn tag(&self, header: &[u8], body: &[u8]) -> [u8; TAG_BYTES] {
+        let project = self.project.as_os_str().as_encoded_bytes();
+        let length = (project.len() as u64).to_le_bytes();
+        hmac_sha256(&self.key, &[header, &length, project, body])
+    }
+}
+
+/// The key stored in `dir`, created on first use.
+fn user_key(dir: &Path) -> Result<[u8; KEY_BYTES]> {
+    let path = dir.join(KEY_FILE);
+    let stored = || {
+        let data = util::read_regular(&path, KEY_BYTES as u64).ok()?;
+        <[u8; KEY_BYTES]>::try_from(data).ok()
+    };
+    if let Some(key) = stored() {
+        return Ok(key);
+    }
+    let _lock = datadir::lock(&dir.join(KEY_LOCK_FILE))?;
+    // Another process may have just made it.
+    if let Some(key) = stored() {
+        return Ok(key);
+    }
+    let mut key = [0; KEY_BYTES];
+    fill_random(&mut key).map_err(|error| anyhow!("cannot make a key: {error}"))?;
+    write_atomic(&path, ".index-key-", &key)?;
+    Ok(key)
+}
+
+/// Fills `buffer` from the operating system's random number generator.
+#[cfg(not(windows))]
+fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    File::open("/dev/urandom")?.read_exact(buffer)
+}
+
+#[cfg(windows)]
+fn fill_random(buffer: &mut [u8]) -> io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            length: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    const USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let length = u32::try_from(buffer.len()).map_err(io::Error::other)?;
+    // SAFETY: the pointer and length describe `buffer`.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            length,
+            USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!("BCryptGenRandom: {status:#x}")));
+    }
+    Ok(())
+}
+
+/// HMAC-SHA256 (RFC 2104) of the concatenated `parts`.
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; TAG_BYTES] {
+    const BLOCK: usize = 64;
+    let mut block = [0; BLOCK];
+    if key.len() > BLOCK {
+        block[..TAG_BYTES].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(block.map(|b| b ^ 0x36));
+    for part in parts {
+        inner.update(part);
+    }
+    let mut outer = Sha256::new();
+    outer.update(block.map(|b| b ^ 0x5c));
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// Compares tags in time that does not depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |all, (x, y)| all | (x ^ y)) == 0
+}
+
+/// Opens the project's on-disk index. When that is not possible (most often
+/// because another server holds its lock) it returns memory storage together
+/// with the reason.
+pub fn open(project: &Path, history_dir: Option<&Path>) -> (Box<dyn Storage>, Option<String>) {
+    match DiskStorage::open(project, history_dir) {
+        Ok(storage) => (Box::new(storage), None),
+        Err(error) => (Box::new(MemoryStorage::default()), Some(error.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(path: &str, content: &str) -> Arc<FileSnapshot> {
+        Arc::new(FileSnapshot {
+            path: path.to_string(),
+            language: "go".to_string(),
+            content: content.to_string(),
+            relationships_resolved: true,
+            mod_time: 1_700_000_000_123_456_789,
+            non_code: vec![0, 4],
+            ..FileSnapshot::default()
+        })
+    }
+
+    fn disk(project: &Path, keys: &Path) -> DiskStorage {
+        DiskStorage::open(project, Some(keys)).unwrap()
+    }
+
+    fn temp() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn saving_replaces_what_was_stored() {
+        let (project, keys) = (temp(), temp());
+        {
+            let store = disk(project.path(), keys.path());
+            assert!(store.persistent());
+            assert!(store.load().unwrap().is_empty());
+            store
+                .save(&[snapshot("b.go", "package b"), snapshot("a.go", "package a")])
+                .unwrap();
+            assert_eq!(store.load().unwrap()[0].path, "a.go");
+            store.save(&[snapshot("c.go", "package c <é>")]).unwrap();
+        }
+        let reopened = disk(project.path(), keys.path());
+        let files = reopened.load().unwrap();
+        assert_eq!(files, vec![(*snapshot("c.go", "package c <é>")).clone()]);
+        let dir = project.path().join(".repoquiver");
+        assert!(!dir.join(TEMP_FILE).exists());
+        assert!(
+            !dir.join("index").exists(),
+            "the Badger directory is not ours"
+        );
+    }
+
+    #[test]
+    fn open_falls_back_to_memory_when_locked() {
+        let (project, keys) = (temp(), temp());
+        let open = |project: &Path| super::open(project, Some(keys.path()));
+        let (holder, reason) = open(project.path());
+        assert!(holder.persistent() && reason.is_none(), "{reason:?}");
+
+        let (second, reason) = open(project.path());
+        assert!(!second.persistent());
+        let reason = reason.unwrap();
+        assert!(
+            reason.starts_with("failed to open index database: Cannot acquire lock on \"")
+                && reason.ends_with(
+                    "index.lock\".  Another process is using this index. err: resource \
+                     temporarily unavailable"
+                ),
+            "{reason}"
+        );
+        second.save(&[snapshot("a.go", "x")]).unwrap();
+        assert_eq!(second.load().unwrap().len(), 1);
+
+        drop(holder);
+        assert!(open(project.path()).0.persistent());
+    }
+
+    #[test]
+    fn damaged_files_are_reported_and_then_overwritten() {
+        let (project, keys) = (temp(), temp());
+        let store = disk(project.path(), keys.path());
+        store
+            .save(&[snapshot("a.go", &"package a\n".repeat(100))])
+            .unwrap();
+        let path = project.path().join(".repoquiver").join(INDEX_FILE);
+        let good = fs::read(&path).unwrap();
+
+        let mut other_version = good.clone();
+        other_version[4] = 99;
+        let mut flipped = good.clone();
+        flipped[good.len() / 2] ^= 0xff;
+        let damaged = [
+            Vec::new(),
+            good[..3].to_vec(),
+            good[..8].to_vec(),
+            good[..HEADER_BYTES].to_vec(),
+            good[..good.len() / 2].to_vec(),
+            good[..good.len() - 1].to_vec(),
+            b"not an index file at all".to_vec(),
+            flipped,
+            other_version,
+        ];
+        for data in damaged {
+            fs::write(&path, &data).unwrap();
+            assert!(store.load().is_err(), "accepted {} bytes", data.len());
+        }
+        store.save(&[snapshot("b.go", "package b")]).unwrap();
+        assert_eq!(store.load().unwrap()[0].path, "b.go");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_data_directory_outside_the_project_degrades() {
+        let (project, keys) = (temp(), temp());
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join(".repoquiver")).unwrap();
+        let (store, reason) = open(project.path(), Some(keys.path()));
+        assert!(!store.persistent());
+        let reason = reason.unwrap();
+        assert!(
+            reason.starts_with("failed to create storage dir: refusing to use "),
+            "{reason}"
+        );
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    /// An index in the right format, tagged with something other than our key.
+    fn forged(tag: [u8; TAG_BYTES], files: &[Arc<FileSnapshot>]) -> Vec<u8> {
+        let files: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        let header = [MAGIC.as_slice(), &FORMAT_VERSION.to_le_bytes(), &tag].concat();
+        [header, encode(&files).unwrap()].concat()
+    }
+
+    #[test]
+    fn only_an_index_written_by_this_user_for_this_project_is_loaded() {
+        let (project, keys) = (temp(), temp());
+        let store = disk(project.path(), keys.path());
+        let files = [snapshot("a.go", "not what the file says")];
+        let path = project.path().join(".repoquiver").join(INDEX_FILE);
+        let refused = |data: &[u8]| {
+            fs::write(&path, data).unwrap();
+            let error = store.load().unwrap_err().to_string();
+            assert!(error.contains("not written by this user"), "{error}");
+        };
+
+        refused(&forged([0; TAG_BYTES], &files));
+        // Written with another user's key.
+        let (elsewhere, other_keys) = (temp(), temp());
+        let other = disk(elsewhere.path(), other_keys.path());
+        other.save(&files).unwrap();
+        refused(&fs::read(elsewhere.path().join(".repoquiver").join(INDEX_FILE)).unwrap());
+        // Written by this user, but for another project.
+        let second = temp();
+        disk(second.path(), keys.path()).save(&files).unwrap();
+        refused(&fs::read(second.path().join(".repoquiver").join(INDEX_FILE)).unwrap());
+
+        store.save(&files).unwrap();
+        assert_eq!(store.load().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_key_is_private_stable_and_outside_the_project() {
+        let (project, keys) = (temp(), temp());
+        drop(disk(project.path(), keys.path()));
+        let path = keys.path().join(KEY_FILE);
+        let key = fs::read(&path).unwrap();
+        assert_eq!(key.len(), KEY_BYTES);
+        drop(disk(project.path(), keys.path()));
+        assert_eq!(fs::read(&path).unwrap(), key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let inside = project.path().join("keys");
+        let (store, reason) = open(project.path(), Some(&inside));
+        assert!(!store.persistent());
+        assert!(reason.unwrap().contains("is inside the project"));
+
+        // Not a directory, so no key can be stored there.
+        let (store, reason) = open(project.path(), Some(&path));
+        assert!(!store.persistent());
+        let reason = reason.unwrap();
+        assert!(
+            reason.starts_with("cannot protect the index file: "),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn decompression_is_capped() {
+        let mut chunk = GzEncoder::new(Vec::new(), Compression::best());
+        chunk.write_all(b"[").unwrap();
+        chunk.write_all(&vec![b' '; 1 << 20]).unwrap();
+        chunk.write_all(b"]").unwrap();
+        let chunk = chunk.finish().unwrap();
+        assert!(chunk.len() < 4096);
+        let body = frame(std::slice::from_ref(&chunk));
+        assert!(decode(&body, 2 << 20).unwrap().is_empty());
+        let error = decode(&body, 1 << 16).unwrap_err().to_string();
+        assert!(error.ends_with("larger than 65536 bytes"), "{error}");
+        // The limit holds for all chunks together.
+        let two = frame(&[chunk.clone(), chunk]);
+        let error = decode(&two, 3 << 19).unwrap_err().to_string();
+        assert!(error.contains("larger than"), "{error}");
+    }
+
+    #[test]
+    fn many_chunks_round_trip_and_a_damaged_table_is_refused() {
+        let files: Vec<Arc<FileSnapshot>> = (0..20)
+            .map(|i| snapshot(&format!("f{i:02}.go"), &"x".repeat(1 << 20)))
+            .collect();
+        let refs: Vec<&FileSnapshot> = files.iter().map(Arc::as_ref).collect();
+        assert_eq!(chunks(&refs).len(), 5);
+        let body = encode(&refs).unwrap();
+        let decoded = decode(&body, MAX_DECODED_BYTES).unwrap();
+        assert!(decoded.iter().eq(refs.iter().copied()));
+        for damaged in [
+            &body[..4],
+            &body[..body.len() - 1],
+            &[u64::MAX.to_le_bytes().as_slice(), &body[8..]].concat(),
+            &[body.as_slice(), b"extra"].concat(),
+        ] {
+            assert!(decode(damaged, MAX_DECODED_BYTES).is_err());
+        }
+    }
+
+    #[test]
+    fn hmac_matches_the_rfc_4231_vectors() {
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(hmac_sha256(&[0x0b; 20], &[b"Hi ", b"There"])),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex(hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"])),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hex(hmac_sha256(
+                &[0xaa; 131],
+                &[b"Test Using Larger Than Block-Size Key - Hash Key First"]
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+}

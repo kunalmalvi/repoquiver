@@ -1,58 +1,48 @@
 # Makefile for RepoQuiver
 
-BINARY  := repoquiver
-PKG     := ./cmd/repoquiver
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS := -s -w -X main.version=$(VERSION)
-# Embed only the grammars RepoQuiver uses, for a smaller binary.
-TAGS    := grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust
+.PHONY: all build test lint fmt check install notices clean windows macos linux
 
-.PHONY: all build test race vet check web-test web-build clean install windows macos linux
-
+# Each needs a toolchain for that system; see BUILD.md.
 all: windows macos linux
 
-## build: build for the current platform
+## build: release build for this machine (target/release/repoquiver)
 build:
-	go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o $(BINARY) $(PKG)
+	cargo build --release --locked
 
-## test: run all Go tests
+## test: run all tests
 test:
-	go test ./...
+	cargo test --locked
 
-## race: run all Go tests with the race detector
-race:
-	go test -race ./...
+## lint: clippy with warnings as errors
+lint:
+	cargo clippy --all-targets --locked -- -D warnings
 
-## vet: run go vet
-vet:
-	go vet ./...
+## fmt: format the code
+fmt:
+	cargo fmt --all
 
-## check: everything Go CI runs
-check: vet test race
+## check: format check, lints and tests, as CI runs them
+check:
+	cargo fmt --all --check
+	$(MAKE) lint test
 
-## web-test: typecheck and run workbench unit tests
-web-test:
-	bun run lint && bun run test
-
-## web-build: build the interactive web workbench bundle
-web-build:
-	bun run build
-
-## install: install into $GOBIN (or $GOPATH/bin)
+## install: install into Cargo's bin directory
 install:
-	go install -tags "$(TAGS)" -ldflags="$(LDFLAGS)" $(PKG)
+	cargo install --path . --locked --force
+
+## notices: regenerate THIRD_PARTY_NOTICES.md
+notices:
+	python3 scripts/third-party-notices.py
 
 windows:
-	GOOS=windows GOARCH=amd64 go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$(VERSION)-windows-amd64.exe $(PKG)
-	GOOS=windows GOARCH=arm64 go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$(VERSION)-windows-arm64.exe $(PKG)
+	TARGETS="x86_64-pc-windows-msvc aarch64-pc-windows-msvc" ./build.sh
 
 macos:
-	GOOS=darwin GOARCH=amd64 go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$(VERSION)-darwin-amd64 $(PKG)
-	GOOS=darwin GOARCH=arm64 go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$(VERSION)-darwin-arm64 $(PKG)
+	TARGETS="x86_64-apple-darwin aarch64-apple-darwin" ./build.sh
 
 linux:
-	GOOS=linux GOARCH=amd64 go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$(VERSION)-linux-amd64 $(PKG)
-	GOOS=linux GOARCH=arm64 go build -tags "$(TAGS)" -ldflags="$(LDFLAGS)" -o dist/$(BINARY)-$(VERSION)-linux-arm64 $(PKG)
+	TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl" ./build.sh
 
 clean:
-	rm -rf dist/ $(BINARY) $(BINARY).exe
+	cargo clean
+	rm -rf dist/

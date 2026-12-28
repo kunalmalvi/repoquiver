@@ -4,6 +4,37 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-28
+
+RepoQuiver is rewritten in Rust. Tool names, resources, prompts and CLI commands are unchanged. See [docs/upgrading.md](docs/upgrading.md).
+
+### Breaking
+- `go install` cannot install 2.x. Use a release binary, `cargo install --git`, or the installer scripts. Building from source needs Rust 1.91 or newer and a C compiler.
+- The index is now one file, `.repoquiver/index.bin`. Projects are indexed once more; `.repoquiver/index/` can be deleted.
+- Removed the web workbench (`server.ts`, the React UI, Bun/npm) and `REPOQUIVER_BIN`.
+- Removed the HTTP transport. `init --transport http` is rejected.
+
+### Security
+- A project could run commands when opened, through a directory Git treats as a repository or through the repository's Git configuration. **This affects every 1.x release; upgrade.**
+- Committed links to devices, and a `tsconfig.json` that extends itself, could hang the server or exhaust its memory. This also affects 1.x.
+- The stored index is authenticated with a per-user key, so a committed `.repoquiver` directory cannot replace file contents in tool results.
+
+### Added
+- `--tools core` (`REPOQUIVER_TOOLS=core`, `init --tools core`) offers agents ten tools instead of 40.
+- Type-aware references for C and C++ (clangd), Java (jdtls) and Kotlin (kotlin-language-server). Java and Kotlin servers see only a copy of the source files, so build tools and annotation processors never run.
+- Dependency links for C#, PHP and Swift.
+
+### Performance
+- The index is read and written on all cores, and searches no longer rebuild name variants on every query. Restarting with an index on disk, symbol search and context packing are several times faster. The first index of a C, C++ or Java project is slower than in 1.x.
+
+### Changed
+- `find_references`, `analyze_impact` and `review_changes` no longer hold up other tools while a language server loads.
+- `review_changes` uses language servers when they are enabled.
+- Git filters configured only in the repository are not run, and bare repositories have no Git tools.
+- All languages except SQL are parsed from tree-sitter syntax trees, including Go and Java, C, C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf and GraphQL. Symbols and references in these languages differ from 1.x.
+- Kotlin and Ruby dependencies are inferred from the names a file uses.
+- Linux release binaries are statically linked against musl; Windows binaries do not need the Visual C++ redistributable.
+
 ## [1.8.2] - 2026-12-27
 
 Version 1.8.1 was not published; its fixes are included here.
@@ -85,7 +116,7 @@ Version 1.8.1 was not published; its fixes are included here.
   - Symlink realpath escape validation (`fs.realpathSync`) in TypeScript workspace path resolution matching Go's `filepath.EvalSymlinks`.
   - Strict SSRF protection on optional workbench Git cloning (`validateGitRepoUrl`) blocking private/RFC 1918 IPs, link-local metadata, loopback, embedded credentials, and non-HTTPS schemes, plus `GIT_TERMINAL_PROMPT=0`.
 - **Architecture, Engineering, Security & Brand Documentation**:
-  - Formalized [ADR 0001](docs/adr/0001-authoritative-engine.md) designating Go as the single authoritative intelligence engine and the React workbench as an optional thin local client.
+  - Formalized ADR 0001 designating Go as the single authoritative intelligence engine and the React workbench as an optional thin local client.
   - Created original geometric vector SVG brand assets (`brand/` and `public/favicon.svg`) and brand guidelines.
   - Added engineering audit, language support matrix (Tier 1–3), feature completeness, benchmark methodology, threat model, privacy, path confinement, architecture deep-dives, per-harness integration guides, release process, and automated GitHub release workflow (`.github/workflows/release.yml`).
 

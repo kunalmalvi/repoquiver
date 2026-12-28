@@ -8,177 +8,215 @@ on:
       - 'feature/**'
       - 'improve/**'
   pull_request:
+  # The release workflow runs all of this before it builds anything.
+  workflow_call:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  go-core:
-    name: go-core (${{ matrix.os }})
+  test:
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Verify modules
-        run: go mod verify
-
-      - name: Check Go formatting
-        if: runner.os == 'Linux'
+      - name: Install Rust
         shell: bash
         run: |
-          UNFORMATTED="$(gofmt -l .)"
-          if [ -n "$UNFORMATTED" ]; then
-            echo "Unformatted Go files:"
-            echo "$UNFORMATTED"
-            exit 1
-          fi
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Build
-        run: go build ./...
+        run: cargo build --release --locked
 
-      - name: Vet
-        run: go vet ./...
-
+      # The tests against real language servers run in their own job, with
+      # pinned servers rather than whatever the runner image ships.
       - name: Test
-        run: go test -count=1 ./...
+        run: |
+          cargo test --locked -- --skip lsp::tests::
 
-      - name: Race test
-        if: runner.os == 'Linux'
-        run: go test -race -count=1 ./...
-
-      - name: Smoke-test authoritative Go binary
+      - name: Smoke-test the binary
         shell: bash
         run: |
-          BIN=./repoquiver
-          if [ "${RUNNER_OS:-}" = "Windows" ]; then
-            BIN=./repoquiver.exe
-          fi
-          # Release builds embed only these grammars.
-          TAGS="grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust"
-          go test -count=1 -tags "$TAGS" ./internal/parser/
-          go build -tags "$TAGS" -o "$BIN" ./cmd/repoquiver
-          "$BIN" --version
-          test "$("$BIN" --list-tools | wc -l | tr -d ' \r')" = "40"
-          "$BIN" doctor --project . --json >/dev/null
-          "$BIN" init --project . --harness universal --dry-run --json >/dev/null
+          BIN=target/release/repoquiver
+          VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          test "$("$BIN" --version | tr -d '\r')" = "repoquiver ${VERSION}"
+          test "$("$BIN" --list-tools | wc -l)" -eq 40
+          "$BIN" doctor --project . --json
+          "$BIN" init --project . --harness all --dry-run --json
 
-  go-security:
-    name: go-lint & vulnerability scan
+  msrv:
+    name: minimum supported Rust version
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v9
-        with:
-          version: v2.16.0
-          args: --timeout=5m
-
-      - name: Run govulncheck
+      - name: Install the rust-version from Cargo.toml
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          "$(go env GOPATH)/bin/govulncheck" ./...
+          MSRV="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)"
+          test -n "$MSRV"
+          echo "MSRV=$MSRV" >> "$GITHUB_ENV"
+          rustup toolchain install "$MSRV" --profile minimal
 
-  type-aware:
-    name: type-aware references (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
+      - name: Check with the minimum version
+        run: cargo "+$MSRV" check --all-targets --locked
 
-      - name: Install language servers
-        run: |
-          # gopls may need a newer Go than this project to build.
-          GOTOOLCHAIN=auto go install golang.org/x/tools/gopls@v0.25.0
-          npm install -g typescript@5.9 typescript-language-server@4 pyright@1
-          rustup component add rust-analyzer
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-        shell: bash
-
-      - name: Test against the real servers
-        env:
-          REQUIRE_LANGUAGE_SERVERS: '1'
-        shell: bash
-        run: |
-          RACE=""
-          if [ "$RUNNER_OS" = "Linux" ]; then RACE="-race"; fi
-          go test $RACE -count=1 -v ./internal/lsp/
-          go test -count=1 -v -run TypeAware ./internal/mcp/ ./internal/indexer/
-
-  workbench:
-    name: optional-workbench (Bun)
+  audit:
+    name: dependency audit
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+      - uses: taiki-e/install-action@v2
         with:
-          bun-version: '1.4.5'
+          tool: cargo-audit
 
-      - name: Install dependencies (frozen lockfile)
-        run: bun install --frozen-lockfile
+      - name: Check dependencies for known vulnerabilities
+        run: cargo audit
 
-      - name: Audit JS dependencies
-        run: bun audit
+      - name: Check that THIRD_PARTY_NOTICES.md matches Cargo.lock
+        run: python3 scripts/third-party-notices.py --check
 
-      - name: Typecheck
-        run: bun run lint
-
-      - name: Bridge & parser unit tests
-        run: bun run test
-
-      - name: Build optional workbench
-        run: bun run build
-
-  go-install:
-    name: go install verification
+  cargo-install:
+    name: cargo install --git verification
     if: github.event_name == 'push' && github.repository == 'kunalmalvi/repoquiver'
     runs-on: ubuntu-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
+      # No checkout: this is what a user runs.
+      - name: Install from the pushed commit
+        run: |
+          cargo install --git "https://github.com/${GITHUB_REPOSITORY}" --rev "$GITHUB_SHA" \
+            --locked --root "$RUNNER_TEMP/repoquiver" repoquiver
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - name: Check the installed binary
+        run: |
+          BIN="$RUNNER_TEMP/repoquiver/bin/repoquiver"
+          "$BIN" --version
+          test "$("$BIN" --list-tools | wc -l)" -eq 40
+
+  language-servers:
+    name: language servers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # `required` names the servers whose tests fail, rather than skip, when
+        # the server cannot be used. See src/lsp/tests.rs.
+        include:
+          - os: ubuntu-latest
+            clangd: linux
+            clangd_sha256: e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd,jdtls,kotlin-language-server
+          - os: macos-latest
+            clangd: mac
+            clangd_sha256: 1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd
+          - os: windows-latest
+            clangd: windows
+            clangd_sha256: 23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810
+            required: gopls,typescript-language-server,pyright,rust-analyzer,clangd
+    env:
+      CLANGD_VERSION: '23.1.0'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust and rust-analyzer
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-analyzer
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache: false
 
-      - name: Install with go install
-        env:
-          GONOPROXY: github.com/kunalmalvi/repoquiver
-          GONOSUMDB: github.com/kunalmalvi/repoquiver
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install gopls, TypeScript and Pyright
+        shell: bash
         run: |
-          go install github.com/kunalmalvi/repoquiver/cmd/repoquiver@${{ github.sha }}
-          "$(go env GOPATH)/bin/repoquiver" --version
-          test "$("$(go env GOPATH)/bin/repoquiver" --list-tools | wc -l | tr -d ' \r')" = "40"
+          GOTOOLCHAIN=auto go install golang.org/x/tools/gopls@v0.25.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          npm install -g typescript@5.9 typescript-language-server@4.3.4 pyright@1.1.414
+
+      - name: Install clangd
+        shell: bash
+        env:
+          CLANGD: ${{ matrix.clangd }}
+          SHA256: ${{ matrix.clangd_sha256 }}
+        run: |
+          temp="$RUNNER_TEMP"
+          if [ "$RUNNER_OS" = Windows ]; then temp="$(cygpath -u "$temp")"; fi
+          cd "$temp"
+          curl -fsSL --retry 3 -o clangd.zip \
+            "https://github.com/clangd/clangd/releases/download/${CLANGD_VERSION}/clangd-${CLANGD}-${CLANGD_VERSION}.zip"
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+          echo "${SHA256}  clangd.zip" | $sum -c -
+          if [ "$RUNNER_OS" = Windows ]; then 7z x -y clangd.zip >/dev/null; else unzip -q clangd.zip; fi
+          bin="$temp/clangd_${CLANGD_VERSION}/bin"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$(cygpath -w "$bin")"; fi
+          echo "$bin" >> "$GITHUB_PATH"
+
+      # jdtls needs Java 21 or newer; kotlin-language-server cannot run on 25.
+      - uses: actions/setup-java@v6
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install jdtls and the Kotlin language server
+        if: runner.os == 'Linux'
+        env:
+          JDTLS_VERSION: '1.61.0'
+          JDTLS_BUILD: '202609031315'
+          JDTLS_SHA256: 338e7e73d61836651ba2453919a0d34fa763eb4e7c03342092309bffb8934c64
+          KOTLIN_LS_VERSION: '1.3.13'
+          KOTLIN_LS_SHA256: 4fe7d71d087b307c7869036171bd9d8c6a4284cd7c25b89098b0a24eb2d9b6d2
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o jdtls.tar.gz \
+            "https://download.eclipse.org/jdtls/milestones/${JDTLS_VERSION}/jdt-language-server-${JDTLS_VERSION}-${JDTLS_BUILD}.tar.gz"
+          curl -fsSL --retry 3 -o kotlin-language-server.zip \
+            "https://github.com/fwcd/kotlin-language-server/releases/download/${KOTLIN_LS_VERSION}/server.zip"
+          echo "${JDTLS_SHA256}  jdtls.tar.gz" | sha256sum -c -
+          echo "${KOTLIN_LS_SHA256}  kotlin-language-server.zip" | sha256sum -c -
+          mkdir jdtls
+          tar -xzf jdtls.tar.gz -C jdtls
+          unzip -q kotlin-language-server.zip -d kotlin-language-server
+          chmod +x jdtls/bin/jdtls kotlin-language-server/server/bin/kotlin-language-server
+          echo "$RUNNER_TEMP/jdtls/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/kotlin-language-server/server/bin" >> "$GITHUB_PATH"
+
+      - name: Test against the real servers
+        shell: bash
+        env:
+          REQUIRE_LANGUAGE_SERVERS: ${{ matrix.required }}
+        run: |
+          cargo test --locked --lib lsp:: -- --nocapture
+          # Type-aware behaviour is also tested outside the lsp module.
+          cargo test --locked -- --skip lsp::

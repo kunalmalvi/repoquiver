@@ -1,46 +1,71 @@
-# Cross-platform release builds for RepoQuiver.
-# Usage: .\build.ps1 [-Version 1.3.0]
+# Release builds of RepoQuiver into dist/.
+# Usage: .\build.ps1 [-Version 2.0.0] [-OutputDir dist] [-Targets x86_64-pc-windows-msvc,aarch64-pc-windows-msvc]
+#
+# Without -Targets it builds for this machine. The release workflow builds all
+# six release binaries, each on a runner of its own.
+#
+# -Version only names the files; `repoquiver --version` reports Cargo.toml's.
 
 param(
     [string]$Version = "",
-    [string]$OutputDir = "dist"
+    [string]$OutputDir = "dist",
+    [string[]]$Targets = @()
 )
 
 $ErrorActionPreference = "Stop"
 $Binary = "repoquiver"
+Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
 
 if (-not $Version) {
-    $Version = (git describe --tags --always --dirty 2>$null)
-    if (-not $Version) { $Version = "dev" }
+    $Version = (Select-String -Path Cargo.toml -Pattern '^version *= *"([^"]*)"' |
+            Select-Object -First 1).Matches[0].Groups[1].Value
+}
+
+# "-File" passes a comma-separated list as one string.
+$Targets = @($Targets | ForEach-Object { $_ -split "," } | Where-Object { $_ })
+if (-not $Targets) {
+    $Targets = @((rustc -vV | Select-String -Pattern '^host: (.+)$').Matches[0].Groups[1].Value)
 }
 
 Write-Host "Building $Binary $Version" -ForegroundColor Cyan
 if (!(Test-Path $OutputDir)) {
     New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 }
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
 
-$platforms = @(
-    @{GOOS = "windows"; GOARCH = "amd64"; Ext = ".exe"},
-    @{GOOS = "windows"; GOARCH = "arm64"; Ext = ".exe"},
-    @{GOOS = "darwin";  GOARCH = "amd64"; Ext = ""},
-    @{GOOS = "darwin";  GOARCH = "arm64"; Ext = ""},
-    @{GOOS = "linux";   GOARCH = "amd64"; Ext = ""},
-    @{GOOS = "linux";   GOARCH = "arm64"; Ext = ""}
-)
+foreach ($target in $Targets) {
+    $os = switch -Wildcard ($target) {
+        "*-linux-*" { "linux" }
+        "*-apple-darwin" { "darwin" }
+        "*-windows-*" { "windows" }
+    }
+    $arch = switch -Wildcard ($target) {
+        "x86_64-*" { "amd64" }
+        "aarch64-*" { "arm64" }
+    }
+    if (-not $os -or -not $arch) {
+        Write-Error "Unsupported target: $target"
+    }
+    $ext = if ($os -eq "windows") { ".exe" } else { "" }
+    $output = "$OutputDir/$Binary-$Version-$os-$arch$ext"
+    Write-Host "  $os/$arch -> $output" -ForegroundColor Yellow
 
-$env:CGO_ENABLED = "0"
-foreach ($plat in $platforms) {
-    $output = "$OutputDir/$Binary-$Version-$($plat.GOOS)-$($plat.GOARCH)$($plat.Ext)"
-    Write-Host "  $($plat.GOOS)/$($plat.GOARCH) -> $output" -ForegroundColor Yellow
-    $env:GOOS = $plat.GOOS
-    $env:GOARCH = $plat.GOARCH
-    & go build -tags "grammar_subset grammar_subset_javascript grammar_subset_typescript grammar_subset_tsx grammar_subset_python grammar_subset_rust" -ldflags="-s -w -X main.version=$Version" -o $output ./cmd/repoquiver
+    $rustflags = $env:RUSTFLAGS
+    if ($os -eq "windows") {
+        # No Visual C++ redistributable needed to run the result.
+        $env:RUSTFLAGS = "$rustflags -C target-feature=+crt-static"
+    }
+    try {
+        & cargo build --release --locked --target $target
+    } finally {
+        $env:RUSTFLAGS = $rustflags
+    }
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Build failed for $($plat.GOOS)/$($plat.GOARCH)" -ForegroundColor Red
+        Write-Host "Build failed for $target. Is it installed (rustup target add $target)?" -ForegroundColor Red
         exit 1
     }
+    Copy-Item "$TargetDir/$target/release/$Binary$ext" $output
 }
-Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED
 
 Write-Host ""
 Write-Host "Done. Output in ${OutputDir}:" -ForegroundColor Green

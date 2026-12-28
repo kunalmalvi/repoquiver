@@ -1,0 +1,257 @@
+use std::fs;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::storage::MemoryStorage;
+
+fn project(files: &[(&str, &str)]) -> (TempDir, Indexer) {
+    let root = tempfile::tempdir().unwrap();
+    for (rel, content) in files {
+        let full = root.path().join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+    let index = Indexer::new(root.path(), 2, Box::new(MemoryStorage::default()));
+    index.index("").unwrap();
+    (root, index)
+}
+
+fn sample() -> (TempDir, Indexer) {
+    project(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/app/lib\"\n\nfunc main() { println(lib.Add(1, 2)) }\n",
+        ),
+        (
+            "lib/util.go",
+            "package lib\n\n// Add returns the sum of two integers.\nfunc Add(a, b int) int { return a + b }\n",
+        ),
+        (
+            "lib/util_test.go",
+            "package lib\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fail() } }\n",
+        ),
+        (
+            "lib/comments.go",
+            "package lib\n\n// Add is mentioned in a comment and \"Add\" in a string.\nfunc Noise() string { return \"Add\" }\n",
+        ),
+    ])
+}
+
+fn references(index: &Indexer, symbol: &str) -> ReferenceResult {
+    index.find_references(&ReferenceOptions {
+        symbol: symbol.to_string(),
+        ..ReferenceOptions::default()
+    })
+}
+
+fn lines(hits: &[ReferenceHit]) -> String {
+    let places: Vec<String> = hits
+        .iter()
+        .map(|h| format!("{}:{}", h.file_path, h.line))
+        .collect();
+    places.join(" ")
+}
+
+#[test]
+fn symbols_are_found_with_their_bodies() {
+    let (_root, index) = sample();
+    let found = index.find_symbols(&SymbolSearchOptions {
+        query: "Add".to_string(),
+        exported_only: true,
+        include_body: true,
+        ..SymbolSearchOptions::default()
+    });
+    assert_eq!(found[0].file_path, "lib/util.go", "{found:?}");
+    assert_eq!(found[0].body, "func Add(a, b int) int { return a + b }");
+    assert_eq!(found[0].score, 103.0);
+}
+
+#[test]
+fn qualified_names_and_kinds_narrow_symbols() {
+    let (_root, index) = project(&[(
+        "a.ts",
+        "export class Store {\n  save() {}\n}\nexport class Cache {\n  save() {}\n}\nfunction saveAll() {}\n",
+    )]);
+    let find = |query: &str, kind: &str| -> Vec<String> {
+        let found = index.find_symbols(&SymbolSearchOptions {
+            query: query.to_string(),
+            kind: kind.to_string(),
+            ..SymbolSearchOptions::default()
+        });
+        found.iter().map(|m| m.symbol.qualified_name()).collect()
+    };
+    assert_eq!(find("Store.save", ""), ["Store.save"]);
+    assert_eq!(find("Cache::save", "method"), ["Cache.save"]);
+    assert_eq!(find("save", "type"), Vec::<String>::new());
+    assert_eq!(find("sa", "function").len(), 3);
+    assert!(find("  ", "").is_empty());
+}
+
+#[test]
+fn references_skip_comments_and_strings_and_name_the_caller() {
+    let (_root, index) = sample();
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "Add".to_string(),
+        file_path: "lib/util.go".to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    });
+    assert_eq!(found.definitions.len(), 1, "{found:?}");
+    assert_eq!(lines(&found.references), "main.go:5");
+    let call = &found.references[0];
+    assert_eq!(
+        (call.enclosing_symbol.as_str(), call.kind),
+        ("main", "call")
+    );
+    assert_eq!(lines(&found.test_refs), "lib/util_test.go:5");
+    assert_eq!((found.total_files, found.total_hits), (3, 3));
+}
+
+#[test]
+fn references_see_interpolations_regexes_and_lifetimes() {
+    let (_root, index) = project(&[
+        ("a.ts", "export function formatName(u) { return u }\n"),
+        (
+            "b.ts",
+            "import {formatName} from './a'\n\
+             export const g = (u) => `hello ${formatName(u)}`\n\
+             export const h = (s) => s.replace(/'/g, '') + formatName(s)\n\
+             export const i = (u) => `a ${u ? `b ${formatName(u)}` : ''}\n  \
+             formatName in template text\n  \
+             ${ {k: formatName(u)}.k }`\n\
+             export const j = 'formatName(1)' // formatName(2)\n",
+        ),
+        (
+            "lib.rs",
+            "pub struct Config;\npub fn take<'a>(c: &'a Config) -> u8 { 0 }\n\
+             fn f(x: &'static str, c: Config) {}\nfn g() { let q = '\"'; let s = r#\"Config \"quoted\" \"#; Config; }\n",
+        ),
+        (
+            "p.py",
+            "def compute(x):\n    \"\"\"\n    compute the thing: compute(1)\n    \"\"\"\n    return x\n\
+             print(f\"{compute(2)}\")\ns = '''\ncompute(3)\n'''\nprint(rf'{{compute}} {compute(4)!r}')\n",
+        ),
+    ]);
+    for (symbol, want) in [
+        ("formatName", "b.ts:1 b.ts:2 b.ts:3 b.ts:4 b.ts:6"),
+        ("Config", "lib.rs:2 lib.rs:3 lib.rs:4"),
+        ("compute", "p.py:6 p.py:10"),
+    ] {
+        assert_eq!(
+            lines(&references(&index, symbol).references),
+            want,
+            "{symbol}"
+        );
+    }
+}
+
+#[test]
+fn a_batch_answers_like_single_requests() {
+    let (_root, index) = sample();
+    let requests: Vec<ReferenceOptions> = ["Add", "", "Noise"]
+        .iter()
+        .map(|symbol| ReferenceOptions {
+            symbol: symbol.to_string(),
+            include_tests: true,
+            ..ReferenceOptions::default()
+        })
+        .collect();
+    let batch = index.find_references_batch(&requests);
+    assert_eq!(batch.len(), 3);
+    for (options, result) in requests.iter().zip(&batch) {
+        let single = index.find_references(options);
+        assert_eq!(result.references, single.references, "{}", options.symbol);
+        assert_eq!(result.test_refs, single.test_refs, "{}", options.symbol);
+        assert_eq!(result.total_hits, single.total_hits, "{}", options.symbol);
+    }
+    assert_eq!(batch[1].total_hits, 0);
+}
+
+#[test]
+fn impact_of_a_symbol() {
+    let (_root, index) = sample();
+    let report = index
+        .analyze_impact(&ImpactOptions {
+            file_path: "lib/util.go".to_string(),
+            symbol: "Add".to_string(),
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    assert_eq!(report.direct_dependents, ["main.go"]);
+    assert_eq!(report.affected_tests, ["lib/util_test.go"]);
+    assert_eq!(report.risk_level, "medium");
+    assert_eq!(report.exported_symbols.len(), 1);
+    assert_eq!(report.symbol_references.unwrap().references.len(), 1);
+    let missing = ImpactOptions {
+        file_path: "lib/none.go".to_string(),
+        ..ImpactOptions::default()
+    };
+    assert!(index.analyze_impact(&missing).is_none());
+}
+
+#[test]
+fn impact_without_known_dependents_is_unknown() {
+    let (_root, index) = project(&[
+        ("a.sql", "CREATE TABLE a (id int);\n"),
+        ("a.go", "package a\n"),
+        ("A.cs", "namespace N { public class A {} }\n"),
+        (
+            "Extra.swift",
+            "extension String {\n    func shout() -> String { uppercased() }\n}\n",
+        ),
+    ]);
+    let risk = |file: &str| {
+        let options = ImpactOptions {
+            file_path: file.to_string(),
+            ..ImpactOptions::default()
+        };
+        index.analyze_impact(&options).unwrap().risk_level
+    };
+    assert_eq!(risk("a.sql"), "unknown");
+    assert_eq!(risk("Extra.swift"), "unknown");
+    assert_eq!(risk("a.go"), "low");
+    assert_eq!(risk("A.cs"), "low");
+}
+
+#[test]
+fn bodies_and_enclosing_symbols() {
+    let (_root, index) = project(&[(
+        "a.py",
+        "class A:\r\n    def f(self):\r\n        return 1\r\n\r\n    def g(self):\r\n        return 2\r\n",
+    )]);
+    let file = index.get_file_info("a.py").unwrap();
+    let inner = enclosing_symbol(&file, 3).unwrap();
+    assert_eq!(inner.qualified_name(), "A.f");
+    let (body, truncated) = extract_symbol_body(&file.content, inner, 1);
+    assert_eq!((body.as_str(), truncated), ("    def f(self):", true));
+    let ranges = [LineRange { start: 6, end: 6 }];
+    let touched: Vec<String> = symbols_touching_lines(&file, &ranges)
+        .iter()
+        .map(|s| s.qualified_name())
+        .collect();
+    assert_eq!(touched, ["A", "A.g"]);
+}
+
+/// The shortcut that avoids splitting names must not lose a match on parts.
+#[test]
+fn parts_and_stems_still_match() {
+    let (_root, index) = project(&[(
+        "a.py",
+        "def load_entries():\n    pass\ndef query_cache():\n    pass\n\
+         class Parser:\n    def run(self):\n        pass\n",
+    )]);
+    let find = |query: &str| -> Vec<String> {
+        let options = SymbolSearchOptions {
+            query: query.to_string(),
+            ..SymbolSearchOptions::default()
+        };
+        let found = index.find_symbols(&options);
+        found.iter().map(|m| m.symbol.qualified_name()).collect()
+    };
+    // "entry" is the stem of "entries", which the name does not contain.
+    assert_eq!(find("entry_load"), ["load_entries"]);
+    assert_eq!(find("queries_cache"), ["query_cache"]);
+    assert_eq!(find("run_parsers"), ["Parser.run"]);
+}

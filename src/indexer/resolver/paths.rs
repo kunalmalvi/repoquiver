@@ -1,0 +1,469 @@
+//! Resolution of imports that name files or directories.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use super::manifest::GoModule;
+use super::tsconfig::{self, TsConfig};
+use crate::model::FileSnapshot;
+use crate::util::{base, clean, dir, ext, join};
+
+pub(super) struct PathResolver<'a> {
+    root: &'a Path,
+    go_modules: Vec<GoModule>,
+    /// By directory; `None` when it has no config.
+    ts_configs: HashMap<String, Option<Arc<TsConfig>>>,
+    /// Base name to paths, built on first use.
+    by_name: Option<HashMap<&'a str, Vec<&'a str>>>,
+    /// Directories holding top-level Python packages.
+    py_roots: Vec<String>,
+    pub files: HashSet<&'a str>,
+    /// The files of each directory, sorted.
+    dirs: HashMap<String, Vec<&'a str>>,
+}
+
+impl<'a> PathResolver<'a> {
+    /// `files` must be in path order.
+    pub(super) fn new(
+        root: &'a Path,
+        files: &'a [Arc<FileSnapshot>],
+        go_modules: Vec<GoModule>,
+    ) -> Self {
+        let mut resolver = PathResolver {
+            root,
+            go_modules,
+            ts_configs: HashMap::new(),
+            by_name: None,
+            py_roots: Vec::new(),
+            files: HashSet::with_capacity(files.len()),
+            dirs: HashMap::new(),
+        };
+        for file in files {
+            resolver.files.insert(&file.path);
+            let dir = dir(&file.path);
+            resolver.dirs.entry(dir).or_default().push(&file.path);
+        }
+        resolver.find_py_roots();
+        resolver
+    }
+
+    pub(super) fn resolve_one(
+        &mut self,
+        from: &str,
+        language: &str,
+        imported: &str,
+    ) -> Vec<String> {
+        let imported = imported.trim();
+        if imported.is_empty() {
+            return Vec::new();
+        }
+        match language {
+            "go" => self.go_import(imported),
+            "js" | "ts" => self.js_import(from, imported),
+            "py" => self.py_import(from, imported),
+            "rs" => self.rust_import(from, imported),
+            // #include names a file. Guessing extensions or expanding
+            // directories would link <string> to a local string/ directory.
+            "c" | "cpp" => [
+                join(&[&dir(from), imported]),
+                imported.to_string(),
+                join(&["include", imported]),
+            ]
+            .iter()
+            .map(|candidate| self.exact(candidate))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default(),
+            "java" | "kt" => self.jvm_import(from, imported),
+            "proto" => {
+                let found = self.candidates(imported);
+                if found.is_empty() {
+                    self.candidates(&join(&[&dir(from), imported]))
+                } else {
+                    found
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn go_import(&self, imported: &str) -> Vec<String> {
+        for module in &self.go_modules {
+            let Some(sub) = imported
+                .strip_prefix(&module.path)
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            else {
+                continue;
+            };
+            let sub = sub.strip_prefix('/').unwrap_or(sub);
+            let mut target = join(&[&module.dir, sub]);
+            if target.is_empty() {
+                target = ".".to_string();
+            }
+            // Importers never see another package's _test.go files.
+            let mut files = self.files_in_dir(&target, ".go");
+            files.retain(|f| !f.ends_with("_test.go"));
+            return files;
+        }
+        Vec::new()
+    }
+
+    fn js_import(&mut self, from: &str, imported: &str) -> Vec<String> {
+        if imported.starts_with('.') {
+            return self.js_candidates(&join(&[&dir(from), imported]));
+        }
+        // tsconfig.json / jsconfig.json path aliases come first.
+        let found = self.ts_alias(from, imported);
+        if !found.is_empty() {
+            return found;
+        }
+        // Common aliases for src/.
+        if let Some(rest) = imported.strip_prefix("@/") {
+            let found = self.js_candidates(&join(&["src", rest]));
+            if found.is_empty() {
+                return self.js_candidates(rest);
+            }
+            return found;
+        }
+        if let Some(rest) = imported.strip_prefix("~/") {
+            return self.js_candidates(&join(&["src", rest]));
+        }
+        Vec::new()
+    }
+
+    /// The config declared in `at`, or `None`.
+    fn ts_config(&mut self, at: &str) -> Option<Arc<TsConfig>> {
+        let root = self.root;
+        self.ts_configs
+            .entry(at.to_string())
+            .or_insert_with(|| tsconfig::load(root, at).map(Arc::new))
+            .clone()
+    }
+
+    /// Resolves a bare import with the nearest config that can, walking up from
+    /// the importing file.
+    fn ts_alias(&mut self, from: &str, imported: &str) -> Vec<String> {
+        let mut at = dir(from);
+        loop {
+            if let Some(config) = self.ts_config(&at) {
+                for alias in &config.aliases {
+                    let Some(rest) = imported.strip_prefix(&alias.prefix) else {
+                        continue;
+                    };
+                    for target in &alias.targets {
+                        let found = self.js_candidates(&join(&[target, rest]));
+                        if !found.is_empty() {
+                            return found;
+                        }
+                    }
+                }
+                if !config.base_url.is_empty() {
+                    let found = self.js_candidates(&join(&[&config.base_url, imported]));
+                    if !found.is_empty() {
+                        return found;
+                    }
+                }
+            }
+            let parent = dir(&at);
+            if parent == at {
+                return Vec::new();
+            }
+            at = parent;
+        }
+    }
+
+    /// Records the parents of top-level packages, such as "backend" for
+    /// backend/pkg/__init__.py, which absolute imports may be relative to.
+    fn find_py_roots(&mut self) {
+        let roots: BTreeSet<String> = self
+            .files
+            .iter()
+            .filter(|file| base(file) == "__init__.py" && dir(file) != ".")
+            .map(|file| dir(&dir(file)))
+            .filter(|parent| !self.is_package(parent))
+            .collect();
+        self.py_roots = roots.into_iter().collect();
+    }
+
+    fn is_package(&self, at: &str) -> bool {
+        self.files.contains(join(&[at, "__init__.py"]).as_str())
+    }
+
+    fn py_import(&self, from: &str, imported: &str) -> Vec<String> {
+        let rest = imported.trim_start_matches('.');
+        let rel = rest.replace('.', "/");
+        if imported.starts_with('.') {
+            let mut at = dir(from);
+            for _ in 1..imported.len() - rest.len() {
+                at = dir(&at);
+            }
+            if rel.is_empty() {
+                return self.py_candidates(&at);
+            }
+            return self.py_candidates(&join(&[&at, &rel]));
+        }
+        let found = self.py_candidates(&rel);
+        if !found.is_empty() {
+            return found;
+        }
+        let found = self.py_candidates(&join(&["src", &rel]));
+        if !found.is_empty() {
+            return found;
+        }
+        self.py_absolute(from, &rel)
+    }
+
+    /// Finds a dotted module from the project root, src/, a directory above the
+    /// importer that is not itself a package, or any package root.
+    fn py_absolute(&self, from: &str, rel: &str) -> Vec<String> {
+        let mut bases = vec![".".to_string(), "src".to_string()];
+        let mut at = dir(from);
+        while at != "." && at != "/" {
+            if !self.is_package(&at) {
+                bases.push(at.clone());
+            }
+            at = dir(&at);
+        }
+        // Single names (os, logging) are too ambiguous to search for elsewhere.
+        if rel.contains('/') {
+            bases.extend(self.py_roots.iter().cloned());
+        }
+        bases
+            .iter()
+            .map(|b| self.py_module(&join(&[b, rel])))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// Matches only a module file or package, never a plain directory.
+    fn py_module(&self, at: &str) -> Vec<String> {
+        let found = self.exact(&format!("{at}.py"));
+        if found.is_empty() {
+            self.exact(&join(&[at, "__init__.py"]))
+        } else {
+            found
+        }
+    }
+
+    /// Links "package.name" when name turns out to be a module.
+    pub(super) fn py_sub_import(&self, from: &str, imported: &str) -> Vec<String> {
+        let rest = imported.trim_start_matches('.');
+        let rel = rest.replace('.', "/");
+        let level = imported.len() - rest.len();
+        if level == 0 {
+            return self.py_absolute(from, &rel);
+        }
+        let mut at = dir(from);
+        for _ in 1..level {
+            at = dir(&at);
+        }
+        self.py_module(&join(&[&at, &rel]))
+    }
+
+    fn py_candidates(&self, at: &str) -> Vec<String> {
+        let at = clean(at.strip_prefix('/').unwrap_or(at));
+        if at == "." || at.starts_with("../") {
+            return Vec::new();
+        }
+        for file in [format!("{at}.py"), join(&[&at, "__init__.py"])] {
+            if self.files.contains(file.as_str()) {
+                return vec![file];
+            }
+        }
+        self.files_in_dir(&at, ".py")
+    }
+
+    fn exact(&self, file: &str) -> Vec<String> {
+        let file = clean(file.strip_prefix('/').unwrap_or(file));
+        if self.files.contains(file.as_str()) {
+            vec![file]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Finds a class under any source root (core/src/main/java/...), preferring
+    /// the files closest to the importer.
+    fn jvm_by_suffix(&mut self, from: &str, rel: &str) -> Vec<String> {
+        if !rel.contains('/') {
+            return Vec::new();
+        }
+        let files = &self.files;
+        let by_name = self.by_name.get_or_insert_with(|| {
+            let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+            for &file in files {
+                by_name.entry(base(file)).or_default().push(file);
+            }
+            by_name
+        });
+        let name = base(rel);
+        let matching = [".java", ".kt"].iter().flat_map(|extension| {
+            let full = format!("{rel}{extension}");
+            let suffix = format!("/{full}");
+            by_name
+                .get(format!("{name}{extension}").as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(move |file| *file == full || file.ends_with(&suffix))
+        });
+        super::closest(from, matching)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub(super) fn jvm_import(&mut self, from: &str, imported: &str) -> Vec<String> {
+        if imported.ends_with(".*") {
+            return Vec::new();
+        }
+        let rel = imported.replace('.', "/");
+        for prefix in ["", "src/main/java", "src/main/kotlin", "src"] {
+            let found = self.candidates(&join(&[prefix, &rel]));
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        let found = self.jvm_by_suffix(from, &rel);
+        if !found.is_empty() {
+            return found;
+        }
+        // A static or nested-class import names a member of a class.
+        self.jvm_by_suffix(from, &dir(&rel))
+    }
+
+    /// The file defining the module at `at`, if any.
+    fn rust_module(&self, at: &str) -> Vec<String> {
+        let found = self.exact(&format!("{at}.rs"));
+        if found.is_empty() {
+            self.exact(&join(&[at, "mod.rs"]))
+        } else {
+            found
+        }
+    }
+
+    /// Links every module along at/a/b, since the trailing segments of a `use`
+    /// path may name items rather than modules.
+    fn rust_path(&self, at: &str, imported: &str) -> Vec<String> {
+        let parts: Vec<&str> = imported.split("::").collect();
+        (1..=parts.len())
+            .rev()
+            .flat_map(|length| self.rust_module(&join(&[at, &parts[..length].join("/")])))
+            .collect()
+    }
+
+    fn rust_import(&self, from: &str, imported: &str) -> Vec<String> {
+        if let Some(name) = imported.strip_prefix("mod:") {
+            let found = self.rust_module(&join(&[&rust_module_dir(from), name]));
+            if found.is_empty() {
+                return self.rust_module(&join(&[&dir(from), name])); // custom crate root
+            }
+            return found;
+        }
+        if let Some(rest) = imported.strip_prefix("crate::") {
+            return self.rust_path(rust_crate_src(from), rest);
+        }
+        if let Some(rest) = imported.strip_prefix("self::") {
+            return self.rust_path(&rust_module_dir(from), rest);
+        }
+        if !imported.starts_with("super::") {
+            return Vec::new();
+        }
+        let mut at = rust_module_dir(from);
+        let mut rest = imported;
+        while let Some(next) = rest.strip_prefix("super::") {
+            (at, rest) = (dir(&at), next);
+        }
+        let found = self.rust_path(&at, rest);
+        if !found.is_empty() {
+            return found;
+        }
+        // The name is an item of the parent module itself.
+        if at == rust_crate_src(from) {
+            let found = self.exact(&join(&[&at, "lib.rs"]));
+            if found.is_empty() {
+                return self.exact(&join(&[&at, "main.rs"]));
+            }
+            return found;
+        }
+        self.rust_module(&at)
+    }
+
+    /// Exact files, extensionless imports, index.* files, and TypeScript's ESM
+    /// remapping of `./foo.js` to `./foo.ts`.
+    fn js_candidates(&self, at: &str) -> Vec<String> {
+        let found = self.candidates(at);
+        if !found.is_empty() {
+            return found;
+        }
+        let extension = ext(at);
+        let remap: &[&str] = match extension.to_lowercase().as_str() {
+            ".js" => &[".ts", ".tsx", ".mts", ".jsx"],
+            ".mjs" => &[".mts", ".ts"],
+            ".cjs" => &[".cts", ".ts"],
+            ".jsx" => &[".tsx"],
+            _ => return Vec::new(),
+        };
+        let stem = &at[..at.len() - extension.len()];
+        remap
+            .iter()
+            .map(|to| {
+                let file = format!("{stem}{to}");
+                clean(file.strip_prefix('/').unwrap_or(&file))
+            })
+            .find(|file| self.files.contains(file.as_str()))
+            .into_iter()
+            .collect()
+    }
+
+    fn candidates(&self, at: &str) -> Vec<String> {
+        const EXTENSIONS: [&str; 23] = [
+            ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".go", ".py", ".rs",
+            ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".rb", ".php",
+            ".proto",
+        ];
+        const INDEXES: [&str; 7] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs"];
+        let at = clean(at.strip_prefix('/').unwrap_or(at));
+        if at == "." || at.starts_with("../") {
+            return Vec::new();
+        }
+        if self.files.contains(at.as_str()) {
+            return vec![at];
+        }
+        let found = EXTENSIONS
+            .iter()
+            .map(|extension| format!("{at}{extension}"))
+            .chain(INDEXES.iter().map(|e| join(&[&at, &format!("index{e}")])))
+            .find(|file| self.files.contains(file.as_str()));
+        match found {
+            Some(file) => vec![file],
+            None => self.files_in_dir(&at, ""),
+        }
+    }
+
+    fn files_in_dir(&self, at: &str, extension: &str) -> Vec<String> {
+        self.dirs
+            .get(&clean(at))
+            .into_iter()
+            .flatten()
+            .filter(|file| file.ends_with(extension))
+            .map(|file| (*file).to_string())
+            .collect()
+    }
+}
+
+/// Where the child modules of a Rust file live: beside it for mod.rs and crate
+/// roots, otherwise in the directory named after it.
+fn rust_module_dir(file: &str) -> String {
+    let (at, name) = (dir(file), base(file));
+    if matches!(name, "mod.rs" | "lib.rs" | "main.rs" | "build.rs")
+        || matches!(base(&at), "bin" | "tests" | "examples" | "benches")
+    {
+        return at;
+    }
+    join(&[&at, name.strip_suffix(".rs").unwrap_or(name)])
+}
+
+fn rust_crate_src(from: &str) -> &str {
+    from.find("/src/").map_or("src", |at| &from[..at + 4])
+}

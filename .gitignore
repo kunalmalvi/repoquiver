@@ -1,24 +1,14 @@
-# Binaries (anchored so the cmd/repoquiver directory is not ignored)
-*.exe
-*.dll
-*.so
-*.dylib
+# Build output
+/target/
+/dist/
 /repoquiver
-/ai-codebase-brain
-/codebase-brain
-/ai-coder-context-server
+/repoquiver.exe
+# Crates copied by `cargo vendor`
+/vendor/
 
-# Test binary
-*.test
-
-# Output of the go coverage tool
-*.out
-
-# Dependency directories
-vendor/
-
-# Go workspace file
-go.work
+# Coverage
+*.profraw
+*.profdata
 
 # IDE
 .idea/
@@ -30,10 +20,6 @@ go.work
 .DS_Store
 Thumbs.db
 
-# Build output
-/bin/
-/dist/
-
 # Local index and sessions created when the server indexes this repository
 .repoquiver/
 # Same data under names used by earlier versions
@@ -43,8 +29,8 @@ Thumbs.db
 # Config with secrets
 config.local.yaml
 
-# Node workbench & browser verification artifacts
+# Python bytecode from scripts/
+__pycache__/
+
+# Left over from the 1.x web workbench
 node_modules/
-.playwright-cli/
-.vite/
-.workspaces/

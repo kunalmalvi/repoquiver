@@ -1,0 +1,285 @@
+//! The state the tools share, and access to project files.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use anyhow::{anyhow, Result};
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::git::GitAnalyzer;
+use crate::harness::files::{eval_symlinks, reason};
+use crate::indexer::{format_duration, is_secret_file, Indexer};
+use crate::logger::{self, Level};
+use crate::lsp;
+use crate::project;
+use crate::session::SessionManager;
+use crate::{log_debug, log_info, log_warn, util};
+
+const MAX_TOOL_FILE_BYTES: u64 = 5 << 20;
+/// How many post-edit syncs are remembered for `repoquiver://sync-history`.
+const SYNC_HISTORY: usize = 50;
+
+/// One post-edit synchronization run.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SyncEvent {
+    pub timestamp: String,
+    pub summary: String,
+    pub touched_files: Vec<String>,
+    pub findings_count: usize,
+    pub cycle_count: usize,
+    pub affected_tests: usize,
+    pub duration_ms: u128,
+}
+
+/// Everything the tools work on for one project.
+pub struct Runtime {
+    pub(super) config: Config,
+    pub(super) indexer: Arc<Indexer>,
+    pub(super) servers: Option<Arc<lsp::Manager>>,
+    pub(super) sessions: SessionManager,
+    pub(super) projects: Option<project::Index>,
+    pub(super) git: Option<GitAnalyzer>,
+    syncs: Mutex<Vec<SyncEvent>>,
+}
+
+impl Runtime {
+    /// Opens the index, sessions, project history, and git repository of
+    /// `config.project_path`, which must be a directory.
+    pub fn new(config: &Config) -> Result<Runtime> {
+        let mut config = config.clone();
+        config.normalize()?;
+        let shown = config.project_path.display().to_string();
+        let info = std::fs::metadata(&config.project_path).map_err(|e| {
+            anyhow!(
+                "cannot access PROJECT_PATH {shown}: stat {shown}: {}",
+                reason(&e)
+            )
+        })?;
+        if !info.is_dir() {
+            return Err(anyhow!("PROJECT_PATH must be a directory: {shown}"));
+        }
+        if let Ok(resolved) = eval_symlinks(&config.project_path) {
+            config.project_path = resolved;
+        }
+        logger::set_level(if config.verbose {
+            Level::Debug
+        } else {
+            Level::Info
+        });
+
+        let indexer = Indexer::new_indexer(&config)
+            .map_err(|e| anyhow!("failed to initialize indexer: {e:#}"))?;
+        let servers = config.lsp.then(|| {
+            let servers = Arc::new(lsp::Manager::new(&config.project_path));
+            indexer.set_reference_provider(servers.clone());
+            servers
+        });
+        let sessions = SessionManager::new(&config.project_path)
+            .map_err(|e| anyhow!("failed to initialize sessions: {e:#}"))?;
+
+        let history = match &config.history_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => project::default_dir(),
+        };
+        let projects = history
+            .and_then(project::Index::new)
+            .map_err(|e| log_warn!("project history is unavailable: {e:#}"))
+            .ok();
+        let git = GitAnalyzer::new(&config.project_path)
+            .map_err(|e| log_info!("git tools disabled: {e:#}"))
+            .ok();
+
+        log_info!("runtime initialized for {}", config.project_path.display());
+        Ok(Runtime {
+            config,
+            indexer: Arc::new(indexer),
+            servers,
+            sessions,
+            projects,
+            git,
+            syncs: Mutex::default(),
+        })
+    }
+
+    /// The index, shared with the file watcher.
+    pub fn indexer(&self) -> Arc<Indexer> {
+        self.indexer.clone()
+    }
+
+    /// The configuration in use, with the project path resolved.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Scans the project in the background so that the first query is fast.
+    /// Optional: every query brings the index up to date itself.
+    pub fn warm_up(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+        let runtime = self.clone();
+        thread::Builder::new()
+            .name("warm-up".to_string())
+            .spawn(move || {
+                let started = Instant::now();
+                if let Err(error) = runtime.indexer.ensure_fresh(None) {
+                    log_warn!("initial scan failed: {error:#}");
+                    return;
+                }
+                log_info!(
+                    "index ready: {} files ({})",
+                    runtime.indexer.node_count(),
+                    format_duration(started.elapsed())
+                );
+                runtime.record_index();
+            })
+            .ok()
+    }
+
+    /// Stops the language servers and saves the index.
+    pub fn close(&self) -> Result<()> {
+        if let Some(servers) = &self.servers {
+            servers.close();
+        }
+        self.indexer.close()
+    }
+
+    /// The index after bringing it up to date with the files on disk, subject
+    /// to the configured refresh interval.
+    pub(super) fn fresh_index(&self) -> Result<&Indexer, String> {
+        self.indexer
+            .ensure_fresh(self.config.refresh_interval)
+            .map_err(|e| format!("failed to refresh the index: {e:#}"))?;
+        Ok(&self.indexer)
+    }
+
+    pub(super) fn record_index(&self) {
+        let Some(projects) = &self.projects else {
+            return;
+        };
+        let root = self.indexer.root();
+        let path = root.to_string_lossy();
+        if let Err(error) =
+            projects.record_index(&path, detect_language(root), self.indexer.node_count())
+        {
+            log_debug!("failed to update project history: {error:#}");
+        }
+    }
+
+    pub(super) fn project_path(&self) -> String {
+        self.config.project_path.to_string_lossy().into_owned()
+    }
+
+    /// Turns user input into an absolute path inside the project and its
+    /// project-relative form. With `must_exist`, links are resolved and must
+    /// also stay inside the project.
+    pub(super) fn resolve_path(
+        &self,
+        input: &str,
+        must_exist: bool,
+    ) -> Result<(PathBuf, String), String> {
+        let base = &self.config.project_path;
+        let mut candidate = match input.trim() {
+            "" => base.clone(),
+            path => crate::config::absolute(&base.join(path)).map_err(|e| reason(&e))?,
+        };
+        let relative = match candidate.strip_prefix(base) {
+            Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
+            Ok(rest) => crate::util::to_slash(rest),
+            Err(_) => return Err(format!("path must stay within the project: {input}")),
+        };
+        if must_exist {
+            let resolved_base = eval_symlinks(base)?;
+            let resolved = eval_symlinks(&candidate).map_err(|why| {
+                if why.ends_with("no such file or directory") {
+                    format!("no such file or directory: {input}")
+                } else {
+                    why
+                }
+            })?;
+            if !resolved.starts_with(&resolved_base) {
+                return Err(format!("path resolves outside the project: {input}"));
+            }
+            candidate = resolved;
+        }
+        Ok((candidate, relative))
+    }
+
+    /// The absolute path, relative path, and text of a project file that may be
+    /// analyzed.
+    pub(super) fn read_file(&self, path: &str) -> Result<(PathBuf, String, String), String> {
+        let (absolute, relative) = self.resolve_path(path, true)?;
+        // Check the link target too: conf.txt may point at .env.
+        let base = eval_symlinks(&self.config.project_path)?;
+        let target = absolute
+            .strip_prefix(&base)
+            .map_or_else(|_| String::new(), crate::util::to_slash);
+        if is_secret_file(&relative) || is_secret_file(&target) {
+            return Err(format!(
+                "access denied for sensitive credential/secret file: {relative}"
+            ));
+        }
+        let failed =
+            |op: &str, e: std::io::Error| format!("{op} {}: {}", absolute.display(), reason(&e));
+        let info = std::fs::metadata(&absolute).map_err(|e| failed("stat", e))?;
+        if !info.is_file() {
+            return Err(format!("not a regular file: {path}"));
+        }
+        if info.len() > MAX_TOOL_FILE_BYTES {
+            return Err(format!(
+                "file exceeds the {MAX_TOOL_FILE_BYTES} byte analysis limit"
+            ));
+        }
+        let data =
+            util::read_regular(&absolute, MAX_TOOL_FILE_BYTES).map_err(|e| failed("open", e))?;
+        let text = String::from_utf8(data).unwrap_or_else(|e| super::json::lossy(e.as_bytes()));
+        Ok((absolute, relative, text))
+    }
+
+    fn syncs(&self) -> MutexGuard<'_, Vec<SyncEvent>> {
+        self.syncs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn record_sync(&self, event: SyncEvent) {
+        let mut syncs = self.syncs();
+        syncs.push(event);
+        let excess = syncs.len().saturating_sub(SYNC_HISTORY);
+        syncs.drain(..excess);
+    }
+
+    /// The latest syncs, newest first.
+    pub(super) fn recent_syncs(&self, limit: usize) -> Vec<SyncEvent> {
+        self.syncs().iter().rev().take(limit).cloned().collect()
+    }
+}
+
+/// The main language of a project, judged by its manifest files.
+pub(super) fn detect_language(project: &Path) -> &'static str {
+    const MANIFESTS: [(&str, &str); 10] = [
+        ("go.mod", "Go"),
+        ("Cargo.toml", "Rust"),
+        ("pyproject.toml", "Python"),
+        ("requirements.txt", "Python"),
+        ("setup.py", "Python"),
+        ("tsconfig.json", "TypeScript"),
+        ("package.json", "JavaScript"),
+        ("pom.xml", "Java"),
+        ("build.gradle", "Java"),
+        ("Gemfile", "Ruby"),
+    ];
+    let is_file = |name: &str| std::fs::metadata(project.join(name)).is_ok_and(|m| !m.is_dir());
+    if let Some((_, language)) = MANIFESTS.iter().find(|(name, _)| is_file(name)) {
+        return language;
+    }
+    let has_csharp = std::fs::read_dir(project).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".csproj"))
+    });
+    if has_csharp {
+        "C#"
+    } else {
+        "Unknown"
+    }
+}
