@@ -304,6 +304,7 @@ impl Indexer {
 
         let persistent = storage.persistent();
         let files = graph.files();
+        storage.loaded(&files);
         let store = Arc::new(Store {
             index_lock: Mutex::new(()),
             current: RwLock::new(Current {

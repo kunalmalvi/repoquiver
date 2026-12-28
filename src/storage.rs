@@ -63,6 +63,9 @@ pub trait Storage: Send + Sync {
     /// Replaces everything stored with these files.
     fn save(&self, files: &[Arc<FileSnapshot>]) -> Result<()>;
     fn load(&self) -> Result<Vec<FileSnapshot>>;
+    /// Says which records, in path order, the last [`Storage::load`] became, so
+    /// that the next save can tell which of them have not changed.
+    fn loaded(&self, _files: &[Arc<FileSnapshot>]) {}
     /// Whether saved files survive a restart.
     fn persistent(&self) -> bool;
 }
@@ -102,6 +105,9 @@ pub struct DiskStorage {
 /// A chunk as written, so that it need not be compressed again while it holds
 /// the same files.
 struct Written {
+    /// How many files it holds.
+    count: usize,
+    /// Empty for a chunk that was read but not yet matched to its records.
     /// A weak reference keeps the address of a replaced file from being used
     /// again, so equal addresses mean an unchanged file.
     files: Vec<Weak<FileSnapshot>>,
@@ -212,6 +218,7 @@ impl DiskStorage {
                 let range = end..end + bytes.len();
                 end = range.end;
                 Written {
+                    count: group.len(),
                     files: group.iter().map(|file| Arc::downgrade(file)).collect(),
                     last: group.last().map_or_else(String::new, |f| f.path.clone()),
                     range,
@@ -278,7 +285,25 @@ impl Storage for DiskStorage {
                 path.display()
             );
         }
-        decode(body, MAX_DECODED_BYTES)
+        let decoded = decode(body, MAX_DECODED_BYTES)?;
+        *self.writing.lock().unwrap_or_else(|e| e.into_inner()) = layout(body, &decoded);
+        let mut files: Vec<FileSnapshot> = decoded.into_iter().flatten().collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(files)
+    }
+
+    fn loaded(&self, mut files: &[Arc<FileSnapshot>]) {
+        let mut written = self.writing.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in written.iter_mut() {
+            let Some((group, rest)) = files.split_at_checked(chunk.count) else {
+                break;
+            };
+            if group.last().is_none_or(|file| file.path != chunk.last) {
+                break;
+            }
+            chunk.files = group.iter().map(Arc::downgrade).collect();
+            files = rest;
+        }
     }
 
     fn persistent(&self) -> bool {
@@ -406,13 +431,41 @@ fn unframe(body: &[u8]) -> Option<Vec<&[u8]>> {
     data.is_empty().then_some(chunks)
 }
 
-/// The files in a body of at most `limit` decompressed bytes.
-fn decode(body: &[u8], limit: u64) -> Result<Vec<FileSnapshot>> {
+/// The chunks of a body just read, to be matched to their records.
+fn layout(body: &[u8], decoded: &[Vec<FileSnapshot>]) -> Vec<Written> {
+    let Some(chunks) = unframe(body) else {
+        return Vec::new();
+    };
+    let mut end = 8 + 8 * chunks.len();
+    let ranges: Vec<Range<usize>> = chunks
+        .iter()
+        .map(|chunk| {
+            let range = end..end + chunk.len();
+            end = range.end;
+            range
+        })
+        .collect();
+    chunks
+        .par_iter()
+        .zip(ranges)
+        .zip(decoded)
+        .map(|((chunk, range), files)| Written {
+            count: files.len(),
+            files: Vec::new(),
+            last: files.last().map_or_else(String::new, |f| f.path.clone()),
+            range,
+            hash: Sha256::digest(chunk).into(),
+        })
+        .collect()
+}
+
+/// The files of each chunk in a body of at most `limit` decompressed bytes.
+fn decode(body: &[u8], limit: u64) -> Result<Vec<Vec<FileSnapshot>>> {
     let Some(chunks) = unframe(body) else {
         bail!("failed to decompress graph entry: the chunk table is damaged");
     };
     let total = AtomicU64::new(0);
-    let decoded = chunks
+    chunks
         .into_par_iter()
         .map(|chunk| {
             let cap = limit.min(MAX_CHUNK_BYTES);
@@ -430,10 +483,7 @@ fn decode(body: &[u8], limit: u64) -> Result<Vec<FileSnapshot>> {
             files.iter_mut().for_each(FileSnapshot::compact);
             Ok(files)
         })
-        .collect::<Result<Vec<_>>>()?;
-    let mut files: Vec<FileSnapshot> = decoded.into_iter().flatten().collect();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+        .collect()
 }
 
 /// Tags an index with the user's key, for one project.
@@ -764,7 +814,7 @@ mod tests {
         let chunk = chunk.finish().unwrap();
         assert!(chunk.len() < 4096);
         let body = frame(std::slice::from_ref(&chunk));
-        assert!(decode(&body, 2 << 20).unwrap().is_empty());
+        assert!(decode(&body, 2 << 20).unwrap().concat().is_empty());
         let error = decode(&body, 1 << 16).unwrap_err().to_string();
         assert!(error.ends_with("larger than 65536 bytes"), "{error}");
         // The limit holds for all chunks together.
@@ -781,7 +831,7 @@ mod tests {
         let refs: Vec<&Arc<FileSnapshot>> = files.iter().collect();
         assert_eq!(chunks(&refs).len(), 5);
         let body = encode(&refs).unwrap();
-        let decoded = decode(&body, MAX_DECODED_BYTES).unwrap();
+        let decoded = decode(&body, MAX_DECODED_BYTES).unwrap().concat();
         assert!(decoded.iter().eq(files.iter().map(Arc::as_ref)));
         for damaged in [
             &body[..4],
@@ -837,6 +887,39 @@ mod tests {
         assert!(saved(&files).len() > 7);
         files.clear();
         assert!(saved(&files).is_empty());
+    }
+
+    #[test]
+    fn the_next_process_keeps_the_chunks_it_loaded() {
+        let (project, keys) = (temp(), temp());
+        let files: Vec<Arc<FileSnapshot>> = (0..12)
+            .map(|i| snapshot(&format!("f{i:02}.go"), &"x".repeat(1 << 20)))
+            .collect();
+        disk(project.path(), keys.path()).save(&files).unwrap();
+        let first = stored_chunks(project.path());
+
+        let store = disk(project.path(), keys.path());
+        let mut loaded: Vec<Arc<FileSnapshot>> =
+            store.load().unwrap().into_iter().map(Arc::new).collect();
+        store.loaded(&loaded);
+        loaded[5] = snapshot("f05.go", "edited");
+        let written = self::written(&store, &loaded);
+        assert_eq!(written, [true, false, true]);
+        store.save(&loaded).unwrap();
+        let second = stored_chunks(project.path());
+        assert_eq!((&second[0], &second[2]), (&first[0], &first[2]));
+        assert_eq!(store.load().unwrap()[5].content, "edited");
+    }
+
+    /// Which chunks the next save of `files` would copy.
+    fn written(store: &DiskStorage, files: &[Arc<FileSnapshot>]) -> Vec<bool> {
+        let data = fs::read(store.dir.join(INDEX_FILE)).unwrap();
+        let written = store.writing.lock().unwrap();
+        let files: Vec<&Arc<FileSnapshot>> = files.iter().collect();
+        regroup(&files, &written)
+            .into_iter()
+            .map(|group| unchanged(group, &written, &data[HEADER_BYTES..]).is_some())
+            .collect()
     }
 
     #[test]
