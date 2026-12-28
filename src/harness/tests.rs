@@ -624,3 +624,137 @@ fn errors_name_what_was_wrong() {
         "{error}"
     );
 }
+
+#[test]
+fn markers_in_code_blocks_are_the_users_text() {
+    let example = format!("{MARKER_START}\nMY OWN NOTES\n{MARKER_END}\n");
+    for (name, content) in [
+        ("backticks", format!("# doc\n```\n{example}```\n")),
+        ("tildes", format!("# doc\n~~~markdown\n{example}~~~\n")),
+        (
+            "longer fence",
+            format!("````\n```\n{example}```\n````\ntail\n"),
+        ),
+        (
+            "in a list",
+            format!("- ```\n  {MARKER_START}\n  x\n  ```\n"),
+        ),
+        (
+            "indented block",
+            format!("text\n\n    {MARKER_START}\n    x\n"),
+        ),
+        ("start only", format!("```\n{MARKER_START}\n```\n")),
+    ] {
+        let root = temp();
+        let root = root.path();
+        put(root, "AGENTS.md", &content);
+        for _ in 0..2 {
+            install(&options(root, "universal")).unwrap();
+        }
+        let got = get(root, "AGENTS.md");
+        assert!(got.starts_with(content.trim_end()), "{name}: {got}");
+        assert_eq!(got.matches("sync_after_edit(files").count(), 1, "{name}");
+        remove(root).unwrap();
+        assert_eq!(get(root, "AGENTS.md"), content, "{name}");
+    }
+}
+
+#[test]
+fn rules_are_not_appended_into_an_unclosed_code_block() {
+    let content = "# doc\n\n```sh\nmake test\n";
+    let root = temp();
+    let root = root.path();
+    put(root, "AGENTS.md", content);
+    for _ in 0..2 {
+        install(&options(root, "universal")).unwrap();
+    }
+    assert_eq!(
+        get(root, "AGENTS.md"),
+        format!("# doc\n\n{}\n```sh\nmake test\n", marked(AUTONOMOUS_RULES))
+    );
+    remove(root).unwrap();
+    assert_eq!(get(root, "AGENTS.md"), content);
+
+    // Where earlier versions put them, they are still found and removed.
+    put(
+        root,
+        "AGENTS.md",
+        &format!("{content}\n{}", marked(AUTONOMOUS_RULES)),
+    );
+    install(&options(root, "universal")).unwrap();
+    assert_eq!(get(root, "AGENTS.md").matches(MARKER_START).count(), 1);
+    remove(root).unwrap();
+    assert_eq!(get(root, "AGENTS.md"), content);
+}
+
+#[test]
+fn indentation_after_a_block_is_kept() {
+    let root = temp();
+    let root = root.path();
+    put(
+        root,
+        "AGENTS.md",
+        &format!("{}\n    code\n", marked("old rules")),
+    );
+    install(&options(root, "universal")).unwrap();
+    assert!(get(root, "AGENTS.md").ends_with(&format!("{MARKER_END}\n\n    code\n")));
+    remove(root).unwrap();
+    assert_eq!(get(root, "AGENTS.md"), "    code\n");
+}
+
+fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(|unit| match big_endian {
+            true => unit.to_be_bytes(),
+            false => unit.to_le_bytes(),
+        })
+        .collect()
+}
+
+#[test]
+fn utf16_rule_files_are_not_edited() {
+    for big_endian in [false, true] {
+        let root = temp();
+        let root = root.path();
+        fs::write(root.join("CLAUDE.md"), utf16("# Mine\n", big_endian)).unwrap();
+        let before = snapshot(root);
+        let error = install(&options(root, "claude")).unwrap_err().to_string();
+        assert!(
+            error.starts_with("CLAUDE.md: the file is UTF-16"),
+            "{error}"
+        );
+        assert!(error.ends_with("(no files were changed)"), "{error}");
+        assert_eq!(before, snapshot(root));
+        remove(root).unwrap();
+        assert_eq!(before, snapshot(root));
+
+        // A block saved as UTF-16 is not silently left behind.
+        let saved = utf16(&marked(AUTONOMOUS_RULES), big_endian);
+        fs::write(root.join("CLAUDE.md"), saved).unwrap();
+        let error = remove(root).unwrap_err().to_string();
+        assert!(
+            error.contains("UTF-16; save it as UTF-8 and run uninstall"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_repairs_a_utf16_file_an_earlier_version_appended_to() {
+    for big_endian in [false, true] {
+        let root = temp();
+        let root = root.path();
+        let original = utf16("# Mine\n", big_endian);
+        // What 2.1.0 wrote: trailing white space bytes trimmed, then UTF-8.
+        let mut broken = original.clone();
+        if big_endian {
+            broken.pop();
+        }
+        broken.extend_from_slice(b"\n\n");
+        broken.extend_from_slice(marked(AUTONOMOUS_RULES).as_bytes());
+        fs::write(root.join("CLAUDE.md"), &broken).unwrap();
+        remove(root).unwrap();
+        assert_eq!(fs::read(root.join("CLAUDE.md")).unwrap(), original);
+    }
+}
