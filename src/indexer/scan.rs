@@ -42,13 +42,15 @@ enum Outcome {
 
 impl Indexer {
     /// Scans the project, or one directory inside it, and persists any changes
-    /// immediately. An empty target means the whole project.
+    /// immediately. An empty target means the whole project. When they cannot
+    /// be saved the index in memory is current all the same, and
+    /// [`Indexer::status`] says why it is not persistent.
     pub fn index(&self, target: &str) -> Result<IndexResult> {
         let _guard = lock(&self.store.index_lock);
         let result = self.scan_locked(target)?;
-        self.store
-            .persist()
-            .map_err(|e| anyhow!("index updated in memory but could not be saved: {e}"))?;
+        if let Err(error) = self.store.persist() {
+            log_warn!("failed to save index: {error:#}");
+        }
         Ok(result)
     }
 

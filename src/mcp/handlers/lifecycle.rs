@@ -10,6 +10,7 @@ use chrono::{SecondsFormat, Utc};
 use super::{describe_removed, truncate};
 use crate::git::LineRange;
 use crate::indexer::{format_duration, parse_version, ImpactOptions, RepoMapOptions};
+use crate::log_debug;
 use crate::mcp::args::{self, Args};
 use crate::mcp::runtime::{detect_language, SyncEvent};
 use crate::mcp::{Runtime, ToolResult};
@@ -172,35 +173,70 @@ fn remember(runtime: &Runtime, summary: &str, note: &str) {
     }
 }
 
+/// Brings the index up to date for a sync. False when there is none to check
+/// the touched files against.
+fn refresh(runtime: &Runtime, touched: &[String]) -> Result<bool, String> {
+    let index = &runtime.indexer;
+    if !index.held_elsewhere() {
+        index
+            .ensure_fresh(Some(Duration::ZERO))
+            .map_err(|e| format!("failed to rescan index after edit: {e:#}"))?;
+        return Ok(true);
+    }
+    // The server that holds the index watches the project, and what a command
+    // parses is thrown away with it: parsing everything again would only cost
+    // time. Its saved index, brought up to date with the edits, is enough.
+    if index.node_count() == 0 {
+        return Ok(false);
+    }
+    let paths: Vec<_> = touched.iter().map(|path| index.root().join(path)).collect();
+    // The second call is for directories that are gone, with all below them.
+    if let Err(e) = index
+        .update_files(&paths)
+        .and_then(|()| index.prune(&paths))
+    {
+        log_debug!("failed to read some touched files: {e:#}");
+    }
+    Ok(true)
+}
+
 pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
     let started = Instant::now();
     let index = &runtime.indexer;
-    if let Err(e) = index.ensure_fresh(Some(Duration::ZERO)) {
-        return ToolResult::error(format!("failed to rescan index after edit: {e:#}"));
-    }
-    runtime.record_index();
-
     let record_memory = args::flag(args, "record_memory", true);
     let run_checks = args::flag(args, "run_checks", true);
     let touched = touched_files(runtime, args::string(args, "files", ""));
+    let indexed = match refresh(runtime, &touched) {
+        Ok(indexed) => indexed,
+        Err(e) => return ToolResult::error(e),
+    };
+    if indexed {
+        runtime.record_index();
+    }
+
     let checks = if run_checks {
         check(runtime, &touched)
     } else {
         Checks::default()
     };
     let summary = match args::string(args, "summary", "") {
-        "" if touched.is_empty() => {
+        "" if touched.is_empty() && indexed => {
             format!("Verified index ({} files up to date)", index.node_count())
         }
+        "" if touched.is_empty() => "No modified files".to_string(),
         "" => format!("Updated {}", touched[..touched.len().min(5)].join(", ")),
         given => given.to_string(),
     };
     if record_memory {
+        let tests = if indexed {
+            checks.tests.len().to_string()
+        } else {
+            "unknown".to_string()
+        };
         let note = format!(
-            "[sync_after_edit] {summary} | touched={} | issues={} | affected_tests={}",
+            "[sync_after_edit] {summary} | touched={} | issues={} | affected_tests={tests}",
             touched.len(),
             checks.findings.len(),
-            checks.tests.len()
         );
         remember(runtime, &summary, &note);
     }
@@ -221,25 +257,51 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         "# Post-Edit Auto-Sync Complete ({})\n",
         format_duration(elapsed)
     );
-    let _ = writeln!(out, "Index updated: {} files indexed", index.node_count());
+    if !index.held_elsewhere() {
+        let _ = writeln!(out, "Index updated: {} files indexed", index.node_count());
+        let status = index.status();
+        if !status.persistent {
+            let _ = writeln!(
+                out,
+                "Warning: the index is not saved to disk ({})",
+                status.persist_reason
+            );
+        }
+    } else if indexed {
+        let _ = writeln!(
+            out,
+            "Index: held by another RepoQuiver process (normally the server, which indexes edits \
+             itself); checked against its saved copy and the touched files ({} files)",
+            index.node_count()
+        );
+    } else {
+        out.push_str(
+            "Index: held by another RepoQuiver process (normally the server, which indexes edits \
+             itself); it has saved nothing yet, so imports, dependents and tests were not checked\n",
+        );
+    }
     let _ = writeln!(
         out,
         "Touched files ({}): {}",
         touched.len(),
         touched.join(", ")
     );
-    let _ = writeln!(
+    let _ = write!(
         out,
-        "Heuristic alerts in touched files: {} | Local import cycles: {}",
-        checks.findings.len(),
-        cycles.len()
+        "Heuristic alerts in touched files: {}",
+        checks.findings.len()
     );
-    let _ = writeln!(
-        out,
-        "Impacted dependents: {} | Affected test files: {}",
-        checks.dependents.len(),
-        checks.tests.len()
-    );
+    if indexed {
+        let _ = writeln!(
+            out,
+            " | Local import cycles: {}\nImpacted dependents: {} | Affected test files: {}",
+            cycles.len(),
+            checks.dependents.len(),
+            checks.tests.len()
+        );
+    } else {
+        out.push('\n');
+    }
     if !checks.findings.is_empty() {
         out.push_str("\n## Heuristic Findings to Review\n");
         for finding in checks.findings.iter().take(15) {

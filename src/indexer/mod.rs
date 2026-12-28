@@ -96,7 +96,7 @@ pub struct Status {
     /// When the last full scan started; `None` before the first one.
     pub last_scan: Option<DateTime<Local>>,
     pub persistent: bool,
-    /// Why persistence is unavailable, or empty.
+    /// Why persistence is unavailable or the last save failed, or empty.
     pub persist_reason: String,
 }
 
@@ -188,6 +188,8 @@ struct Store {
     persistent: bool,
     dirty: AtomicBool,
     closed: AtomicBool,
+    /// Why the last save failed, until one succeeds.
+    save_error: Mutex<Option<String>>,
 }
 
 impl Store {
@@ -216,7 +218,15 @@ impl Store {
         }
         if self.persistent {
             if let Some(storage) = lock(&self.storage).as_ref() {
-                storage.save(&self.snapshot().files)?;
+                if let Err(error) = storage.save(&self.snapshot().files) {
+                    *lock(&self.save_error) = Some(format!("{error:#}"));
+                    // It cannot be stored as it is: try again after a change.
+                    if error.is::<storage::TooLarge>() {
+                        self.dirty.store(false, Ordering::SeqCst);
+                    }
+                    return Err(error);
+                }
+                *lock(&self.save_error) = None;
                 release_free_memory();
             }
         }
@@ -250,6 +260,8 @@ pub struct Indexer {
     store: Arc<Store>,
     scan_state: Mutex<ScanState>,
     persist_reason: String,
+    /// Another process holds the on-disk index and keeps it current.
+    held_elsewhere: bool,
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
@@ -275,6 +287,28 @@ impl Indexer {
         let mut indexer = Indexer::new(&root, config.workers, storage);
         indexer.persist_reason = reason.unwrap_or_default();
         Ok(indexer)
+    }
+
+    /// As [`Indexer::new_indexer`], for a short-lived command. When another
+    /// process (normally the server) holds the on-disk index, what it last
+    /// saved is loaded and [`Indexer::held_elsewhere`] says so: the command
+    /// need not scan a project that the holder already watches.
+    pub fn new_beside_server(config: &Config) -> Result<Indexer> {
+        let root = crate::config::absolute(&config.project_path)
+            .context("failed to resolve project path")?;
+        let (storage, reason, held) = storage::open_beside(&root, config.history_dir.as_deref());
+        if let Some(reason) = reason.as_ref().filter(|_| !held) {
+            log_warn!("persistent index unavailable, using memory for this session: {reason}");
+        }
+        let mut indexer = Indexer::new(&root, config.workers, storage);
+        indexer.persist_reason = reason.unwrap_or_default();
+        indexer.held_elsewhere = held;
+        Ok(indexer)
+    }
+
+    /// Whether another process holds the on-disk index of this project.
+    pub fn held_elsewhere(&self) -> bool {
+        self.held_elsewhere
     }
 
     /// An indexer for `root` with explicit storage.
@@ -324,6 +358,7 @@ impl Indexer {
             persistent,
             dirty: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            save_error: Mutex::default(),
         });
         let flusher = persistent.then(|| spawn_flusher(store.clone())).flatten();
         Indexer {
@@ -333,6 +368,7 @@ impl Indexer {
             store,
             scan_state: Mutex::default(),
             persist_reason: String::new(),
+            held_elsewhere: false,
             retried: Mutex::default(),
             facts: Mutex::default(),
             rank_cache: Derived::default(),
@@ -384,14 +420,25 @@ impl Indexer {
             let state = lock(&self.scan_state);
             (state.scanned, state.last.map(|(_, at)| at))
         };
+        let save_error = lock(&self.store.save_error).clone();
         Status {
             root: self.root.clone(),
             files: self.node_count(),
             scanned,
             last_scan,
-            persistent: self.store.persistent,
-            persist_reason: self.persist_reason.clone(),
+            persistent: self.store.persistent && save_error.is_none(),
+            persist_reason: save_error.unwrap_or_else(|| self.persist_reason.clone()),
         }
+    }
+
+    /// Writes pending changes to disk now rather than at the next flush. Once
+    /// closed there is nothing left to write.
+    pub fn save(&self) -> Result<()> {
+        let _guard = lock(&self.store.index_lock);
+        if self.store.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.store.persist()
     }
 
     /// The number of indexed files.

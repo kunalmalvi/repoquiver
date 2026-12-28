@@ -50,6 +50,16 @@ impl Runtime {
     /// Opens the index, sessions, project history, and git repository of
     /// `config.project_path`, which must be a directory.
     pub fn new(config: &Config) -> Result<Runtime> {
+        Runtime::open(config, Indexer::new_indexer)
+    }
+
+    /// As [`Runtime::new`], for a short-lived command that may run while a
+    /// server holds the index; see [`Indexer::new_beside_server`].
+    pub fn new_beside_server(config: &Config) -> Result<Runtime> {
+        Runtime::open(config, Indexer::new_beside_server)
+    }
+
+    fn open(config: &Config, indexer: fn(&Config) -> Result<Indexer>) -> Result<Runtime> {
         let mut config = config.clone();
         config.normalize()?;
         let shown = config.project_path.display().to_string();
@@ -71,8 +81,8 @@ impl Runtime {
             Level::Info
         });
 
-        let indexer = Indexer::new_indexer(&config)
-            .map_err(|e| anyhow!("failed to initialize indexer: {e:#}"))?;
+        let indexer =
+            indexer(&config).map_err(|e| anyhow!("failed to initialize indexer: {e:#}"))?;
         let servers = config.lsp.then(|| {
             let servers = Arc::new(lsp::Manager::new(&config.project_path));
             indexer.set_reference_provider(servers.clone());
@@ -135,6 +145,11 @@ impl Runtime {
                     format_duration(started.elapsed())
                 );
                 runtime.record_index();
+                // Now rather than at the next flush: the sync hook reads it,
+                // and a failure shows in the brief.
+                if let Err(error) = runtime.indexer.save() {
+                    log_warn!("failed to save index: {error:#}");
+                }
             })
             .ok()
     }

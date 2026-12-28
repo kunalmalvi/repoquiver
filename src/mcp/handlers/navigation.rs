@@ -673,7 +673,11 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         let _ = writeln!(out, "Warning: the project has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
     }
     if !status.persistent {
-        let _ = writeln!(out, "Note: the on-disk index is unavailable ({}), so this index lasts for this session only.", status.persist_reason);
+        let _ = writeln!(
+            out,
+            "Note: the index is not saved to disk ({}), so it lasts for this session only.",
+            status.persist_reason
+        );
     }
     Ok(ToolResult::text(out))
 }
