@@ -211,11 +211,20 @@ impl Store {
         if self.persistent {
             if let Some(storage) = lock(&self.storage).as_ref() {
                 storage.save(&self.snapshot().files)?;
+                release_free_memory();
             }
         }
         self.dirty.store(false, Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// Hands the memory that indexing, saving or loading has freed back to the
+/// system. The allocator does that when it is next used, which an idle server
+/// may not be for hours.
+fn release_free_memory() {
+    // SAFETY: may be called from any thread at any time.
+    unsafe { libmimalloc_sys::mi_collect(true) }
 }
 
 #[derive(Default)]
@@ -288,6 +297,7 @@ impl Indexer {
             Ok(files) if !files.is_empty() => {
                 graph = Graph::from_files(files);
                 log_info!("loaded {} files from the persisted index", graph.len());
+                release_free_memory();
             }
             Ok(_) => {}
         }
