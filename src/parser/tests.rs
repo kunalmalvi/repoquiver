@@ -174,6 +174,8 @@ fn test_paths() {
         "x.spec.js",
         "spec/a_spec.rb",
         "Tests/AppTests.swift",
+        "src/git/tests.rs",
+        "shop/tests.py",
     ] {
         assert!(is_test_path(path), "{path} should be a test");
     }
@@ -186,6 +188,8 @@ fn test_paths() {
         "testdata.go",
         "attest.py",
         "src/protest/x.ts",
+        "src/contests.rs",
+        "src/testsupport.rs",
     ] {
         assert!(!is_test_path(path), "{path} should not be a test");
     }

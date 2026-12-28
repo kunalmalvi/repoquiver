@@ -29,6 +29,8 @@ pub fn is_test_path(path: &str) -> bool {
     let lower = name.to_lowercase();
     let stem = lower.strip_suffix(ext(&lower)).unwrap_or(&lower);
     lower == "conftest.py"
+        // `mod tests;` in Rust, and Django's `tests.py`.
+        || stem == "tests"
         || stem.ends_with("_test")
         || lower.ends_with("_spec.rb")
         || lower.starts_with("test_")
