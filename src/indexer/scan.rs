@@ -18,6 +18,7 @@ use super::{
 };
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, Symbol};
+use crate::smartsearch::redact_secrets;
 use crate::{log_debug, log_info, log_warn, parser, util};
 
 /// A file modified this recently is re-read even when its size and mtime
@@ -448,12 +449,19 @@ fn decode(bytes: Vec<u8>) -> String {
     })
 }
 
+/// Signatures and docs are shown apart from their files, in maps, briefs, and
+/// symbol lists, so their secrets are masked as they are indexed.
 fn convert_symbols(rel: &str, symbols: Vec<Symbol>) -> Vec<Symbol> {
     symbols
         .into_iter()
         .map(|mut symbol| {
             symbol.location.file = rel.to_string();
             symbol.location.end_line = symbol.location.end_line.max(symbol.location.line);
+            for text in [&mut symbol.signature, &mut symbol.doc] {
+                if let Some(redacted) = redact_secrets(text) {
+                    *text = redacted;
+                }
+            }
             symbol
         })
         .collect()

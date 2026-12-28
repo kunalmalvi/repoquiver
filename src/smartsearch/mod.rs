@@ -11,6 +11,7 @@ mod semantic;
 mod summarizer;
 
 pub use advisor::{ContextAdvisor, ContextSuggestion};
+pub(crate) use pattern::redact_secrets;
 pub use pattern::{PatternDetector, PatternMatch};
 pub use refactor::{
     compute_cyclomatic_complexity, FunctionComplexity, Refactoring, RefactoringDetector,

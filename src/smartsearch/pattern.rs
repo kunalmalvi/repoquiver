@@ -1,6 +1,7 @@
 //! Line-based security and quality findings. Every echoed source line goes
 //! through [`safe_snippet`], whatever it was reported for.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -69,6 +70,8 @@ patterns! {
 
     SECRET_TOKEN = r"(AKIA[0-9A-Z]{16}|\b[sr]k_live_[0-9A-Za-z]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)";
     SECRET_QUOTED = r#"([=:]>?\s*)(['"])([^'"\s]{8,})(['"])"#;
+    // A value whose closing quote was cut off with the rest of a long line.
+    CUT_VALUE = r#"(['"`])[^'"`\s]{6,}$"#;
 }
 
 /// A pattern matched against single lines.
@@ -580,6 +583,39 @@ fn hands_over(line: &str, name: &str) -> bool {
             .map(|value| value.rsplit(':').next().unwrap_or(value))
             .any(|value| value.trim().trim_start_matches('&') == name)
     })
+}
+
+/// A declaration or comment with the secrets the detector reports masked, or
+/// `None` when it has none. Used on what is shown without the rest of a file.
+pub(crate) fn redact_secrets(text: &str) -> Option<String> {
+    // Every secret is quoted, or a token with a recognizable prefix.
+    const PREFIXES: [&str; 8] = [
+        "AKIA",
+        "gh",
+        "github_pat_",
+        "sk-",
+        "_live_",
+        "xox",
+        "KEY",
+        "key",
+    ];
+    if !text.contains(['"', '\'', '`']) && !PREFIXES.iter().any(|prefix| text.contains(prefix)) {
+        return None;
+    }
+    let named = secrets::mask(text, &secrets::named_secrets(text));
+    let mut redacted: Cow<str> =
+        if HARDCODED_SECRET.is_match(&named) && !SECRET_PLACEHOLDER.is_match(&named) {
+            redact_secret_line(&named).into()
+        } else {
+            SECRET_TOKEN.replace_all(&named, "[REDACTED]")
+        };
+    if CREDENTIAL_NAME.is_match(&redacted) {
+        redacted = CUT_VALUE
+            .replace_all(&redacted, "${1}[REDACTED]")
+            .into_owned()
+            .into();
+    }
+    (redacted != text).then(|| redacted.into_owned())
 }
 
 /// A source line as it may be echoed in a result.
