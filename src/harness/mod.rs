@@ -2,6 +2,7 @@
 //! RepoQuiver's MCP configuration, agent rules, and post-edit hooks in a
 //! project.
 
+mod entry;
 pub(crate) mod files;
 mod json;
 mod markdown;
@@ -51,6 +52,8 @@ pub struct InstallResult {
     pub written_files: Vec<&'static str>,
     /// Files that were edited or written by hand, so are left alone.
     pub skipped_files: Vec<&'static str>,
+    /// What was changed in, or kept of, a server entry the user had edited.
+    pub warnings: Vec<String>,
 }
 
 /// What uninstall removed or cleaned.
@@ -82,6 +85,9 @@ impl InstallResult {
         ];
         if !self.skipped_files.is_empty() {
             members.push(("skippedFiles", strings(&self.skipped_files)));
+        }
+        if !self.warnings.is_empty() {
+            members.push(("warnings", strings(&self.warnings)));
         }
         json::to_ordered(&members)
     }
@@ -343,12 +349,13 @@ fn install_files(options: &Options) -> Result<InstallResult> {
     let mut changes = ChangeSet::new(&root).map_err(|e| anyhow!(e))?;
     let mut written = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     // Plan every file first: nothing is written unless all of them can be.
     for &id in &selected {
         for (rel, content) in files_for(id, &entry, &hook_command) {
             let file = changes.open(rel).map_err(unchanged)?;
             let next = match content {
-                Content::Json(incoming) => merge_json(&file.content, &incoming, rel).map(Some),
+                Content::Json(incoming) => merge_json(&file.content, &incoming, rel, &mut warnings),
                 Content::Markdown => {
                     markdown::merge_marked(&file.content, &markdown::marked(AUTONOMOUS_RULES))
                         .map(Some)
@@ -364,7 +371,9 @@ fn install_files(options: &Options) -> Result<InstallResult> {
             };
             let next = next.map_err(|e| anyhow!("{rel}: {e} (no files were changed)"))?;
             let Some(next) = next else {
-                skipped.push(rel);
+                if !skipped.contains(&rel) {
+                    skipped.push(rel);
+                }
                 continue;
             };
             file.set(next).map_err(unchanged)?;
@@ -383,6 +392,7 @@ fn install_files(options: &Options) -> Result<InstallResult> {
         selected_harnesses: selected,
         written_files: written,
         skipped_files: skipped,
+        warnings,
     })
 }
 
@@ -497,7 +507,13 @@ fn take_object(map: &mut Map, key: &str) -> Result<Map, String> {
 }
 
 /// Adds our server entry, and in Claude's settings our hook, to a config file.
-fn merge_json(existing: &[u8], incoming: &Value, rel: &str) -> Result<Vec<u8>, String> {
+/// `None` means the file has an entry of the user's own, which stays.
+fn merge_json(
+    existing: &[u8],
+    incoming: &Value,
+    rel: &str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Vec<u8>>, String> {
     let mut existing = json::parse_object(existing)?;
     let Some(incoming) = incoming.as_object() else {
         return Err("internal: the incoming config is not an object".to_string());
@@ -507,7 +523,24 @@ fn merge_json(existing: &[u8], incoming: &Value, rel: &str) -> Result<Vec<u8>, S
             continue;
         };
         let mut current = take_object(&mut existing, key)?;
-        current.extend(added.clone());
+        for (name, ours) in added {
+            let (Some(old), Some(ours)) = (current.get(name), ours.as_object()) else {
+                current.insert(name.clone(), ours.clone());
+                continue;
+            };
+            let (merged, notes) = entry::merge(old, ours);
+            for note in notes {
+                // One file can belong to two harnesses.
+                let warning = format!("{rel}: {note}");
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+            let Some(merged) = merged else {
+                return Ok(None);
+            };
+            current.insert(name.clone(), Value::Object(merged));
+        }
         existing.insert(key.to_string(), Value::Object(current));
     }
     if rel == ".claude/settings.json" {
@@ -528,7 +561,7 @@ fn merge_json(existing: &[u8], incoming: &Value, rel: &str) -> Result<Vec<u8>, S
             existing.insert("hooks".to_string(), Value::Object(hooks));
         }
     }
-    Ok(json::to_file(&existing).into_bytes())
+    Ok(Some(json::to_file(&existing).into_bytes()))
 }
 
 /// Matches only the commands this module writes or earlier versions wrote,

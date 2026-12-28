@@ -758,3 +758,116 @@ fn uninstall_repairs_a_utf16_file_an_earlier_version_appended_to() {
         assert_eq!(fs::read(root.join("CLAUDE.md")).unwrap(), original);
     }
 }
+
+/// The server entry of a config file.
+fn server(root: &Path, rel: &str) -> serde_json::Value {
+    let config: serde_json::Value = serde_json::from_str(&get(root, rel)).unwrap();
+    config["mcpServers"]["repoquiver"].clone()
+}
+
+#[test]
+fn users_additions_to_the_server_entry_are_kept() {
+    let root = temp();
+    let root = root.path();
+    put(
+        root,
+        ".mcp.json",
+        r#"{"mcpServers":{"repoquiver":{"command":"/opt/my/repoquiver","disabled":true,
+            "args":["--lsp","--project","/old","--refresh-interval","5s"],
+            "env":{"REPOQUIVER_TOOLS":"core","WATCH":"false","TOKEN":"s3cret"}}}}"#,
+    );
+    let options = Options {
+        binary_path: "/new/repoquiver".to_string(),
+        ..options(root, "all")
+    };
+    let dry = install(&Options {
+        dry_run: true,
+        ..options.clone()
+    })
+    .unwrap();
+    let first = install(&options).unwrap();
+    assert_eq!(dry.warnings, first.warnings);
+    let report = first.warnings.join("\n");
+    for want in [
+        ".mcp.json: changed the command from /opt/my/repoquiver to /new/repoquiver",
+        ".mcp.json: changed --project from /old to ",
+        ".mcp.json: kept your settings: --lsp, --refresh-interval, 5s, \
+         REPOQUIVER_TOOLS=core, TOKEN, WATCH=false, disabled",
+    ] {
+        assert!(report.contains(want), "missing {want:?} in {report}");
+    }
+    assert!(!report.contains("s3cret"), "{report}");
+    assert!(first.to_json().contains("\"warnings\""));
+
+    let project = root.to_str().unwrap();
+    let entry = server(root, ".mcp.json");
+    assert_eq!(entry["command"], "/new/repoquiver");
+    assert_eq!(
+        entry["args"],
+        serde_json::json!(["--lsp", "--project", project, "--refresh-interval", "5s"])
+    );
+    assert_eq!(
+        entry["env"],
+        serde_json::json!({"PROJECT_PATH": project, "REPOQUIVER_TOOLS": "core",
+            "TOKEN": "s3cret", "WATCH": "false"})
+    );
+    assert_eq!(entry["disabled"], true);
+
+    let before = snapshot(root);
+    install(&options).unwrap();
+    assert_eq!(before, snapshot(root), "a second run changes nothing");
+}
+
+#[test]
+fn project_flag_is_added_to_arguments_that_lack_it() {
+    let root = temp();
+    let root = root.path();
+    put(
+        root,
+        ".mcp.json",
+        r#"{"mcpServers":{"repoquiver":{"command":"C:\\tools\\repoquiver.EXE","args":["serve","--lsp"]}}}"#,
+    );
+    install(&options(root, "universal")).unwrap();
+    assert_eq!(
+        server(root, ".mcp.json")["args"],
+        serde_json::json!(["serve", "--project", root.to_str().unwrap(), "--lsp"])
+    );
+}
+
+#[test]
+fn a_server_entry_of_another_program_is_left_alone() {
+    for entry in [
+        r#"{"command":"docker","args":["run","-i","repoquiver"]}"#,
+        r#"{"type":"http","url":"https://me:s3cret@example.com/mcp","headers":{}}"#,
+        r#""disabled""#,
+    ] {
+        let root = temp();
+        let root = root.path();
+        let config = format!("{{\"mcpServers\": {{\"repoquiver\": {entry}}}}}");
+        put(root, ".mcp.json", &config);
+        let result = install(&options(root, "all")).unwrap();
+        assert_eq!(get(root, ".mcp.json"), config);
+        assert_eq!(result.skipped_files, [".mcp.json"], "{entry}");
+        assert!(!result.written_files.contains(&".mcp.json"), "{entry}");
+        assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+        assert!(
+            result.warnings[0].contains("left your repoquiver entry unchanged"),
+            "{:?}",
+            result.warnings
+        );
+        assert!(
+            !result.warnings[0].contains("s3cret"),
+            "{:?}",
+            result.warnings
+        );
+    }
+}
+
+#[test]
+fn a_fresh_install_has_nothing_to_warn_about() {
+    let root = temp();
+    for _ in 0..2 {
+        let result = install(&options(root.path(), "all")).unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    }
+}
