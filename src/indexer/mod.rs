@@ -19,7 +19,7 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
@@ -55,6 +55,8 @@ pub const MAX_FILE_SIZE: u64 = 1 << 20;
 pub const MAX_FILES: usize = 50_000;
 
 const MAX_RELATED_RESULTS: usize = 500;
+/// Bounds the names listed for a file that passes on other modules' exports.
+const MAX_PASSED_ON_EXPORTS: usize = 500;
 /// Bounds how often background changes are written to disk.
 const PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 /// Parsing may recurse over deeply nested syntax.
@@ -492,7 +494,7 @@ impl Indexer {
             section("Imports", &file.imports);
         }
         if wants("exports") {
-            section("Exports", &file.exports);
+            section("Exports", &self.exports_of(&file));
         }
         if wants("dependencies") {
             section("Depends on (local files)", &file.resolved_imports);
@@ -525,6 +527,39 @@ impl Indexer {
             }
         }
         out
+    }
+
+    /// The names a file exports, with those it passes on wholesale, as by
+    /// `export * from './x'`. A module that was not found is listed as such.
+    fn exports_of(&self, file: &Arc<FileSnapshot>) -> Vec<String> {
+        if file.star_exports.is_empty() {
+            return file.exports.clone();
+        }
+        let current = self.store.current();
+        let mut names = Vec::new();
+        let mut listed = HashSet::new();
+        let mut visited = HashSet::from([file.path.clone()]);
+        let mut pending = VecDeque::from([file.clone()]);
+        while let Some(module) = pending.pop_front() {
+            // `export *` leaves a default export behind.
+            let own = module.path == file.path;
+            let exports = module.exports.iter().filter(|n| own || *n != "default");
+            let mut found: Vec<String> = exports.cloned().collect();
+            for (spec, source) in module.star_exports.iter().zip(&module.star_sources) {
+                if source.is_empty() {
+                    found.push(format!("* from {spec}"));
+                } else if visited.insert(source.clone()) {
+                    pending.extend(current.graph.get(source));
+                }
+            }
+            names.extend(found.into_iter().filter(|n| listed.insert(n.clone())));
+        }
+        let extra = names.len().saturating_sub(MAX_PASSED_ON_EXPORTS);
+        if extra > 0 {
+            names.truncate(MAX_PASSED_ON_EXPORTS);
+            names.push(format!("... and {extra} more"));
+        }
+        names
     }
 
     /// Summarizes the indexed content.

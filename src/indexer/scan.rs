@@ -25,7 +25,7 @@ use crate::{log_debug, log_info, log_warn, parser, util};
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 4;
+const PARSER_VERSION: u32 = 5;
 
 /// What happened to one file.
 enum Outcome {
@@ -183,7 +183,7 @@ impl Indexer {
             None => resolve(),
         };
         drop(files);
-        graph.set_resolved(&resolved);
+        graph.set_resolved(resolved);
         self.store.replace(graph);
     }
 
@@ -392,6 +392,8 @@ impl Indexer {
             file.exports = parsed.exports;
             file.symbols = convert_symbols(rel, parsed.symbols);
             file.sub_imports = parsed.sub_imports;
+            file.type_imports = parsed.type_imports;
+            file.star_exports = parsed.star_exports;
             file.lexed = parsed.lexed;
             file.non_code = parsed.non_code;
             file.degraded = parsed.degraded;

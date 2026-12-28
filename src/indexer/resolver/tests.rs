@@ -24,7 +24,7 @@ fn resolve_in(root: &Path, files: &[(&str, &str)]) -> BTreeMap<String, Vec<Strin
         })
         .collect();
     snapshots.sort_by(|a, b| a.path.cmp(&b.path));
-    resolve_all(root, &snapshots, &mut FactsCache::default())
+    resolve_all(root, &snapshots, &mut FactsCache::default()).imports
 }
 
 #[track_caller]
@@ -617,4 +617,421 @@ fn dependency_notes_name_unresolved_languages() {
     for resolved in ["A.cs", "a.php", "a.swift", "a.go", "notes.txt"] {
         assert_eq!(dependency_note(resolved), "", "{resolved}");
     }
+}
+
+#[test]
+fn npm_workspace_packages_by_name() {
+    expect_indexed(
+        &[
+            (
+                "package.json",
+                r#"{"workspaces":{"packages":["packages/*","!packages/ignored"]}}"#,
+            ),
+            (
+                "packages/main/package.json",
+                r#"{"name":"@a/main","main":"./lib/entry.js"}"#,
+            ),
+            ("packages/main/lib/entry.js", "module.exports = 1\n"),
+            ("packages/main/lib/other.js", "module.exports = 2\n"),
+            (
+                "packages/built/package.json",
+                r#"{"name":"@a/dist","types":"dist/index.d.ts","main":"dist/index.js"}"#,
+            ),
+            ("packages/built/src/index.ts", "export const d = 1\n"),
+            (
+                "packages/map/package.json",
+                r#"{"name":"@a/map","exports":{
+                    ".":{"import":"./dist/esm/main.js","require":"./dist/cjs/main.js"},
+                    "./feature":"./src/the-feature.ts",
+                    "./utils/*":{"types":"./dist/types/utils/*.d.ts"}}}"#,
+            ),
+            ("packages/map/src/main.ts", "export const m = 1\n"),
+            ("packages/map/src/the-feature.ts", "export const f = 1\n"),
+            ("packages/map/src/utils/date.ts", "export const u = 1\n"),
+            ("packages/bare/package.json", r#"{"name":"bare"}"#),
+            ("packages/bare/src/index.tsx", "export const b = 1\n"),
+            ("packages/bare/src/deep/thing.ts", "export const t = 1\n"),
+            ("packages/ignored/package.json", r#"{"name":"ignored"}"#),
+            ("packages/ignored/index.ts", "export const i = 1\n"),
+            (
+                "app/main.ts",
+                "import a from '@a/main'\nimport {d} from '@a/dist'\nimport {m} from '@a/map'\n",
+            ),
+            (
+                "app/subpaths.ts",
+                "import {f} from '@a/map/feature'\nimport {u} from '@a/map/utils/date'\n\
+                 import {b} from 'bare'\nimport {t} from 'bare/deep/thing'\n",
+            ),
+            (
+                "app/none.ts",
+                "import x from 'ignored'\nimport y from '@a/unknown'\nimport z from 'react'\n\
+                 import w from 'bare/missing'\n",
+            ),
+        ],
+        &[
+            (
+                "app/main.ts",
+                "packages/built/src/index.ts packages/main/lib/entry.js packages/map/src/main.ts",
+            ),
+            (
+                "app/subpaths.ts",
+                "packages/bare/src/deep/thing.ts packages/bare/src/index.tsx \
+                 packages/map/src/the-feature.ts packages/map/src/utils/date.ts",
+            ),
+            ("app/none.ts", ""),
+        ],
+    );
+}
+
+#[test]
+fn pnpm_workspaces_below_the_root() {
+    expect_indexed(
+        &[
+            (
+                "web/pnpm-workspace.yaml",
+                "packages:\n  - 'libs/**'\n  - apps/*\n",
+            ),
+            ("web/libs/ui/core/package.json", r#"{"name":"@w/core"}"#),
+            ("web/libs/ui/core/index.ts", "export const c = 1\n"),
+            ("web/apps/site/page.ts", "import {c} from '@w/core'\n"),
+            // Outside that workspace the name means an installed package.
+            ("tools/script.ts", "import {c} from '@w/core'\n"),
+        ],
+        &[
+            ("web/apps/site/page.ts", "web/libs/ui/core/index.ts"),
+            ("tools/script.ts", ""),
+        ],
+    );
+}
+
+#[test]
+fn rust_workspace_crates_by_name() {
+    expect_indexed(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n\
+                 shared = { path = \"crates/shared\", package = \"the-shared\" }\n",
+            ),
+            (
+                "crates/core/Cargo.toml",
+                "[package]\nname = \"core\"\n[lib]\nname = \"engine\"\npath = \"lib/root.rs\"\n",
+            ),
+            ("crates/core/lib/root.rs", "pub mod run;\npub struct Top;\n"),
+            ("crates/core/lib/run.rs", "pub fn go() {}\n"),
+            (
+                "crates/shared/Cargo.toml",
+                "[package]\nname = \"the-shared\"\n",
+            ),
+            ("crates/shared/src/lib.rs", "pub mod text;\n"),
+            ("crates/shared/src/text.rs", "pub fn trim() {}\n"),
+            (
+                "crates/app-cli/Cargo.toml",
+                "[package]\nname = \"app-cli\"\n[dependencies]\nshared.workspace = true\n\
+                 core = { path = \"../core\" }\n[dev-dependencies]\nrenamed = { package = \"core\", path = \"../core\" }\n",
+            ),
+            ("crates/app-cli/src/lib.rs", "pub fn start() {}\n"),
+            (
+                "crates/app-cli/src/main.rs",
+                "use app_cli::start;\nuse engine::run::go;\nfn main() {}\n",
+            ),
+            (
+                "crates/app-cli/src/bin/tool.rs",
+                "use shared::text::{self, trim};\nfn main() {}\n",
+            ),
+            ("crates/app-cli/examples/demo.rs", "use app_cli::*;\n"),
+            ("crates/app-cli/benches/bench.rs", "use ::engine::Top;\n"),
+            ("crates/app-cli/tests/it.rs", "use renamed::run;\n"),
+            // Not a dependency: `core` here is the language's own.
+            (
+                "crates/shared/src/fmt.rs",
+                "use core::fmt;\nuse engine::run;\nuse the_shared::text;\n",
+            ),
+        ],
+        &[
+            (
+                "crates/app-cli/src/main.rs",
+                "crates/app-cli/src/lib.rs crates/core/lib/run.rs",
+            ),
+            ("crates/app-cli/src/bin/tool.rs", "crates/shared/src/text.rs"),
+            ("crates/app-cli/examples/demo.rs", "crates/app-cli/src/lib.rs"),
+            ("crates/app-cli/benches/bench.rs", "crates/core/lib/root.rs"),
+            ("crates/app-cli/tests/it.rs", "crates/core/lib/run.rs"),
+            ("crates/shared/src/fmt.rs", "crates/shared/src/text.rs"),
+        ],
+    );
+}
+
+#[test]
+fn java_and_kotlin_uses_without_a_single_import() {
+    expect_indexed(
+        &[
+            (
+                "src/main/java/a/Repo.java",
+                "package a;\npublic interface Repo {}\n",
+            ),
+            (
+                "src/main/java/a/Unused.java",
+                "package a;\npublic class Unused {}\n",
+            ),
+            (
+                "src/main/java/a/Clock.java",
+                "package a;\npublic class Clock {}\n",
+            ),
+            (
+                "src/main/java/b/Repo.java",
+                "package b;\npublic class Repo {}\n",
+            ),
+            (
+                "src/main/java/b/Builder.java",
+                "package b;\npublic class Builder {}\n",
+            ),
+            (
+                "src/main/java/b/Own.java",
+                "package b;\nimport a.*;\n// Unused\npublic class Own { Repo r; Clock c; String s = \"Unused\"; }\n",
+            ),
+            (
+                "src/main/java/b/Explicit.java",
+                "package b;\nimport java.time.Clock;\nimport a.*;\npublic class Explicit { Clock c; }\n",
+            ),
+            (
+                "src/main/java/b/Nested.java",
+                "package b;\npublic class Nested { static class Builder {} Builder b; Object o = x.Repo; }\n",
+            ),
+            (
+                "src/test/java/b/Fake.java",
+                "package b;\npublic class Fake { Repo r; }\n",
+            ),
+            (
+                "src/main/java/b/NotATest.java",
+                "package b;\npublic class NotATest {}\n",
+            ),
+            (
+                "src/main/java/b/UsesFake.java",
+                "package b;\npublic class UsesFake { Fake f; }\n",
+            ),
+            (
+                "src/main/kotlin/k/Helpers.kt",
+                "package k\nfun help() = 1\nclass Box\n",
+            ),
+            (
+                "src/main/kotlin/c/Wild.kt",
+                "package c\nimport k.*\nfun w() = help().also { Box() }\n",
+            ),
+            (
+                "src/main/kotlin/c/Alias.kt",
+                "package c\nimport k.Box as Crate\nimport a.*\nfun z(b: Crate, r: Repo) = 1\n",
+            ),
+        ],
+        &[
+            // The package's own Repo wins over the wildcard import's.
+            (
+                "src/main/java/b/Own.java",
+                "src/main/java/a/Clock.java src/main/java/b/Repo.java",
+            ),
+            ("src/main/java/b/Explicit.java", ""),
+            ("src/main/java/b/Nested.java", ""),
+            ("src/test/java/b/Fake.java", "src/main/java/b/Repo.java"),
+            ("src/main/java/b/UsesFake.java", ""),
+            ("src/main/kotlin/c/Wild.kt", "src/main/kotlin/k/Helpers.kt"),
+            (
+                "src/main/kotlin/c/Alias.kt",
+                "src/main/java/a/Repo.java src/main/kotlin/k/Helpers.kt",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn go_files_of_one_package_use_each_other() {
+    expect_indexed(
+        &[
+            ("go.mod", "module ex.com/m\n"),
+            (
+                "store/item.go",
+                "package store\n\ntype Item struct{ ID string }\n\nfunc (i Item) Valid() bool { return i.ID != \"\" }\n",
+            ),
+            (
+                "store/sql.go",
+                "package store\n\n// limit and helper are only mentioned here\nfunc Insert(i Item) string { return i.ID + \"limit\" }\n",
+            ),
+            (
+                "store/config.go",
+                "package store\n\nconst (\n\tlimit = 10\n\tother, third = 1, 2\n)\n\nvar db *int\n\nfunc helper() {}\n",
+            ),
+            (
+                "store/use.go",
+                "package store\n\nfunc use() int {\n\thelper()\n\treturn limit\n}\n",
+            ),
+            (
+                "store/shadow.go",
+                "package store\n\ntype row struct {\n\tlimit int\n\thelper string\n}\n\nfunc (r row) get(db int) (third int) {\n\tlimit := db\n\tfor other := range limit {\n\t\tthird = other\n\t}\n\treturn r.helper + third\n}\n",
+            ),
+            (
+                "store/keys.go",
+                "package store\n\nvar table = map[int]string{limit: \"a\"}\n\nfunc make2() any { return struct{ helper int }{helper: 1} }\n",
+            ),
+            (
+                "store/generic.go",
+                "package store\n\ntype List[Item any] []Item\n\nfunc first[limit any](v []limit) limit { return v[0] }\n",
+            ),
+            (
+                "store/stack.go",
+                "package store\n\ntype Stack[T any] struct{ items []T }\n\nfunc (s *Stack[limit]) Push(v limit) { s.items = append(s.items, v) }\n",
+            ),
+            (
+                "store/item_test.go",
+                "package store\n\nfunc fixture() Item { return Item{} }\n",
+            ),
+            (
+                "store/more_test.go",
+                "package store\n\nfunc again() Item { return fixture() }\n",
+            ),
+            (
+                "store/outside.go",
+                "package store\n\nfunc leak() { fixture() }\n",
+            ),
+            (
+                "store/external_test.go",
+                "package store_test\n\nfunc other() { helper() }\n",
+            ),
+            ("other/a.go", "package other\n\nfunc b() { helper() }\n"),
+        ],
+        &[
+            ("store/item.go", ""),
+            ("store/sql.go", "store/item.go"),
+            ("store/use.go", "store/config.go"),
+            ("store/shadow.go", ""),
+            ("store/keys.go", "store/config.go"),
+            ("store/generic.go", ""),
+            ("store/stack.go", ""),
+            ("store/item_test.go", "store/item.go"),
+            ("store/more_test.go", "store/item.go store/item_test.go"),
+            ("store/outside.go", ""),
+            ("store/external_test.go", ""),
+            ("other/a.go", ""),
+        ],
+    );
+}
+
+#[test]
+fn c_uses_of_what_a_header_declares() {
+    expect_indexed(
+        &[
+            (
+                "include/list.h",
+                "int push(int v);\nextern int total;\n// gone\n#define LIMIT 10\n",
+            ),
+            (
+                "src/list.c",
+                "#include \"list.h\"\nint total = 0;\nstatic int hidden(void) { return 1; }\nint push(int v) { return v + hidden(); }\nint gone(void) { return 0; }\n",
+            ),
+            ("include/app.h", "#include \"list.h\"\nint run(void);\n"),
+            (
+                "src/app.c",
+                "#include \"app.h\"\nint run(void) { return push(1); }\n",
+            ),
+            (
+                "src/count.c",
+                "#include <list.h>\nint main(void) { return total; }\n",
+            ),
+            // Its own `push`, a member, a comment, and no include.
+            (
+                "src/own.c",
+                "#include \"list.h\"\nstatic int push(int v) { return v; }\nint f(void) { return push(1); }\n",
+            ),
+            (
+                "src/member.c",
+                "#include \"list.h\"\nint g(struct q *s) { return s->push(1) + s.total; /* push(2) */ }\n",
+            ),
+            ("src/none.c", "int push(int);\nint h(void) { return push(1); }\n"),
+            (
+                "tests/mock.c",
+                "#include \"list.h\"\nint push(int v) { return 0; }\n",
+            ),
+            (
+                "tests/test_list.c",
+                "#include \"list.h\"\nint t(void) { return push(1); }\n",
+            ),
+            (
+                "shape.hpp",
+                "namespace geo {\nclass Shape {\npublic:\n  Shape();\n  double area() const;\n};\n}\n",
+            ),
+            (
+                "shape.cpp",
+                "#include \"shape.hpp\"\nnamespace geo {\nShape::Shape() {}\ndouble Shape::area() const { return 1; }\n}\n",
+            ),
+            ("log.hpp", "namespace util { void log(); void trace(); }\n"),
+            (
+                "log.cpp",
+                "#include \"log.hpp\"\nvoid util::log() {}\n",
+            ),
+            (
+                "trace.cpp",
+                "#include \"log.hpp\"\nvoid util::trace() {}\n",
+            ),
+            (
+                "report.cpp",
+                "#include \"log.hpp\"\nvoid report() { util::log(); }\n",
+            ),
+            (
+                "draw.cpp",
+                "#include \"shape.hpp\"\nvoid draw(geo::Shape& s) { s.area(); }\n",
+            ),
+            (
+                "factory.cpp",
+                "#include \"shape.hpp\"\ndouble total(const std::vector<int>& v) { auto s = make(); return s->area(); }\n",
+            ),
+        ],
+        &[
+            ("src/list.c", "include/list.h"),
+            ("src/app.c", "include/app.h src/list.c"),
+            ("src/count.c", "include/list.h src/list.c"),
+            ("src/own.c", "include/list.h"),
+            ("src/member.c", "include/list.h"),
+            ("src/none.c", ""),
+            ("tests/test_list.c", "include/list.h src/list.c"),
+            ("report.cpp", "log.cpp log.hpp"),
+            ("draw.cpp", "shape.cpp shape.hpp"),
+            ("factory.cpp", "shape.cpp shape.hpp"),
+        ],
+    );
+}
+
+#[test]
+fn c_names_defined_twice_follow_the_header() {
+    expect_indexed(
+        &[
+            ("a/util.h", "void init(void);\n"),
+            ("a/util.c", "#include \"util.h\"\nvoid init(void) {}\n"),
+            (
+                "a/main.c",
+                "#include \"util.h\"\nint main(void) { init(); }\n",
+            ),
+            ("b/util.h", "void init(void);\n"),
+            ("b/util.c", "#include \"util.h\"\nvoid init(void) {}\n"),
+            (
+                "b/main.c",
+                "#include \"util.h\"\nint main(void) { init(); }\n",
+            ),
+        ],
+        &[
+            ("a/main.c", "a/util.c a/util.h"),
+            ("b/main.c", "b/util.c b/util.h"),
+        ],
+    );
+}
+
+#[test]
+fn python_src_layout_inside_a_subproject() {
+    expect_indexed(
+        &[
+            ("services/api/src/mypkg/__init__.py", ""),
+            ("services/api/tests/test_a.py", "import mypkg\n"),
+        ],
+        &[(
+            "services/api/tests/test_a.py",
+            "services/api/src/mypkg/__init__.py",
+        )],
+    );
 }

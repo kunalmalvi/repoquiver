@@ -3,12 +3,17 @@
 //! Go, JS/TS, Python, Rust, Java, C/C++, and Protobuf imports name files or
 //! directories, so they are resolved from the path. C#, PHP, Kotlin, Ruby, and
 //! Swift imports name declarations, which are looked up in an index built from
-//! the file contents (the submodules).
+//! the file contents (the submodules). So are the uses that need no import:
+//! within a Go or JVM package, and of C functions declared by a header.
 
+mod cargo;
+mod cimpl;
 mod csharp;
+mod golang;
 mod jvm;
 mod lex;
 mod manifest;
+mod npm;
 mod paths;
 mod php;
 mod ruby;
@@ -17,11 +22,13 @@ mod swift;
 mod tests;
 mod tsconfig;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::graph::Resolution;
 use crate::model::FileSnapshot;
+use crate::util::{base, dir};
 use paths::PathResolver;
 
 /// Dependencies by file, collected from all resolvers.
@@ -75,12 +82,15 @@ enum Facts {
     Jvm(jvm::Facts),
     Swift(swift::Facts),
     Ruby(ruby::Facts),
+    Go(golang::Facts),
+    C(cimpl::Facts),
 }
 
-/// Extracted facts by path, with the content hash they came from, so an update
-/// only analyzes the files that changed.
+/// Extracted facts by path, with the content hash they came from and whether
+/// the parser had located its comments, so an update only analyzes the files
+/// that changed.
 #[derive(Default)]
-pub(super) struct FactsCache(HashMap<String, (String, Arc<Facts>)>);
+pub(super) struct FactsCache(HashMap<String, (String, bool, Arc<Facts>)>);
 
 fn analyze(file: &FileSnapshot) -> Option<Facts> {
     Some(match file.language.as_str() {
@@ -89,6 +99,8 @@ fn analyze(file: &FileSnapshot) -> Option<Facts> {
         "kt" | "java" => Facts::Jvm(jvm::analyze(&file.language, &file.content)),
         "swift" => Facts::Swift(swift::analyze(&file.path, &file.content)),
         "rb" => Facts::Ruby(ruby::analyze(&file.content)),
+        "go" => Facts::Go(golang::analyze(file)),
+        "c" | "cpp" => Facts::C(cimpl::analyze(file)),
         _ => return None,
     })
 }
@@ -99,19 +111,22 @@ fn collect_facts<'a>(
     files: &'a [Arc<FileSnapshot>],
     cache: &mut FactsCache,
 ) -> Vec<(&'a FileSnapshot, Arc<Facts>)> {
-    // Java facts only matter for linking with Kotlin.
-    let kotlin = files.iter().any(|f| f.language == "kt");
     let wanted: Vec<&FileSnapshot> = files
         .iter()
         .map(Arc::as_ref)
-        .filter(|f| match f.language.as_str() {
-            "cs" | "php" | "kt" | "swift" | "rb" => true,
-            "java" => kotlin,
-            _ => false,
+        .filter(|f| {
+            matches!(
+                f.language.as_str(),
+                "cs" | "php" | "kt" | "swift" | "rb" | "java" | "go" | "c" | "cpp"
+            )
         })
         .collect();
     let facts = super::parallel_map(&wanted, |file| match cache.0.get(&file.path) {
-        Some((hash, facts)) if *hash == file.hash && !hash.is_empty() => Some(facts.clone()),
+        Some((hash, lexed, facts))
+            if *hash == file.hash && *lexed == file.lexed && !hash.is_empty() =>
+        {
+            Some(facts.clone())
+        }
         _ => analyze(file).map(Arc::new),
     });
     cache.0.clear();
@@ -120,11 +135,22 @@ fn collect_facts<'a>(
         .zip(facts)
         .filter_map(|(file, facts)| {
             let facts = facts?;
-            let entry = (file.hash.clone(), facts.clone());
+            let entry = (file.hash.clone(), file.lexed, facts.clone());
             cache.0.insert(file.path.clone(), entry);
             Some((file, facts))
         })
         .collect()
+}
+
+/// Whether an import is of an enclosing Python package, which the importing
+/// module is already part of.
+fn enclosing_package(from: &str, target: &str) -> bool {
+    let package = dir(target);
+    base(target) == "__init__.py"
+        && (package == "."
+            || from
+                .strip_prefix(&package)
+                .is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// The resolved local dependencies of every file that has any, sorted.
@@ -132,24 +158,56 @@ pub(super) fn resolve_all(
     root: &Path,
     files: &[Arc<FileSnapshot>],
     cache: &mut FactsCache,
-) -> BTreeMap<String, Vec<String>> {
+) -> Resolution {
     let manifests = manifest::scan(root);
     let mut paths = PathResolver::new(root, files, manifests.go_modules);
     let mut links = Links::new();
+    // Dependencies that cannot be part of an import cycle: type-only imports,
+    // a submodule's import of its own package, and uses without any import.
+    let mut weak = Links::new();
+    let mut star_sources = BTreeMap::new();
     for file in files {
         // Ruby and Kotlin imports are handled with their declarations below.
         if matches!(file.language.as_str(), "rb" | "kt") {
             continue;
         }
+        let from = file.path.as_str();
+        let type_only: HashSet<&str> = file.type_imports.iter().map(String::as_str).collect();
+        // Worked out only for a module that imports a package it is part of.
+        let mut submodules_only = None;
         for imported in &file.imports {
-            let found = paths.resolve_one(&file.path, &file.language, imported);
-            link(&mut links, &file.path, found.iter().map(String::as_str));
+            for target in paths.resolve_one(from, &file.language, imported) {
+                let cannot_cycle = type_only.contains(imported.as_str())
+                    || (file.language == "py"
+                        && enclosing_package(from, &target)
+                        && submodules_only
+                            .get_or_insert_with(|| paths.py_submodule_packages(file))
+                            .contains(imported.as_str()));
+                let into = if cannot_cycle { &mut weak } else { &mut links };
+                link(into, from, [target.as_str()]);
+            }
         }
         if file.language == "py" {
             for imported in &file.sub_imports {
-                let found = paths.py_sub_import(&file.path, imported);
-                link(&mut links, &file.path, found.iter().map(String::as_str));
+                let found = paths.py_sub_import(from, imported);
+                let into = if type_only.contains(imported.as_str()) {
+                    &mut weak
+                } else {
+                    &mut links
+                };
+                link(into, from, found.iter().map(String::as_str));
             }
+        }
+        if !file.star_exports.is_empty() {
+            let sources = file
+                .star_exports
+                .iter()
+                .map(|spec| {
+                    let found = paths.resolve_one(from, &file.language, spec);
+                    found.into_iter().next().unwrap_or_default()
+                })
+                .collect();
+            star_sources.insert(file.path.clone(), sources);
         }
     }
 
@@ -159,6 +217,8 @@ pub(super) fn resolve_all(
     let mut jvm = Vec::new();
     let mut swift = Vec::new();
     let mut ruby = Vec::new();
+    let mut go = Vec::new();
+    let mut c = Vec::new();
     for (file, facts) in &facts {
         let path = file.path.as_str();
         match facts.as_ref() {
@@ -167,18 +227,43 @@ pub(super) fn resolve_all(
             Facts::Jvm(facts) => jvm.push((*file, facts)),
             Facts::Swift(facts) => swift.push((path, facts)),
             Facts::Ruby(facts) => ruby.push((*file, facts)),
+            Facts::Go(facts) => go.push((path, facts)),
+            Facts::C(facts) => c.push((*file, facts)),
         }
     }
     csharp::link_all(&csharp, &manifests.csharp_usings, &mut links);
     php::link_all(&php, &paths.files, &mut links);
-    jvm::link_all(&jvm, &mut paths, &mut links);
+    jvm::link_all(&jvm, &mut paths, &mut links, &mut weak);
     swift::link_all(&swift, &mut links);
     ruby::link_all(&ruby, &paths.files, &mut links);
+    golang::link_all(&go, &mut weak);
+    cimpl::link_all(&c, &links, &mut weak);
 
-    links
-        .into_iter()
-        .map(|(from, targets)| (from, targets.into_iter().collect()))
-        .collect()
+    // An import that also exists in a form that can cycle counts as that.
+    let mut weak_positions = BTreeMap::new();
+    for (from, mut targets) in weak {
+        let all = links.entry(from.clone()).or_default();
+        targets.retain(|t| !all.contains(t));
+        all.append(&mut targets.clone());
+        let positions: Vec<u32> = all
+            .iter()
+            .zip(0..)
+            .filter(|(t, _)| targets.contains(*t))
+            .map(|(_, at)| at)
+            .collect();
+        if !positions.is_empty() {
+            weak_positions.insert(from, positions);
+        }
+    }
+
+    Resolution {
+        imports: links
+            .into_iter()
+            .map(|(from, targets)| (from, targets.into_iter().collect()))
+            .collect(),
+        weak: weak_positions,
+        star_sources,
+    }
 }
 
 /// The languages whose dependencies can be determined.

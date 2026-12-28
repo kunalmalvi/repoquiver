@@ -414,7 +414,8 @@ pub(super) fn recover(
             }
         }
         let indented = start.point.column > 0;
-        for mut symbol in segment.result.symbols {
+        found.merge_imports(&segment);
+        for mut symbol in std::mem::take(&mut segment.result.symbols) {
             // A fragment cannot tell locals from module values.
             if indented
                 && lang != Lang::Rust
@@ -429,12 +430,6 @@ pub(super) fn recover(
                 adopt(&mut symbol, &members_of);
             }
             found.result.symbols.push(symbol);
-        }
-        for name in &segment.result.imports {
-            found.add_import(name);
-        }
-        for name in &segment.result.sub_imports {
-            found.add_sub_import(name);
         }
         if !indented {
             for name in &segment.result.exports {
@@ -633,7 +628,7 @@ fn adopt(symbol: &mut Symbol, parents: &HashMap<usize, &str>) {
 
 /// Appends what `out` lacks, in the order: segment findings, then stranded
 /// keywords. Symbols are the same when name and line agree.
-pub(super) fn merge(found: Builder, loose: Vec<Symbol>, out: &mut Builder) {
+pub(super) fn merge(mut found: Builder, loose: Vec<Symbol>, out: &mut Builder) {
     let mut seen: HashMap<(String, usize), usize> = out
         .result
         .symbols
@@ -642,7 +637,8 @@ pub(super) fn merge(found: Builder, loose: Vec<Symbol>, out: &mut Builder) {
         .map(|(at, s)| ((s.name.clone(), s.location.line), at))
         .collect();
     let before = out.result.symbols.len();
-    for mut symbol in found.result.symbols.into_iter().chain(loose) {
+    let symbols = std::mem::take(&mut found.result.symbols);
+    for mut symbol in symbols.into_iter().chain(loose) {
         match seen.entry((symbol.name.clone(), symbol.location.line)) {
             Entry::Vacant(free) => {
                 free.insert(out.result.symbols.len());
@@ -664,12 +660,7 @@ pub(super) fn merge(found: Builder, loose: Vec<Symbol>, out: &mut Builder) {
     if added {
         out.result.symbols.sort_by_key(|s| s.location.line);
     }
-    for name in &found.result.imports {
-        out.add_import(name);
-    }
-    for name in &found.result.sub_imports {
-        out.add_sub_import(name);
-    }
+    out.merge_imports(&found);
     for name in &found.result.exports {
         out.add_export(name);
     }

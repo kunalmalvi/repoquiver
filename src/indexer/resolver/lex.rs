@@ -1,7 +1,9 @@
 //! Just enough lexing for the declaration-based resolvers: blank comments and
 //! literal text, then collect the names that code refers to.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 /// The longest namespace, module path, or declared name the resolvers follow.
 /// Real ones are far shorter; a hostile file can repeat one of half its size in
@@ -665,6 +667,45 @@ pub(super) fn references(code: &str, dialect: Dialect) -> References {
             }
             found.chains.insert(chain);
         }
+    }
+    found
+}
+
+/// A name in 8 bytes, to keep what is remembered about each file small.
+pub(super) fn key(name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether a token of [`tokens`] is a name.
+pub(super) fn is_name(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_alphabetic() || c == '_')
+}
+
+/// The words, numbers, punctuation, and line breaks of code whose comments and
+/// literal text are already blank.
+pub(super) fn tokens(code: &str) -> Vec<&str> {
+    const PAIRS: [&str; 4] = [":=", "->", "::", "..."];
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(c) = code[at..].chars().next() {
+        let rest = &code[at..];
+        let length = if word(c) {
+            // A number keeps its point, so that it is no member access.
+            let number = c.is_numeric();
+            rest.find(|c: char| !(word(c) || (number && c == '.')))
+                .unwrap_or(rest.len())
+        } else if c != '\n' && c.is_whitespace() {
+            at += c.len_utf8();
+            continue;
+        } else {
+            let pair = PAIRS.iter().find(|p| rest.starts_with(**p));
+            pair.map_or(c.len_utf8(), |p| p.len())
+        };
+        found.push(&rest[..length]);
+        at += length;
     }
     found
 }
