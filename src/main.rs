@@ -25,6 +25,10 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 
 use flags::{flag, text, FlagSet, Parsed, Spec, Stop};
 
+/// The system allocators, musl's above all, serialize the parser threads.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const VERSION: &str = mcp::VERSION;
 
 /// How long shutting down may take after a stop signal before the process is
