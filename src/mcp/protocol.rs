@@ -82,6 +82,8 @@ pub(crate) enum Action {
         request: Request,
         uri: &'static str,
     },
+    /// The client no longer wants the reply to the request with this id.
+    Cancel(Json),
 }
 
 /// A failed request: code, message, and optional data.
@@ -249,6 +251,7 @@ pub(crate) fn receive(line: &[u8], core_only: bool) -> Action {
     }
     let params = message.get("params");
     match id {
+        None if method == "notifications/cancelled" => cancellation(params),
         None => match params {
             None | Some(Json::Null | Json::Object(_)) => Action::Nothing,
             Some(_) => refuse(Json::Null, PARSE_ERROR, "Failed to parse notification"),
@@ -258,6 +261,17 @@ pub(crate) fn receive(line: &[u8], core_only: bool) -> Action {
             Ok(action) => action,
             Err(refusal) => Action::Send(vec![failure(id, refusal)]),
         },
+    }
+}
+
+/// The request a `notifications/cancelled` names. One that names none is
+/// ignored, as notifications get no reply.
+fn cancellation(params: Option<&Json>) -> Action {
+    match params.and_then(|p| p.get("requestId")) {
+        Some(Json::String(text)) => Action::Cancel(Json::String(text.clone())),
+        // Written the way the reply would echo it.
+        Some(Json::Number(literal)) => Action::Cancel(Json::Number(number_id(literal))),
+        _ => Action::Nothing,
     }
 }
 
@@ -746,6 +760,7 @@ mod tests {
             Action::Send(replies) => replies.iter().map(Json::encode).collect(),
             Action::Nothing => Vec::new(),
             Action::CallTool { .. } | Action::ReadResource { .. } => panic!("deferred: {line}"),
+            Action::Cancel(_) => Vec::new(),
         }
     }
 
@@ -883,5 +898,26 @@ mod tests {
         ] {
             assert_eq!(decode_base64(bad), Err(at), "{bad}");
         }
+    }
+
+    #[test]
+    fn cancellations_name_the_request_as_its_reply_would() {
+        let cancelled = |params: &str| {
+            let line =
+                format!("{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"{params}}}");
+            match receive(line.as_bytes(), false) {
+                Action::Cancel(id) => Some(id.encode()),
+                Action::Nothing => None,
+                _ => panic!("answered: {line}"),
+            }
+        };
+        let named = |id: &str| cancelled(&format!(",\"params\":{{\"requestId\":{id}}}"));
+        assert_eq!(named("7").as_deref(), Some("7"));
+        assert_eq!(named("7.0").as_deref(), Some("7"));
+        assert_eq!(named("\"7\"").as_deref(), Some("\"7\""));
+        for params in ["", ",\"params\":{}", ",\"params\":[7]"] {
+            assert_eq!(cancelled(params), None, "{params}");
+        }
+        assert_eq!(named("null"), None);
     }
 }

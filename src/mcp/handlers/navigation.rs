@@ -698,8 +698,12 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             result.failed
         );
     }
-    if result.truncated {
-        let _ = writeln!(out, "Warning: the project has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    if result.truncated && !target.is_empty() {
+        let _ = writeln!(out, "Warning: {target} alone has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
+    }
+    let note = index.truncation_note();
+    if !note.is_empty() {
+        let _ = writeln!(out, "{note}");
     }
     let partly = index.partly_parsed();
     if !partly.is_empty() {

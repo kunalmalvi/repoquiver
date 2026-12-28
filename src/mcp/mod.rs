@@ -110,10 +110,27 @@ pub fn tool_names() -> [&'static str; 40] {
 }
 
 impl Runtime {
+    /// `text`, followed by a note when the index does not hold every file.
+    fn noting_truncation(&self, mut text: String) -> String {
+        let note = self.indexer.truncation_note();
+        if !note.is_empty() {
+            text.truncate(text.trim_end().len());
+            text.push_str("\n\n");
+            text.push_str(&note);
+        }
+        text
+    }
+
     /// Runs a tool. It never panics.
     pub fn call_tool(&self, name: &str, args: &Args) -> ToolResult {
         match tools::TOOLS.iter().find(|t| t.name == name) {
-            Some(tool) => guarded(name, || (tool.handler)(self, args)),
+            Some(tool) => {
+                let mut result = guarded(name, || (tool.handler)(self, args));
+                if tools::INDEX_QUERIES.contains(&name) {
+                    result.text = self.noting_truncation(result.text);
+                }
+                result
+            }
             None => ToolResult::error(format!("tool '{name}' not found: tool not found")),
         }
     }

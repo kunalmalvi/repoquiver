@@ -1054,3 +1054,37 @@ fn long_free_text_is_shortened_and_the_reply_says_so() {
         &["bytes"],
     );
 }
+
+#[test]
+fn replies_say_when_the_index_does_not_hold_every_file() {
+    let mut project = Project::sample();
+    let complete = project.ok("find_symbol", json!({"query": "Save"}));
+    assert!(!complete.contains("incomplete"), "{complete}");
+
+    let runtime = Arc::get_mut(&mut project.runtime).unwrap();
+    Arc::get_mut(&mut runtime.indexer).unwrap().set_max_files(1);
+    let note = "Note: the index is incomplete: the project has 2 source files and only 1";
+    let missing = project.fails("get_file_context", json!({"file_path": "store/store.go"}));
+    let want = format!("File not found in index: store/store.go\n\n{note}");
+    assert!(missing.starts_with(&want), "{missing}");
+    for (tool, arguments) in [
+        ("find_symbol", json!({"query": "Save"})),
+        ("find_references", json!({"symbol": "Save"})),
+        ("search_codebase", json!({"query": "persists"})),
+        ("get_project_graph", json!({})),
+        ("get_harness_brief", json!({})),
+        ("index_project", json!({})),
+    ] {
+        let reply = project.ok(tool, arguments);
+        assert_eq!(reply.matches(note).count(), 1, "{tool}: {reply}");
+    }
+    for uri in ["repoquiver://brief", "repoquiver://repo-map"] {
+        let (_, text) = resources::read(&project.runtime, uri).unwrap();
+        assert!(text.contains(note), "{uri}: {text}");
+    }
+
+    // Named directories stay, although queries rescan every time.
+    project.ok("index_project", json!({"path": "store"}));
+    let found = project.ok("get_file_context", json!({"file_path": "store/store.go"}));
+    assert!(found.contains(note), "{found}");
+}

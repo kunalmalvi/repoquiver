@@ -469,6 +469,9 @@ fn init(args: &[String]) -> i32 {
             result.skipped_files.join(", ")
         ));
     }
+    for warning in &result.warnings {
+        out(format_args!("  Warning: {warning}"));
+    }
     0
 }
 
