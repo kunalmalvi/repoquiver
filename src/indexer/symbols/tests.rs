@@ -571,3 +571,65 @@ fn vue_and_svelte_components_are_indexed() {
         "Page.svelte:3 Page.svelte:4"
     );
 }
+
+#[test]
+fn other_definitions_are_left_out_in_every_language() {
+    for (file, source) in [
+        (
+            "a.py",
+            "class A:\n    def save(self):\n        pass\nclass B:\n    def save(self):\n        pass\n",
+        ),
+        (
+            "a.ts",
+            "class A {\n  save() {}\n}\nclass B {\n  save() {}\n}\n",
+        ),
+        (
+            "a.rs",
+            "struct A;\nimpl A {\n    fn save(&self) {}\n}\nstruct B;\nimpl B {\n    fn save(&self) {}\n}\n",
+        ),
+        (
+            "A.java",
+            "class A {\n  void save() {}\n}\nclass B {\n  public void save() {}\n}\n",
+        ),
+        (
+            "a.cs",
+            "class A {\n  void save() {}\n}\nclass B {\n  public void save() {}\n}\n",
+        ),
+        (
+            "a.cpp",
+            "struct A {\n  void save() {}\n};\nstruct B {\n  void save() {}\n};\n",
+        ),
+        (
+            "a.rb",
+            "class A\n  def save\n  end\nend\nclass B\n  def save\n  end\nend\n",
+        ),
+        (
+            "a.php",
+            "<?php\nclass A {\n  function save() {}\n}\nclass B {\n  function save() {}\n}\n",
+        ),
+        (
+            "a.kt",
+            "class A {\n  fun save() {}\n}\nclass B {\n  fun save() {}\n}\n",
+        ),
+        (
+            "a.swift",
+            "class A {\n  func save() {}\n}\nclass B {\n  func save() {}\n}\n",
+        ),
+    ] {
+        let (_root, index) = project(&[(file, source)]);
+        let found = with_tests(&index, "A.save");
+        assert_eq!(found.definitions.len(), 1, "{file}: {found:?}");
+        assert_eq!(found.references, [], "{file}");
+    }
+}
+
+#[test]
+fn the_best_occurrence_on_a_line_counts() {
+    let (_root, index) = project(&[(
+        "a.ts",
+        "class Cache {\n  save() {}\n}\nclass Mem {\n  save() {}\n}\nfunction f() { new Mem().save(); new Cache().save() }\nexport interface Store {\n  save?(): void\n}\n",
+    )]);
+    let found = with_tests(&index, "Cache.save");
+    assert_eq!(marked(&found.references), "a.ts:7");
+    assert_eq!(found.references[0].column, 46);
+}

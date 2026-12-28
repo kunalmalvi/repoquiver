@@ -33,6 +33,8 @@ const DEFAULT_REFERENCE_LIMIT: usize = 60;
 const MAX_REFERENCE_LIMIT: usize = 300;
 const DEFAULT_IMPACT_DEPTH: usize = 3;
 const MAX_IMPACT_DEPTH: usize = 6;
+/// The occurrences on one line whose receivers are looked at.
+const MAX_OCCURRENCES_PER_LINE: usize = 8;
 
 /// What [`Indexer::find_symbols`] looks for.
 #[derive(Clone, Debug, Default)]
@@ -851,9 +853,12 @@ fn scan_lines(
         });
         let mut verdict = None;
         let mut from = column;
-        while let Some(found) = code.get(from..).and_then(|c| find_identifier(c, name)) {
-            let at = from + found;
+        let occurrences = std::iter::from_fn(|| {
+            let at = from + find_identifier(code.get(from..)?, name)?;
             from = at + name.len();
+            Some(at)
+        });
+        for at in occurrences.take(MAX_OCCURRENCES_PER_LINE) {
             if Some(at) == own {
                 continue;
             }

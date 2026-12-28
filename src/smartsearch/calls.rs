@@ -8,8 +8,9 @@ use regex::Regex;
 
 use super::re2;
 
-/// How many lines one call's arguments may span.
+/// How many lines, and bytes, one call's arguments may span.
 const MAX_CALL_LINES: usize = 20;
+const MAX_CALL_BYTES: usize = 4000;
 
 macro_rules! patterns {
     ($($name:ident = $pattern:expr;)*) => {
@@ -237,6 +238,9 @@ fn arguments(lines: &[&str], index: usize, from: usize) -> Option<String> {
             }
             if depth > 0 {
                 text.push(c);
+                if text.len() > MAX_CALL_BYTES {
+                    return None;
+                }
             }
             previous = c;
         }

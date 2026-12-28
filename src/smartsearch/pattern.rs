@@ -589,15 +589,18 @@ fn hands_over(line: &str, name: &str) -> bool {
 /// `None` when it has none. Used on what is shown without the rest of a file.
 pub(crate) fn redact_secrets(text: &str) -> Option<String> {
     // Every secret is quoted, or a token with a recognizable prefix.
-    const PREFIXES: [&str; 8] = [
+    const PREFIXES: [&str; 11] = [
         "AKIA",
-        "gh",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "sk-",
         "_live_",
         "xox",
-        "KEY",
-        "key",
+        "PRIVATE KEY",
     ];
     if !text.contains(['"', '\'', '`']) && !PREFIXES.iter().any(|prefix| text.contains(prefix)) {
         return None;
