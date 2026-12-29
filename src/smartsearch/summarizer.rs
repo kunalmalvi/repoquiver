@@ -59,7 +59,7 @@ impl Summarizer {
 
     pub fn generate_quick_summary(&self, summary: &FileSummary) -> String {
         let mut output = format!(
-            "File: {}\nLanguage: {} | Lines: {} | Complexity: {}\n\nPurpose: {}\n\n",
+            "File: {}\nLanguage: {} | Lines: {}\nStructure: {} (from size, imports, exports and topics, not code complexity)\n\nPurpose: {}\n\n",
             summary.file_path,
             summary.language,
             summary.line_count,
