@@ -24,7 +24,7 @@ use crate::{log_debug, log_info, log_warn, parser, util};
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 5;
+const PARSER_VERSION: u32 = 6;
 
 /// What happened to one file.
 enum Outcome {

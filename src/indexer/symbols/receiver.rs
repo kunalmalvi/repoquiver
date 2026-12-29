@@ -5,11 +5,177 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use super::visibility::{chain_root, FileContext};
 use super::{find_identifier, line_span};
 use crate::model::{FileSnapshot, Symbol};
 
 /// How many lines above an occurrence are searched for its receiver's type.
 const MAX_LOOKBACK_LINES: usize = 300;
+
+/// Objects every JavaScript program has.
+const JS_GLOBALS: [&str; 16] = [
+    "Array",
+    "Atomics",
+    "Buffer",
+    "Date",
+    "Intl",
+    "JSON",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Reflect",
+    "String",
+    "Symbol",
+    "console",
+    "performance",
+    "process",
+];
+
+/// Java's `java.lang` classes that nothing needs to import.
+const JAVA_LANG: [&str; 20] = [
+    "Boolean",
+    "Byte",
+    "Character",
+    "Class",
+    "Double",
+    "Enum",
+    "Float",
+    "Integer",
+    "Iterable",
+    "Long",
+    "Math",
+    "Number",
+    "Short",
+    "String",
+    "StringBuffer",
+    "StringBuilder",
+    "System",
+    "Thread",
+    "Throwable",
+    "Void",
+];
+
+/// Platform classes that nothing extends.
+const JAVA_FINAL: [&str; 10] = [
+    "Boolean",
+    "Byte",
+    "Character",
+    "Double",
+    "Float",
+    "Integer",
+    "Long",
+    "Short",
+    "String",
+    "StringBuilder",
+];
+
+/// What each Java type of the project extends and implements.
+#[derive(Default)]
+pub(super) struct Hierarchy<'a> {
+    supers: HashMap<&'a str, Vec<&'a str>>,
+    /// Types whose signature was cut before their supertypes ended.
+    cut: HashSet<&'a str>,
+}
+
+impl<'a> Hierarchy<'a> {
+    pub(super) fn collect(files: &'a [Arc<FileSnapshot>]) -> Self {
+        let mut found = Hierarchy::default();
+        for file in files.iter().filter(|f| f.language == "java") {
+            for symbol in file.symbols.iter().filter(|s| is_type(s)) {
+                let supers = found.supers.entry(&symbol.name).or_default();
+                supers.extend(supertypes(&symbol.signature));
+                if symbol.signature.ends_with('…') {
+                    found.cut.insert(&symbol.name);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the project declares a type of this name.
+    pub(super) fn declares(&self, name: &str) -> bool {
+        self.supers.contains_key(name)
+    }
+
+    /// Every ancestor of a type, and whether the project cannot see them all.
+    fn lineage<'s>(&'s self, name: &'s str) -> (HashSet<&'s str>, bool) {
+        let mut found = HashSet::new();
+        let mut open = false;
+        let mut pending = vec![name];
+        while let Some(at) = pending.pop() {
+            open |= self.cut.contains(at);
+            match self.supers.get(at) {
+                Some(supers) => {
+                    pending.extend(supers.iter().copied().filter(|&s| found.insert(s)));
+                }
+                None => open |= at != "Object",
+            }
+        }
+        (found, open)
+    }
+
+    /// Whether a value declared as `declared` may run a member of `parent`.
+    fn may_be(&self, parent: &str, declared: &str) -> bool {
+        let (above, open) = self.lineage(parent);
+        parent == declared
+            || above.contains(declared)
+            || self.lineage(declared).0.contains(parent)
+            // An unseen ancestor of `parent` may descend from it.
+            || open && !self.declares(declared) && !JAVA_FINAL.contains(&declared)
+    }
+
+    /// Whether a line is inside `parent` or a type related to it, where a call
+    /// by name alone can run `parent`'s method.
+    pub(super) fn inside(&self, file: &FileSnapshot, line: usize, parent: &str) -> bool {
+        file.symbols
+            .iter()
+            .filter(|s| is_type(s))
+            .filter(|s| {
+                let (start, end) = line_span(s);
+                (start..=end).contains(&line)
+            })
+            .any(|s| {
+                s.name == parent
+                    || self.lineage(&s.name).0.contains(parent)
+                    || self.lineage(parent).0.contains(s.name.as_str())
+            })
+    }
+}
+
+/// The names after `extends` and `implements` in a type's signature.
+fn supertypes(signature: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut depth = 0usize;
+    let mut listed = false;
+    let mut start = None;
+    let end = signature.len();
+    for (at, c) in signature.char_indices().chain([(end, ' ')]) {
+        let word = c.is_alphanumeric() || c == '_' || c == '.' || c == '$';
+        if let Some(from) = start.filter(|_| !word) {
+            let text: &str = &signature[from..at];
+            start = None;
+            match text {
+                "extends" | "implements" if depth == 0 => listed = true,
+                "permits" => listed = false,
+                _ if listed && depth == 0 => {
+                    found.push(text.rsplit('.').next().unwrap_or(text));
+                }
+                _ => {}
+            }
+        }
+        match c {
+            '<' | '(' => depth += 1,
+            '>' | ')' => depth = depth.saturating_sub(1),
+            '{' => break,
+            _ => {}
+        }
+        if word && start.is_none() {
+            start = Some(at);
+        }
+    }
+    found
+}
 
 /// Whose member an occurrence is, for a `Type.name` query. Ordered by how much
 /// it says for listing the occurrence.
@@ -37,9 +203,21 @@ impl<'a> Member<'a> {
         let mut owners = HashMap::new();
         let mut parent_is_type = false;
         let mut abstract_types = HashSet::new();
-        for symbol in files.iter().flat_map(|f| &f.symbols) {
+        // Owners in JavaScript that may only be a variable, as in
+        // `res.send = function () {}`, and the names of the types.
+        let (mut objects, mut types) = (HashSet::new(), HashSet::new());
+        for (file, symbol) in files
+            .iter()
+            .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
+        {
             if symbol.name == name && !symbol.parent.is_empty() {
                 owners.insert(symbol.parent.as_str(), true);
+                if matches!(file.language.as_str(), "js" | "ts") {
+                    objects.insert(symbol.parent.as_str());
+                }
+            }
+            if is_type(symbol) {
+                types.insert(symbol.name.as_str());
             }
             if matches!(symbol.kind.as_str(), "interface" | "trait" | "protocol") {
                 abstract_types.insert(symbol.name.as_str());
@@ -47,7 +225,9 @@ impl<'a> Member<'a> {
             parent_is_type |= symbol.name == parent && is_type(symbol);
         }
         for (owner, concrete) in &mut owners {
-            *concrete = !abstract_types.contains(owner);
+            // A variable of the same name elsewhere may hold anything.
+            let object = objects.contains(owner) && !types.contains(owner);
+            *concrete = !abstract_types.contains(owner) && !object;
         }
         parent_is_type |= owners.contains_key(parent);
         Member {
@@ -68,6 +248,7 @@ impl<'a> Member<'a> {
     pub(super) fn classify(
         &self,
         file: &FileSnapshot,
+        context: &FileContext,
         lines: &[&str],
         index: usize,
         column: usize,
@@ -87,14 +268,33 @@ impl<'a> Member<'a> {
             };
         };
         let receiver = receiver.trim_end().trim_end_matches(['?', '!']).trim_end();
+        if language == "rs" && before.ends_with("::") && self.is_other_path(receiver) {
+            return Receiver::Other;
+        }
         match receiver.as_bytes().last() {
-            Some(b')') => self.after_parentheses(language, receiver),
+            Some(b')') => self.after_parentheses(language, context, receiver),
             Some(b'}') => literal_type(receiver)
                 .filter(|t| self.knows(t))
-                .map_or(Receiver::Unknown, |t| self.judge(t, true)),
-            Some(&byte) if is_word(byte) => self.after_name(file, lines, index, column, receiver),
+                .map_or(Receiver::Unknown, |t| {
+                    self.judge(language, context, t, true)
+                }),
+            Some(&byte) if is_word(byte) => {
+                self.after_name(file, context, lines, index, column, receiver)
+            }
             _ => Receiver::Unknown,
         }
+    }
+
+    /// Whether a Rust `path::name` is another type's item or a module's
+    /// function: not the type asked for, not one of its traits' implementors,
+    /// and not a generic parameter.
+    fn is_other_path(&self, receiver: &str) -> bool {
+        let last = trailing_word(receiver);
+        last.len() > 1
+            && last != "Self"
+            && !self.knows(last)
+            // A trait's methods are called on whatever implements it.
+            && self.owners.get(self.parent) != Some(&false)
     }
 
     fn knows(&self, name: &str) -> bool {
@@ -103,10 +303,13 @@ impl<'a> Member<'a> {
 
     /// The verdict on a receiver of type `found`; `exact` when it cannot be a
     /// subtype or implementation of it.
-    fn judge(&self, found: &str, exact: bool) -> Receiver {
+    fn judge(&self, language: &str, context: &FileContext, found: &str, exact: bool) -> Receiver {
+        // Java's types say which they can stand for.
+        let unrelated =
+            || language == "java" && !context.visibility.types.may_be(self.parent, found);
         if found == self.parent {
             Receiver::Target
-        } else if exact && self.owners.get(found) == Some(&true) {
+        } else if exact && self.owners.get(found) == Some(&true) || unrelated() {
             Receiver::Other
         } else {
             Receiver::Unknown
@@ -114,7 +317,7 @@ impl<'a> Member<'a> {
     }
 
     /// `(&T{}).name`, `new T().name`, `T().name`, or `T::new().name`.
-    fn after_parentheses(&self, language: &str, receiver: &str) -> Receiver {
+    fn after_parentheses(&self, language: &str, context: &FileContext, receiver: &str) -> Receiver {
         let Some(open) = opening(receiver, b'(', b')') else {
             return Receiver::Unknown;
         };
@@ -132,18 +335,22 @@ impl<'a> Member<'a> {
                 None
             }
         };
-        found.map_or(Receiver::Unknown, |t| self.judge(t, true))
+        found.map_or(Receiver::Unknown, |t| {
+            self.judge(language, context, t, true)
+        })
     }
 
     /// `this.name`, `Type.name`, or `variable.name`.
     fn after_name(
         &self,
         file: &FileSnapshot,
+        context: &FileContext,
         lines: &[&str],
         index: usize,
         column: usize,
         receiver: &str,
     ) -> Receiver {
+        let language = file.language.as_str();
         let word = trailing_word(receiver);
         let prior = receiver[..receiver.len() - word.len()].trim_end();
         if matches!(word, "self" | "this" | "Self" | "static") {
@@ -161,28 +368,72 @@ impl<'a> Member<'a> {
             }
             // A static call, or an embedded field named after its type.
             if self.owners.contains_key(word) {
-                return self.judge(word, true);
+                return self.judge(language, context, word, true);
             }
         }
+        if self.is_elsewhere(language, context, receiver, word) {
+            return Receiver::Other;
+        }
+        // `this.field` in Java.
+        let field = language == "java" && prior.ends_with("this.");
         // A field of something else.
-        if prior.ends_with(['.', ':']) || prior.ends_with("->") {
+        if !field && (prior.ends_with(['.', ':']) || prior.ends_with("->")) {
             return Receiver::Unknown;
         }
-        match self.binding(file, lines, index, column, word) {
-            Some((found, exact)) => self.judge(found, exact),
+        match self.binding(file, context, lines, index, column, word, field) {
+            Some((found, exact)) => self.judge(language, context, found, exact),
             None => Receiver::Unknown,
         }
     }
 
+    /// Whether the receiver is something outside the project: another package,
+    /// an external module, or a platform class.
+    fn is_elsewhere(
+        &self,
+        language: &str,
+        context: &FileContext,
+        receiver: &str,
+        word: &str,
+    ) -> bool {
+        let root = chain_root(receiver);
+        if root.is_empty() || root == self.parent || self.knows(root) {
+            return false;
+        }
+        let imports = context.imports();
+        match language {
+            // A package's functions are not methods.
+            "go" => {
+                root == word && receiver.len() == word.len() && imports.names.contains_key(root)
+            }
+            "py" => imports.external(root),
+            "js" | "ts" => {
+                imports.external(root)
+                    || JS_GLOBALS.contains(&root) && !imports.names.contains_key(root)
+            }
+            "java" => {
+                root == word
+                    && word.starts_with(char::is_uppercase)
+                    && !context.visibility.types.declares(word)
+                    && (imports.external(word) || JAVA_LANG.contains(&word))
+            }
+            _ => false,
+        }
+    }
+
     /// The one type every declaration and assignment of `variable` above the
-    /// occurrence gives it, and whether that type is exact.
+    /// occurrence gives it, and whether that type is exact. In Java a variable
+    /// the function does not declare, or `this.variable`, is a field of the
+    /// class.
+    #[allow(clippy::too_many_arguments)]
     fn binding<'l>(
         &self,
         file: &FileSnapshot,
+        context: &FileContext,
         lines: &[&'l str],
         index: usize,
         column: usize,
         variable: &str,
+        field: bool,
     ) -> Option<(&'l str, bool)> {
         // The outermost function, so that a closure sees what it captures.
         let function_start = file
@@ -199,32 +450,63 @@ impl<'a> Member<'a> {
         // Go and Rust structs have no subtypes, so a declared type is exact.
         let sealed = matches!(file.language.as_str(), "go" | "rs");
         let mut found: Option<(&'l str, bool)> = None;
-        for (at, &line) in lines.iter().enumerate().take(index + 1).skip(first) {
-            let line = if at == index { &line[..column] } else { line };
+        // Whether a line leaves the variable's type unknown.
+        let read = |found: &mut Option<(&'l str, bool)>, line: &'l str| {
             let mut from = 0;
             while let Some(position) = line.get(from..).and_then(|l| find_identifier(l, variable)) {
                 let start = from + position;
                 from = start + variable.len();
                 let (before, after) = (&line[..start], &line[from..]);
-                match self.bound_by(&file.language, before, after) {
+                match self.bound_by(&file.language, context, before, after) {
                     Binding::None => {}
-                    Binding::Untyped => return None,
+                    Binding::Untyped => return false,
                     Binding::Typed(name, exact) => {
                         let exact = exact || sealed && self.owners.get(name) == Some(&true);
                         if found.is_some_and(|(other, _)| other != name) {
-                            return None;
+                            return false;
                         }
                         let exact = exact && found.is_none_or(|(_, before)| before);
-                        found = Some((name, exact));
+                        *found = Some((name, exact));
                     }
                 }
+            }
+            true
+        };
+        if !field {
+            for (at, &line) in lines.iter().enumerate().take(index + 1).skip(first) {
+                let line = if at == index { &line[..column] } else { line };
+                if !read(&mut found, line) {
+                    return None;
+                }
+            }
+            if found.is_some() || file.language != "java" {
+                return found;
+            }
+        }
+        let class = file
+            .symbols
+            .iter()
+            .filter(|s| is_type(s))
+            .map(line_span)
+            .filter(|(start, end)| (*start..=*end).contains(&(index + 1)))
+            .min_by_key(|(start, end)| end - start);
+        let fields = class.map(|(start, end)| context.field_lines(start, end));
+        for &at in fields.iter().flat_map(|found| found.iter()) {
+            if !lines.get(at).is_none_or(|line| read(&mut found, line)) {
+                return None;
             }
         }
         found
     }
 
     /// What one occurrence of a variable says about its type.
-    fn bound_by<'l>(&self, language: &str, before: &'l str, after: &'l str) -> Binding<'l> {
+    fn bound_by<'l>(
+        &self,
+        language: &str,
+        context: &FileContext,
+        before: &'l str,
+        after: &'l str,
+    ) -> Binding<'l> {
         // A member of something else that happens to share the name.
         if before.ends_with('.') || before.ends_with("->") || before.ends_with("::") {
             return Binding::None;
@@ -245,7 +527,7 @@ impl<'a> Member<'a> {
             let declared = after.trim_start_matches('*');
             let path = leading_path(declared);
             if !path.is_empty() && !after.starts_with('.') {
-                return self.typed(last_segment(path), false);
+                return self.typed(language, context, last_segment(path), false);
             }
         }
         if let Some(annotation) = after
@@ -258,14 +540,18 @@ impl<'a> Member<'a> {
             if declared[path.len()..].trim_start().starts_with('|') {
                 return Binding::Untyped;
             }
-            return self.typed(last_segment(path), false);
+            return self.typed(language, context, last_segment(path), false);
         }
         // `Type name`, `Type *name`, `Type& name`.
         let declarator = matches!(language, "java" | "cs" | "c" | "cpp")
             && (after.is_empty() || after.starts_with(['=', ';', ',', ')', ':', '{']))
             && !after.starts_with("==");
         let declared = if declarator {
-            let stripped = before.trim_end_matches(['*', '&', ' ']);
+            let mut stripped = before.trim_end_matches(['*', '&', ' ']);
+            // Java's `List<T> name` declares a `List`.
+            if language == "java" && stripped.ends_with('>') && !stripped.ends_with("->") {
+                stripped = opening(stripped, b'<', b'>').map_or(stripped, |at| &stripped[..at]);
+            }
             if stripped.ends_with(['>', ']']) {
                 return Binding::Untyped;
             }
@@ -285,12 +571,16 @@ impl<'a> Member<'a> {
         });
         if let Some(value) = value {
             let value = value.trim_start();
-            if let Some(found) = self.value_type(language, value) {
-                return self.typed(found, true);
+            // A declared Java type says more than the value given.
+            if let Some(found) = self
+                .value_type(language, value)
+                .filter(|_| declared.is_none())
+            {
+                return self.typed(language, context, found, true);
             }
         }
         if let Some(declared) = declared {
-            return self.typed(declared, false);
+            return self.typed(language, context, declared, false);
         }
         // Assigned something whose type the text does not show, unpacked, or
         // declared as a parameter without a type.
@@ -308,9 +598,20 @@ impl<'a> Member<'a> {
         }
     }
 
-    /// A type the project knows; any other is as good as none.
-    fn typed<'l>(&self, name: &'l str, exact: bool) -> Binding<'l> {
-        if self.knows(name) {
+    /// A type the project knows; any other is as good as none, except in Java,
+    /// where it says what the value cannot be.
+    fn typed<'l>(
+        &self,
+        language: &str,
+        context: &FileContext,
+        name: &'l str,
+        exact: bool,
+    ) -> Binding<'l> {
+        let java = language == "java"
+            && (context.visibility.types.declares(name)
+                || context.imports().external(name)
+                || JAVA_LANG.contains(&name));
+        if self.knows(name) || java {
             Binding::Typed(name, exact)
         } else {
             Binding::Untyped

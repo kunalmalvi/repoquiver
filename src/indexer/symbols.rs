@@ -1,9 +1,11 @@
 //! Symbol definitions, references to them, and the blast radius of a change.
 
 mod alias;
+mod imports;
 mod receiver;
 #[cfg(test)]
 mod tests;
+mod visibility;
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -13,6 +15,7 @@ use std::time::Instant;
 
 use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
+use self::visibility::{FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
@@ -134,6 +137,9 @@ pub struct ReferenceResult {
     pub engines: Vec<String>,
     /// Why a server's answer is missing.
     pub notes: Vec<String>,
+    /// Lines naming the symbol that imports or syntax show mean something
+    /// else, such as a local of the same name; they are not listed.
+    pub ruled_out: usize,
     /// Name matches in a server's language that it did not report, up to the
     /// limit; `unconfirmed_total` counts them all.
     pub unconfirmed: Vec<ReferenceHit>,
@@ -384,6 +390,8 @@ impl Indexer {
         let searched = |path: &str| {
             in_scope(path, &search.scope) && (options.include_tests || !is_test_path(path))
         };
+        let type_name = member.as_ref().map(|_| parent);
+        let visibility = Visibility::new(files, name, &search.def_file, type_name, &defines);
         // Only what is imported by name can be renamed, not a type's members.
         let aliases = if parent.is_empty() || module {
             aliases_of(files, name, &definers)
@@ -453,7 +461,8 @@ impl Indexer {
                 }
                 // Aliases are told apart from all the other hits of the file.
                 let room = if aliases.is_some() { Room::ALL } else { room };
-                scan_lines(file, name, &declared, member.as_ref(), room, &mut hits);
+                let member = member.as_ref();
+                scan_lines(file, name, &declared, member, &visibility, room, &mut hits);
             }
             if let Some(aliases) = aliases {
                 scan_aliases(file, aliases, &mut hits);
@@ -466,7 +475,7 @@ impl Indexer {
             for (&(_, at), mut hits) in batch.iter().zip(found) {
                 room.take(&mut hits);
                 // A server's notes go by every file that was searched.
-                if keep_all || hits.total() > 0 {
+                if keep_all || hits.total() > 0 || hits.ruled_out > 0 {
                     buckets.insert(at, hits);
                 }
             }
@@ -991,6 +1000,7 @@ fn scan_lines(
     name: &str,
     declared: &Declared,
     member: Option<&Member>,
+    visibility: &Visibility,
     room: Room,
     hits: &mut FileHits,
 ) {
@@ -998,6 +1008,7 @@ fn scan_lines(
     let text = CodeText::new(file);
     let code_lines: Vec<&str> = text.code().split('\n').collect();
     let lines = text.raw().split('\n').zip(&code_lines);
+    let context = FileContext::new(file, &text, visibility);
     for (index, (raw, &code)) in lines.enumerate() {
         let line = index + 1;
         let mut hit = ReferenceHit {
@@ -1028,6 +1039,7 @@ fn scan_lines(
             }
         });
         let mut verdict = None;
+        let mut ruled_out = false;
         let mut from = column;
         let occurrences = std::iter::from_fn(|| {
             let at = from + find_identifier(code.get(from..)?, name)?;
@@ -1038,8 +1050,12 @@ fn scan_lines(
             if Some(at) == own {
                 continue;
             }
+            if !visibility.allows(&context, &code_lines, index, at) {
+                ruled_out = true;
+                continue;
+            }
             let found = member.map_or(Receiver::Target, |member| {
-                member.classify(file, &code_lines, index, at)
+                member.classify(file, &context, &code_lines, index, at)
             });
             // The line is listed for its most telling occurrence.
             if verdict.is_none_or(|best| found > best) {
@@ -1051,7 +1067,10 @@ fn scan_lines(
         }
         let enclosing = enclosing_symbol(file, line);
         match verdict {
-            None | Some(Receiver::Other) => continue,
+            None | Some(Receiver::Other) => {
+                hits.ruled_out += usize::from(ruled_out && verdict.is_none());
+                continue;
+            }
             Some(Receiver::Unknown) => {
                 // `save(): void` inside another interface declares, not uses.
                 let elsewhere = member.is_some_and(|_| {
@@ -1096,8 +1115,10 @@ fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileH
     for (index, (raw, code)) in lines.enumerate() {
         let line = index + 1;
         for alias in aliases {
-            // A file declaring the name itself means its own.
-            if file.symbols.iter().any(|s| s.name == alias.name) {
+            // A file declaring the name itself means its own, unless the
+            // alias is qualified as `module.name`.
+            let own = |s: &Symbol| s.name == alias.name && s.parent.is_empty();
+            if alias.text == alias.name && file.symbols.iter().any(own) {
                 continue;
             }
             let Some(at) = find_identifier(code, &alias.text) else {
@@ -1181,6 +1202,7 @@ fn summarize(search: NameSearch) -> ReferenceResult {
             .then_with(|| a.file_path.cmp(&b.file_path))
     });
     for bucket in buckets {
+        result.ruled_out += bucket.ruled_out;
         let dropped = bucket.dropped();
         result.unconfirmed_total += bucket.unconfirmed.len();
         let room = limit - result.unconfirmed.len();

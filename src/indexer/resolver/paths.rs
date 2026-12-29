@@ -456,7 +456,13 @@ impl<'a> PathResolver<'a> {
             return found;
         }
         if let Some(rest) = imported.strip_prefix("crate::") {
-            return self.rust_path(rust_crate_src(from), rest);
+            let root = self.rust_crate_dir(from);
+            let found = self.rust_path(&root, rest);
+            // Otherwise the name is declared or re-exported by the crate root.
+            if found.is_empty() {
+                return self.rust_root_file(&root);
+            }
+            return found;
         }
         if let Some(rest) = imported.strip_prefix("self::") {
             return self.rust_path(&rust_module_dir(from), rest);
@@ -474,19 +480,55 @@ impl<'a> PathResolver<'a> {
             return found;
         }
         // The name is an item of the parent module itself.
-        if at == rust_crate_src(from) {
-            let found = self.exact(&join(&[&at, "lib.rs"]));
-            if found.is_empty() {
-                return self.exact(&join(&[&at, "main.rs"]));
-            }
-            return found;
+        if at == self.rust_crate_dir(from) {
+            return self.rust_root_file(&at);
         }
         self.rust_module(&at)
+    }
+
+    /// The directory that `crate::` paths of a file start from: its `src`, or
+    /// for a crate laid out otherwise the nearest one holding a crate root.
+    fn rust_crate_dir(&self, from: &str) -> String {
+        if let Some(at) = from.find("/src/") {
+            return from[..at + 4].to_string();
+        }
+        if from.starts_with("src/") {
+            return "src".to_string();
+        }
+        let mut at = dir(from);
+        loop {
+            // Each file of these directories is a crate of its own.
+            let own = matches!(base(&at), "tests" | "examples" | "benches");
+            if own || !self.rust_root_file(&at).is_empty() {
+                return at;
+            }
+            if at == "." {
+                return "src".to_string();
+            }
+            at = dir(&at);
+        }
+    }
+
+    fn rust_root_file(&self, at: &str) -> Vec<String> {
+        let found = self.exact(&join(&[at, "lib.rs"]));
+        if found.is_empty() {
+            return self.exact(&join(&[at, "main.rs"]));
+        }
+        found
     }
 
     /// Exact files, extensionless imports, index.* files, and TypeScript's ESM
     /// remapping of `./foo.js` to `./foo.ts`.
     fn js_candidates(&self, at: &str) -> Vec<String> {
+        // `require("../..")` from two levels down names the root's index.
+        if clean(at) == "." {
+            return ["js", "ts", "jsx", "tsx", "mjs", "cjs", "mts"]
+                .iter()
+                .map(|extension| format!("index.{extension}"))
+                .find(|file| self.files.contains(file.as_str()))
+                .into_iter()
+                .collect();
+        }
         let found = self.candidates(at);
         if !found.is_empty() {
             return found;
@@ -557,10 +599,6 @@ fn rust_module_dir(file: &str) -> String {
         return at;
     }
     join(&[&at, name.strip_suffix(".rs").unwrap_or(name)])
-}
-
-fn rust_crate_src(from: &str) -> &str {
-    from.find("/src/").map_or("src", |at| &from[..at + 4])
 }
 
 #[cfg(test)]

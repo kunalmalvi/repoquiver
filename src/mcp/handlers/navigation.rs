@@ -220,6 +220,13 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     for note in &result.notes {
         let _ = writeln!(out, "Note: {note}");
     }
+    if result.ruled_out > 0 {
+        let _ = writeln!(
+            out,
+            "Note: not listed: {} other lines where the name means something else (a local, a key, another definition); search_codebase shows every match.",
+            result.ruled_out
+        );
+    }
     if !result.definitions.is_empty() {
         let (listed, total) = (result.definitions.len(), result.definitions_total);
         let _ = if listed < total {
