@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -170,4 +171,55 @@ fn edits_that_break_nothing_add_nothing() {
     );
     assert!(told.contains("till.py:"), "{told}");
     assert!(!told.contains("other.rb"), "{told}");
+}
+
+/// The server saves its index only every few seconds, so a hook beside it must
+/// not take the saved copy for what the files hold now. Without a watcher the
+/// copy stays as it was when the server started.
+#[test]
+fn edits_made_since_the_server_saved_its_index_are_seen() {
+    let (project, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = project.path().canonicalize().unwrap();
+    let root = Path::new(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let put = |rel: &str, text: &str| fs::write(root.join(rel), text).unwrap();
+    put(
+        "charge.ts",
+        "export function charge(): void {}\nexport function refund(): void {}\n",
+    );
+    put("old.ts", "import { refund } from './charge';\nrefund();\n");
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "add shop"]);
+    let mut server = Command::new(env!("CARGO_BIN_EXE_repoquiver"))
+        .arg("--project")
+        .arg(root)
+        .env("WATCH", "false")
+        .env("HISTORY_DIR", home.path())
+        .env("HOME", home.path())
+        .env("APPDATA", home.path())
+        .env("LOCALAPPDATA", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let saved = root.join(".repoquiver/index.bin");
+    let started = Instant::now();
+    while !saved.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "no index saved"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // One caller goes, another appears, and then the definition is removed.
+    put("old.ts", "export const nothing = 1;\n");
+    put("new.ts", "import { refund } from './charge';\nrefund();\n");
+    put("charge.ts", "export function charge(): void {}\n");
+    let told = hook(root, home.path(), &edited(&root.join("charge.ts")));
+    drop(server.stdin.take());
+    server.wait().unwrap();
+    assert!(told.contains("new.ts:"), "{told}");
+    assert!(!told.contains("old.ts"), "{told}");
 }

@@ -139,7 +139,8 @@ fn a_sync_beside_a_server_does_not_index_the_project_again() {
     let saved = fs::read(root.join(".repoquiver/index.bin")).unwrap();
 
     let holder = DiskStorage::open(root, Some(history.path())).unwrap();
-    // One edit the sync is told about, and a file it is not.
+    // One edit the sync is told about, and a file it is not, which may have
+    // been written since the holder last saved: both are read.
     write(
         root,
         "lib/core.py",
@@ -148,7 +149,7 @@ fn a_sync_beside_a_server_does_not_index_the_project_again() {
     write(root, "lib/other.py", "def other():\n    pass\n");
     let text = sync();
     assert!(text.contains("its saved copy"), "{text}");
-    assert!(text.contains("(2 files)"), "{text}");
+    assert!(text.contains("(3 files)"), "{text}");
     assert!(text.contains("tests/test_core.py"), "{text}");
     assert_eq!(
         fs::read(root.join(".repoquiver/index.bin")).unwrap(),
