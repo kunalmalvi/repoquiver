@@ -360,10 +360,8 @@ fn receivers_are_told_apart_only_when_the_text_is_certain() {
     );
 
     let found = with_tests(&index, "Cache.Put");
-    assert_eq!(
-        marked(&found.references),
-        "go/a.go:19 go/a.go:24? go/a.go:25?"
-    );
+    // Go never calls a method by its name alone, so the bare `Put()` is not one.
+    assert_eq!(marked(&found.references), "go/a.go:19 go/a.go:24?");
 
     let found = with_tests(&index, "Cache.load");
     assert_eq!(
@@ -645,13 +643,19 @@ fn hits_past_the_limit_are_counted_and_the_listed_ones_do_not_change() {
     let calls = "load();\n".repeat(200);
     files.push((
         "a.js".into(),
-        format!("import {{ load as fetch }} from './m000';\nfetch();\n{calls}"),
+        format!(
+            "import {{ load as fetch }} from './m000'; import {{ load }} from './m002';\n\
+             fetch();\n{calls}"
+        ),
     ));
     files.push((
         "z.js".into(),
         format!("import {{ load }} from './m001';\n{calls}"),
     ));
-    files.push(("z.test.js".into(), calls.clone()));
+    files.push((
+        "z.test.js".into(),
+        format!("import {{ load }} from './m003';\n{calls}"),
+    ));
     let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (&**p, &**c)).collect();
     let (_root, index) = project(&files);
     let search = |limit| {
@@ -673,9 +677,237 @@ fn hits_past_the_limit_are_counted_and_the_listed_ones_do_not_change() {
     assert_eq!((few.definitions_total, many.definitions_total), (300, 300));
     assert_eq!(few.references[..], many.references[..3]);
     assert_eq!(few.test_refs[..], many.test_refs[..11]);
-    // 300 definitions, 200 calls in each of three files, and the two imports
-    // and one call that name the alias or the symbol.
-    assert_eq!((few.total_hits, many.total_hits), (903, 903));
+    // 300 definitions, 200 calls in each of three files, and the three import
+    // lines and one call that name the alias or the symbol.
+    assert_eq!((few.total_hits, many.total_hits), (904, 904));
     assert_eq!((few.total_files, many.total_files), (303, 303));
     assert!(few.truncated && many.truncated);
+}
+
+/// The usages of `symbol` defined in `file`, tests included.
+fn used_from(index: &Indexer, symbol: &str, file: &str) -> String {
+    let found = index.find_references(&ReferenceOptions {
+        symbol: symbol.to_string(),
+        file_path: file.to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    });
+    let mut hits: Vec<ReferenceHit> = found.references;
+    hits.extend(found.test_refs);
+    hits.sort_by(|a, b| (&a.file_path, a.line).cmp(&(&b.file_path, b.line)));
+    marked(&hits)
+}
+
+#[test]
+fn a_module_name_reaches_only_what_imports_it() {
+    let (_root, index) = project(&[
+        ("a/app.js", "var app = {};\nmodule.exports = app;\n"),
+        (
+            "b/app.js",
+            "var app = {};\nmodule.exports = app;\napp.go();\n",
+        ),
+        (
+            "test/a.test.js",
+            "const app = require('../a/app');\napp.listen();\nrun({ app: 1 });\nrun(this.app);\n",
+        ),
+        (
+            "test/b.test.js",
+            "const app = require('../b/app');\napp.listen();\n",
+        ),
+        (
+            "test/local.test.js",
+            "it(() => {\n  const app = make();\n  app.go();\n});\n",
+        ),
+    ]);
+    // Line 1 of the test declares its own `app`, which is never a usage.
+    assert_eq!(
+        used_from(&index, "app", "a/app.js"),
+        "a/app.js:2 test/a.test.js:2"
+    );
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "app".to_string(),
+        file_path: "a/app.js".to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    });
+    assert!(found.ruled_out >= 4, "{}", found.ruled_out);
+}
+
+#[test]
+fn imports_and_namespaces_carry_a_name_to_other_files() {
+    let (_root, index) = project(&[
+        (
+            "lib/text.ts",
+            "export function pad(s: string) { return s }\n",
+        ),
+        ("lib/index.ts", "export * from './text'\n"),
+        (
+            "use.ts",
+            "import * as lib from './lib'\nimport { pad } from './lib'\nimport {\n  other,\n} from './other'\n\
+             pad('a'); lib.pad('b')\nconst text = lib\ntext.pad('c')\nconst { pad: fill } = lib\n\
+             result.pad = 1\nconst o = { pad: 2 }\n",
+        ),
+        ("other.ts", "export const other = 1\nfunction f(pad: number) {}\n"),
+    ]);
+    assert_eq!(
+        used_from(&index, "pad", "lib/text.ts"),
+        "use.ts:2 use.ts:6 use.ts:8 use.ts:9"
+    );
+}
+
+#[test]
+fn python_names_cross_files_by_import_only() {
+    let (_root, index) = project(&[
+        ("app/__init__.py", ""),
+        (
+            "app/util.py",
+            "def slug(text):\n    return text\n\nprint(slug('own'))\n",
+        ),
+        (
+            "app/views.py",
+            "from app.util import slug\nslug('a')\nrender(slug=1)\nself.slug\n",
+        ),
+        (
+            "app/other.py",
+            "from app import util\nutil.slug('b')\nitem.slug\n",
+        ),
+        (
+            "app/models.py",
+            "class Post:\n    def save(self):\n        slug = self.slug\n        return slug\n",
+        ),
+        ("app/conftest.py", "def client():\n    pass\n"),
+        (
+            "app/test_views.py",
+            "def test_get(client):\n    client.get()\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "slug", "app/util.py"),
+        "app/other.py:2 app/util.py:4 app/views.py:1 app/views.py:2"
+    );
+    // Fixtures are passed by name, without an import.
+    assert_eq!(
+        used_from(&index, "client", "app/conftest.py"),
+        "app/test_views.py:1 app/test_views.py:2"
+    );
+}
+
+#[test]
+fn go_package_names_are_bare_inside_and_qualified_outside() {
+    let (_root, index) = project(&[
+        ("go.mod", "module example.com/m\n"),
+        (
+            "codec/json/json.go",
+            "package json\n\nfunc Marshal() {}\n\nfunc use() {\n\tMarshal()\n\tother.Marshal()\n}\n",
+        ),
+        (
+            "api/api.go",
+            "package api\n\nimport \"example.com/m/codec/json\"\n\nfunc f() {\n\tjson.Marshal()\n\tc.json.Marshal()\n}\n",
+        ),
+        (
+            "std/std.go",
+            "package std\n\nimport \"encoding/json\"\n\nfunc f() {\n\tjson.Marshal(1)\n}\n",
+        ),
+        (
+            "alias/alias.go",
+            "package alias\n\nimport codec \"example.com/m/codec/json\"\n\nfunc f() {\n\tcodec.Marshal()\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "Marshal", "codec/json/json.go"),
+        "alias/alias.go:6 api/api.go:6 codec/json/json.go:6"
+    );
+}
+
+#[test]
+fn rust_paths_macros_and_fields_are_told_apart() {
+    let (_root, index) = project(&[
+        ("src/lib.rs", "mod doc;\nmod text;\nmod run;\n"),
+        ("src/text.rs", "pub fn write() {}\n"),
+        (
+            "src/run.rs",
+            "use crate::text::write;\nfn f(x: W) {\n    write();\n    write!(out, \"a\");\n    x.write();\n    Buffer::write();\n    crate::text::write();\n}\n",
+        ),
+        (
+            "src/doc.rs",
+            "macro_rules! render {\n    () => {};\n}\nfn g() {\n    render!();\n}\n",
+        ),
+        ("src/other.rs", "fn h() {\n    render!();\n}\n"),
+    ]);
+    assert_eq!(
+        used_from(&index, "write", "src/text.rs"),
+        "src/run.rs:1 src/run.rs:3 src/run.rs:7"
+    );
+    assert_eq!(used_from(&index, "render", "src/doc.rs"), "src/doc.rs:5");
+}
+
+#[test]
+fn methods_are_not_named_bare_or_by_other_things() {
+    let (_root, index) = project(&[
+        (
+            "cache.py",
+            "import os\n\nclass Cache:\n    def join(self):\n        pass\n\n    alias = join\n\n\
+             def run(c, join):\n    join()\n    os.path.join('a')\n    ''.join([])\n    c.join()\n",
+        ),
+        (
+            "cache.ts",
+            "export class Cache {\n  max() {}\n}\nconst max = 1\nMath.max(max, 2)\nnew Cache().max()\n",
+        ),
+        (
+            "cache.rs",
+            "pub struct Cache;\nimpl Cache {\n    pub fn len(&self) -> usize { 0 }\n}\nfn f(c: Cache, s: S) {\n    let len = s.len;\n    c.len();\n    String::len(\"\");\n    Cache::len(&c);\n}\n",
+        ),
+    ]);
+    // A string literal's own `join` cannot be told apart from the blank.
+    assert_eq!(
+        used_from(&index, "Cache.join", "cache.py"),
+        "cache.py:7? cache.py:12? cache.py:13?"
+    );
+    assert_eq!(used_from(&index, "Cache.max", "cache.ts"), "cache.ts:6");
+    assert_eq!(
+        used_from(&index, "Cache.len", "cache.rs"),
+        "cache.rs:7 cache.rs:9"
+    );
+}
+
+#[test]
+fn java_types_say_what_a_receiver_cannot_be() {
+    let (_root, index) = project(&[
+        (
+            "a/Base.java",
+            "package a;\nabstract class Base {\n  abstract void write();\n  void both() {\n    write();\n  }\n}\n",
+        ),
+        (
+            "a/Out.java",
+            "package a;\nclass Out extends Base {\n  @Override\n  void write() {}\n}\n",
+        ),
+        (
+            "a/Use.java",
+            "package a;\nimport java.io.StringWriter;\nimport java.util.List;\nclass Use {\n  private StringWriter field;\n  private Out out;\n  void f(Base base, Object any) {\n    StringWriter local = new StringWriter();\n    local.write();\n    field.write();\n    this.field.write();\n    out.write();\n    this.out.write();\n    base.write();\n    any.write();\n    System.write();\n    List<String> list = null;\n    list.write();\n  }\n  void write() {}\n}\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "Out.write", "a/Out.java"),
+        "a/Base.java:5? a/Use.java:12 a/Use.java:13 a/Use.java:14? a/Use.java:15?"
+    );
+}
+
+#[test]
+fn a_module_qualified_alias_is_not_hidden_by_a_member() {
+    let (_root, index) = project(&[
+        (
+            "api.ts",
+            "export function _size() {}\nexport { _size as size }\n",
+        ),
+        (
+            "use.ts",
+            "import * as checks from './api'\ninterface Sized {\n  size(): number\n}\nchecks.size()\n",
+        ),
+    ]);
+    let found = with_tests(&index, "_size");
+    assert!(
+        aliased(&found.references).contains("use.ts:5=size"),
+        "{}",
+        aliased(&found.references)
+    );
 }
