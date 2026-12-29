@@ -4,9 +4,8 @@ use std::fmt::Write;
 
 use super::sessions::minutes;
 use crate::mcp::args::{self, Args};
-use crate::mcp::runtime::detect_language;
 use crate::mcp::{Runtime, ToolResult};
-use crate::monorepo::{detect_monorepo_type, MonorepoDetector, INDICATORS};
+use crate::monorepo::{detect_monorepo_type, MonorepoDetector};
 use crate::project::Index;
 use crate::util::quote;
 
@@ -38,6 +37,7 @@ pub(crate) fn detect_monorepo(runtime: &Runtime, args: &Args) -> ToolResult {
             if let Some(kind) = detect_monorepo_type(&root) {
                 let _ = write!(out, "\n- Monorepo type: {kind}");
             }
+            workspaces(&mut out, &only.modules, "- ");
             out
         }
         many => {
@@ -51,9 +51,7 @@ pub(crate) fn detect_monorepo(runtime: &Runtime, args: &Args) -> ToolResult {
                     project.language,
                     project.path
                 );
-                if !project.modules.is_empty() {
-                    let _ = writeln!(out, "   Workspaces: {}", project.modules.len());
-                }
+                workspaces(&mut out, &project.modules, "   ");
             }
             if let Some(kind) = detect_monorepo_type(&root) {
                 let _ = write!(out, "\nMonorepo type: {kind}");
@@ -63,28 +61,27 @@ pub(crate) fn detect_monorepo(runtime: &Runtime, args: &Args) -> ToolResult {
     })
 }
 
-pub(crate) fn get_project_info(runtime: &Runtime, args: &Args) -> ToolResult {
-    if let Err(e) = args::require(args, &["path"]) {
-        return ToolResult::error(e);
+/// The workspaces shown of each project.
+const WORKSPACES_SHOWN: usize = 20;
+
+/// Adds the line naming a project's workspaces, if it has any.
+fn workspaces(out: &mut String, modules: &[String], indent: &str) {
+    if modules.is_empty() {
+        return;
     }
-    let path = match directory(runtime, args, "Invalid path") {
-        Ok(path) => path,
-        Err(reply) => return reply,
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let shown = modules.len().min(WORKSPACES_SHOWN);
+    let more = match modules.len() - shown {
+        0 => String::new(),
+        more => format!(", +{more} more"),
     };
-    let Some(project) = MonorepoDetector::new().detect_project(&path, &INDICATORS) else {
-        return ToolResult::text(format!("No project found at: {}", path.display()));
-    };
-    let mut out = format!(
-        "Project: {}\nType: {}\nLanguage: {}\nPath: {}\n",
-        project.name, project.kind, project.language, project.path
+    let _ = writeln!(
+        out,
+        "{indent}Workspaces: {}{more}",
+        modules[..shown].join(", ")
     );
-    if !project.modules.is_empty() {
-        out.push_str("\nWorkspaces:\n");
-        for module in &project.modules {
-            let _ = writeln!(out, "  - {module}");
-        }
-    }
-    ToolResult::text(out)
 }
 
 fn history(runtime: &Runtime) -> Result<&Index, ToolResult> {
@@ -161,28 +158,6 @@ pub(crate) fn search_projects(runtime: &Runtime, args: &Args) -> ToolResult {
             let _ = writeln!(out, "  Last work: {}", project.last_work);
         }
         out.push('\n');
-    }
-    ToolResult::text(out)
-}
-
-pub(crate) fn register_project(runtime: &Runtime, args: &Args) -> ToolResult {
-    let projects = match history(runtime) {
-        Ok(projects) => projects,
-        Err(reply) => return reply,
-    };
-    let path = match directory(runtime, args, "Invalid project path") {
-        Ok(path) => path,
-        Err(reply) => return reply,
-    };
-    let language = args::string(args, "language", detect_language(&path));
-    let last_work = args::string(args, "last_work", "");
-    let path = path.to_string_lossy();
-    if let Err(e) = projects.register_project(&path, language, last_work) {
-        return ToolResult::error(format!("Failed to register project: {e:#}"));
-    }
-    let mut out = format!("Registered project: {path}\nLanguage: {language}");
-    if !last_work.is_empty() {
-        let _ = write!(out, "\nLast work: {last_work}");
     }
     ToolResult::text(out)
 }

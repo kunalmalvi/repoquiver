@@ -520,7 +520,7 @@ fn request(
             check(&schema::CALL_TOOL)?;
             let name = text_param("name").unwrap_or_default();
             let Some(name) = tools::find(name) else {
-                let why = format!("tool '{name}' not found: tool not found");
+                let why = super::tools::not_found(name);
                 return Err(Refusal::new(INVALID_PARAMS, why));
             };
             let arguments = params.and_then(|p| p.get("arguments"));

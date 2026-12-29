@@ -100,7 +100,7 @@ jobs:
           if [ "$OS" = windows ]; then ext=".exe"; fi
           bin="target/${TARGET}/release/repoquiver${ext}"
           test "$("$bin" --version | tr -d '\r')" = "repoquiver ${VERSION}"
-          test "$("$bin" --list-tools | wc -l)" -eq 40
+          test "$("$bin" --list-tools | wc -l)" -eq 36
           "$bin" doctor --project . --json
           if [ "$OS" = linux ]; then
             file "$bin" | grep -E 'statically linked|static-pie linked'

@@ -123,11 +123,11 @@ fn git(repo: &Path, args: &[&str]) {
 fn tool_surface() {
     let names = tool_names();
     let distinct: std::collections::HashSet<_> = names.iter().collect();
-    assert_eq!(distinct.len(), 40);
+    assert_eq!(distinct.len(), 36);
     assert_eq!(names[0], "get_repo_map");
-    assert_eq!(names[39], "get_harness_brief");
+    assert_eq!(names[35], "get_harness_brief");
     let listed: Vec<&str> = tools::listing().iter().map(|t| t.0).collect();
-    assert_eq!(listed.len(), 40);
+    assert_eq!(listed.len(), 36);
     assert!(listed.is_sorted());
 }
 
@@ -239,16 +239,6 @@ fn other_tools_respond() {
             "Analysis for: main.go",
         ),
         ("get_token_stats", json!({}), "Indexed files: 2"),
-        (
-            "estimate_tokens",
-            json!({"text": "abcdefgh"}),
-            "Estimated tokens: 2",
-        ),
-        (
-            "optimize_context",
-            json!({"text": "word ".repeat(400), "max_tokens": 10}),
-            "truncated to fit",
-        ),
         ("detect_monorepo", json!({}), "Single project"),
         (
             "get_harness_brief",
@@ -431,14 +421,30 @@ fn changes_are_reported_in_a_subdirectory_project() {
 }
 
 #[test]
-fn project_info_agrees_with_monorepo_detection() {
+fn removed_tools_say_what_to_use_instead() {
     let project = Project::sample();
-    project.write("package.json", "{}");
-    contains_all(
-        &project.ok("get_project_info", json!({"path": "."})),
-        &["Type: go"],
-    );
-    contains_all(&project.ok("detect_monorepo", json!({})), &["Type: go"]);
+    for name in [
+        "estimate_tokens",
+        "optimize_context",
+        "get_project_info",
+        "register_project",
+    ] {
+        assert!(!tool_names().contains(&name));
+        let reply = project.fails(name, json!({}));
+        assert!(reply.contains("removed in 3.0; "), "{reply}");
+    }
+    let unknown = project.fails("nope", json!({}));
+    assert_eq!(unknown, "tool 'nope' not found: tool not found");
+}
+
+#[test]
+fn a_detected_project_lists_its_workspaces() {
+    let project = Project::sample();
+    project.write("package.json", r#"{"workspaces": ["web", "api"]}"#);
+    project.write("web/package.json", "{}");
+    project.write("api/package.json", "{}");
+    let found = project.ok("detect_monorepo", json!({}));
+    contains_all(&found, &["Workspaces: ", "web", "api"]);
 }
 
 /// Drives the server as a client does: JSON-RPC messages over pipes.
@@ -474,7 +480,7 @@ fn stdio_protocol() {
             .as_array()
             .unwrap()
             .len(),
-        40
+        36
     );
     let search = request(
         3,
@@ -595,7 +601,7 @@ fn type_aware_references_end_to_end() {
     );
 
     // The calls that can wait on a server do not hold up the rest.
-    let input = concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_references\",\"arguments\":{\"symbol\":\"A.Close\"}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"estimate_tokens\",\"arguments\":{\"text\":\"abc\"}}}\n",);
+    let input = concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_references\",\"arguments\":{\"symbol\":\"A.Close\"}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"detect_monorepo\",\"arguments\":{}}}\n",);
     let (client_input, server_output) = std::io::pipe().unwrap();
     let (_stop_sender, stop) = unbounded::<()>();
     let replies = thread::spawn(move || {
@@ -628,7 +634,7 @@ fn the_core_tools_are_real_and_listed_alone() {
         protocol::Action::Send(replies) => replies[0].encode().matches(r#""inputSchema""#).count(),
         _ => panic!("deferred"),
     };
-    assert_eq!(names(false), 40);
+    assert_eq!(names(false), 36);
     assert_eq!(names(true), tools::CORE_TOOLS.len());
 }
 

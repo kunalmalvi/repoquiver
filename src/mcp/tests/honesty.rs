@@ -266,22 +266,8 @@ fn results_that_are_not_what_was_asked_say_so() {
 }
 
 #[test]
-fn text_cut_off_is_not_counted_as_saved() {
+fn token_counts_by_language_are_tokens() {
     let project = Project::sample();
-    let text = "# -------\nimport os\nprint(1)\n".repeat(20);
-    let out = project.ok("optimize_context", json!({"text": text, "max_tokens": 12}));
-    let savings: f64 = out
-        .split("blank lines: ")
-        .nth(1)
-        .and_then(|rest| rest.split('%').next())
-        .unwrap()
-        .parse()
-        .unwrap();
-    // Only the separator comments were removed; the rest was lost.
-    assert!(savings < 50.0, "{out}");
-    contains_all(&out, &["truncated to fit", "did not fit"]);
-    lacks(&out, "# -------");
-
     contains_all(
         &project.ok("get_token_stats", json!({})),
         &["Go 2 files (~"],

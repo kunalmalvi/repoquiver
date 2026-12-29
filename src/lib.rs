@@ -19,6 +19,5 @@ pub mod project;
 pub mod session;
 pub mod smartsearch;
 pub mod storage;
-pub mod token;
 pub mod util;
 pub mod watcher;

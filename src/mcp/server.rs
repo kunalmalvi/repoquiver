@@ -1014,7 +1014,7 @@ mod tests {
             format!("{{\"session_id\":\"{session}\",\"role\":\"user\",\"content\":\"x\"}}");
         send(call(1, "add_message", &message));
         send(call(2, "create_session", "{}"));
-        send(call(3, "estimate_tokens", "{\"text\":\"x\"}"));
+        send(call(3, "detect_monorepo", "{}"));
         assert_eq!(next(), 3);
         send(call(4, "find_symbol", "{\"query\":\"f\"}"));
         send(request(5, "ping"));
@@ -1079,7 +1079,7 @@ mod tests {
         assert_eq!(next(&["index_project", "find_symbol"], &[read()]), None);
         assert_eq!(
             next(
-                &["index_project", "find_symbol", "estimate_tokens"],
+                &["index_project", "find_symbol", "detect_monorepo"],
                 &[read()]
             ),
             Some(2)
@@ -1089,6 +1089,6 @@ mod tests {
         full[0] = dropped_read();
         assert_eq!(next(&["find_symbol"], &full), Some(0));
         let stuck: Vec<Running> = (0..TOOL_THREADS).map(|_| dropped_read()).collect();
-        assert_eq!(next(&["estimate_tokens"], &stuck), None);
+        assert_eq!(next(&["detect_monorepo"], &stuck), None);
     }
 }
