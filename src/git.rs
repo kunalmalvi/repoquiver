@@ -369,14 +369,17 @@ impl GitAnalyzer {
 
     /// `git status --short` for the project.
     pub fn get_current_changes(&self) -> Result<String> {
-        self.run(&[
+        let args = [
             "-c",
             "status.relativePaths=true",
             "status",
             "--short",
             "--",
             ".",
-        ])
+        ];
+        // The leading space of a line says that its change is not staged.
+        let output = lossy(run_git_raw(&self.repo_path, args)?);
+        Ok(output.trim_end().to_string())
     }
 
     /// The branch and the changed files, with project-relative slash paths.

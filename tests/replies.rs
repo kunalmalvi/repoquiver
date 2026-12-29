@@ -214,3 +214,11 @@ fn lists_name_each_directory_and_commit_once() {
     );
     project.ok("get_commits", json!({}), " t: fix(app): return\n");
 }
+
+/// ` M` (not staged) and `M ` (staged) mean different things.
+#[test]
+fn the_first_changed_file_keeps_its_status_columns() {
+    let project = Project::new();
+    write(project.root.path(), "src/pkg/app.py", "x = 2\n");
+    project.ok("get_git_info", json!({}), "\n   M src/pkg/app.py");
+}
