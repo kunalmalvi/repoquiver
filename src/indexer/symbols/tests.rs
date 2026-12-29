@@ -851,7 +851,8 @@ fn methods_are_not_named_bare_or_by_other_things() {
         ),
         (
             "cache.ts",
-            "export class Cache {\n  max() {}\n}\nconst max = 1\nMath.max(max, 2)\nnew Cache().max()\n",
+            "export class Cache {\n  max() {}\n  default() {}\n}\nconst max = 1\nMath.max(max, 2)\nnew Cache().max()\n\
+             export { default as th } from './th'\nclass Other {}\n",
         ),
         (
             "cache.rs",
@@ -863,7 +864,8 @@ fn methods_are_not_named_bare_or_by_other_things() {
         used_from(&index, "Cache.join", "cache.py"),
         "cache.py:7? cache.py:12? cache.py:13?"
     );
-    assert_eq!(used_from(&index, "Cache.max", "cache.ts"), "cache.ts:6");
+    assert_eq!(used_from(&index, "Cache.max", "cache.ts"), "cache.ts:7");
+    assert_eq!(used_from(&index, "Cache.default", "cache.ts"), "");
     assert_eq!(
         used_from(&index, "Cache.len", "cache.rs"),
         "cache.rs:7 cache.rs:9"
@@ -910,4 +912,18 @@ fn a_module_qualified_alias_is_not_hidden_by_a_member() {
         "{}",
         aliased(&found.references)
     );
+}
+
+#[test]
+fn an_object_given_methods_does_not_claim_variables_of_its_name() {
+    let (_root, index) = project(&[
+        ("app.js", "var app = {};\napp.start = function () {};\n"),
+        (
+            "server.js",
+            "class Server {\n  start() {}\n}\nvar app = new Server();\napp.start();\n",
+        ),
+    ]);
+    let found = with_tests(&index, "Server.start");
+    // Kept: `app` here holds a `Server`, whatever `app.js` calls `app`.
+    assert_eq!(marked(&found.references), "server.js:5?");
 }

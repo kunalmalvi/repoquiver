@@ -203,9 +203,21 @@ impl<'a> Member<'a> {
         let mut owners = HashMap::new();
         let mut parent_is_type = false;
         let mut abstract_types = HashSet::new();
-        for symbol in files.iter().flat_map(|f| &f.symbols) {
+        // Owners in JavaScript that may only be a variable, as in
+        // `res.send = function () {}`, and the names of the types.
+        let (mut objects, mut types) = (HashSet::new(), HashSet::new());
+        for (file, symbol) in files
+            .iter()
+            .flat_map(|f| f.symbols.iter().map(move |s| (f, s)))
+        {
             if symbol.name == name && !symbol.parent.is_empty() {
                 owners.insert(symbol.parent.as_str(), true);
+                if matches!(file.language.as_str(), "js" | "ts") {
+                    objects.insert(symbol.parent.as_str());
+                }
+            }
+            if is_type(symbol) {
+                types.insert(symbol.name.as_str());
             }
             if matches!(symbol.kind.as_str(), "interface" | "trait" | "protocol") {
                 abstract_types.insert(symbol.name.as_str());
@@ -213,7 +225,9 @@ impl<'a> Member<'a> {
             parent_is_type |= symbol.name == parent && is_type(symbol);
         }
         for (owner, concrete) in &mut owners {
-            *concrete = !abstract_types.contains(owner);
+            // A variable of the same name elsewhere may hold anything.
+            let object = objects.contains(owner) && !types.contains(owner);
+            *concrete = !abstract_types.contains(owner) && !object;
         }
         parent_is_type |= owners.contains_key(parent);
         Member {

@@ -106,7 +106,12 @@ impl Imports {
     }
 
     fn bind(&mut self, name: &str, external: bool) {
-        if name.is_empty() || matches!(name, "as" | "type" | "typeof" | "static" | "self") {
+        // Keywords of an import or export clause are not names.
+        let keyword = matches!(
+            name,
+            "as" | "default" | "self" | "static" | "type" | "typeof"
+        );
+        if name.is_empty() || keyword {
             return;
         }
         match self.names.get_mut(name) {
