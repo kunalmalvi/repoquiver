@@ -198,6 +198,18 @@ fn session_flow() {
 }
 
 #[test]
+fn project_activity_lists_sessions_with_custom_labels() {
+    let project = Project::sample();
+    let labelled = project.ok("create_session", json!({"project_id": "billing rewrite"}));
+    let id = labelled
+        .lines()
+        .find_map(|line| line.strip_prefix("Created session: "))
+        .expect(&labelled);
+    let activity = project.ok("get_project_activity", json!({}));
+    contains_all(&activity, &["Sessions: 1", "Recent sessions:", id]);
+}
+
+#[test]
 fn task_context_and_related_files() {
     let project = Project::sample();
     let text = project.ok(
