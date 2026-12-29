@@ -289,11 +289,16 @@ pub fn install(options: &Options) -> Result<InstallResult> {
 
 fn install_files(options: &Options) -> Result<InstallResult> {
     let root = project_dir(&options.project_root)?;
-    if options.transport.trim().to_lowercase() == "http" {
-        bail!(
+    match options.transport.trim().to_lowercase().as_str() {
+        "" | "stdio" | "stdio-go" => {}
+        "http" => bail!(
             "the http transport was removed in RepoQuiver 2.0.0 together with the web console; \
              use --transport stdio-go (the default)"
-        );
+        ),
+        other => bail!(
+            "unsupported transport {} (use stdio-go, the default)",
+            crate::util::quote(other)
+        ),
     }
     let binary = match options.binary_path.trim() {
         "" => "repoquiver",

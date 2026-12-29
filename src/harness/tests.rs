@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::markdown::{marked, CURSOR_FRONTMATTER, MARKER_END, MARKER_START, WORKBENCH_RULES};
+use super::markdown::{
+    marked, CURSOR_FRONTMATTER, MARKER_END, MARKER_START, RELEASED_RULES, WORKBENCH_RULES,
+};
 use super::*;
 
 fn temp() -> tempfile::TempDir {
@@ -390,6 +392,18 @@ fn http_transport_is_refused_without_changes() {
     }
 }
 
+#[test]
+fn an_unknown_transport_is_refused_without_changes() {
+    let root = temp();
+    let options = Options {
+        transport: "sse".into(),
+        ..options(root.path(), "all")
+    };
+    let error = install(&options).unwrap_err().to_string();
+    assert!(error.contains("unsupported transport \"sse\""), "{error}");
+    assert_eq!(snapshot(root.path()), snapshot(temp().path()));
+}
+
 /// What `init --transport http` of an earlier version left behind.
 fn put_http_install(root: &Path) {
     let entry =
@@ -551,6 +565,10 @@ fn generated_cursor_rule_is_updated_and_removed() {
         (
             "workbench",
             format!("{CURSOR_FRONTMATTER}\n{WORKBENCH_RULES}\n"),
+        ),
+        (
+            "released",
+            format!("{CURSOR_FRONTMATTER}\n{RELEASED_RULES}\n"),
         ),
         (
             "marked",
