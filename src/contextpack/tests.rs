@@ -211,3 +211,68 @@ fn dependent_reason_says_it_imports_the_hit() {
         "{out}"
     );
 }
+
+#[test]
+fn the_budget_is_shared_among_the_best_files() {
+    let files: Vec<(String, String)> = (0..8)
+        .map(|i| {
+            let padding: String = (0..95)
+                .map(|j| format!("func invoice{i}x{j}() {{ println({j}) }}\n"))
+                .collect();
+            let content = format!("package x\n\nfunc ExportInvoice{i}() {{}}\n\n{padding}");
+            (format!("export{i}.go"), content)
+        })
+        .collect();
+    let (_root, index) = indexed(&files);
+    let context = build(&index, &task("export the invoice", 4000)).unwrap();
+    let with_code = context.entries.iter().filter(|e| e.mode != Mode::Outline);
+    assert!(with_code.count() >= 6, "{:?}", paths(&context));
+    assert!(context.used <= context.budget);
+}
+
+#[test]
+fn excerpts_follow_the_rare_words_of_the_task() {
+    // "value" is everywhere, "quarantine" in one function far down the file.
+    let mut big = String::from("package x\n\n");
+    for i in 0..200 {
+        big.push_str(&format!("func get{i}(value int) int {{ return value }}\n"));
+    }
+    big.push_str("\nfunc release() {\n\tquarantine()\n}\n");
+    let mut files = vec![("big.go".to_string(), big)];
+    for i in 0..8 {
+        let content = format!("package x\n\nvar value{i} = 1\n");
+        files.push((format!("small{i}.go"), content));
+    }
+    let (_root, index) = indexed(&files);
+    let request = Request {
+        anchor: "big.go".to_string(),
+        max_files: 1,
+        ..task("value is lost in quarantine", 700)
+    };
+    let context = build(&index, &request).unwrap();
+    assert_eq!(context.entries[0].mode, Mode::Excerpt);
+    let body = &context.entries[0].body;
+    assert!(body.contains("quarantine()"), "{body}");
+}
+
+#[test]
+fn a_shared_dependency_does_not_push_out_matching_files() {
+    let importer = |name: &str| {
+        format!("import {{ u }} from './util'\nexport function refund{name}() {{ return u }}\n")
+    };
+    let (_root, index) = indexed(&[
+        ("a.ts", importer("A").as_str()),
+        ("b.ts", &importer("B")),
+        ("c.ts", &importer("C")),
+        ("util.ts", "export const u = 1\n"),
+    ]);
+    let request = Request {
+        max_files: 3,
+        ..task("refund", 4000)
+    };
+    let context = build(&index, &request).unwrap();
+    assert_eq!(paths(&context), ["a.ts", "b.ts", "c.ts"]);
+    // With room for it, the dependency is still listed.
+    let context = build(&index, &task("refund", 4000)).unwrap();
+    assert_eq!(paths(&context), ["a.ts", "b.ts", "c.ts", "util.ts"]);
+}

@@ -103,6 +103,9 @@ pub struct SearchResult {
     pub lines: Vec<LineMatch>,
     /// The query terms found in the file.
     pub terms: Vec<String>,
+    /// How much each of `terms` tells files apart: rare words more than common
+    /// ones.
+    pub(crate) weights: Vec<f64>,
 }
 
 /// What ranking needs of every indexed file. Entries of unchanged files are
@@ -436,6 +439,7 @@ fn ranked<'a>(
         let mut score = 0.0;
         let mut matched_weight = 0.0;
         let mut matched = Vec::new();
+        let mut weights = Vec::new();
         let mut best_symbol_score = 0.0;
         let mut named_symbol = false;
         for (at, hit) in &found.terms {
@@ -454,6 +458,7 @@ fn ranked<'a>(
                 matched_weight += term.weight;
             }
             matched.push(term.text.clone());
+            weights.push(idf * term.weight);
             if hit.symbol_score > best_symbol_score {
                 best_symbol_score = hit.symbol_score;
                 named_symbol = hit.named_symbol;
@@ -482,6 +487,7 @@ fn ranked<'a>(
             language: file.language.clone(),
             score,
             terms: matched,
+            weights,
             ..SearchResult::default()
         };
         if named_symbol {
@@ -598,6 +604,7 @@ fn regex_file(regex: &Regex, file: &FileSnapshot, max_lines: usize) -> Option<Se
         symbol: first.symbol,
         lines,
         terms: Vec::new(),
+        weights: Vec::new(),
     })
 }
 
