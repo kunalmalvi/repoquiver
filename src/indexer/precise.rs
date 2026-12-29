@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::search::snippet;
 use super::symbols::{classify_reference, declared_column, enclosing_symbol, CodeText};
 use super::{in_scope, Indexer, ReferenceHit};
+use crate::cancel::Cancel;
 use crate::lsp::{Position, ReferenceProvider};
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::{is_component, is_test_path};
@@ -52,6 +53,8 @@ impl FileHits {
 /// One reference request and what has been found for it.
 #[derive(Default)]
 pub(super) struct NameSearch {
+    /// How many files were read for it.
+    pub files_read: usize,
     /// The symbol as asked for.
     pub symbol: String,
     /// The bare name, empty when there is nothing to search for.
@@ -127,6 +130,7 @@ impl Indexer {
         provider: Arc<dyn ReferenceProvider>,
         files: &[Arc<FileSnapshot>],
         searches: &mut [NameSearch],
+        cancel: &Cancel,
     ) {
         let mut servers = Servers {
             provider,
@@ -197,7 +201,7 @@ impl Indexer {
             .iter()
             .map(|f| (f.path.clone(), f.hash.clone()))
             .collect();
-        let mut answers = ask_servers(servers.provider.as_ref(), &work, &hashes);
+        let mut answers = ask_servers(servers.provider.as_ref(), &work, &hashes, cancel);
         let positions: HashMap<&str, usize> = files
             .iter()
             .enumerate()
@@ -235,11 +239,17 @@ fn ask_servers(
     provider: &dyn ReferenceProvider,
     work: &BTreeMap<String, Vec<Query>>,
     hashes: &HashMap<String, String>,
+    cancel: &Cancel,
 ) -> HashMap<String, Answers> {
     thread::scope(|scope| {
         let running: Vec<_> = work
             .iter()
-            .map(|(server, queries)| (server, scope.spawn(move || ask(provider, queries, hashes))))
+            .map(|(server, queries)| {
+                (
+                    server,
+                    scope.spawn(move || ask(provider, queries, hashes, cancel)),
+                )
+            })
             .collect();
         running
             .into_iter()
@@ -253,14 +263,18 @@ fn ask_servers(
 
 /// Asks one server its queries in turn. After a failure the rest of that
 /// search's queries are skipped, and none is started past its deadline (which
-/// would make the server look hung).
+/// would make the server look hung) or once the call is cancelled.
 fn ask(
     provider: &dyn ReferenceProvider,
     queries: &[Query],
     hashes: &HashMap<String, String>,
+    cancel: &Cancel,
 ) -> Answers {
     let mut answers = Answers::new();
     for query in queries {
+        if cancel.requested() {
+            break;
+        }
         let answer = answers
             .entry(query.search)
             .or_insert_with(|| Ok(Vec::new()));

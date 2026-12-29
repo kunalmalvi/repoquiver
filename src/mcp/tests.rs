@@ -123,11 +123,11 @@ fn git(repo: &Path, args: &[&str]) {
 fn tool_surface() {
     let names = tool_names();
     let distinct: std::collections::HashSet<_> = names.iter().collect();
-    assert_eq!(distinct.len(), 40);
+    assert_eq!(distinct.len(), 36);
     assert_eq!(names[0], "get_repo_map");
-    assert_eq!(names[39], "get_harness_brief");
+    assert_eq!(names[35], "get_harness_brief");
     let listed: Vec<&str> = tools::listing().iter().map(|t| t.0).collect();
-    assert_eq!(listed.len(), 40);
+    assert_eq!(listed.len(), 36);
     assert!(listed.is_sorted());
 }
 
@@ -198,6 +198,39 @@ fn session_flow() {
 }
 
 #[test]
+fn project_activity_lists_sessions_with_custom_labels() {
+    let project = Project::sample();
+    let labelled = project.ok("create_session", json!({"project_id": "billing rewrite"}));
+    let id = labelled
+        .lines()
+        .find_map(|line| line.strip_prefix("Created session: "))
+        .expect(&labelled);
+    let activity = project.ok("get_project_activity", json!({}));
+    contains_all(&activity, &["Sessions: 1", "Recent sessions:", id]);
+}
+
+#[test]
+fn a_cancelled_call_stops_searching_and_leaves_nothing_behind() {
+    let project = Project::sample();
+    let calls = [
+        ("search_codebase", json!({"query": "Save"})),
+        ("search_codebase", json!({"query": "Sav.", "regex": true})),
+        ("find_references", json!({"symbol": "Save"})),
+    ];
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    crate::cancel::serving(cancelled, || {
+        for (tool, arguments) in calls.clone() {
+            let text = project.ok(tool, arguments);
+            assert!(!text.contains("main.go"), "{tool} ran on: {text}");
+        }
+    });
+    for (tool, arguments) in calls {
+        let text = project.ok(tool, arguments);
+        assert!(text.contains("store/store.go"), "{tool}: {text}");
+    }
+}
+
+#[test]
 fn task_context_and_related_files() {
     let project = Project::sample();
     let text = project.ok(
@@ -239,16 +272,6 @@ fn other_tools_respond() {
             "Analysis for: main.go",
         ),
         ("get_token_stats", json!({}), "Indexed files: 2"),
-        (
-            "estimate_tokens",
-            json!({"text": "abcdefgh"}),
-            "Estimated tokens: 2",
-        ),
-        (
-            "optimize_context",
-            json!({"text": "word ".repeat(400), "max_tokens": 10}),
-            "truncated to fit",
-        ),
         ("detect_monorepo", json!({}), "Single project"),
         (
             "get_harness_brief",
@@ -431,14 +454,30 @@ fn changes_are_reported_in_a_subdirectory_project() {
 }
 
 #[test]
-fn project_info_agrees_with_monorepo_detection() {
+fn removed_tools_say_what_to_use_instead() {
     let project = Project::sample();
-    project.write("package.json", "{}");
-    contains_all(
-        &project.ok("get_project_info", json!({"path": "."})),
-        &["Type: go"],
-    );
-    contains_all(&project.ok("detect_monorepo", json!({})), &["Type: go"]);
+    for name in [
+        "estimate_tokens",
+        "optimize_context",
+        "get_project_info",
+        "register_project",
+    ] {
+        assert!(!tool_names().contains(&name));
+        let reply = project.fails(name, json!({}));
+        assert!(reply.contains("removed in 3.0; "), "{reply}");
+    }
+    let unknown = project.fails("nope", json!({}));
+    assert_eq!(unknown, "tool 'nope' not found: tool not found");
+}
+
+#[test]
+fn a_detected_project_lists_its_workspaces() {
+    let project = Project::sample();
+    project.write("package.json", r#"{"workspaces": ["web", "api"]}"#);
+    project.write("web/package.json", "{}");
+    project.write("api/package.json", "{}");
+    let found = project.ok("detect_monorepo", json!({}));
+    contains_all(&found, &["Workspaces: ", "web", "api"]);
 }
 
 /// Drives the server as a client does: JSON-RPC messages over pipes.
@@ -474,7 +513,7 @@ fn stdio_protocol() {
             .as_array()
             .unwrap()
             .len(),
-        40
+        36
     );
     let search = request(
         3,
@@ -560,10 +599,10 @@ fn type_aware_references_end_to_end() {
     write_file(
         &root,
         "b/b.go",
-        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n\nfunc New() B { return B{} }\n",
+        "package b\n\ntype B struct{}\n\nfunc (B) Close() {}\n\nfunc New[T any]() (v T) { return }\n",
     );
-    // The text does not tell what `b.New()` is, so only gopls can.
-    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.New().Close()\n}\n");
+    // Only the type arguments tell what `b.New[b.B]()` is, so only gopls can.
+    write_file(&root, "main.go", "package main\n\nimport (\n\t\"example.com/app/a\"\n\t\"example.com/app/b\"\n)\n\nfunc main() {\n\ta.A{}.Close()\n\tb.New[b.B]().Close()\n}\n");
     git(&root, &["init", "-q"]);
     git(&root, &["add", "-A"]);
     git(&root, &["commit", "-q", "-m", "add"]);
@@ -595,7 +634,7 @@ fn type_aware_references_end_to_end() {
     );
 
     // The calls that can wait on a server do not hold up the rest.
-    let input = concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_references\",\"arguments\":{\"symbol\":\"A.Close\"}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"estimate_tokens\",\"arguments\":{\"text\":\"abc\"}}}\n",);
+    let input = concat!("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find_references\",\"arguments\":{\"symbol\":\"A.Close\"}}}\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"detect_monorepo\",\"arguments\":{}}}\n",);
     let (client_input, server_output) = std::io::pipe().unwrap();
     let (_stop_sender, stop) = unbounded::<()>();
     let replies = thread::spawn(move || {
@@ -628,7 +667,7 @@ fn the_core_tools_are_real_and_listed_alone() {
         protocol::Action::Send(replies) => replies[0].encode().matches(r#""inputSchema""#).count(),
         _ => panic!("deferred"),
     };
-    assert_eq!(names(false), 40);
+    assert_eq!(names(false), 36);
     assert_eq!(names(true), tools::CORE_TOOLS.len());
 }
 
@@ -1089,4 +1128,26 @@ fn replies_say_when_the_index_does_not_hold_every_file() {
     project.ok("index_project", json!({"path": "store"}));
     let found = project.ok("get_file_context", json!({"file_path": "store/store.go"}));
     assert!(found.contains(note), "{found}");
+}
+
+/// Claude Code runs a prompt as a slash command, mostly with no arguments.
+#[test]
+fn a_prompt_passes_on_only_the_arguments_it_was_given() {
+    let post_edit = |files: &'static str, summary: &'static str| {
+        let argument = move |name: &str| match name {
+            "files" => files,
+            _ => summary,
+        };
+        super::prompts::render("post-edit-sync", argument)
+            .unwrap()
+            .1
+    };
+    contains_all(
+        &post_edit("", ""),
+        &["`sync_after_edit(summary=\"<one line on what you changed>\", record_memory=true, run_checks=true)`"],
+    );
+    contains_all(
+        &post_edit("a.go", "done"),
+        &["`sync_after_edit(files=\"a.go\", summary=\"done\", record_memory=true, run_checks=true)`"],
+    );
 }

@@ -1,10 +1,9 @@
-//! Token tools and static analysis of files.
+//! The size of the index and static analysis of files.
 
 use crate::smartsearch::PatternDetector;
 use crate::smartsearch::RefactoringDetector;
 use crate::smartsearch::SemanticSearch;
 use crate::smartsearch::Summarizer;
-use crate::token::CodeCompressor;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -19,58 +18,6 @@ use crate::mcp::{Runtime, ToolResult};
 use crate::model::{FileSnapshot, Symbol};
 use crate::smartsearch::{function_complexity, PatternMatch};
 use crate::util::quote;
-
-pub(crate) fn estimate_tokens(_: &Runtime, args: &Args) -> ToolResult {
-    if let Err(e) = args::require(args, &["text"]) {
-        return ToolResult::error(e);
-    }
-    let text = args::raw(args, "text");
-    ToolResult::text(format!(
-        "Estimated tokens: {} (characters: {}). Fast estimate fitted to common tokenizers; not exact for any model.",
-        CodeCompressor::new().estimate_tokens(text),
-        text.chars().count()
-    ))
-}
-
-pub(crate) fn optimize_context(_: &Runtime, args: &Args) -> ToolResult {
-    if let Err(e) = args::require(args, &["text"]) {
-        return ToolResult::error(e);
-    }
-    let text = args::raw(args, "text");
-    let max_tokens = args::bounded(args, "max_tokens", 32000, 1, 200_000);
-    let level = args::string(args, "level", "medium");
-    if !["low", "medium", "high"].contains(&level) {
-        return ToolResult::error("level must be one of: low, medium, high");
-    }
-    let compressor = CodeCompressor::new();
-    let compressed = compressor.compress(text, level);
-    let optimized = compressor.truncate_to_tokens(&compressed, max_tokens);
-    let before = compressor.estimate_tokens(text);
-    let kept = compressor.estimate_tokens(&compressed);
-    let after = compressor.estimate_tokens(&optimized);
-    // What was cut off is lost, not saved, so it is reported apart.
-    let savings = if before > 0 {
-        (before as f64 - kept as f64) / before as f64 * 100.0
-    } else {
-        0.0
-    };
-    let (note, cut) = if optimized.len() < compressed.len() {
-        let lost = kept.saturating_sub(after);
-        (
-            " (truncated to fit the budget)",
-            format!(
-                "\nCut off: the last ~{lost} tokens of the text did not fit and are missing below"
-            ),
-        )
-    } else {
-        ("", String::new())
-    };
-    // Not capped: the budget bounds it.
-    ToolResult {
-        text: format!("Original: ~{before} tokens\nOptimized: ~{after} tokens{note}\nBudget: {max_tokens} tokens\nSavings from removing comments and blank lines: {savings:.1}%{cut}\n\n{optimized}"),
-        is_error: false,
-    }
-}
 
 pub(crate) fn get_token_stats(runtime: &Runtime, _: &Args) -> ToolResult {
     let index = match runtime.fresh_index() {
@@ -135,7 +82,7 @@ fn complexity_report(file: &FileSnapshot) -> String {
     }
     functions.sort_by_key(|f| (Reverse(f.complexity), f.start_line));
     let mut out = String::from(
-        "Cyclomatic complexity per function (estimate from branch keywords and boolean operators; ternaries not counted):\n",
+        "Cyclomatic complexity per function (estimate from branch keywords, boolean operators and ternaries):\n",
     );
     for function in functions.iter().take(SHOWN) {
         let name = file

@@ -40,6 +40,7 @@ use crate::storage::{self, Storage};
 use crate::util;
 use crate::{log_info, log_warn};
 
+pub(crate) use changes::family as language_family;
 pub use changes::{parse_version, BrokenImport, RemovedSymbol};
 pub use discover::is_secret_file;
 pub(crate) use discover::never_read;
@@ -264,6 +265,10 @@ struct ScanState {
     over_cap: Option<usize>,
     /// The invalidations the last full scan started after.
     invalidations: u64,
+    /// Git's own files that decide what it lists, stamped before the last full
+    /// scan, and a hash of what that scan listed.
+    git: util::Reads,
+    listing: u64,
 }
 
 /// Files outside the index that imports were resolved through, as they were.
@@ -297,6 +302,8 @@ pub struct Indexer {
     max_files: usize,
     /// Directories scanned by name, the latest first.
     pinned: Mutex<Vec<String>>,
+    /// A watcher was wanted and does not see all of the project.
+    partly_watched: AtomicBool,
     inputs: Mutex<LinkInputs>,
     /// How often the index was said to have missed changes.
     invalidations: AtomicU64,
@@ -306,6 +313,7 @@ pub struct Indexer {
     search_cache: Derived<search::SearchCache>,
     history_cache: Derived<search::history::History>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
+    type_index: Derived<symbols::types::TypeIndex>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
     flusher: Mutex<Option<Flusher>>,
 }
@@ -410,6 +418,7 @@ impl Indexer {
             facts: Mutex::default(),
             max_files: MAX_FILES,
             pinned: Mutex::default(),
+            partly_watched: AtomicBool::new(false),
             inputs: Mutex::default(),
             invalidations: AtomicU64::new(0),
             catch_up: Mutex::default(),
@@ -417,6 +426,7 @@ impl Indexer {
             search_cache: Derived::default(),
             history_cache: Derived::default(),
             cycle_cache: Mutex::default(),
+            type_index: Derived::default(),
             precise: RwLock::new(None),
             flusher: Mutex::new(flusher),
         }
@@ -432,6 +442,12 @@ impl Indexer {
     /// changes may have been missed.
     pub(crate) fn invalidate(&self) {
         self.invalidations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records that a watcher does not see all of the project, so that queries
+    /// go on rescanning even with the refresh interval off.
+    pub(crate) fn watch_incomplete(&self) {
+        self.partly_watched.store(true, Ordering::SeqCst);
     }
 
     /// Sets how [`Indexer::catch_up`] applies the changes a watcher holds.

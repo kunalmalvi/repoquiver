@@ -1,16 +1,18 @@
 # Tools, resources and prompts
 
-RepoQuiver speaks MCP (JSON-RPC 2.0) over stdio. It offers 40 tools, 5 resources and 3 prompts. `repoquiver --list-tools` prints the tool names.
+RepoQuiver speaks MCP (JSON-RPC 2.0) over stdio. It offers 36 tools, 5 resources and 3 prompts. `repoquiver --list-tools` prints the tool names.
 
 ## Conventions
 
 - File and directory arguments may be relative to the project or absolute, and must resolve inside it.
 - Queries see current files: the server watches the project, and also rescans when the index is older than `--refresh-interval` (default 2 s).
+- With `--refresh-interval off` the server scans once and then relies on the watcher. Before a query it also looks for what no file event reports: other files listed by git (`git add -f`, `git rm --cached`, `.git/info/exclude`) and changed settings that imports resolve through, such as an extended tsconfig in a hidden directory. If the watcher cannot start or cannot watch a directory, rescans stay on at 2 s. These go unnoticed until `index_project` or a restart: a change to your global git excludes file (`core.excludesFile`), and changes on file systems that report no events, such as some network shares and container mounts. With `--watch=false` as well, nothing is rescanned.
 - Numbers outside their range are clamped.
-- A response is cut at 100,000 characters, a diff at 60,000. `get_task_context` and `optimize_context` are bounded by their token budgets instead.
+- A response is cut at 100,000 characters, a diff at 60,000. `get_task_context` is bounded by its token budget instead.
 - Lists (`files`, `focus_files`, `exclude`) may be comma-separated text or an array of strings.
 - An argument that a tool does not take, or cannot read, is named in a note at the end of the reply.
 - Errors come back as tool results with `isError: true`.
+- A call cancelled with `notifications/cancelled` gets no reply. Searches, reference lookups and reviews then stop early. A call that changes something runs to its end, and later calls wait for it.
 
 In the tables, **bold** parameters are required.
 
@@ -82,8 +84,6 @@ Counts are estimates fitted to common tokenizers, within about 5% on average for
 
 | Tool | Parameters (default) |
 |---|---|
-| `estimate_tokens` | **`text`** |
-| `optimize_context` | **`text`**, `max_tokens` (32000), `level`: `low` (blank lines), `medium` (also separator comments), `high` (also whole-line comments). What exceeds the budget is cut from the end |
 | `get_token_stats` | |
 
 ## Monorepos and project history
@@ -91,10 +91,8 @@ Counts are estimates fitted to common tokenizers, within about 5% on average for
 | Tool | Parameters (default) |
 |---|---|
 | `detect_monorepo` | `path` |
-| `get_project_info` | **`path`**. Workspaces are those of `package.json` |
 | `list_projects` | `limit` (10) |
 | `search_projects` | **`query`** |
-| `register_project` | `path`, `language`, `last_work` |
 | `get_project_activity` | `path` |
 
 ## Resources
@@ -128,6 +126,6 @@ repoquiver --version | --list-tools | help
 
 An argument that is not a flag is refused. A boolean flag takes its value with `=`.
 
-While a server holds the index, `sync` does not index the project again: it checks the touched files against the index the server last saved.
+While a server holds the index, `sync` does not index the project again: it starts from the index the server last saved, parses the files that have changed since, and leaves saving to the server. When the server has saved nothing yet, the touched files are not checked.
 
 With `--hook`, `sync` runs as a Claude Code `PostToolUse` hook. It reads the edited file's name from the JSON on stdin and prints nothing unless the uncommitted change to that file removed something still in use, changed a public signature that has callers, or added a risky line. Then it prints the note in `hookSpecificOutput.additionalContext`, which Claude Code gives to the model. It needs git.

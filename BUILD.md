@@ -17,6 +17,8 @@ cargo clippy --all-targets -- -D warnings
 
 `make check` runs the last three. `cargo install --path . --locked` installs the binary.
 
+`python3 scripts/smoke-test.py target/release/repoquiver` drives the binary over MCP. `python3 scripts/test-claude-code.py target/release/repoquiver` drives it inside [Claude Code](https://code.claude.com) against a mock of the model's API, so it needs no API key; without `claude` installed it does nothing.
+
 The tests in `tests/install_script.rs` run `install.sh` (macOS, Linux) and `install.ps1` (where `pwsh` is installed) against a stand-in toolchain; they install nothing.
 
 ### Language server tests
@@ -73,7 +75,7 @@ docker run --rm -i -u "$(id -u):$(id -g)" \
 
 `.github/workflows/ci.yml` runs:
 
-- on Linux and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 40 tools, `doctor --json`, `init --dry-run`);
+- on Linux and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 36 tools, `doctor --json`, `init --dry-run`);
 - a check with the minimum Rust version;
 - `cargo audit`, and a check that `THIRD_PARTY_NOTICES.md` matches `Cargo.lock`;
 - the language server tests on the same systems, with pinned server versions;

@@ -1,4 +1,19 @@
-# Upgrading from 1.x to 2.0
+# Upgrading
+
+## From 2.x to 3.0
+
+Four tools are gone. Calling one replies with what to use instead.
+
+| Removed | Use |
+|---|---|
+| `estimate_tokens` | `get_token_stats` reports the size of the indexed code |
+| `optimize_context` | `get_task_context` packs code into a token budget |
+| `get_project_info` | `detect_monorepo` with `path`, which now names the workspaces |
+| `register_project` | `sync_after_edit` with `summary` records recent work |
+
+Install 3.0, then run `repoquiver init --project /path/to/repo` again in each project (with `--lsp` or `--tools core` if you used them) to update the hook and the agent rules. The index is rebuilt once.
+
+## From 1.x to 2.0
 
 RepoQuiver 2.0 is rewritten in Rust. Tool names, resources, prompts and CLI commands are the same.
 

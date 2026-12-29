@@ -300,7 +300,7 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     if result.ruled_out > 0 {
         let _ = writeln!(
             out,
-            "Note: not listed: {} other lines where the name means something else (a local, a key, another definition); search_codebase shows every match.",
+            "Note: not listed: {} other lines where the name means something else (another type's member, a local, a key, another definition); search_codebase shows every match.",
             result.ruled_out
         );
     }

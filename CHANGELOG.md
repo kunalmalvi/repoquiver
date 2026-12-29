@@ -4,6 +4,42 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- The Claude Code edit guard reported "signature changed" when only a constant's value, the body of a one-line function or the layout of a parameter list changed, and listed files of other languages as callers.
+- The edit guard read the index as the server last saved it, up to 10 seconds old, so quick successive edits drew warnings about callers just fixed and missed callers just written.
+- The `post-edit-sync` prompt, run without arguments, asked for a sync with an empty summary.
+
+## [3.0.0] - 2026-12-29
+
+### Removed (breaking)
+- `estimate_tokens` and `optimize_context`, which cost an agent more context than they saved; `get_project_info`, which repeated `detect_monorepo`; and `register_project`, whose note `sync_after_edit` records. Calling one says what to use instead. See [upgrading](docs/upgrading.md).
+
+### Better answers
+- `find_references` reads declared and constructed types in Java, Go, Rust, TypeScript, JavaScript and Python. Calls on another type are left out and counted, proven uses come first, and the rest are marked "matched by name only".
+- A Go import links only the files whose declarations are used, so `analyze_impact` reports far fewer false dependents.
+- `search_codebase` finds `C++`, `C#`, `.NET` and queries made only of symbols, such as `->` or `::`.
+- The complexity estimate counts ternaries and Kotlin `when` branches.
+- `detect_monorepo` names each project's workspaces.
+
+### Fixed
+- The Claude Code edit guard reported "signature changed" when only a constant's value, a one-line function body or the layout of a parameter list changed, and listed files of other languages as callers.
+- The edit guard read the index as the server last saved it, up to 10 seconds old, so quick successive edits drew wrong warnings.
+- The `post-edit-sync` prompt without arguments asked for a sync with an empty summary.
+- `get_project_activity` counted some sessions it did not list.
+- Go files with Windows line endings could get wrong dependency links.
+- With `--refresh-interval off`, several kinds of change went unnoticed.
+- A file replaced by a hidden directory could stay in the index of a watching server.
+- Cancelled searches, reference lookups and reviews now stop early.
+
+### Performance
+- The index is about 40% larger and peak memory about 10% higher, for the type information. References to very common names take up to 200 ms on 10,000 files.
+
+### Changed
+- macOS binaries are included, as in every x.0.0 release.
+- Existing indexes are parsed again once.
+
 ## [2.3.0] - 2026-12-29
 
 ### Added

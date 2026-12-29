@@ -1,4 +1,4 @@
-//! The Model Context Protocol server: 40 tools, 5 resources, and 3 prompts
+//! The Model Context Protocol server: 36 tools, 5 resources, and 3 prompts
 //! over stdio.
 
 mod args;
@@ -106,7 +106,7 @@ fn guarded(name: &str, tool: impl FnOnce() -> ToolResult) -> ToolResult {
 }
 
 /// The registered tool names in registration order.
-pub fn tool_names() -> [&'static str; 40] {
+pub fn tool_names() -> [&'static str; 36] {
     std::array::from_fn(|at| tools::TOOLS[at].name)
 }
 
@@ -146,7 +146,7 @@ impl Runtime {
                 result.text.push_str(&tool.ignored(args));
                 result
             }
-            None => ToolResult::error(format!("tool '{name}' not found: tool not found")),
+            None => ToolResult::error(tools::not_found(name)),
         }
     }
 }

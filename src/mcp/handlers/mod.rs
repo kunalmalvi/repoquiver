@@ -1,6 +1,7 @@
 //! One function per tool. Each takes the runtime and the call's arguments.
 
 pub(super) mod analysis;
+mod declaration;
 pub(super) mod git;
 pub(super) mod lifecycle;
 pub(super) mod navigation;

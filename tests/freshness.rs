@@ -372,3 +372,50 @@ fn a_watching_server_answers_like_a_new_one_after_more_changes() {
     check(3, 12);
     check(5, 12);
 }
+
+#[test]
+fn changes_that_no_file_event_reports_are_seen() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let history = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().to_path_buf();
+    project(&root);
+    // Not watched: it is hidden.
+    let base = |target: &str| {
+        let config = json!({"compilerOptions": {"baseUrl": "..", "paths": {"@app/*": [target]}}});
+        write(&root, ".config/base.json", &config.to_string());
+    };
+    base("web/*");
+    write(
+        &root,
+        "tsconfig.json",
+        r#"{"extends": "./.config/base.json"}"#,
+    );
+    write(&root, ".gitignore", "gen/\n");
+    write(&root, "gen/out.py", "def generated_thing():\n    pass\n");
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "-A"]);
+
+    let server = runtime(&root, history.path());
+    let watcher = FileWatcher::new(server.indexer()).expect("watcher");
+    watcher.start(&server.config().project_path).expect("watch");
+    let found = || call(&server, "find_symbol", json!({"query": "generated_thing"}));
+    let imports = || {
+        let query = json!({"file_path": "web/a.ts", "context_type": "dependencies"});
+        call(&server, "get_file_context", query)
+    };
+    assert!(!found().contains("gen/out.py"), "{}", found());
+    assert!(imports().contains("web/b.ts"), "{}", imports());
+
+    git(&root, &["add", "-f", "gen/out.py"]);
+    assert!(found().contains("gen/out.py"), "{}", found());
+    git(&root, &["rm", "-q", "--cached", "gen/out.py"]);
+    assert!(!found().contains("gen/out.py"), "{}", found());
+    // Git may keep its index in place and only rewrite it, as `status` does.
+    git(&root, &["status"]);
+    assert!(!found().contains("gen/out.py"), "{}", found());
+
+    write(&root, "lib/b.ts", "export function run() {}\n");
+    base("lib/*");
+    assert!(imports().contains("lib/b.ts"), "{}", imports());
+    watcher.close().expect("close");
+}

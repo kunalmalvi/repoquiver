@@ -109,6 +109,69 @@ fn punctuation_is_ignored_and_code_that_looks_like_a_glob_is_searched() {
 }
 
 #[test]
+fn code_written_with_symbols_is_searched_as_written() {
+    let (_root, index) = project(&[
+        (
+            "a.cpp",
+            "// Written in C++ for speed.\nint sum(std::vector<int>* v) { return v->size(); }\n",
+        ),
+        (
+            "b.cs",
+            "// C# interop for the .NET runtime\nclass Program { }\n",
+        ),
+        ("c.go", "package c\n\nfunc f(p *T) { x := p->y }\n"),
+        ("d.rs", "use std::fmt::Display;\nfn g() {}\n"),
+        (
+            "e.js",
+            "const f = (a) => a?.b ?? 1;\nif (a !== 2 && a) {}\n",
+        ),
+        // Each only looks like it has one of them.
+        ("f.py", "# network settings, internet\nurl.netloc\nrc++\n"),
+    ]);
+    let found = |query: &str| {
+        let results = search(&index, query);
+        let mut found: Vec<String> = results.iter().map(|r| r.file_path.clone()).collect();
+        found.sort();
+        (found, results)
+    };
+    for (query, expected) in [
+        ("C++", &["a.cpp"][..]),
+        ("c#", &["b.cs"]),
+        (".NET", &["b.cs"]),
+        ("->", &["a.cpp", "c.go"]),
+        ("::", &["a.cpp", "d.rs"]),
+        ("`p->y`", &["c.go"]),
+        ("a?.b", &["e.js"]),
+        ("!==", &["e.js"]),
+        ("=>", &["e.js"]),
+    ] {
+        let (files, results) = found(query);
+        // ".NET" also finds the word "net", ranked below.
+        if query == ".NET" {
+            assert_eq!(results[0].file_path, "b.cs", "{results:?}");
+        } else {
+            assert_eq!(files, expected, "{query}");
+        }
+        assert!(!results[0].lines.is_empty(), "{query}: {results:?}");
+    }
+    // Beside words, a file that names the language as written comes first.
+    let results = search(&index, "C/C++ speed");
+    assert_eq!(results[0].file_path, "a.cpp", "{results:?}");
+}
+
+#[test]
+fn only_language_names_beside_words_are_searched_as_written() {
+    let literals = |query: &str| literals(query, false);
+    assert!(literals("parse the config file, then retry (twice)!").is_empty());
+    assert!(literals("rename Vec::new => p->next -> baz: see PR#12").is_empty());
+    assert_eq!(literals("Why is C++'s iterator slow?"), ["c++"]);
+    assert_eq!(
+        literals("C#, .NET6 and clang++-17."),
+        ["c#", ".net6", "clang++"]
+    );
+}
+
+#[test]
 fn lines_quoting_the_query_come_first() {
     let content = format!(
         "package x\n\n{}func f() {{ checkRequest() }}\n",
@@ -377,7 +440,7 @@ fn a_query_of_thousands_of_words_matches_by_its_first_ones() {
     let files: Vec<&PreparedFile> = cache.files.iter().map(Arc::as_ref).collect();
     let query: String = (0..20_000).map(|i| format!("err{i} ")).collect();
     let kept = limit_query(&query);
-    let found = ranked(&files, &kept, &[], 10, 3, || None);
+    let found = ranked(&files, &kept, &[], 10, 3, &Cancel::default(), || None);
     assert_eq!(found.len(), 10);
     assert!(found[0].terms.len() <= MAX_DISTINCT_QUERY_WORDS);
     let (terms, tokens) = build_terms(&kept, &[]);

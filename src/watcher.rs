@@ -121,9 +121,13 @@ impl FileWatcher {
                 return Ok(());
             }
         };
-        if let Err(error) = watch_root(&mut watcher, &root) {
-            *state = State::Ready(watcher);
-            return Err(error);
+        match watch_root(&mut watcher, &root) {
+            Ok(true) => {}
+            Ok(false) => self.indexer.watch_incomplete(),
+            Err(error) => {
+                *state = State::Ready(watcher);
+                return Err(error);
+            }
         }
 
         let (stop, stopped) = bounded(0);
@@ -302,7 +306,18 @@ impl EventLoop {
         let is_dir = path.symlink_metadata().is_ok_and(|info| info.is_dir());
         // A project reached through a linked root is not followed.
         if should_ignore(&self.root, path, is_dir) {
-            return false;
+            // A hidden directory may have taken the name of an indexed file
+            // before this is looked at. The file must still leave the index.
+            let replaced_file = is_dir
+                && change != Change::Written
+                && self
+                    .indexer
+                    .get_file_info(&path.to_string_lossy())
+                    .is_some();
+            if replaced_file {
+                note(&mut self.pending, path.to_path_buf(), change);
+            }
+            return replaced_file;
         }
         // Which files are listed, or how imports resolve, may change although
         // no indexed file does: the next query has to scan.
@@ -317,11 +332,15 @@ impl EventLoop {
         }
         if change == Change::Created && is_dir {
             if !WHOLE_TREE {
-                if let Err(error) = add_tree(&mut self.watcher, &self.root, path) {
+                match add_tree(&mut self.watcher, &self.root, path) {
+                    Ok(true) => {}
+                    Ok(false) => self.indexer.watch_incomplete(),
                     // One that is gone again is not missed.
-                    if path.is_dir() {
+                    Err(error) if path.is_dir() => {
                         log_warn!("failed to watch new directory {}: {error}", path.display());
+                        self.indexer.watch_incomplete();
                     }
+                    Err(_) => {}
                 }
             }
             // Files may have appeared before their directory was watched.
@@ -455,10 +474,11 @@ fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
 /// watched, so that dependency directories cost nothing.
 const WHOLE_TREE: bool = cfg!(any(windows, target_os = "macos"));
 
-fn watch_root(watcher: &mut impl Watcher, root: &Path) -> Result<()> {
+/// As [`add_tree`], for the whole project.
+fn watch_root(watcher: &mut impl Watcher, root: &Path) -> Result<bool> {
     if WHOLE_TREE {
         watcher.watch(root, RecursiveMode::Recursive)?;
-        return Ok(());
+        return Ok(true);
     }
     add_tree(watcher, root, root)
 }
@@ -474,8 +494,9 @@ fn under_root(root: &Path, resolved: Option<&Path>, path: &Path) -> PathBuf {
 
 /// Watches `dir` and its subdirectories. Failing to watch a subdirectory (for
 /// example when the OS watch limit is reached) is logged and skipped; queries
-/// still rescan the project, so the index stays correct.
-fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<()> {
+/// still rescan the project, so the index stays correct. False when one was
+/// skipped.
+fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<bool> {
     let mut warned = false;
     let mut walk = WalkDir::new(dir).follow_root_links(false).into_iter();
     while let Some(entry) = walk.next() {
@@ -507,7 +528,7 @@ fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<()> {
             walk.skip_current_dir();
         }
     }
-    Ok(())
+    Ok(!warned)
 }
 
 /// Whether a path is outside the project, in a hidden or dependency directory,
@@ -973,6 +994,35 @@ mod tests {
         wait_for("the second rescan", || indexed(&indexer, "failed.go"));
     }
 
+    /// The event for a removed file can be looked at after a directory has
+    /// taken its name, which for a hidden name is a directory to ignore.
+    #[test]
+    fn a_hidden_file_replaced_by_a_directory_leaves_the_index() {
+        let (root, indexer) = project(&[(".eslintrc.js", "module.exports = {};\n")]);
+        let path = root.path().join(".eslintrc.js");
+        fs::remove_file(&path).expect("remove");
+        fs::create_dir(&path).expect("mkdir");
+        let mut event_loop = EventLoop {
+            indexer: indexer.clone(),
+            root: root.path().to_path_buf(),
+            resolved: None,
+            watcher: RecommendedWatcher::new(|_| {}, Config::default()).expect("watcher"),
+            pending: BTreeMap::new(),
+            recovering: Arc::default(),
+            progress: Arc::default(),
+        };
+        let removed = Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone());
+        assert!(event_loop.accept(Ok(removed)));
+        event_loop.flush();
+        assert!(!indexed(&indexer, ".eslintrc.js"));
+
+        // Other hidden directories stay ignored.
+        let other = root.path().join(".cache");
+        fs::create_dir(&other).expect("mkdir");
+        let created = Event::new(EventKind::Create(CreateKind::Folder)).add_path(other);
+        assert!(!event_loop.accept(Ok(created)));
+    }
+
     #[test]
     fn starts_once_and_closes_for_good() {
         let (root, indexer) = project(&[]);
@@ -1028,7 +1078,9 @@ mod tests {
     fn a_watch_limit_skips_directories_but_fails_only_for_the_root() {
         let (root, _) = project(&[("a/x.go", "package a\n"), ("b/y.go", "package b\n")]);
         let mut limited = Limited { remaining: 2 };
-        add_tree(&mut limited, root.path(), root.path()).expect("partly watched");
+        assert!(!add_tree(&mut limited, root.path(), root.path()).expect("partly watched"));
+        let mut enough = Limited { remaining: 3 };
+        assert!(add_tree(&mut enough, root.path(), root.path()).expect("watched"));
         let mut exhausted = Limited { remaining: 0 };
         assert!(add_tree(&mut exhausted, root.path(), root.path()).is_err());
     }

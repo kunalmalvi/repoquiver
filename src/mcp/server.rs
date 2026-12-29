@@ -28,7 +28,7 @@ use super::json::Json;
 use super::protocol::{self, Action, Request};
 use super::tools::{self, Access};
 use super::{panic_message, resources, Runtime};
-use crate::{log_error, log_warn};
+use crate::{cancel, log_error, log_warn};
 
 /// Tools that may wait on a language server.
 const SERVER_TOOLS: [&str; 3] = ["find_references", "analyze_impact", "review_changes"];
@@ -36,8 +36,8 @@ const SERVER_TOOLS: [&str; 3] = ["find_references", "analyze_impact", "review_ch
 const WORKER_STACK: usize = 16 << 20;
 /// Tool calls whose replies are wanted that may run together.
 const CALLS_AT_ONCE: usize = 4;
-/// Threads for tool calls, counting those still busy with cancelled calls,
-/// which cannot be interrupted.
+/// Threads for tool calls, counting those still busy with cancelled calls:
+/// only searches, references and reviews stop early.
 const TOOL_THREADS: usize = 16;
 /// How long calls in progress get to finish once asked to stop, before and
 /// after the language servers are killed.
@@ -293,7 +293,14 @@ impl Context {
     fn deliver(&self, job: Job) {
         let id = job.request.id.encode();
         if !job.cancelled.load(Ordering::SeqCst) {
-            let reply = run(&self.runtime, job.request, job.work);
+            // A call that changes something is left to finish.
+            let changes = job.access() == Access::Write;
+            let work = || run(&self.runtime, job.request, job.work);
+            let reply = if changes {
+                work()
+            } else {
+                cancel::serving(job.cancelled.clone(), work)
+            };
             if !job.cancelled.load(Ordering::SeqCst) {
                 self.replies.send(&reply);
             }
@@ -1014,7 +1021,7 @@ mod tests {
             format!("{{\"session_id\":\"{session}\",\"role\":\"user\",\"content\":\"x\"}}");
         send(call(1, "add_message", &message));
         send(call(2, "create_session", "{}"));
-        send(call(3, "estimate_tokens", "{\"text\":\"x\"}"));
+        send(call(3, "detect_monorepo", "{}"));
         assert_eq!(next(), 3);
         send(call(4, "find_symbol", "{\"query\":\"f\"}"));
         send(request(5, "ping"));
@@ -1079,7 +1086,7 @@ mod tests {
         assert_eq!(next(&["index_project", "find_symbol"], &[read()]), None);
         assert_eq!(
             next(
-                &["index_project", "find_symbol", "estimate_tokens"],
+                &["index_project", "find_symbol", "detect_monorepo"],
                 &[read()]
             ),
             Some(2)
@@ -1089,6 +1096,6 @@ mod tests {
         full[0] = dropped_read();
         assert_eq!(next(&["find_symbol"], &full), Some(0));
         let stuck: Vec<Running> = (0..TOOL_THREADS).map(|_| dropped_read()).collect();
-        assert_eq!(next(&["estimate_tokens"], &stuck), None);
+        assert_eq!(next(&["detect_monorepo"], &stuck), None);
     }
 }

@@ -62,8 +62,9 @@ pub struct FunctionComplexity {
 
 /// The estimated cyclomatic complexity of each function and method the parser
 /// found, in line order: one, plus its branch keywords, `&&`, `||` and their
-/// equivalents in other languages. A nested function is counted by itself, not
-/// with the one around it. Ternaries are not counted.
+/// equivalents in other languages, ternaries, and the branches of Rust `match`
+/// and Kotlin `when` other than the catch-all. A nested function is counted by
+/// itself, not with the one around it.
 pub fn function_complexity(file: &FileSnapshot) -> Vec<FunctionComplexity> {
     let mut functions: Vec<(usize, usize)> = functions_of(file)
         .map(|s| (s.location.line, s.location.end_line.max(s.location.line)))
@@ -73,6 +74,10 @@ pub fn function_complexity(file: &FileSnapshot) -> Vec<FunctionComplexity> {
     functions.dedup();
 
     let code = code_only(file);
+    let branches = match file.language.as_str() {
+        "kt" => when_branches(&code),
+        _ => Vec::new(),
+    };
     let mut results: Vec<FunctionComplexity> = functions
         .iter()
         .map(|&(start_line, end_line)| FunctionComplexity {
@@ -93,7 +98,8 @@ pub fn function_complexity(file: &FileSnapshot) -> Vec<FunctionComplexity> {
             open.pop();
         }
         if let Some(&at) = open.last() {
-            results[at].complexity += decisions(&file.language, line);
+            results[at].complexity += decisions(&file.language, line)
+                + branches.get(number - 1).copied().unwrap_or_default();
         }
     }
     results
@@ -114,6 +120,7 @@ fn functions_of(file: &FileSnapshot) -> impl Iterator<Item = &Symbol> {
 fn decisions(language: &str, line: &str) -> usize {
     let count = |pattern: &Regex| pattern.find_iter(line).count();
     count(&DECISION)
+        + ternaries(language, line)
         + match language {
             "py" => count(&PYTHON_DECISION),
             "rb" => count(&RUBY_DECISION),
@@ -123,6 +130,98 @@ fn decisions(language: &str, line: &str) -> usize {
             "rs" => count(&RUST_ARM).saturating_sub(count(&RUST_CATCH_ALL)),
             _ => 0,
         }
+}
+
+/// The ternaries on one line of code. A `?` also marks optional chaining,
+/// nullable and optional types, wildcards, `??` and, in Ruby, method names;
+/// those are left out by what is around it.
+fn ternaries(language: &str, line: &str) -> usize {
+    // Whether `cond?a:b` can only be a ternary.
+    let unspaced = matches!(language, "c" | "cpp" | "java" | "js");
+    if !unspaced && !matches!(language, "ts" | "cs" | "php" | "rb" | "swift") {
+        return 0;
+    }
+    let bytes = line.as_bytes();
+    line.match_indices('?')
+        .filter(|&(at, _)| {
+            let previous = at.checked_sub(1).map(|at| bytes[at]);
+            let next = bytes.get(at + 1).copied();
+            if previous == Some(b'?') || next == Some(b'?') {
+                return false;
+            }
+            match next {
+                // `?.`, but not the `.5` of `a ?.5 : 1`.
+                Some(b'.') if !bytes.get(at + 2).is_some_and(u8::is_ascii_digit) => return false,
+                // The short ternary of PHP; elsewhere an optional member.
+                Some(b':') => return language == "php",
+                _ => {}
+            }
+            let rest = line[at + 1..].trim_start();
+            // A wildcard or a type with nothing after it.
+            if rest.starts_with([')', ',', '>', ';', ']'])
+                || rest.starts_with("extends ")
+                || rest.starts_with("super ")
+            {
+                return false;
+            }
+            let spaced = previous.is_none_or(|b| b.is_ascii_whitespace())
+                && next.is_none_or(|b| b.is_ascii_whitespace());
+            spaced || (unspaced && rest.contains(':'))
+        })
+        .count()
+}
+
+/// For each line of Kotlin code, the branches of `when` blocks on it, other
+/// than `else`. The arrows of lambdas are inside braces of their own.
+fn when_branches(code: &str) -> Vec<usize> {
+    let bytes = code.as_bytes();
+    let in_word = |at: usize| {
+        bytes
+            .get(at)
+            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'`')
+    };
+    let mut lines = vec![0];
+    // For each open brace, whether it is the body of a `when` and how deep in
+    // parentheses the code around it was.
+    let mut blocks: Vec<(bool, usize)> = Vec::new();
+    let mut parentheses = 0usize;
+    // The depth in parentheses of a `when` whose body has not opened yet.
+    let mut when = None;
+    for (at, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'\n' => lines.push(0),
+            b'(' => parentheses += 1,
+            b')' => parentheses = parentheses.saturating_sub(1),
+            b'{' => {
+                let body = when == Some(parentheses);
+                if body {
+                    when = None;
+                }
+                blocks.push((body, parentheses));
+                parentheses = 0;
+            }
+            b'}' => parentheses = blocks.pop().map_or(0, |(_, around)| around),
+            b'w' if bytes[at..].starts_with(b"when")
+                && !(at > 0 && in_word(at - 1))
+                && !in_word(at + 4) =>
+            {
+                let next = code[at + 4..].trim_start();
+                if next.starts_with(['(', '{']) {
+                    when = Some(parentheses);
+                }
+            }
+            b'-' if bytes.get(at + 1) == Some(&b'>') => {
+                let branch = parentheses == 0 && blocks.last().is_some_and(|&(body, _)| body);
+                if branch && !code[..at].trim_end().ends_with("else") {
+                    if let Some(line) = lines.last_mut() {
+                        *line += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
 /// [`function_complexity`] for text with no parsed symbols, which finds only

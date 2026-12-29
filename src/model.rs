@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod facts;
+pub use facts::{MemberDecl, PackedFacts, TypeDecl, TypeExpr, TypeFacts};
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Location {
     /// Set by the parsers. The index leaves it empty: a symbol is in the file
@@ -61,6 +64,8 @@ pub struct ParseResult {
     pub lexed: bool,
     /// Start and end byte offsets, in pairs, into the CRLF-normalized source.
     pub non_code: Vec<u32>,
+    /// What receiver type inference reads; offsets as in `non_code`.
+    pub facts: TypeFacts,
     /// The parser gave up, possibly only because the machine was busy.
     pub degraded: bool,
     /// Set when the source had a syntax error and the result may be partial.
@@ -106,6 +111,8 @@ pub struct FileSnapshot {
     pub star_sources: Vec<String>,
     pub lexed: bool,
     pub non_code: Vec<u32>,
+    #[serde(skip_serializing_if = "PackedFacts::is_empty")]
+    pub facts: PackedFacts,
     pub degraded: bool,
     pub parser_version: u32,
 }

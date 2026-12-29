@@ -60,7 +60,7 @@ pub(super) struct Tool {
     pub handler: Handler,
 }
 
-pub(super) const TOOLS: [Tool; 40] = [
+pub(super) const TOOLS: [Tool; 36] = [
     Tool {
         name: "get_repo_map",
         access: Access::Read,
@@ -248,26 +248,6 @@ pub(super) const TOOLS: [Tool; 40] = [
         handler: sessions::get_conversation_history,
     },
     Tool {
-        name: "estimate_tokens",
-        access: Access::Free,
-        description: "Estimate the token count of text (fitted to common tokenizers; not exact).",
-        params: &[text("text", "Text to measure")],
-        required: &["text"],
-        handler: analysis::estimate_tokens,
-    },
-    Tool {
-        name: "optimize_context",
-        access: Access::Free,
-        description: "Shrink text: squeeze blank lines, drop comments according to level, then cut off the end of what exceeds a token budget.",
-        params: &[
-            text("level", "low (blank lines only), medium (default; also separator comments), or high (also whole-line comments; # only in text that looks like Python, Ruby or shell)"),
-            number("max_tokens", "Token budget (default 32000)"),
-            text("text", "Text to optimize"),
-        ],
-        required: &["text"],
-        handler: analysis::optimize_context,
-    },
-    Tool {
         name: "get_token_stats",
         access: Access::Read,
         description: "Size of the indexed code in tokens, by language, with the largest files and index status.",
@@ -282,14 +262,6 @@ pub(super) const TOOLS: [Tool; 40] = [
         params: &[text("path", "Directory to inspect (default: project root)")],
         required: &[],
         handler: projects::detect_monorepo,
-    },
-    Tool {
-        name: "get_project_info",
-        access: Access::Free,
-        description: "Describe one directory as a project: type, main language, and npm/yarn workspaces from package.json.",
-        params: &[text("path", "Directory inside the current project")],
-        required: &["path"],
-        handler: projects::get_project_info,
     },
     Tool {
         name: "analyze_code",
@@ -437,18 +409,6 @@ pub(super) const TOOLS: [Tool; 40] = [
         handler: projects::search_projects,
     },
     Tool {
-        name: "register_project",
-        access: Access::Write,
-        description: "Record the current project in the shared history with an optional note about recent work.",
-        params: &[
-            text("language", "Primary language (detected when omitted)"),
-            text("last_work", "Short note about what was done, shown in list_projects"),
-            text("path", "Directory inside the current project (default: project root)"),
-        ],
-        required: &[],
-        handler: projects::register_project,
-    },
-    Tool {
         name: "get_project_activity",
         access: Access::Read,
         description: "Sessions, indexing, and recent-work notes for a project.",
@@ -492,6 +452,35 @@ pub(super) fn find(name: &str) -> Option<&'static str> {
 
 /// The tools listed with `--tools core`: what the instructions and the harness
 /// rules ask an agent to use. The others still answer when called.
+/// Tools removed in 3.0, and what does their job now, for clients and rule
+/// files that still name them.
+pub(super) const REMOVED: [(&str, &str); 4] = [
+    (
+        "estimate_tokens",
+        "get_token_stats reports the size of the indexed code",
+    ),
+    (
+        "optimize_context",
+        "get_task_context packs code into a token budget",
+    ),
+    (
+        "get_project_info",
+        "detect_monorepo(path) describes a directory",
+    ),
+    (
+        "register_project",
+        "sync_after_edit(summary) records recent work",
+    ),
+];
+
+/// Why there is no tool called `name`.
+pub(super) fn not_found(name: &str) -> String {
+    match REMOVED.iter().find(|(removed, _)| *removed == name) {
+        Some((_, instead)) => format!("tool '{name}' not found: removed in 3.0; {instead}"),
+        None => format!("tool '{name}' not found: tool not found"),
+    }
+}
+
 pub const CORE_TOOLS: [&str; 10] = [
     "analyze_impact",
     "find_references",
@@ -594,7 +583,7 @@ impl Tool {
         // Hosts decide from these what to run without asking. No tool edits or
         // deletes the user's files, or talks to anything outside this machine.
         let read_only = self.access != Access::Write;
-        let idempotent = read_only || matches!(self.name, "index_project" | "register_project");
+        let idempotent = read_only || self.name == "index_project";
         let annotations = Json::object([
             ("readOnlyHint", read_only.into()),
             ("destructiveHint", false.into()),

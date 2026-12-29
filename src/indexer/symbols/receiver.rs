@@ -237,6 +237,11 @@ impl<'a> Member<'a> {
         }
     }
 
+    /// The type asked for.
+    pub(super) fn parent(&self) -> &str {
+        self.parent
+    }
+
     /// Whether any type declares a member of the name. Without one there is no
     /// receiver to tell apart.
     pub(super) fn is_member(&self) -> bool {

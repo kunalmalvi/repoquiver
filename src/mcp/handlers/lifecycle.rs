@@ -13,7 +13,6 @@ use crate::git::LineRange;
 use crate::indexer::{
     estimate_tokens, format_duration, parse_version, ImpactOptions, RepoMapOptions,
 };
-use crate::log_debug;
 use crate::mcp::args::{self, Args};
 use crate::mcp::runtime::{detect_language, SyncEvent};
 use crate::mcp::{Runtime, ToolResult};
@@ -218,28 +217,18 @@ fn remember(runtime: &Runtime, summary: &str, note: &str) -> bool {
 
 /// Brings the index up to date for a sync. False when there is none to check
 /// the touched files against.
-fn refresh(runtime: &Runtime, touched: &[String]) -> Result<bool, String> {
+fn refresh(runtime: &Runtime) -> Result<bool, String> {
     let index = &runtime.indexer;
-    if !index.held_elsewhere() {
-        index
-            .ensure_fresh(Some(Duration::ZERO))
-            .map_err(|e| format!("failed to rescan index after edit: {e:#}"))?;
-        return Ok(true);
-    }
-    // The server that holds the index watches the project, and what a command
-    // parses is thrown away with it: parsing everything again would only cost
-    // time. Its saved index, brought up to date with the edits, is enough.
-    if index.node_count() == 0 {
+    // Beside a server, what it last saved is what there is to start from. It
+    // saves only every few seconds, so edits made just before this one can be
+    // missing: a rescan parses the files that differ. With nothing saved yet it
+    // would parse them all, while the server does that.
+    if index.held_elsewhere() && index.node_count() == 0 {
         return Ok(false);
     }
-    let paths: Vec<_> = touched.iter().map(|path| index.root().join(path)).collect();
-    // The second call is for directories that are gone, with all below them.
-    if let Err(e) = index
-        .update_files(&paths)
-        .and_then(|()| index.prune(&paths))
-    {
-        log_debug!("failed to read some touched files: {e:#}");
-    }
+    index
+        .ensure_fresh(Some(Duration::ZERO))
+        .map_err(|e| format!("failed to rescan index after edit: {e:#}"))?;
     Ok(true)
 }
 
@@ -249,7 +238,7 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
     let record_memory = args::flag(args, "record_memory", true);
     let run_checks = args::flag(args, "run_checks", true);
     let (touched, outside) = touched_files(runtime, &args::list(args, "files"));
-    let indexed = match refresh(runtime, &touched) {
+    let indexed = match refresh(runtime) {
         Ok(indexed) => indexed,
         Err(e) => return ToolResult::error(e),
     };
@@ -327,7 +316,7 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         let _ = writeln!(
             out,
             "Index: held by another RepoQuiver process (normally the server, which indexes edits \
-             itself); checked against its saved copy and the touched files ({} files)",
+             itself); checked against its saved copy, brought up to date ({} files)",
             index.node_count()
         );
     } else {

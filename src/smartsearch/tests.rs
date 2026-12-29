@@ -642,3 +642,59 @@ fn deeply_nested_types_are_analyzed_quickly() {
     let god = found.iter().filter(|r| r.title == "Potential God Object");
     assert_eq!(god.count(), 24_900);
 }
+
+#[test]
+fn ternaries_and_when_branches_are_decisions() {
+    let cases: &[(&str, &str, usize)] = &[
+        (
+            "a.c",
+            "int f(int a, int b)\n{\n    int m = a > b ? a : b;\n    char c = '?';\n    return m>0?m:-m; /* why ? */\n}\n",
+            3,
+        ),
+        (
+            "B.java",
+            "class B {\n  int f(List<?> x, Map<String, ?> y, Class<? extends T> z) {\n    return x.isEmpty()\n        ? 1\n        : y.isEmpty() ?\n            2 : 3;\n  }\n}\n",
+            3,
+        ),
+        (
+            "c.ts",
+            "export function f(a?: number, o?: { b?(): void }) {\n  const x = o?.b?.() ?? a ?? 0;\n  x ??= 1;\n  return `${x > 0 ? \"yes?\" : [\"no ?\"]}` + /a ?b/.source;\n}\n",
+            2,
+        ),
+        (
+            "d.cs",
+            "class D {\n  int F(int? a, string? s) {\n    var t = s as string ?? s?[0].ToString();\n    return a.HasValue ? a.Value : 0;\n  }\n}\n",
+            2,
+        ),
+        (
+            "e.php",
+            "<?php\nfunction f(?int $a, $b): ?string {\n    $c = $b ?: 'x';\n    return $a?->y ?? ($a ? 'a' : null);\n}\n",
+            3,
+        ),
+        (
+            "f.rb",
+            "def f(a)\n  a.nil? ? 1 : 2\nend\n",
+            2,
+        ),
+        (
+            "g.swift",
+            "func f(a: Int?, b: [Int]?) -> Int {\n    let c = b?.first ?? 0\n    return a! > 0 ? c : (try? g()) ?? 1\n}\n",
+            2,
+        ),
+        // `?` is not a ternary in Rust.
+        ("h.rs", "fn f() -> Option<u8> {\n    let a = g()?;\n    Some(a)\n}\n", 1),
+        (
+            "i.kt",
+            "fun f(a: Any?, l: List<Int>): Int {\n    val d = l.map { x -> x + 1 }\n    val e = when (val v = a.let { it }) {\n        is String -> v.length\n        1, 2 -> { l.sumOf { y -> y } }\n        in listOf(3, 4) -> when { v == 3 -> 1; else -> 2 }\n        else -> a?.hashCode() ?: 0\n    }\n    val g: (Int) -> Int = { it }\n    `when`(e).thenReturn { z -> z }\n    return e\n}\n",
+            5,
+        ),
+    ];
+    for &(path, source, expected) in cases {
+        let file = crate::indexer::parse_version(path, source.as_bytes()).expect(path);
+        let found: Vec<usize> = function_complexity(&file)
+            .iter()
+            .map(|f| f.complexity)
+            .collect();
+        assert_eq!(found, [expected], "{path}");
+    }
+}
