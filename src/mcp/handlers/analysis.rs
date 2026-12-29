@@ -5,20 +5,19 @@ use crate::smartsearch::RefactoringDetector;
 use crate::smartsearch::SemanticSearch;
 use crate::smartsearch::Summarizer;
 use crate::token::CodeCompressor;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::path::Path;
-use std::sync::Arc;
 
 use chrono::SecondsFormat;
 
 use super::navigation::{format_results, line_range};
 use super::{limited_query, truncate};
-use crate::indexer::{SearchOptions, WeightedTerm};
+use crate::indexer::{parse_version, SearchOptions, WeightedTerm};
 use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
-use crate::model::FileSnapshot;
-use crate::smartsearch::PatternMatch;
+use crate::model::{FileSnapshot, Symbol};
+use crate::smartsearch::{function_complexity, PatternMatch};
 use crate::util::quote;
 
 pub(crate) fn estimate_tokens(_: &Runtime, args: &Args) -> ToolResult {
@@ -44,22 +43,31 @@ pub(crate) fn optimize_context(_: &Runtime, args: &Args) -> ToolResult {
         return ToolResult::error("level must be one of: low, medium, high");
     }
     let compressor = CodeCompressor::new();
-    let optimized = compressor.optimize_text(text, max_tokens, level);
+    let compressed = compressor.compress(text, level);
+    let optimized = compressor.truncate_to_tokens(&compressed, max_tokens);
     let before = compressor.estimate_tokens(text);
+    let kept = compressor.estimate_tokens(&compressed);
     let after = compressor.estimate_tokens(&optimized);
+    // What was cut off is lost, not saved, so it is reported apart.
     let savings = if before > 0 {
-        (before as f64 - after as f64) / before as f64 * 100.0
+        (before as f64 - kept as f64) / before as f64 * 100.0
     } else {
         0.0
     };
-    let note = if compressor.estimate_tokens(&compressor.compress(text, level)) > max_tokens {
-        " (truncated to fit the budget)"
+    let (note, cut) = if optimized.len() < compressed.len() {
+        let lost = kept.saturating_sub(after);
+        (
+            " (truncated to fit the budget)",
+            format!(
+                "\nCut off: the last ~{lost} tokens of the text did not fit and are missing below"
+            ),
+        )
     } else {
-        ""
+        ("", String::new())
     };
     // Not capped: the budget bounds it.
     ToolResult {
-        text: format!("Original: ~{before} tokens\nOptimized: ~{after} tokens{note}\nBudget: {max_tokens} tokens\nSavings: {savings:.1}%\n\n{optimized}"),
+        text: format!("Original: ~{before} tokens\nOptimized: ~{after} tokens{note}\nBudget: {max_tokens} tokens\nSavings from removing comments and blank lines: {savings:.1}%{cut}\n\n{optimized}"),
         is_error: false,
     }
 }
@@ -80,12 +88,15 @@ pub(crate) fn get_token_stats(runtime: &Runtime, _: &Args) -> ToolResult {
         stats.total_tokens
     );
     if !stats.languages.is_empty() {
-        let mut languages: Vec<String> = stats
+        let languages: Vec<String> = stats
             .languages
             .iter()
-            .map(|(language, count)| format!("{language} {count}"))
+            .map(|(language, files)| {
+                let tokens = stats.language_tokens.get(language).copied().unwrap_or(0);
+                let noun = if *files == 1 { "file" } else { "files" };
+                format!("{language} {files} {noun} (~{tokens} tokens)")
+            })
             .collect();
-        languages.sort();
         let _ = writeln!(out, "Languages: {}", languages.join(", "));
     }
     if !stats.largest.is_empty() {
@@ -110,13 +121,43 @@ pub(crate) fn get_token_stats(runtime: &Runtime, _: &Args) -> ToolResult {
     ToolResult::text(out)
 }
 
-/// The indexed imports and exports of a file.
-fn metadata(file: Option<&Arc<FileSnapshot>>) -> (&[String], &[String]) {
+/// The imports and exports of a parsed file.
+fn metadata(file: Option<&FileSnapshot>) -> (&[String], &[String]) {
     file.map_or((&[], &[]), |f| (&f.imports, &f.exports))
 }
 
-fn indexed(runtime: &Runtime, path: &Path) -> Option<Arc<FileSnapshot>> {
-    runtime.indexer.get_file_info(&path.to_string_lossy())
+/// The most complex functions of a parsed file, or "" when it has none.
+fn complexity_report(file: &FileSnapshot) -> String {
+    const SHOWN: usize = 10;
+    let mut functions = function_complexity(file);
+    if functions.is_empty() {
+        return String::new();
+    }
+    functions.sort_by_key(|f| (Reverse(f.complexity), f.start_line));
+    let mut out = String::from(
+        "Cyclomatic complexity per function (estimate from branch keywords and boolean operators; ternaries not counted):\n",
+    );
+    for function in functions.iter().take(SHOWN) {
+        let name = file
+            .symbols
+            .iter()
+            .find(|s| {
+                s.location.line == function.start_line
+                    && s.location.end_line.max(s.location.line) == function.end_line
+            })
+            .map(Symbol::qualified_name)
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  - {name} (L{}-{}): {}",
+            function.start_line, function.end_line, function.complexity
+        );
+    }
+    if functions.len() > SHOWN {
+        let _ = writeln!(out, "  ... {} more, none higher", functions.len() - SHOWN);
+    }
+    out.push('\n');
+    out
 }
 
 /// Reads the `file_path` argument's file.
@@ -125,6 +166,8 @@ fn target_file(
     args: &Args,
 ) -> Result<(std::path::PathBuf, String, String), ToolResult> {
     args::require(args, &["file_path"]).map_err(ToolResult::error)?;
+    // What the index knows about the file has to be as current as its text.
+    runtime.fresh_index().map_err(ToolResult::error)?;
     runtime
         .read_file(args::string(args, "file_path", ""))
         .map_err(|e| ToolResult::error(format!("Failed to read file: {e}")))
@@ -160,11 +203,12 @@ pub(super) fn format_matches(matches: &[PatternMatch]) -> String {
 }
 
 pub(crate) fn analyze_code(runtime: &Runtime, args: &Args) -> ToolResult {
-    let (absolute, relative, content) = match target_file(runtime, args) {
+    let (_, relative, content) = match target_file(runtime, args) {
         Ok(file) => file,
         Err(reply) => return reply,
     };
-    let file = indexed(runtime, &absolute);
+    // Parsed from the text just read: the index may be older.
+    let file = parse_version(&relative, content.as_bytes());
     let (imports, exports) = metadata(file.as_ref());
     let mut out = format!("Analysis for: {relative}\n\n");
     if args::flag(args, "include_summary", true) {
@@ -172,6 +216,9 @@ pub(crate) fn analyze_code(runtime: &Runtime, args: &Args) -> ToolResult {
         let summary = summarizer.summarize_file(&relative, &content, imports, exports);
         out.push_str(&summarizer.generate_quick_summary(&summary));
         out.push('\n');
+        if let Some(file) = &file {
+            out.push_str(&complexity_report(file));
+        }
     }
     if args::flag(args, "include_patterns", true) {
         out.push_str(&format_matches(
@@ -179,7 +226,11 @@ pub(crate) fn analyze_code(runtime: &Runtime, args: &Args) -> ToolResult {
         ));
         let refactoring = RefactoringDetector::new();
         out.push('\n');
-        out.push_str(&refactoring.generate_report(&refactoring.analyze_file(&content)));
+        let hints = match &file {
+            Some(file) => refactoring.analyze_snapshot(file),
+            None => refactoring.analyze_file(&content),
+        };
+        out.push_str(&refactoring.generate_report(&hints));
     }
     ToolResult::text(out)
 }
@@ -241,17 +292,17 @@ pub(crate) fn semantic_search(runtime: &Runtime, args: &Args) -> ToolResult {
 }
 
 pub(crate) fn get_code_summary(runtime: &Runtime, args: &Args) -> ToolResult {
-    let (absolute, relative, content) = match target_file(runtime, args) {
+    let (_, relative, content) = match target_file(runtime, args) {
         Ok(file) => file,
         Err(reply) => return reply,
     };
-    let file = indexed(runtime, &absolute);
+    let file = parse_version(&relative, content.as_bytes());
     let (imports, exports) = metadata(file.as_ref());
     let summarizer = Summarizer::new();
     let summary = summarizer.summarize_file(&relative, &content, imports, exports);
     let mut out = summarizer.generate_quick_summary(&summary);
     if let Some(file) = file.as_ref().filter(|f| !f.symbols.is_empty()) {
-        out.push_str("\nTop-level symbols:\n");
+        out.push_str("\nSymbols:\n");
         for symbol in file.symbols.iter().take(40) {
             let location = line_range(symbol);
             let _ = if symbol.signature.is_empty() {

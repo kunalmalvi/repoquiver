@@ -22,6 +22,7 @@ pub use prompts::NAMES as PROMPT_NAMES;
 pub use resources::URIS as RESOURCE_URIS;
 pub use runtime::Runtime;
 pub use server::serve;
+pub use tools::CORE_TOOLS;
 
 use crate::log_error;
 
@@ -31,11 +32,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Sent to clients during initialization to guide AI coding harnesses on how
 /// to use the server without being asked.
-pub const INSTRUCTIONS: &str = "RepoQuiver is a local-first codebase intelligence MCP server (Tier 1 Go AST; Tier 2 JS/TS, Python, Rust; Tier 3 Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL). Where the host supports MCP instructions, rules, or hooks, operate RepoQuiver automatically without asking the user to manually index or refresh.
+pub const INSTRUCTIONS: &str = "RepoQuiver is a local-first codebase intelligence MCP server (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf and GraphQL parsed with tree-sitter; SQL with its own reader). Where the host supports MCP instructions, rules, or hooks, operate RepoQuiver automatically without asking the user to manually index or refresh.
 
 Recommended Agent Workflow:
 1. SESSION START / ORIENTATION:
-   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent session memory, active git state, and storage health in one call.
+   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent session notes, active git state, and storage health in one call.
    - For any specific task, call get_task_context(task, file_path) before reading raw files manually.
 2. NAVIGATION & SAFE EDITING:
    - Use find_symbol (supports Type.Method, kind/language filters, and include_body=true) and find_references to locate definitions and callers.
@@ -110,6 +111,19 @@ pub fn tool_names() -> [&'static str; 40] {
 }
 
 impl Runtime {
+    /// What the edit of `file` (absolute, or relative to the project) means for
+    /// the rest of it, after a `sync_after_edit`. Empty when there is nothing
+    /// to act on or the file is outside the project. It never panics.
+    pub fn edit_notes(&self, file: &str) -> String {
+        let Ok((_, relative)) = self.resolve_path(file, false) else {
+            return String::new();
+        };
+        guarded("edit_notes", || {
+            ToolResult::text(handlers::review::edit_notes(self, &relative))
+        })
+        .text
+    }
+
     /// `text`, followed by a note when the index does not hold every file.
     fn noting_truncation(&self, mut text: String) -> String {
         let note = self.indexer.truncation_note();
@@ -129,6 +143,7 @@ impl Runtime {
                 if tools::INDEX_QUERIES.contains(&name) {
                     result.text = self.noting_truncation(result.text);
                 }
+                result.text.push_str(&tool.ignored(args));
                 result
             }
             None => ToolResult::error(format!("tool '{name}' not found: tool not found")),

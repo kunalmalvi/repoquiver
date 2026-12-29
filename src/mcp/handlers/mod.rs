@@ -4,6 +4,7 @@ pub(super) mod analysis;
 pub(super) mod git;
 pub(super) mod lifecycle;
 pub(super) mod navigation;
+mod notes;
 pub(super) mod projects;
 pub(super) mod review;
 pub(super) mod sessions;

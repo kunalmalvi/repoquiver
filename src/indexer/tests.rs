@@ -627,7 +627,7 @@ fn non_git_project_honors_gitignore() {
         write_file(root.path(), rel, "x = 1\n");
     }
     let indexer = new_indexer(root.path());
-    if indexer.git_repo {
+    if super::discover::is_git_work_tree(root.path()) {
         return; // the temporary directory is inside a git repository
     }
     let want = [
@@ -925,4 +925,152 @@ fn directories_indexed_by_name_are_kept_over_the_cap() {
     rescan(&indexer);
     assert_eq!(indexer.node_count(), 4);
     assert_eq!(indexer.truncation_note(), "");
+}
+
+#[test]
+fn a_changed_settings_file_relinks_the_imports() {
+    let root = project(&[
+        ("go.mod", "module example.com/other\n"),
+        ("lib/lib.go", "package lib\n\nfunc Add() {}\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/app/lib\"\n\nfunc main() { lib.Add() }\n",
+        ),
+        ("web/b.ts", "export const b = 1;\n"),
+        ("web/a.ts", "import { b } from '@web/b';\n"),
+    ]);
+    age_files(root.path());
+    let indexer = indexed(root.path());
+    assert!(related(&indexer, "main.go", "dependencies").is_empty());
+    assert!(related(&indexer, "web/a.ts", "dependencies").is_empty());
+
+    // No indexed file changes: only what imports are resolved through.
+    write_file(root.path(), "go.mod", "module example.com/app\n");
+    let result = indexer.index("").unwrap();
+    assert!(!result.changed(), "{result:?}");
+    assert_eq!(related(&indexer, "main.go", "dependencies"), ["lib/lib.go"]);
+
+    write_file(
+        root.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions": {"paths": {"@web/*": ["web/*"]}}}"#,
+    );
+    indexer.index("").unwrap();
+    assert_eq!(related(&indexer, "web/a.ts", "dependencies"), ["web/b.ts"]);
+    fs::remove_file(root.path().join("tsconfig.json")).unwrap();
+    indexer.index("").unwrap();
+    assert!(related(&indexer, "web/a.ts", "dependencies").is_empty());
+
+    // Nothing left to notice: the graph is not replaced again.
+    age_files(root.path());
+    indexer.index("").unwrap();
+    let generation = indexer.snapshot().generation;
+    indexer.index("").unwrap();
+    assert_eq!(indexer.snapshot().generation, generation);
+}
+
+#[test]
+fn settings_changed_while_stopped_relink_a_saved_index() {
+    let root = project(&[
+        ("go.mod", "module example.com/other\n"),
+        ("lib/lib.go", "package lib\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"example.com/app/lib\"\n",
+        ),
+    ]);
+    let keys = tempfile::tempdir().unwrap();
+    let open = || {
+        let storage = crate::storage::DiskStorage::open(root.path(), Some(keys.path())).unwrap();
+        let indexer = Indexer::new(root.path(), 2, Box::new(storage));
+        indexer.index("").unwrap();
+        indexer
+    };
+    age_files(root.path());
+    assert!(related(&open(), "main.go", "dependencies").is_empty());
+    write_file(root.path(), "go.mod", "module example.com/app\n");
+    age_files(root.path());
+    assert_eq!(related(&open(), "main.go", "dependencies"), ["lib/lib.go"]);
+}
+
+/// Coarse timestamps can give two writes the same modification time.
+#[test]
+fn a_second_write_of_the_same_size_and_time_is_seen() {
+    let root = project(&[("a.py", "def one():\n    pass\n")]);
+    let path = root.path().join("a.py");
+    let written = SystemTime::now() - Duration::from_millis(500);
+    let set_time = |time| {
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    set_time(written);
+    let indexer = indexed(root.path());
+
+    write_file(root.path(), "a.py", "def two():\n    pass\n");
+    set_time(written);
+    // Past the window, where the size and times alone would be trusted.
+    std::thread::sleep(Duration::from_millis(1600));
+    indexer.index("").unwrap();
+    assert!(indexer
+        .get_file_info("a.py")
+        .unwrap()
+        .content
+        .contains("two"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_renamed_over_one_of_the_same_size_and_time_is_seen() {
+    let root = project(&[("a.py", "a = 1\n"), ("b.py", "b = 2\n")]);
+    age_files(root.path());
+    let time = fs::metadata(root.path().join("a.py"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let file = fs::File::options()
+        .write(true)
+        .open(root.path().join("b.py"))
+        .unwrap();
+    file.set_modified(time).unwrap();
+    let indexer = indexed(root.path());
+
+    std::thread::sleep(Duration::from_millis(20));
+    fs::rename(root.path().join("a.py"), root.path().join("b.py")).unwrap();
+    indexer.index("").unwrap();
+    assert_eq!(indexer.get_file_info("b.py").unwrap().content, "a = 1\n");
+    assert_eq!(paths(&indexer), ["b.py"]);
+}
+
+#[test]
+fn a_file_replaced_by_a_directory_leaves_the_index() {
+    let root = project(&[("pkg.py", "x = 1\n"), ("kept.py", "y = 1\n")]);
+    let indexer = indexed(root.path());
+    fs::remove_file(root.path().join("pkg.py")).unwrap();
+    write_file(root.path(), "pkg.py/inner.py", "z = 1\n");
+    indexer.prune(&["pkg.py"]).unwrap();
+    assert_eq!(paths(&indexer), ["kept.py"]);
+}
+
+#[test]
+fn updates_leave_other_repositories_alone_like_scans() {
+    let root = project(&[("a.py", "x = 1\n")]);
+    let git = |dir: &Path| {
+        let done = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(done.success());
+    };
+    git(root.path());
+    let indexer = indexed(root.path());
+    write_file(root.path(), "nested/theirs.py", "y = 1\n");
+    git(&root.path().join("nested"));
+    write_file(root.path(), "[id].py", "z = 1\n");
+    indexer
+        .update_files(&["nested/theirs.py", "[id].py"])
+        .unwrap();
+    assert_eq!(paths(&indexer), ["[id].py", "a.py"]);
+    indexer.index("").unwrap();
+    assert_eq!(paths(&indexer), ["[id].py", "a.py"]);
 }

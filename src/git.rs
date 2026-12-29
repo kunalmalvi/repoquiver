@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -20,11 +20,16 @@ mod harden;
 pub(crate) use harden::command;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A search waits for the history, and does without it past this.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
 /// Keeps one command line under the Windows 32k limit.
 const MAX_PATH_ARG_BYTES: usize = 24 << 10;
 /// The most untracked files a review reads.
 const MAX_UNTRACKED_FILES: usize = 200;
+/// The files read by one `cat-file --batch`, and the most bytes kept of them.
+const BATCH_FILES: usize = 64;
+const MAX_BATCH_BYTES: usize = 80 << 20;
 const COMMIT_FORMAT: &str = "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e";
 
 /// The special "to" value that diffs against uncommitted files.
@@ -137,6 +142,8 @@ pub struct ChangeSet {
     pub files: Vec<FileDiffHunks>,
     /// What the comparison had to leave out or approximate.
     pub notes: Vec<String>,
+    /// The commit reviewed; `None` when it is the working tree.
+    pub target: Option<String>,
 }
 
 pub struct GitAnalyzer {
@@ -282,8 +289,7 @@ impl GitAnalyzer {
     /// diff to files or directories relative to the project. Secret files are
     /// left out.
     pub fn get_diff(&self, from: &str, to: &str, paths: &[&str]) -> Result<String> {
-        let from = from.trim();
-        let mut to = to.trim();
+        let (from, mut to, merge_base) = split_range(from.trim(), to.trim());
         let mut path_args = vec!["--".to_string()];
         for path in paths {
             path_args.push(visible_path(path)?);
@@ -301,6 +307,8 @@ impl GitAnalyzer {
         let to = self.resolve_commit(to)?;
         let from = if from.is_empty() {
             self.parent_of(&to)?
+        } else if merge_base {
+            self.merge_base(self.resolve_commit(from)?, &to, &mut Vec::new())
         } else {
             self.resolve_commit(from)?
         };
@@ -365,14 +373,17 @@ impl GitAnalyzer {
 
     /// `git status --short` for the project.
     pub fn get_current_changes(&self) -> Result<String> {
-        self.run(&[
+        let args = [
             "-c",
             "status.relativePaths=true",
             "status",
             "--short",
             "--",
             ".",
-        ])
+        ];
+        // The leading space of a line says that its change is not staged.
+        let output = lossy(run_git_raw(&self.repo_path, args)?);
+        Ok(output.trim_end().to_string())
     }
 
     /// The branch and the changed files, with project-relative slash paths.
@@ -608,14 +619,14 @@ impl GitAnalyzer {
         Ok(files)
     }
 
-    /// What a review looks at, with the refs of [`GitAnalyzer::get_diff`].
-    /// With both empty it compares the working tree with HEAD. Unlike
-    /// `get_diff` it compares from the merge base, like "from...to", so that
-    /// what only `from` has gained since is not shown as removed. The working
-    /// tree includes its untracked files.
+    /// What a review looks at, with the refs of [`GitAnalyzer::get_diff`],
+    /// except that an empty `to` means the working tree (with `from` empty too,
+    /// it is compared with HEAD). Unlike `get_diff` it compares from the merge
+    /// base, like "from...to", so that what only `from` has gained since is not
+    /// shown as removed. The working tree includes its untracked files.
     pub fn get_changes(&self, from: &str, to: &str) -> Result<ChangeSet> {
-        let (from, to) = (from.trim(), to.trim());
-        let working = is_working_tree(to) || (from.is_empty() && to.is_empty());
+        let (from, to, _) = split_range(from.trim(), to.trim());
+        let working = is_working_tree(to) || to.is_empty();
         let mut changes = ChangeSet::default();
         let revs = if working {
             let from = self.resolve_commit(if from.is_empty() { "HEAD" } else { from })?;
@@ -625,7 +636,8 @@ impl GitAnalyzer {
             };
             vec![changes.base.clone()]
         } else {
-            let to = self.resolve_commit(if to.is_empty() { "HEAD" } else { to })?;
+            let to = self.resolve_commit(to)?;
+            changes.target = Some(to.clone());
             changes.base = if from.is_empty() {
                 self.parent_of(&to)?
             } else {
@@ -743,6 +755,53 @@ impl GitAnalyzer {
         run_git_raw(&self.repo_path, ["cat-file", "blob", &object])
     }
 
+    /// Several project files as `commit` has them, in the order asked for,
+    /// read with one git process for many. `None` for each that it does not
+    /// hold or that is refused.
+    pub fn get_files_at(&self, commit: &str, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        if !valid_revision(commit) {
+            bail!("invalid commit reference: {commit}");
+        }
+        let mut found = vec![None; paths.len()];
+        let mut single = Vec::new();
+        let mut batched = Vec::new();
+        for (at, path) in paths.iter().enumerate() {
+            match visible_path(path) {
+                // Such a name cannot be written on the input.
+                Ok(path) if path.contains(['\n', '\r']) => single.push(at),
+                Ok(path) => batched.push((at, path)),
+                Err(_) => {}
+            }
+        }
+        for chunk in batched.chunks(BATCH_FILES) {
+            let input: String = chunk
+                .iter()
+                .map(|(_, path)| format!("{commit}:./{path}\n"))
+                .collect();
+            let mut command = command(&self.repo_path);
+            harden::override_repository(&mut command, &self.repo_path, false, GIT_TIMEOUT)?;
+            command.args(["cat-file", "--batch"]).stdin(Stdio::piped());
+            let output = capture(
+                command,
+                Some(input.into_bytes()),
+                GIT_TIMEOUT,
+                MAX_BATCH_BYTES,
+            )?;
+            let mut replies = batch_replies(&output);
+            for &(at, _) in chunk {
+                match replies.next() {
+                    Some(content) => found[at] = content.map(<[u8]>::to_vec),
+                    // Cut off by the limit.
+                    None => single.push(at),
+                }
+            }
+        }
+        for at in single {
+            found[at] = self.get_file_at(commit, paths[at]).ok();
+        }
+        Ok(found)
+    }
+
     /// Commits per author name.
     pub fn get_contributors(&self) -> Result<BTreeMap<String, usize>> {
         let output = self.run_scoped(&["log", "--format=%an%x1f%ae"])?;
@@ -757,7 +816,7 @@ impl GitAnalyzer {
         Ok(contributors)
     }
 
-    /// Commits on any branch whose message matches, ignoring case.
+    /// Commits on any branch whose message contains the text, ignoring case.
     pub fn search_commits(&self, query: &str, limit: usize) -> Result<Vec<Commit>> {
         let query = query.trim();
         if query.is_empty() {
@@ -765,8 +824,16 @@ impl GitAnalyzer {
         }
         let limit = normalize_limit(limit).to_string();
         let grep = format!("--grep={query}");
-        let output =
-            self.run_scoped(&["log", "--all", "-i", &grep, COMMIT_FORMAT, "-n", &limit])?;
+        let output = self.run_scoped(&[
+            "log",
+            "--all",
+            "-i",
+            "--fixed-strings",
+            &grep,
+            COMMIT_FORMAT,
+            "-n",
+            &limit,
+        ])?;
         Ok(parse_commits(&output, ""))
     }
 
@@ -786,13 +853,66 @@ impl GitAnalyzer {
         if !valid_revision(revision) {
             bail!("invalid commit reference: {revision}");
         }
+        let unknown = || {
+            let quoted = util::quote(revision);
+            format!("cannot resolve commit {quoted}: no such commit, branch or tag")
+        };
         let hash = self
             .run(&["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
-            .map_err(|error| anyhow!("cannot resolve commit {}: {error}", util::quote(revision)))?;
+            .map_err(|error| {
+                // What git says of an unknown name ("Needed a single revision")
+                // explains nothing; anything else may.
+                if error.to_string().ends_with("Needed a single revision") {
+                    anyhow!(unknown())
+                } else {
+                    error.context(unknown())
+                }
+            })?;
         if hash.is_empty() {
-            bail!("cannot resolve commit {}", util::quote(revision));
+            bail!(unknown());
         }
         Ok(hash)
+    }
+}
+
+/// The entries of `cat-file --batch` output, each "<id> <type> <size>\n", the
+/// content and a newline, or "<name> missing\n". `None` for what is not a
+/// file. Ends early where the output was cut off.
+fn batch_replies(mut output: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
+    std::iter::from_fn(move || {
+        let end = output.iter().position(|&b| b == b'\n')?;
+        let (header, rest) = output.split_at(end);
+        output = &rest[1..];
+        let mut fields = header.rsplit(|&b| b == b' ');
+        let size = fields.next().and_then(|field| {
+            let field = std::str::from_utf8(field).ok()?;
+            field.parse::<usize>().ok()
+        });
+        let Some(size) = size else {
+            return Some(None);
+        };
+        let (content, rest) = output.split_at_checked(size)?;
+        output = rest.strip_prefix(b"\n").unwrap_or(rest);
+        Some((fields.next() == Some(b"blob")).then_some(content))
+    })
+}
+
+/// Reads "a..b" or "a...b" given where one revision belongs, as `git diff`
+/// takes it: the two sides, and whether to compare from their merge base.
+fn split_range<'a>(from: &'a str, to: &'a str) -> (&'a str, &'a str, bool) {
+    let range = match (from.is_empty(), to.is_empty()) {
+        (false, true) => from,
+        (true, false) => to,
+        _ => return (from, to, false),
+    };
+    let (sides, merge_base) = match range.split_once("...") {
+        Some(sides) => (Some(sides), true),
+        None => (range.split_once(".."), false),
+    };
+    let or_head = |side: &'a str| if side.is_empty() { "HEAD" } else { side };
+    match sides {
+        Some((a, b)) => (or_head(a), or_head(b), merge_base),
+        None => (from, to, false),
     }
 }
 
@@ -1277,6 +1397,35 @@ fn os_arg(name: &[u8]) -> OsString {
     String::from_utf8_lossy(name).into_owned().into()
 }
 
+/// The message and the files of each of the last `limit` commits that are not
+/// merges, latest first, for ranking search results. Only files below `dir`
+/// are named, relative to it.
+pub(crate) fn message_history(dir: &Path, limit: usize) -> Result<Vec<(String, Vec<String>)>> {
+    let limit = limit.to_string();
+    let args = [
+        "log",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-merges",
+        "--no-renames",
+        "--name-only",
+        "--relative",
+        "--format=%x1e%s %b%x1f",
+        "-n",
+        &limit,
+        "--",
+        ".",
+    ];
+    Ok(lossy(run_git_within(HISTORY_TIMEOUT, dir, args)?)
+        .split('\x1e')
+        .filter_map(|record| record.split_once('\x1f'))
+        .map(|(message, names)| {
+            let files = names.lines().filter(|name| !name.is_empty());
+            (message.to_string(), files.map(native_to_slash).collect())
+        })
+        .collect())
+}
+
 /// The trimmed output of a git command.
 fn run_git<I, S>(dir: &Path, args: I) -> Result<String>
 where
@@ -1308,13 +1457,23 @@ where
     let mut command = command(dir);
     harden::override_repository(&mut command, dir, submodules, timeout)?;
     command.args(args);
-    capture(command, timeout, MAX_OUTPUT_BYTES)
+    capture(command, None, timeout, MAX_OUTPUT_BYTES)
 }
 
-/// Runs a prepared git command and returns at most `limit` bytes of its output.
-fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+/// Runs a prepared git command, writing `input` to it, and returns at most
+/// `limit` bytes of its output. A command with input has its stdin piped.
+fn capture(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        // Written from another thread so that neither pipe can fill up.
+        thread::spawn(move || stdin.write_all(&input));
+    }
 
     let deadline = Instant::now() + timeout;
     let (sender, receiver) = mpsc::channel();

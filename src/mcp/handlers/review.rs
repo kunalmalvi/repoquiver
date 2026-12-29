@@ -19,6 +19,8 @@ use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::{detect_language, is_test_path};
+use crate::util::group_paths;
+use rayon::prelude::*;
 
 /// How long language servers have, all together, to report callers.
 const REFERENCE_DEADLINE: Duration = Duration::from_secs(30);
@@ -30,6 +32,13 @@ const MAX_CALLER_LOOKUPS: usize = 300;
 /// The lookups given to language servers at once: all of their matches are
 /// held until the servers answer.
 const LOOKUPS_AT_ONCE: usize = 32;
+/// The length past which the symbols of further files are left out, so that
+/// what follows them, which matters most, is not cut off.
+const DETAILS_UP_TO: usize = 60_000;
+/// The longest signature shown.
+const SIGNATURE_SHOWN: usize = 160;
+/// The recommended tests listed.
+const TESTS_LISTED: usize = 50;
 
 /// One file of the diff as the index sees it.
 struct Changed<'a> {
@@ -94,14 +103,43 @@ impl Changed<'_> {
     }
 }
 
-/// The old version of a file the change removed lines from, moved or deleted.
-fn old_version(git: &GitAnalyzer, base: &str, hunk: &FileDiffHunks) -> Option<FileSnapshot> {
-    let unchanged = hunk.removed.is_empty() && !matches!(&*hunk.status, "deleted" | "renamed");
-    if hunk.status == "added" || unchanged || detect_language(&hunk.old_path).is_empty() {
+/// A file as `commit` has it, when the index would take it.
+fn version_at(
+    index: &Indexer,
+    git: &GitAnalyzer,
+    commit: &str,
+    path: &str,
+) -> Option<Arc<FileSnapshot>> {
+    // On disk but not indexed: ignored, vendored, or otherwise left out.
+    if index.get_file_info(path).is_none() && index.root().join(path).exists() {
         return None;
     }
-    let content = git.get_file_at(base, &hunk.old_path).ok()?;
-    parse_version(&hunk.old_path, &content)
+    let content = git.get_file_at(commit, path).ok()?;
+    parse_version(path, &content).map(Arc::new)
+}
+
+/// The old version of each file the change removed lines from, moved or
+/// deleted, in the order of `hunks`.
+fn old_versions(
+    git: &GitAnalyzer,
+    base: &str,
+    hunks: &[FileDiffHunks],
+) -> Vec<Option<FileSnapshot>> {
+    let wanted: Vec<usize> = (0..hunks.len())
+        .filter(|&at| {
+            let hunk = &hunks[at];
+            let unchanged =
+                hunk.removed.is_empty() && !matches!(&*hunk.status, "deleted" | "renamed");
+            hunk.status != "added" && !unchanged && !detect_language(&hunk.old_path).is_empty()
+        })
+        .collect();
+    let paths: Vec<&str> = wanted.iter().map(|&at| &*hunks[at].old_path).collect();
+    let contents = git.get_files_at(base, &paths).unwrap_or_default();
+    let mut versions: Vec<Option<FileSnapshot>> = hunks.iter().map(|_| None).collect();
+    for (at, content) in wanted.into_iter().zip(contents) {
+        versions[at] = content.and_then(|content| parse_version(&hunks[at].old_path, &content));
+    }
+    versions
 }
 
 /// Callers of the listed exported symbols, in listing order, up to
@@ -140,10 +178,143 @@ fn callers(
             .flat_map(|some| index.find_references_batch(some))
             .collect()
     } else {
-        // One at a time, so that only one symbol's matches are held at once.
-        requests.iter().map(|r| index.find_references(r)).collect()
+        // Each reads every file that names the symbol, so they run side by
+        // side; only the listed matches of each are kept.
+        requests
+            .par_iter()
+            .map(|r| index.find_references(r))
+            .collect()
     };
     (found, wanted)
+}
+
+/// The items shown of each kind in the note on one edit.
+const EDIT_ITEMS: usize = 5;
+
+/// What the uncommitted edit of one file means for the rest of the project,
+/// kept short enough to follow every edit: definitions removed while still in
+/// use, changed signatures with callers elsewhere, and findings on the changed
+/// lines. Empty when there is nothing to act on, or no git to compare with.
+/// The index must already hold the edit.
+pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
+    let index = &runtime.indexer;
+    let Some(changes) = runtime.git().and_then(|git| {
+        let changes = git.get_changes("", "").ok()?;
+        Some((git, changes))
+    }) else {
+        return String::new();
+    };
+    let (git, changes) = changes;
+    let Some(hunk) = changes.files.iter().find(|h| h.path == path) else {
+        return String::new();
+    };
+    let before = old_versions(git, &changes.base, std::slice::from_ref(hunk))
+        .pop()
+        .flatten();
+    let change = Changed {
+        hunk,
+        file: index.get_file_info(&hunk.path),
+        before,
+    };
+    let mut lines = Vec::new();
+    let mut tests: BTreeSet<String> = BTreeSet::new();
+    let removed = change.removed(index, &[]);
+    for symbol in removed
+        .iter()
+        .filter(|r| !r.uses.is_empty())
+        .take(EDIT_ITEMS)
+    {
+        lines.push(describe_removed(symbol));
+        let users = symbol.uses.iter().map(|(user, _)| user);
+        tests.extend(users.filter(|user| is_test_path(user)).cloned());
+    }
+    // Callers matter when the declaration changed, not on every edit of a body.
+    let redeclared = change.touched().into_iter().filter(|symbol| {
+        symbol.exported
+            && change.before.as_ref().is_some_and(|before| {
+                let name = symbol.qualified_name();
+                let mut old = before.symbols.iter().filter(|s| s.qualified_name() == name);
+                old.clone().next().is_some() && old.all(|s| s.signature != symbol.signature)
+            })
+    });
+    for symbol in redeclared.take(EDIT_ITEMS) {
+        let found = index.find_references(&ReferenceOptions {
+            symbol: symbol.qualified_name(),
+            file_path: path.to_string(),
+            include_tests: true,
+            limit: 30,
+            ..ReferenceOptions::default()
+        });
+        let users: Vec<_> = found
+            .references
+            .iter()
+            .chain(&found.test_refs)
+            .filter(|r| r.file_path != path)
+            .collect();
+        if users.is_empty() {
+            continue;
+        }
+        tests.extend(
+            users
+                .iter()
+                .filter(|r| r.is_test)
+                .map(|r| r.file_path.clone()),
+        );
+        let places: Vec<String> = users
+            .iter()
+            .take(EDIT_ITEMS)
+            .map(|r| format!("{}:{}", r.file_path, r.line))
+            .collect();
+        let more = match users.len() - places.len() {
+            0 => String::new(),
+            more => format!(" +{more} more"),
+        };
+        let signature = label(symbol);
+        lines.push(format!(
+            "signature changed: {} (used in {}{more})",
+            truncate(&signature, SIGNATURE_SHOWN),
+            places.join(", ")
+        ));
+    }
+    if let Some(file) = &change.file {
+        let found = PatternDetector::new().analyze_source(&file.path, &file.content);
+        let found = found.iter().filter(|m| {
+            (m.category == "security" || m.severity == "warning") && change.is_changed_line(m.line)
+        });
+        for m in found.take(EDIT_ITEMS) {
+            lines.push(format!(
+                "{path}:{} {}: {}",
+                m.line,
+                m.pattern,
+                truncate(&m.content, 120)
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    if let Some(impact) = index.analyze_impact(&ImpactOptions {
+        file_path: path.to_string(),
+        depth: 2,
+        ..ImpactOptions::default()
+    }) {
+        tests.extend(impact.affected_tests);
+    }
+    let mut note = format!("RepoQuiver, after your edit of {path}:\n");
+    for line in lines {
+        let _ = writeln!(note, "- {line}");
+    }
+    // A package marker among the tests holds none.
+    tests.retain(|test| !test.ends_with("__init__.py"));
+    if !tests.is_empty() {
+        let shown: Vec<&str> = tests.iter().take(EDIT_ITEMS).map(String::as_str).collect();
+        let more = match tests.len() - shown.len() {
+            0 => String::new(),
+            more => format!(" +{more} more"),
+        };
+        let _ = writeln!(note, "Tests to run: {}{more}", shown.join(", "));
+    }
+    note
 }
 
 pub(crate) fn review_changes(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -151,10 +322,7 @@ pub(crate) fn review_changes(runtime: &Runtime, args: &Args) -> ToolResult {
 }
 
 fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
-    let git = runtime
-        .git
-        .as_ref()
-        .ok_or_else(|| git_unavailable(runtime))?;
+    let git = runtime.git().ok_or_else(|| git_unavailable(runtime))?;
     let index = runtime.fresh_index().map_err(ToolResult::error)?;
     let from = args::string(args, "from", "");
     let to = args::string(args, "to", "");
@@ -171,19 +339,27 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let added: usize = hunks.iter().map(|h| h.additions).sum();
     let deleted: usize = hunks.iter().map(|h| h.deletions).sum();
-    let range = if from.is_empty() && to.is_empty() {
-        "working tree vs HEAD".to_string()
-    } else {
-        format!("{from}..{to}")
+    let target = changes.target.as_deref();
+    let range = match (from, to) {
+        (given, "") if given.contains("..") => given.to_string(),
+        _ => match target {
+            None if from.is_empty() => "working tree vs HEAD".to_string(),
+            None => format!("{from}..working tree"),
+            Some(_) if from.is_empty() => format!("{to}^..{to}"),
+            Some(_) => format!("{from}..{to}"),
+        },
     };
     let changed: Vec<Changed> = hunks
         .iter()
-        .map(|hunk| Changed {
+        .zip(old_versions(git, &changes.base, hunks))
+        .map(|(hunk, before)| Changed {
             hunk,
-            file: (hunk.status != "deleted")
-                .then(|| index.get_file_info(&hunk.path))
-                .flatten(),
-            before: old_version(git, &changes.base, hunk),
+            file: match target {
+                _ if hunk.status == "deleted" => None,
+                Some(commit) => version_at(index, git, commit, &hunk.path),
+                None => index.get_file_info(&hunk.path),
+            },
+            before,
         })
         .collect();
     let gone: Vec<FileSnapshot> = changed
@@ -196,6 +372,20 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let (references, exported) = callers(index, &changed, runtime.servers.is_some());
 
     let mut out = format!("# Change Review ({range})\n\n");
+    if target.is_some() {
+        // As the caller named it: `to`, or the right side of `a..b`.
+        let right = from.rsplit_once("..").map(|(_, right)| right);
+        let named = [Some(to), right]
+            .into_iter()
+            .flatten()
+            .map(|name| name.trim_matches('.').trim())
+            .find(|name| !name.is_empty())
+            .unwrap_or("HEAD");
+        let _ = writeln!(
+            out,
+            "Symbols and findings are read from {named}; callers, dependents and tests are those of the working tree."
+        );
+    }
     let _ = writeln!(
         out,
         "Changed files: {} (+{added} / -{deleted} lines)",
@@ -238,23 +428,46 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let mut findings = Vec::new();
     let mut breakage = Vec::new();
     out.push_str("\n## Modified Files & Symbols\n");
-    for change in &changed {
+    let mut shortened = false;
+    let lost_by_change: Vec<Vec<BrokenImport>> = changed
+        .iter()
+        .map(|change| {
+            broken
+                .iter()
+                .filter(|b| b.target == change.hunk.old_path)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    // Each looks through the whole index, so they run side by side.
+    let removed_by_change: Vec<Vec<RemovedSymbol>> = changed
+        .par_iter()
+        .zip(&lost_by_change)
+        .map(|(change, lost)| change.removed(index, lost))
+        .collect();
+    for ((change, lost), mut removed) in changed.iter().zip(&lost_by_change).zip(removed_by_change)
+    {
         let hunk = change.hunk;
         let _ = writeln!(
             out,
             "\n- {} [{}, +{}/-{}]",
             hunk.path, hunk.status, hunk.additions, hunk.deletions
         );
-        let lost: Vec<BrokenImport> = broken
-            .iter()
-            .filter(|b| b.target == hunk.old_path)
-            .cloned()
-            .collect();
+        let detailed = out.len() < DETAILS_UP_TO;
+        if !detailed && !shortened {
+            shortened = true;
+            out.push_str(
+                "  (symbols of this and later files are left out; review a narrower range, or use get_diff with file_path)\n",
+            );
+        }
+        let listed_up_to = out.len();
         let touched = change.touched();
         if !touched.is_empty() {
             out.push_str("  Modified symbols:\n");
             for symbol in touched.iter().take(SYMBOLS_PER_FILE) {
-                let _ = writeln!(out, "    * {} (L{})", label(symbol), symbol.location.line);
+                let label = label(symbol);
+                let label = truncate(&label, SIGNATURE_SHOWN);
+                let _ = writeln!(out, "    * {label} (L{})", symbol.location.line);
                 if !symbol.exported {
                     continue;
                 }
@@ -303,7 +516,6 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             }
         }
 
-        let mut removed = change.removed(index, &lost);
         // Those still in use first, so that the limit does not hide them.
         removed.sort_by_key(|r| r.uses.is_empty());
         if !removed.is_empty() {
@@ -325,7 +537,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         }
         if !lost.is_empty() {
             out.push_str("  Broken imports:\n");
-            for import in &lost {
+            for import in lost {
                 let place = match import.line {
                     0 => import.importer.clone(),
                     line => format!("{}:{line}", import.importer),
@@ -336,6 +548,9 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                     import.target
                 ));
             }
+        }
+        if !detailed {
+            out.truncate(listed_up_to);
         }
         let users = removed
             .iter()
@@ -385,7 +600,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 ));
             }
         }
-        for r in RefactoringDetector::new().analyze_file(&file.content) {
+        for r in RefactoringDetector::new().analyze_snapshot(file) {
             if r.severity == "warning" && change.is_changed_line(r.line) {
                 findings.push(format!(
                     "[warning/{}] {}:{} {}: {}",
@@ -401,7 +616,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             "\n## Downstream Dependents Not In This Diff ({})",
             dependents.len()
         );
-        for dependent in dependents.iter().take(25) {
+        for dependent in group_paths(dependents.iter().take(25).map(String::as_str)) {
             let _ = writeln!(out, "  - {dependent}");
         }
         if dependents.len() > 25 {
@@ -414,8 +629,12 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             "\n## Recommended Tests To Run ({})",
             affected_tests.len()
         );
-        for test in &affected_tests {
+        let shown = affected_tests.iter().take(TESTS_LISTED);
+        for test in group_paths(shown.map(String::as_str)) {
             let _ = writeln!(out, "  - {test}");
+        }
+        if affected_tests.len() > TESTS_LISTED {
+            let _ = writeln!(out, "  ... +{} more", affected_tests.len() - TESTS_LISTED);
         }
     }
     if include_analysis {

@@ -81,6 +81,8 @@ fn commits_and_history() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].files, ["a.go"]);
     assert_eq!(analyzer.search_commits("PIPE", 10).unwrap().len(), 1);
+    // Text, not a pattern: "[pipe]" as a pattern would match both commits.
+    assert!(analyzer.search_commits("[pipe]", 10).unwrap().is_empty());
     assert_eq!(analyzer.get_recent_changes(0).unwrap().len(), 2);
     assert_eq!(analyzer.get_contributors().unwrap()["Test User"], 2);
     let error = analyzer.search_commits("  ", 10).unwrap_err().to_string();
@@ -210,7 +212,7 @@ fn rejects_option_injection_and_escapes() {
     let unknown = message(analyzer.get_changed_files("nope").unwrap_err());
     assert_eq!(
         unknown,
-        "cannot resolve commit \"nope\": git command failed: fatal: Needed a single revision"
+        "cannot resolve commit \"nope\": no such commit, branch or tag"
     );
     assert_eq!(
         message(analyzer.get_file_history("../outside.go", 5).unwrap_err()),
@@ -772,7 +774,7 @@ fn the_repository_configuration_runs_nothing() {
         "0",
         "0",
     ]);
-    capture(hook, GIT_TIMEOUT, MAX_OUTPUT_BYTES).unwrap();
+    capture(hook, None, GIT_TIMEOUT, MAX_OUTPUT_BYTES).unwrap();
     assert!(ran(marks.path()).is_empty(), "{:?}", ran(marks.path()));
 
     // The results are still right.
@@ -1172,4 +1174,34 @@ fn renames_in_a_partial_clone_are_listed_without_fetching() {
         kinds == ["added", "deleted"] || kinds == ["renamed"],
         "{kinds:?}"
     );
+}
+
+#[test]
+fn many_old_files_are_read_at_once() {
+    let repo = Repo::new();
+    repo.write("a b.txt", "first\n");
+    repo.write("empty.txt", "");
+    repo.write("secrets.json", "{}\n");
+    for number in 0..BATCH_FILES + 2 {
+        repo.write(&format!("dir/f{number}.txt"), &format!("{number}\n\n"));
+    }
+    let root = repo.commit("root");
+    repo.write("a b.txt", "second\n");
+
+    let many: Vec<String> = (0..BATCH_FILES + 2)
+        .map(|number| format!("dir/f{number}.txt"))
+        .collect();
+    let mut paths = vec!["a b.txt", "missing.txt", "empty.txt", "secrets.json", "dir"];
+    paths.extend(many.iter().map(String::as_str));
+    let found = repo.analyzer().get_files_at(&root, &paths).unwrap();
+    assert_eq!(found.len(), paths.len());
+    assert_eq!(found[0].as_deref(), Some(&b"first\n"[..]));
+    assert_eq!(found[1], None);
+    assert_eq!(found[2].as_deref(), Some(&b""[..]));
+    assert_eq!(found[3], None, "a secret file");
+    assert_eq!(found[4], None, "a directory is not a file");
+    for (number, content) in found[5..].iter().enumerate() {
+        let want = format!("{number}\n\n");
+        assert_eq!(content.as_deref(), Some(want.as_bytes()));
+    }
 }

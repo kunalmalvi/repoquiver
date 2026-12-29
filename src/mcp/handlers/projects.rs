@@ -33,7 +33,13 @@ pub(crate) fn detect_monorepo(runtime: &Runtime, args: &Args) -> ToolResult {
     };
     ToolResult::text(match found.as_slice() {
         [] => format!("No project markers (go.mod, package.json, Cargo.toml, pyproject.toml, ...) found at: {}", root.display()),
-        [only] => format!("Single project detected:\n\n- Name: {}\n- Type: {}\n- Language: {}\n- Path: {}", only.name, only.kind, only.language, only.path),
+        [only] => {
+            let mut out = format!("Single project detected:\n\n- Name: {}\n- Type: {}\n- Language: {}\n- Path: {}", only.name, only.kind, only.language, only.path);
+            if let Some(kind) = detect_monorepo_type(&root) {
+                let _ = write!(out, "\n- Monorepo type: {kind}");
+            }
+            out
+        }
         many => {
             let mut out = format!("Monorepo detected with {} projects:\n\n", many.len());
             for (number, project) in many.iter().enumerate() {

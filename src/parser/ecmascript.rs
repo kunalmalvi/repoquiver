@@ -311,6 +311,14 @@ fn visit<'t>(
             if scope.exported {
                 out.add_export(source.text_of(name));
             }
+            if kind == "interface" {
+                let members = Scope {
+                    class: source.text_of(name),
+                    local: scope.local,
+                    ..Scope::default()
+                };
+                queue_named(body, &members, next);
+            }
         }
 
         "lexical_declaration" | "variable_declaration" => {
@@ -413,6 +421,9 @@ fn visit<'t>(
 
         "assignment_expression" => {
             common_js_export(source, node, &scope, out);
+            if !scope.local {
+                assigned_method(source, node, &scope, out);
+            }
             queue_named(Some(node), &scope.inner(), next);
         }
 
@@ -497,6 +508,54 @@ fn export<'t>(
             _ => next.push((child, exported.clone())),
         }
     }
+}
+
+/// A function given to an object or prototype at the top level, as in
+/// `res.send = function send() {}` or `View.prototype.render = () => {}`: the
+/// methods of code written without classes.
+fn assigned_method(source: &Source, node: Node, scope: &Scope, out: &mut Builder) {
+    let Some(left) = field(node, "left").filter(|l| l.kind() == "member_expression") else {
+        return;
+    };
+    let mut object = field(left, "object");
+    if let Some(of) = object.filter(|o| o.kind() == "member_expression") {
+        if source.text_of(field(of, "property")) != "prototype" {
+            return;
+        }
+        object = field(of, "object");
+    }
+    let Some(object) = object.filter(|o| o.kind() == "identifier") else {
+        return;
+    };
+    let object = source.of(object);
+    // `exports.name` is read by `common_js_export`.
+    if matches!(
+        object,
+        "exports" | "module" | "window" | "self" | "globalThis"
+    ) {
+        return;
+    }
+    // `a.x = a.y = function () {}` gives both names the function.
+    let mut value = field(node, "right");
+    while let Some(next) = value.filter(|v| v.kind() == "assignment_expression") {
+        value = field(next, "right");
+    }
+    if !is_function_value(value) {
+        return;
+    }
+    let name = field(left, "property");
+    let private = source.text_of(name).starts_with(['#', '_']);
+    declare(
+        source,
+        out,
+        name,
+        "method",
+        object,
+        !private,
+        scope.outer,
+        node,
+        value.and_then(|v| field(v, "body")),
+    );
 }
 
 /// `exports.name = …` and `module.exports.name = …`.

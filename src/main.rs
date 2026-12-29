@@ -98,6 +98,7 @@ fn run(args: &[String]) -> i32 {
         Some("sync") => sync(rest),
         Some("doctor") => doctor(rest),
         Some("serve") => serve(rest),
+        Some("help") => serve(&["--help".to_string()]),
         _ => serve(args),
     }
 }
@@ -105,7 +106,7 @@ fn run(args: &[String]) -> i32 {
 /// Parses a subcommand's flags, or says what to exit with.
 fn parse(command: &'static str, specs: &'static [Spec], args: &[String]) -> Result<Parsed, i32> {
     let set = FlagSet { specs };
-    set.parse(args).map_err(|stop| {
+    let parsed = set.parse(args).map_err(|stop| {
         let usage = format!("Usage of repoquiver {command}:\n{}", set.defaults());
         match stop {
             Stop::Help => {
@@ -117,7 +118,23 @@ fn parse(command: &'static str, specs: &'static [Spec], args: &[String]) -> Resu
                 2
             }
         }
-    })
+    })?;
+    no_arguments(&parsed)?;
+    Ok(parsed)
+}
+
+/// Refuses what is not a flag. Ignoring it would ignore every flag after it
+/// too, such as the `--dry-run` of `init some/dir --dry-run`.
+fn no_arguments(flags: &Parsed) -> Result<(), i32> {
+    let Some(first) = flags.rest().first() else {
+        return Ok(());
+    };
+    err(format_args!(
+        "unexpected argument {}: nothing was done. Name the directory with --project; \
+         a boolean flag takes its value with =, as in --watch=false",
+        repoquiver::util::quote(first)
+    ));
+    Err(2)
 }
 
 const SERVE_FLAGS: &[Spec] = &[
@@ -320,12 +337,30 @@ fn serve(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Err(code) = no_arguments(&flags) {
+        return code;
+    }
     if flags.flag("version") {
         out(format_args!("repoquiver {VERSION}"));
         return 0;
     }
     if flags.flag("list-tools") {
-        out(mcp::tool_names().join("\n"));
+        let chosen = match flags.given("tools") {
+            true => flags.text("tools").to_string(),
+            false => std::env::var("REPOQUIVER_TOOLS").unwrap_or_default(),
+        };
+        let core = match parse_toolset(&chosen) {
+            Ok(core) => core,
+            Err(e) => {
+                err(format_args!("{e:#}"));
+                return 1;
+            }
+        };
+        let mut names = mcp::tool_names().to_vec();
+        if core {
+            names.retain(|name| mcp::CORE_TOOLS.contains(name));
+        }
+        out(names.join("\n"));
         return 0;
     }
     match serve_config(&flags).and_then(|config| run_server(&config)) {
@@ -359,6 +394,7 @@ fn run_server(config: &Config) -> Result<()> {
         // Queries still rescan on demand, so watching is an optimization.
         .unwrap_or_else(|e| {
             log_warn!("file watching disabled: {e:#}");
+            runtime.note_watch_failed();
             None
         });
     let warm_up = runtime.warm_up();
@@ -412,6 +448,9 @@ fn init(args: &[String]) -> i32 {
         Ok(flags) => flags,
         Err(code) => return code,
     };
+    if flags.given("server-url") {
+        err("warning: --server-url is ignored; the http transport was removed");
+    }
     let binary = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
@@ -480,7 +519,7 @@ const UNINSTALL_FLAGS: &[Spec] = &[
     text(
         "harness",
         "all",
-        "all, auto, claude, cursor, windsurf, vscode, or universal",
+        "all, auto (the same as all), claude, cursor, windsurf, vscode, or universal",
     ),
     flag("json", false, "output JSON"),
     text("project", ".", "target repository directory"),
@@ -532,6 +571,11 @@ fn uninstall(args: &[String]) -> i32 {
 
 const SYNC_FLAGS: &[Spec] = &[
     text("files", "", "comma-separated modified file paths"),
+    flag(
+        "hook",
+        false,
+        "run as a Claude Code PostToolUse hook: read its JSON on stdin and reply with what the agent should know",
+    ),
     text("project", ".", "target repository directory"),
     text(
         "summary",
@@ -589,21 +633,53 @@ fn sync(args: &[String]) -> i32 {
         Ok((runtime, _)) => runtime,
         Err(code) => return code,
     };
+    let hook = flags.flag("hook");
+    let edited = hook.then(|| edited_file(io::stdin().lock())).flatten();
     let mut arguments = Args::new();
     for name in ["files", "summary"] {
         arguments.insert(name.to_string(), flags.text(name).into());
+    }
+    if let Some(file) = &edited {
+        arguments.insert("files".to_string(), json!([file]));
     }
     for name in ["record_memory", "run_checks"] {
         arguments.insert(name.to_string(), true.into());
     }
     let result = runtime.call_tool("sync_after_edit", &arguments);
+    let note = match &edited {
+        Some(file) if !result.is_error => runtime.edit_notes(file),
+        _ => String::new(),
+    };
     close(&runtime);
     if result.is_error {
         err(format_args!("sync failed: {}", result.text.trim()));
         return 1;
     }
-    out(result.text);
+    if !hook {
+        out(result.text);
+    } else if !note.is_empty() {
+        out(hook_reply(&note));
+    }
     0
+}
+
+/// The most read of what a hook is given, which holds the text written.
+const MAX_HOOK_INPUT: u64 = 16 << 20;
+
+/// The file a PostToolUse hook says was edited.
+fn edited_file(input: impl io::Read) -> Option<String> {
+    use io::Read;
+    let mut data = Vec::new();
+    input.take(MAX_HOOK_INPUT).read_to_end(&mut data).ok()?;
+    let event: Value = serde_json::from_slice(&data).ok()?;
+    let path = event.get("tool_input")?.get("file_path")?.as_str()?;
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The reply that puts `note` in front of the agent.
+fn hook_reply(note: &str) -> String {
+    json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}})
+        .to_string()
 }
 
 const DOCTOR_FLAGS: &[Spec] = &[
@@ -649,7 +725,7 @@ fn doctor(args: &[String]) -> i32 {
         Err(code) => return code,
     };
     let project = flags.text("project");
-    let (runtime, project) = match command_runtime("doctor", project, Runtime::new) {
+    let (runtime, project) = match command_runtime("doctor", project, Runtime::new_beside_server) {
         Ok(started) => started,
         Err(code) => return code,
     };
@@ -679,6 +755,8 @@ fn doctor(args: &[String]) -> i32 {
         format!("degraded memory-only ({})", status.persist_reason)
     };
     let unsaved_sessions = runtime.unsaved_sessions().map(str::to_string);
+    // A server holding the index is normal; nothing else may keep it unsaved.
+    let healthy = unsaved_sessions.is_none() && (status.persistent || index.held_elsewhere());
     let enabled = load_config("").is_ok_and(|c| c.lsp);
     let (ready, missing) = lsp::Manager::new(&project).available();
     let (tools, resources, prompts) = (
@@ -693,7 +771,7 @@ fn doctor(args: &[String]) -> i32 {
     if flags.flag("json") {
         // Keys are written sorted.
         let report = json!({
-            "ok": true,
+            "ok": healthy,
             "languageServers": {
                 "enabled": enabled,
                 "ready": list_or_null(&ready),
@@ -784,6 +862,27 @@ mod tests {
         assert_eq!(run_words(&["--no-such-flag"]), 2);
         assert_eq!(run_words(&["--transport", "http"]), 2);
         assert_eq!(run_words(&["serve", "-transport=http"]), 2);
+    }
+
+    #[test]
+    fn what_is_not_a_flag_stops_the_command() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        // Ignoring "somewhere" would ignore --dry-run too, and write files.
+        for words in [
+            &["init", "--project", path, "somewhere", "--dry-run"][..],
+            &["uninstall", "somewhere"],
+            &["sync", "main.go"],
+            &["doctor", "--project", path, "extra"],
+            &["--watch", "false"],
+            &["no-such-command"],
+        ] {
+            assert_eq!(run_words(words), 2, "{words:?}");
+        }
+        assert_eq!(std::fs::read_dir(project.path()).unwrap().count(), 0);
+        assert_eq!(run_words(&["help"]), 0);
+        assert_eq!(run_words(&["--tools", "core", "--list-tools"]), 0);
+        assert_eq!(run_words(&["--tools", "some", "--list-tools"]), 1);
     }
 
     #[test]

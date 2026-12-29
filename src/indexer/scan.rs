@@ -4,33 +4,34 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::Local;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-use super::discover::{detect_language, discover_files, excluded, linked_parent};
+use super::discover::{detect_language, discover_files, excluded, linked_parent, Discovered};
 use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILE_SIZE};
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, Symbol};
 use crate::smartsearch::redact_secrets;
-use crate::{log_debug, log_info, log_warn, parser, util};
+use crate::util::{self, unix_nanos, Stamp};
+use crate::{log_debug, log_info, log_warn, parser};
 
-/// A file modified this recently is re-read even when its size and mtime
-/// match, because coarse timestamps can hide a second write.
-const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 5;
+const PARSER_VERSION: u32 = 6;
 
 /// What happened to one file.
 enum Outcome {
     Unchanged,
-    /// Same content, new size or mtime.
+    /// Same content, new size or times.
     Touched(Box<FileSnapshot>),
+    /// Nothing is new: read again only to make sure of that.
+    Rechecked(Box<FileSnapshot>),
     Added(Box<FileSnapshot>),
     Updated(Box<FileSnapshot>),
     Skipped,
@@ -69,7 +70,7 @@ impl Indexer {
 
     fn is_fresh(&self, max_age: Option<Duration>) -> bool {
         let state = lock(&self.scan_state);
-        if !state.scanned {
+        if !state.scanned || state.invalidations < self.invalidations.load(Ordering::SeqCst) {
             return false;
         }
         match (max_age, state.last) {
@@ -83,6 +84,7 @@ impl Indexer {
         self.ensure_open()?;
         let started = Instant::now();
         let started_at = Local::now();
+        let invalidations = self.invalidations.load(Ordering::SeqCst);
         let (dir, prefix) = self.resolve_dir(target)?;
         let pinned = {
             let mut pinned = lock(&self.pinned);
@@ -93,7 +95,11 @@ impl Indexer {
             }
             pinned.clone()
         };
-        let (files, over_cap) = discover_files(&self.root, &dir, &pinned, self.max_files)
+        let Discovered {
+            files,
+            over_cap,
+            settings,
+        } = discover_files(&self.root, &dir, &pinned, self.max_files)
             .map_err(|e| anyhow!("failed to list project files: {e}"))?;
 
         let mut graph = self.store.current().graph.clone();
@@ -101,7 +107,7 @@ impl Indexer {
         let process = || -> Vec<Outcome> {
             files
                 .par_iter()
-                .map(|rel| self.process_file(rel, graph.get(rel).as_deref(), Some(&dirs)))
+                .map(|rel| self.process_file(rel, graph.get(rel).as_deref(), Some(&dirs), false))
                 .collect()
         };
         let outcomes = match &self.pool {
@@ -115,7 +121,7 @@ impl Indexer {
         };
         let previous: Vec<String> = graph.files().iter().map(|f| f.path.clone()).collect();
         let mut seen = HashSet::new();
-        let mut touched = false;
+        let (mut touched, mut rechecked) = (false, false);
         for (rel, outcome) in files.iter().zip(outcomes) {
             let file = match outcome {
                 Outcome::Unchanged => {
@@ -125,6 +131,11 @@ impl Indexer {
                 Outcome::Touched(file) => {
                     result.unchanged += 1;
                     touched = true;
+                    Some(file)
+                }
+                Outcome::Rechecked(file) => {
+                    result.unchanged += 1;
+                    rechecked = true;
                     Some(file)
                 }
                 Outcome::Added(file) => {
@@ -159,12 +170,28 @@ impl Indexer {
         }
         result.files = graph.len();
 
-        if result.changed() || touched {
-            self.install_locked(graph);
+        // Imports are also resolved through files that are not indexed.
+        let settings = prefix.is_empty().then(|| {
+            let stamped = |rel: String| {
+                let stamp = Stamp::of(&self.root.join(&rel));
+                (rel, stamp)
+            };
+            settings.into_iter().map(stamped).collect::<Vec<_>>()
+        });
+        let relink = self.links_outdated(settings.as_deref());
+        if let Some(settings) = settings {
+            lock(&self.inputs).listed = settings;
+        }
+        let files_changed = result.changed() || touched;
+        if files_changed || relink {
+            self.install_locked(graph, files_changed || rechecked);
+        } else if rechecked {
+            self.store.replace_unsaved(graph);
         }
         if prefix.is_empty() {
             let mut state = lock(&self.scan_state);
             state.scanned = true;
+            state.invalidations = invalidations;
             state.last = Some((started, started_at));
             state.over_cap = over_cap;
         }
@@ -188,101 +215,52 @@ impl Indexer {
         Ok(result)
     }
 
-    /// Resolves imports for the full file set and swaps in the new graph.
-    fn install_locked(&self, mut graph: Graph) {
+    /// Resolves imports for the full file set and swaps in the new graph, if
+    /// its files or their links differ from the current one.
+    fn install_locked(&self, mut graph: Graph, files_changed: bool) {
         let files = graph.files();
-        let resolve = || resolver::resolve_all(&self.root, &files, &mut lock(&self.facts));
-        let resolved = match &self.pool {
+        let resolve = || {
+            util::recording_reads(|| {
+                resolver::resolve_all(&self.root, &files, &mut lock(&self.facts))
+            })
+        };
+        let (resolved, reads) = match &self.pool {
             Some(pool) => pool.install(resolve),
             None => resolve(),
         };
         drop(files);
-        graph.set_resolved(resolved);
-        self.store.replace(graph);
+        lock(&self.inputs).reads = Some(reads);
+        if graph.set_resolved(resolved) || files_changed {
+            self.store.replace(graph);
+        }
+    }
+
+    /// Whether the imports have to be resolved again although no indexed file
+    /// changed: not yet in this process, or a settings file that resolution
+    /// reads, such as go.mod or tsconfig.json, is not what it was. `listed`
+    /// holds those found by listing the whole project.
+    fn links_outdated(&self, listed: Option<&[(String, Option<Stamp>)]>) -> bool {
+        let inputs = lock(&self.inputs);
+        let Some(reads) = &inputs.reads else {
+            return true;
+        };
+        listed.is_some_and(|listed| inputs.listed != listed)
+            || reads
+                .iter()
+                .any(|(path, stamp)| Stamp::differs(*stamp, path))
     }
 
     /// Re-indexes specific files, typically from file watcher events. Missing
     /// files are removed from the index.
     pub fn update_files<P: AsRef<Path>>(&self, paths: &[P]) -> Result<()> {
-        let _guard = lock(&self.store.index_lock);
-        self.ensure_open()?;
-        let rels: Vec<String> = paths
-            .iter()
-            .filter_map(|p| self.resolve_path(&p.as_ref().to_string_lossy()).ok())
-            .filter(|rel| rel != ".")
-            .collect();
-        let skip = excluded(&self.root, self.git_repo, &rels);
-        let mut graph = self.store.current().graph.clone();
-        let mut changed = false;
-        let mut errors = Vec::new();
-        for rel in &rels {
-            let old = graph.get(rel);
-            let remove = if skip.contains(rel) {
-                true
-            } else {
-                match self.process_file(rel, old.as_deref(), None) {
-                    Outcome::Added(file) | Outcome::Updated(file) | Outcome::Touched(file) => {
-                        graph.upsert(*file);
-                        changed = true;
-                        false
-                    }
-                    Outcome::Missing | Outcome::Skipped => true,
-                    Outcome::Unchanged => false,
-                    Outcome::Failed(error) => {
-                        errors.push(format!("{rel}: {error}"));
-                        false
-                    }
-                }
-            };
-            if remove && old.is_some() {
-                graph.remove(rel);
-                changed = true;
-            }
-        }
-        if changed {
-            self.install_locked(graph);
-        }
-        if !errors.is_empty() {
-            bail!("{}", errors.join("\n"));
-        }
-        Ok(())
+        self.apply_changes(&[], &[], paths)
     }
 
-    /// Drops the indexed files below `paths` that are no longer there. A
+    /// Drops the indexed files at or below `paths` that are no longer there. A
     /// directory that was renamed away leaves them behind when something else
     /// has taken its name, as after `mv pkg old; mkdir pkg`.
     pub fn prune<P: AsRef<Path>>(&self, paths: &[P]) -> Result<()> {
-        let _guard = lock(&self.store.index_lock);
-        self.ensure_open()?;
-        let snapshot = self.store.snapshot();
-        let dirs = Mutex::new(HashMap::new());
-        let mut gone = Vec::new();
-        for path in paths {
-            let Ok(rel) = self.resolve_path(&path.as_ref().to_string_lossy()) else {
-                continue;
-            };
-            let prefix = match rel.as_str() {
-                "." => String::new(),
-                rel => format!("{rel}/"),
-            };
-            // The files are in path order, so those below `rel` are together.
-            let start = snapshot.files.partition_point(|file| file.path < prefix);
-            let below = snapshot.files[start..]
-                .iter()
-                .take_while(|file| file.path.starts_with(&prefix));
-            gone.extend(below.filter(|file| {
-                linked_parent(&self.root, &file.path, Some(&dirs))
-                    || !fs::symlink_metadata(self.root.join(&file.path)).is_ok_and(|m| m.is_file())
-            }));
-        }
-        if !gone.is_empty() {
-            let mut graph = self.store.current().graph.clone();
-            for file in gone {
-                graph.remove(&file.path);
-            }
-            self.install_locked(graph);
-        }
-        Ok(())
+        self.apply_changes(paths, &[], &[])
     }
 
     /// Removes a file, or every file below a directory, from the index.
@@ -292,24 +270,88 @@ impl Indexer {
 
     /// Removes files or directory trees from the index.
     pub fn remove_files<P: AsRef<Path>>(&self, paths: &[P]) -> Result<()> {
+        self.apply_changes(&[], paths, &[])
+    }
+
+    /// Applies one batch of changes: [`Indexer::prune`], then
+    /// [`Indexer::remove_files`], then [`Indexer::update_files`]. Imports are
+    /// resolved once, and no query sees a state in between, such as a renamed
+    /// file that is under neither name.
+    pub(crate) fn apply_changes<P: AsRef<Path>>(
+        &self,
+        replaced: &[P],
+        removed: &[P],
+        changed: &[P],
+    ) -> Result<()> {
         let _guard = lock(&self.store.index_lock);
         self.ensure_open()?;
+        let relative = |paths: &[P]| -> Vec<String> {
+            paths
+                .iter()
+                .filter_map(|p| self.resolve_path(&p.as_ref().to_string_lossy()).ok())
+                .collect()
+        };
+        let snapshot = self.store.snapshot();
         let mut graph = self.store.current().graph.clone();
-        let mut changed = false;
-        for path in paths {
-            let Ok(rel) = self.resolve_path(&path.as_ref().to_string_lossy()) else {
-                continue;
-            };
-            let prefix = if rel == "." { "" } else { rel.as_str() };
-            for file in graph.files() {
-                if in_scope(&file.path, prefix) {
+        let mut dirty = false;
+
+        let dirs = Mutex::new(HashMap::new());
+        let gone = |file: &str| {
+            linked_parent(&self.root, file, Some(&dirs))
+                || !fs::symlink_metadata(self.root.join(file)).is_ok_and(|m| m.is_file())
+        };
+        for rel in relative(replaced) {
+            for file in at_or_below(&snapshot.files, &rel) {
+                if gone(&file.path) {
                     graph.remove(&file.path);
-                    changed = true;
+                    dirty = true;
                 }
             }
         }
-        if changed {
-            self.install_locked(graph);
+        for rel in relative(removed) {
+            for file in at_or_below(&snapshot.files, &rel) {
+                graph.remove(&file.path);
+                dirty = true;
+            }
+        }
+
+        let mut rels = relative(changed);
+        rels.retain(|rel| rel != ".");
+        let skip = excluded(&self.root, &rels);
+        let mut errors = Vec::new();
+        for rel in &rels {
+            let old = graph.get(rel);
+            let remove = if skip.contains(rel) {
+                true
+            } else {
+                match self.process_file(rel, old.as_deref(), None, true) {
+                    Outcome::Added(file)
+                    | Outcome::Updated(file)
+                    | Outcome::Touched(file)
+                    | Outcome::Rechecked(file) => {
+                        graph.upsert(*file);
+                        dirty = true;
+                        false
+                    }
+                    Outcome::Missing | Outcome::Skipped => true,
+                    Outcome::Unchanged => false,
+                    // Left out, as a full scan would leave it.
+                    Outcome::Failed(error) => {
+                        errors.push(format!("{rel}: {error}"));
+                        true
+                    }
+                }
+            };
+            if remove && old.is_some() {
+                graph.remove(rel);
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.install_locked(graph, true);
+        }
+        if !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
         }
         Ok(())
     }
@@ -347,6 +389,8 @@ impl Indexer {
         rel: &str,
         previous: Option<&FileSnapshot>,
         dirs: Option<&Mutex<HashMap<String, bool>>>,
+        // Read even when the size and times have not changed.
+        force: bool,
     ) -> Outcome {
         let language = detect_language(rel);
         if language.is_empty() {
@@ -365,7 +409,7 @@ impl Indexer {
         }
 
         let mut attempt = 0;
-        let (bytes, size, mod_time) = loop {
+        let (bytes, stamp, recheck) = loop {
             let before = match fs::symlink_metadata(&abs) {
                 Ok(meta) => meta,
                 Err(e) => return missing_or_failed(e),
@@ -374,14 +418,15 @@ impl Indexer {
                 return Outcome::Skipped;
             }
             let modified = before.modified().unwrap_or(UNIX_EPOCH);
-            let (size, mod_time) = (before.len() as i64, unix_nanos(modified));
-            if current.is_some_and(|p| p.size == size && p.mod_time == mod_time)
-                && SystemTime::now()
-                    .duration_since(modified)
-                    .is_ok_and(|age| age > RACY_WINDOW)
-            {
+            let stamp = (
+                before.len() as i64,
+                unix_nanos(modified),
+                util::change_time(&before),
+            );
+            if !force && current.is_some_and(|p| !p.recheck && stamp_of(p) == stamp) {
                 return Outcome::Unchanged;
             }
+            let recheck = util::just_written(modified);
             // The file may have been replaced since it was looked at.
             let bytes = match util::read_regular(&abs, MAX_FILE_SIZE) {
                 Ok(bytes) => bytes,
@@ -393,18 +438,20 @@ impl Indexer {
                 return Outcome::Skipped;
             }
             if after.is_ok_and(|a| {
-                a.len() as i64 == size && a.modified().is_ok_and(|m| unix_nanos(m) == mod_time)
+                let modified = a.modified().map_or(0, unix_nanos);
+                (a.len() as i64, modified, util::change_time(&a)) == stamp
             }) {
-                break (bytes, size, mod_time);
+                break (bytes, stamp, recheck);
             }
             if attempt >= 2 {
                 // The file keeps changing (an editor or generator is writing
                 // it). Index what was read and force a re-read next scan.
-                let size = bytes.len() as i64;
-                break (bytes, size, 0);
+                let stamp = (bytes.len() as i64, 0, 0);
+                break (bytes, stamp, true);
             }
             attempt += 1;
         };
+        let (size, mod_time, change_time) = stamp;
 
         if is_binary(&bytes) || looks_minified(&bytes) {
             return Outcome::Skipped;
@@ -414,12 +461,18 @@ impl Indexer {
             .map(|b| format!("{b:02x}"))
             .collect();
         if let Some(previous) = current.filter(|p| p.hash == hash) {
-            if previous.size == size && previous.mod_time == mod_time {
+            let same = stamp_of(previous) == stamp;
+            if same && previous.recheck == recheck {
                 return Outcome::Unchanged;
             }
             let mut updated = previous.clone();
             (updated.size, updated.mod_time) = (size, mod_time);
-            return Outcome::Touched(Box::new(updated));
+            (updated.change_time, updated.recheck) = (change_time, recheck);
+            return if same {
+                Outcome::Rechecked(Box::new(updated))
+            } else {
+                Outcome::Touched(Box::new(updated))
+            };
         }
 
         let mut file = FileSnapshot {
@@ -429,6 +482,8 @@ impl Indexer {
             hash,
             size,
             mod_time,
+            change_time,
+            recheck,
             parser_version: PARSER_VERSION,
             ..FileSnapshot::default()
         };
@@ -464,6 +519,33 @@ impl Indexer {
     }
 }
 
+/// What tells whether a file has to be read again.
+fn stamp_of(file: &FileSnapshot) -> (i64, i64, i64) {
+    (file.size, file.mod_time, file.change_time)
+}
+
+/// The indexed file `rel` and those below it ("." is everything). `files` is in
+/// path order, so those below a directory are together.
+fn at_or_below<'a>(
+    files: &'a [Arc<FileSnapshot>],
+    rel: &str,
+) -> impl Iterator<Item = &'a Arc<FileSnapshot>> {
+    let (exact, prefix) = match rel {
+        "." => (None, String::new()),
+        rel => (
+            files
+                .binary_search_by(|file| file.path.as_str().cmp(rel))
+                .ok(),
+            format!("{rel}/"),
+        ),
+    };
+    let start = files.partition_point(|file| file.path < prefix);
+    let below = files[start..]
+        .iter()
+        .take_while(move |file| file.path.starts_with(&prefix));
+    exact.map(|at| &files[at]).into_iter().chain(below)
+}
+
 fn missing_or_failed(error: io::Error) -> Outcome {
     if error.kind() == io::ErrorKind::NotFound {
         Outcome::Missing
@@ -484,13 +566,6 @@ fn io_reason(error: &io::Error) -> String {
         .next()
         .map(|first| first.to_lowercase().chain(chars).collect())
         .unwrap_or_default()
-}
-
-fn unix_nanos(time: SystemTime) -> i64 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => after.as_nanos() as i64,
-        Err(before) => -(before.duration().as_nanos() as i64),
-    }
 }
 
 /// The content as text, with one replacement character per invalid byte.

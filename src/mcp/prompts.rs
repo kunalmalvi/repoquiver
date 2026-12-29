@@ -37,7 +37,7 @@ const PROMPTS: [Prompt; 3] = [
     },
     Prompt {
         name: "post-edit-sync",
-        description: "Run post-edit incremental synchronization, heuristic regression checks, import-cycle checks, and session memory recording.",
+        description: "Run post-edit incremental synchronization, heuristic checks of the touched files, import-cycle checks, and session memory recording.",
         arguments: &[
             optional("files", "Optional comma-separated modified file paths"),
             optional("summary", "Short summary of the completed change"),
@@ -94,7 +94,7 @@ pub(super) fn render<'a>(
     let argument = |name: &str| argument(name).trim();
     match name {
         "autonomous-start" => Some((
-            "RepoQuiver autonomous repository orientation workflow",
+            "RepoQuiver repository orientation workflow",
             start(argument("task")),
         )),
         "safe-change-workflow" => Some((
@@ -110,7 +110,7 @@ pub(super) fn render<'a>(
 }
 
 fn start(task: &str) -> String {
-    let mut body = String::from("Start this coding session using RepoQuiver codebase intelligence:\n1. Call `get_harness_brief()` (or read `repoquiver://brief`) to load the repository architecture map, git status, storage health, and recent session memory.\n");
+    let mut body = String::from("Start this coding session using RepoQuiver codebase intelligence:\n1. Call `get_harness_brief()` (or read `repoquiver://brief`) to load the repository architecture map, git status, storage health, and recent session notes.\n");
     if task.is_empty() {
         body.push_str("2. Call `get_task_context(task=...)` once the task goal is clear instead of scanning directories manually.\n");
     } else {

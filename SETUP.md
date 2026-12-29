@@ -62,7 +62,7 @@ Use absolute paths. If `repoquiver` is not on the `PATH` your AI tool sees, give
 
 Or `claude mcp add repoquiver -- repoquiver --project /absolute/path/to/repo`.
 
-Optionally, re-index and record memory after each edit, in `.claude/settings.json`:
+Optionally, check each edit as it is made, in `.claude/settings.json`. The hook re-indexes the edited file and, only when there is something to act on, tells the agent: definitions removed while still in use, changed signatures and their callers, risky lines, and tests to run.
 
 ```json
 {
@@ -73,7 +73,7 @@ Optionally, re-index and record memory after each edit, in `.claude/settings.jso
         "hooks": [
           {
             "type": "command",
-            "command": "repoquiver sync --project \"/absolute/path/to/repo\" --summary \"PostToolUse auto-sync\" >/dev/null 2>&1 || true"
+            "command": "repoquiver sync --hook --project \"/absolute/path/to/repo\" --summary \"PostToolUse auto-sync\" 2>/dev/null || true"
           }
         ]
       }

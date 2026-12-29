@@ -411,7 +411,7 @@ fn summaries_state_only_what_the_evidence_supports() {
     let out = summarize("internal/auth/login.go", "package auth\nfunc Login() {}\n");
     assert_eq!(
         out,
-        "File: internal/auth/login.go\nLanguage: Go | Lines: 3 | Complexity: simple\n\nPurpose: Authentication/authorization module (suggested by its path)\n\nFeatures:\n  - 1 function(s)\n\nDetected concepts: authentication\n"
+        "File: internal/auth/login.go\nLanguage: Go | Lines: 3\nStructure: simple (from size, imports, exports and topics, not code complexity)\n\nPurpose: Authentication/authorization module (suggested by its path)\n\nFeatures:\n  - 1 function(s)\n\nDetected concepts: authentication\n"
     );
 }
 

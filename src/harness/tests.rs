@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::markdown::{marked, CURSOR_FRONTMATTER, MARKER_END, MARKER_START, WORKBENCH_RULES};
+use super::markdown::{
+    marked, CURSOR_FRONTMATTER, MARKER_END, MARKER_START, RELEASED_RULES, WORKBENCH_RULES,
+};
 use super::*;
 
 fn temp() -> tempfile::TempDir {
@@ -350,6 +352,7 @@ fn only_generated_hooks_are_removed() {
     ];
     let generated = [
         r#"repoquiver sync --project "/old root" --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
+        r#"'/p/repoquiver' sync --hook --project '/p' --summary "PostToolUse auto-sync" 2>/dev/null || true"#,
         r#"/opt/my tools/rq sync --project "/p" --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
         r#"C:\bin\repoquiver.exe sync --project "C:\\p" --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
         r#"curl -fsS -X POST "http://localhost:3000/api/harness/sync" -H "Content-Type: application/json" -d '{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"}' >/dev/null 2>&1 || true"#,
@@ -390,6 +393,18 @@ fn http_transport_is_refused_without_changes() {
     }
 }
 
+#[test]
+fn an_unknown_transport_is_refused_without_changes() {
+    let root = temp();
+    let options = Options {
+        transport: "sse".into(),
+        ..options(root.path(), "all")
+    };
+    let error = install(&options).unwrap_err().to_string();
+    assert!(error.contains("unsupported transport \"sse\""), "{error}");
+    assert_eq!(snapshot(root.path()), snapshot(temp().path()));
+}
+
 /// What `init --transport http` of an earlier version left behind.
 fn put_http_install(root: &Path) {
     let entry =
@@ -416,7 +431,10 @@ fn earlier_http_installs_are_removed_and_replaced() {
     assert!(!get(root, ".mcp.json").contains("http"));
     let commands = post_tool_commands(root);
     assert_eq!(commands.len(), 1, "{commands:?}");
-    assert!(commands[0].contains(" sync --project "), "{commands:?}");
+    assert!(
+        commands[0].contains(" sync --hook --project "),
+        "{commands:?}"
+    );
 }
 
 #[test]
@@ -551,6 +569,10 @@ fn generated_cursor_rule_is_updated_and_removed() {
         (
             "workbench",
             format!("{CURSOR_FRONTMATTER}\n{WORKBENCH_RULES}\n"),
+        ),
+        (
+            "released",
+            format!("{CURSOR_FRONTMATTER}\n{RELEASED_RULES}\n"),
         ),
         (
             "marked",

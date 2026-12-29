@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
+use crate::estimate::prefix_within;
 use crate::indexer::{
-    enclosing_symbol, estimate_tokens, Indexer, LineMatch, SearchOptions, SearchResult,
-    WeightedTerm,
+    enclosing_symbol, estimate_tokens, Indexer, SearchOptions, SearchResult, WeightedTerm,
 };
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::is_test_path;
@@ -34,6 +34,33 @@ const MAX_OUTLINE_SYMBOLS: usize = 60;
 const MIN_EXCERPT: usize = 150;
 /// The longest symbol an excerpt window grows to cover.
 const MAX_SYMBOL_SNAP: usize = 80;
+/// The budget is shared among the best files: one for about this many tokens,
+/// and no fewer than [`MIN_SHARED_FILES`].
+const FILE_SHARE: usize = 500;
+const MIN_SHARED_FILES: usize = 3;
+/// The best files that may grow into what the shares left unused.
+const TOPPED_UP_FILES: usize = 3;
+/// No share is smaller than this, and the files after those sharing the budget
+/// get this much while any is left.
+const MIN_SHARE: usize = 250;
+/// What a dependency or dependent of a leading hit counts for, as a share of
+/// that hit's score: enough to be listed, not enough to push out the files
+/// that match the task.
+const NEIGHBOR_WEIGHT: f64 = 0.2;
+/// The matching lines of a file that excerpt windows are built around.
+const MAX_EXCERPT_SEEDS: usize = 64;
+/// The words of a task that excerpts are chosen by, the rarest ones. The bits
+/// of a [`Matches`] mask.
+const MAX_EXCERPT_TERMS: usize = 48;
+/// With fewer tokens left than this, no further window is looked for.
+const MIN_WINDOW: usize = 24;
+/// How excerpt windows are chosen. A line that defines a symbol counts for
+/// more; so does a window whose matches are close together; a word already
+/// shown counts for less.
+const DEFINITION_WEIGHT: f64 = 2.0;
+const DENSITY_WEIGHT: f64 = 10.0;
+const DENSITY_SMOOTHING: f64 = 20.0;
+const SHOWN_WEIGHT: f64 = 0.3;
 
 /// The task to assemble context for.
 #[derive(Clone, Debug, Default)]
@@ -103,12 +130,14 @@ struct Candidate {
     score: f64,
     reason: String,
     hit: Option<SearchResult>,
+    /// Whether this is the file the request is centered on.
+    anchor: bool,
 }
 
-/// Ranks files for the task and packs them into the budget: full content for
-/// the best matches while it fits, excerpts around the matching lines (snapped
-/// to symbol boundaries) for larger files, and outlines of signatures after
-/// that. Fails for a scope or anchor outside the project, or an anchor that is
+/// Ranks files for the task and packs them into the budget, which the best ones
+/// share: full content where a file fits its share, otherwise excerpts around
+/// the lines matching the rarest words of the task (snapped to symbol
+/// boundaries), or outlines of signatures. Fails for a scope or anchor outside the project, or an anchor that is
 /// not indexed.
 pub fn build(index: &Indexer, request: &Request) -> Result<TaskContext> {
     let budget = match request.budget {
@@ -134,17 +163,57 @@ pub fn build(index: &Indexer, request: &Request) -> Result<TaskContext> {
     let mut remaining = budget.saturating_sub(reserved);
     // One large file's excerpts may not crowd out every other file.
     let excerpt_cap = (budget * 2 / 5).max(MIN_EXCERPT * 2);
-    for item in &candidates {
+    let sharing = candidates
+        .len()
+        .min(max_files)
+        .min((budget / FILE_SHARE).max(MIN_SHARED_FILES));
+    // A file's share falls off with its place in the ranking.
+    let weight = |at: usize| 1.0 / (at + 1) as f64;
+    let total_weight: f64 = (0..sharing).map(weight).sum();
+    // What is left for the code once the sharing files have their headings.
+    let headings: usize = candidates[..sharing].iter().map(entry_overhead).sum();
+    let to_share = remaining.saturating_sub(headings) as f64;
+    // The candidate behind each entry.
+    let mut packed = Vec::new();
+    for (at, item) in candidates.iter().enumerate() {
         let overhead = entry_overhead(item);
+        let available = remaining.saturating_sub(overhead);
+        // Fixed shares, so that what one file leaves unused does not end up
+        // with the worst of them.
+        let share = if at < sharing {
+            let share = (to_share * weight(at) / total_weight) as usize;
+            share.clamp(MIN_SHARE, excerpt_cap.max(MIN_SHARE))
+        } else {
+            MIN_SHARE
+        };
+        // The anchor is what the task is about: whole whenever it fits.
+        let whole = if item.anchor { available } else { share };
+        let cap = if item.anchor { excerpt_cap } else { share };
         let entry = (context.entries.len() < max_files)
-            .then(|| pack(item, remaining.saturating_sub(overhead), excerpt_cap))
+            .then(|| pack(item, available, whole, cap))
             .flatten();
         match entry {
             Some(entry) => {
                 remaining = remaining.saturating_sub(entry.tokens + overhead);
                 context.entries.push(entry);
+                packed.push(item);
             }
             None => context.omitted.push(item.file.path.clone()),
+        }
+    }
+    // What the shares left over goes to the best files that are not yet whole.
+    for (entry, item) in context.entries.iter_mut().zip(packed).take(TOPPED_UP_FILES) {
+        // Repacking is not free, and a few tokens would change little.
+        if entry.mode == Mode::Full || remaining < MIN_EXCERPT {
+            continue;
+        }
+        let room = entry.tokens + remaining;
+        let cap = excerpt_cap.max(entry.tokens);
+        if let Some(larger) = pack(item, room, room, cap) {
+            if larger.tokens > entry.tokens && larger.mode != Mode::Outline {
+                remaining = room - larger.tokens;
+                *entry = larger;
+            }
         }
     }
 
@@ -256,6 +325,7 @@ impl Candidates<'_> {
             score,
             reason: reason.to_string(),
             hit: hit.cloned(),
+            anchor: false,
         });
     }
 }
@@ -277,7 +347,7 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
             scope: request.scope.clone(),
             limit,
             extra_terms: request.extra_terms.clone(),
-            max_lines: 6,
+            rank_only: true,
             ..SearchOptions::default()
         })
     };
@@ -314,7 +384,14 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
                 "dependency of"
             };
             let reason = format!("{relation} {}", hit.file_path);
-            candidates.add(&related.file_path, hit.score * 0.35, &reason, None, false);
+            // The hits are in score order, so the first neighbor score is the
+            // highest; matched files and repeat neighbors gain nothing more.
+            let score = if candidates.by_path.contains_key(&related.file_path) {
+                0.0
+            } else {
+                hit.score * NEIGHBOR_WEIGHT
+            };
+            candidates.add(&related.file_path, score, &reason, None, false);
         }
     }
 
@@ -324,6 +401,9 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
             bail!("anchor file is not indexed: {}", request.anchor);
         }
         candidates.add(&anchor, top * 3.0 + 10.0, "anchor file", None, true);
+        if let Some(&at) = candidates.by_path.get(&anchor) {
+            candidates.found[at].anchor = true;
+        }
         for related in index.get_related(&anchor, 1, "both") {
             let reason = if related.kind == "dependent" {
                 "imports the anchor file"
@@ -344,8 +424,14 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
     Ok(found)
 }
 
-/// Fits one file's body into the available tokens.
-fn pack(item: &Candidate, available: usize, excerpt_cap: usize) -> Option<Entry> {
+/// Fits one file's body into `available` tokens: whole if that takes at most
+/// `whole_up_to`, else excerpts of at most `excerpt_up_to`, else an outline.
+fn pack(
+    item: &Candidate,
+    available: usize,
+    whole_up_to: usize,
+    excerpt_up_to: usize,
+) -> Option<Entry> {
     if available == 0 {
         return None;
     }
@@ -359,14 +445,15 @@ fn pack(item: &Candidate, available: usize, excerpt_cap: usize) -> Option<Entry>
         depends_on: Vec::new(),
     };
     let content = item.file.content.trim_end_matches('\n');
-    let tokens = estimate_tokens(content);
-    if tokens <= available {
+    // Stops reading as soon as the file is too large.
+    let whole = available.min(whole_up_to);
+    if prefix_within(content, whole) == content.len() {
+        let tokens = estimate_tokens(content);
         return Some(entry(Mode::Full, content.to_string(), tokens));
     }
-    let excerpt_budget = available.min(excerpt_cap);
-    let matches = item.hit.as_ref().map_or(&[][..], |hit| &hit.lines);
-    if excerpt_budget >= MIN_EXCERPT && !matches.is_empty() {
-        let excerpt = build_excerpt(&item.file, content, matches, excerpt_budget);
+    let excerpt_budget = available.min(excerpt_up_to);
+    if let Some(hit) = item.hit.as_ref().filter(|_| excerpt_budget >= MIN_EXCERPT) {
+        let excerpt = build_excerpt(&item.file, content, hit, excerpt_budget);
         if !excerpt.is_empty() {
             let tokens = estimate_tokens(&excerpt);
             return Some(entry(Mode::Excerpt, excerpt, tokens));
@@ -377,14 +464,17 @@ fn pack(item: &Candidate, available: usize, excerpt_cap: usize) -> Option<Entry>
     (!outline.is_empty() && tokens <= available).then(|| entry(Mode::Outline, outline, tokens))
 }
 
-/// Lines `start..=end` (0-based) of an excerpt.
+/// Lines `start..=end` (0-based) that could go into an excerpt: a short symbol,
+/// or the lines around a match.
 struct Window {
     start: usize,
     end: usize,
-    /// The best matching line inside the window.
+    /// The matching line it was built around.
     matched: usize,
-    /// The position of that line among the matches.
-    rank: usize,
+    /// The query terms in it, by bit.
+    terms: u64,
+    /// The weight of its matching lines, for its size.
+    density: f64,
     label: String,
 }
 
@@ -403,81 +493,186 @@ impl Window {
     }
 }
 
-/// The window around a match: its whole symbol when that is short enough.
-fn window(
-    file: &FileSnapshot,
-    line_count: usize,
-    matched: &LineMatch,
-    rank: usize,
-) -> Option<Window> {
-    let at = matched
-        .line
-        .checked_sub(1)
-        .filter(|&line| line < line_count)?;
-    let mut start = at.saturating_sub(EXCERPT_RADIUS);
-    let mut end = at + EXCERPT_RADIUS;
-    let mut label = String::new();
-    if let Some(symbol) = enclosing_symbol(file, matched.line) {
-        let first = symbol.location.line.saturating_sub(1);
-        let last = symbol.location.end_line.saturating_sub(1).max(first);
-        if last - first < MAX_SYMBOL_SNAP {
-            // Include the two lines above, usually its documentation.
-            start = first.saturating_sub(2);
-            end = last;
-        }
-        label = format!("{} {}", symbol.kind, symbol.qualified_name());
-    }
-    Some(Window {
-        start,
-        end: end.min(line_count - 1),
-        matched: at,
-        rank,
-        label,
-    })
+/// The query terms of a file and where they are.
+struct Matches {
+    /// The weight of each term.
+    weights: Vec<f64>,
+    /// The terms on each line, by bit.
+    lines: Vec<u64>,
+    /// The 1-based lines that define a symbol.
+    definitions: HashSet<usize>,
 }
 
-/// Windows around the matching lines, merged where they overlap and filled in
-/// match order (best first), narrowing to the lines around the match when a
-/// whole window does not fit. A short file header is added only if room
-/// remains, so an excerpt never consists of the header alone.
-fn build_excerpt(
-    file: &FileSnapshot,
-    content: &str,
-    matches: &[LineMatch],
-    budget: usize,
-) -> String {
-    let lines: Vec<&str> = content.split('\n').collect();
-    let mut windows: Vec<Window> = matches
-        .iter()
-        .enumerate()
-        .filter_map(|(rank, matched)| window(file, lines.len(), matched, rank))
-        .collect();
-    windows.sort_by_key(|w| w.start);
-    let mut merged: Vec<Window> = Vec::with_capacity(windows.len());
-    for current in windows {
-        match merged.last_mut() {
-            Some(last) if current.start <= last.end + 1 => {
-                last.end = last.end.max(current.end);
-                if current.rank < last.rank {
-                    (last.rank, last.matched) = (current.rank, current.matched);
-                }
-                if last.label.is_empty() {
-                    last.label = current.label;
-                }
-            }
-            _ => merged.push(current),
+impl Matches {
+    fn new(file: &FileSnapshot, content: &str, hit: &SearchResult) -> Matches {
+        let mut terms: Vec<(&str, f64)> = hit
+            .terms
+            .iter()
+            .map(String::as_str)
+            .zip(hit.weights.iter().copied())
+            .collect();
+        // A long query keeps the words that say the most.
+        terms.sort_by(|a, b| b.1.total_cmp(&a.1));
+        terms.truncate(MAX_EXCERPT_TERMS);
+        // Lower-casing ASCII alone is much faster, and enough for ASCII terms.
+        let lower = if terms.iter().all(|term| term.0.is_ascii()) {
+            content.to_ascii_lowercase()
+        } else {
+            content.to_lowercase()
+        };
+        Matches {
+            lines: lines_with(&lower, &terms),
+            weights: terms.iter().map(|term| term.1).collect(),
+            definitions: file.symbols.iter().map(|s| s.location.line).collect(),
         }
     }
 
-    let mut order: Vec<usize> = (0..merged.len()).collect();
-    order.sort_by_key(|&index| merged[index].rank);
-    let mut blocks = vec![String::new(); merged.len()];
-    let mut used = 0;
-    for index in order {
-        let w = &merged[index];
-        let fits = |start: usize, end: usize| {
-            used + estimate_tokens(&w.render(&lines, start, end)) <= budget
+    /// The total weight of the terms in `mask`.
+    fn weight(&self, mut mask: u64) -> f64 {
+        let mut sum = 0.0;
+        while mask != 0 {
+            sum += self.weights[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+        }
+        sum
+    }
+
+    fn line_weight(&self, at: usize) -> f64 {
+        if self.lines[at] == 0 {
+            return 0.0;
+        }
+        let weight = self.weight(self.lines[at]);
+        if self.definitions.contains(&(at + 1)) {
+            weight * DEFINITION_WEIGHT
+        } else {
+            weight
+        }
+    }
+
+    /// The windows around the weightiest matching lines.
+    fn windows(&self, file: &FileSnapshot) -> Vec<Window> {
+        let last_line = self.lines.len() - 1;
+        let weights: Vec<f64> = (0..=last_line).map(|at| self.line_weight(at)).collect();
+        let mut seeds: Vec<usize> = (0..=last_line).filter(|&at| self.lines[at] != 0).collect();
+        seeds.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+        seeds.truncate(MAX_EXCERPT_SEEDS);
+
+        let mut seen = HashSet::new();
+        let mut windows = Vec::new();
+        for at in seeds {
+            let mut start = at.saturating_sub(EXCERPT_RADIUS);
+            let mut end = (at + EXCERPT_RADIUS).min(last_line);
+            let mut label = String::new();
+            if let Some(symbol) = enclosing_symbol(file, at + 1) {
+                let first = symbol.location.line.saturating_sub(1).min(last_line);
+                let last = symbol.location.end_line.saturating_sub(1);
+                let last = last.clamp(first, last_line);
+                if last - first < MAX_SYMBOL_SNAP {
+                    // Include the two lines above, usually its documentation.
+                    (start, end) = (first.saturating_sub(2), last);
+                }
+                label = format!("{} {}", symbol.kind, symbol.qualified_name());
+            }
+            if !seen.insert((start, end)) {
+                continue;
+            }
+            let terms = self.lines[start..=end].iter().fold(0, |all, &l| all | l);
+            let total: f64 = weights[start..=end].iter().sum();
+            windows.push(Window {
+                start,
+                end,
+                matched: at,
+                terms,
+                density: total / ((end - start + 1) as f64 + DENSITY_SMOOTHING),
+                label,
+            });
+        }
+        windows
+    }
+}
+
+/// Which of the terms, by bit, each line of `lower` has. One pass over the text
+/// for all of them: excerpts are cut from many large files for one task.
+fn lines_with(lower: &str, terms: &[(&str, f64)]) -> Vec<u64> {
+    // The terms with each first and each second byte; terms have at least two.
+    let mut first = [0u64; 256];
+    let mut second = [0u64; 256];
+    for (bit, (term, _)) in terms.iter().enumerate() {
+        if let &[a, b, ..] = term.as_bytes() {
+            first[usize::from(a)] |= 1 << bit;
+            second[usize::from(b)] |= 1 << bit;
+        }
+    }
+    let bytes = lower.as_bytes();
+    let mut lines = vec![0];
+    let mut line = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            lines.push(0);
+            line += 1;
+            continue;
+        }
+        let Some(&next) = bytes.get(at + 1) else {
+            break;
         };
+        let mut unseen = first[usize::from(byte)] & second[usize::from(next)] & !lines[line];
+        while unseen != 0 {
+            let bit = unseen.trailing_zeros() as usize;
+            if bytes[at..].starts_with(terms[bit].0.as_bytes()) {
+                lines[line] |= 1 << bit;
+            }
+            unseen &= unseen - 1;
+        }
+    }
+    lines
+}
+
+/// Windows around the lines matching the task, chosen for the rare words they
+/// add to those already shown and narrowed to the lines around the match when a
+/// whole window does not fit. They are shown in file order, merged where they
+/// overlap. A short file header is added only if room remains, so an excerpt
+/// never consists of the header alone.
+fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget: usize) -> String {
+    let lines: Vec<&str> = content.split('\n').collect();
+    let matches = Matches::new(file, content, hit);
+    let mut windows = matches.windows(file);
+
+    let mut chosen: Vec<(usize, usize, String)> = Vec::new();
+    // The lines in a chosen window, which cost nothing more.
+    let mut taken = vec![false; lines.len()];
+    let mut shown = 0;
+    let mut used = 0;
+    while !windows.is_empty() && used + MIN_WINDOW <= budget {
+        let value = |w: &Window| {
+            matches.weight(w.terms & !shown)
+                + SHOWN_WEIGHT * matches.weight(w.terms & shown)
+                + DENSITY_WEIGHT * w.density
+        };
+        let mut best = 0;
+        for at in 1..windows.len() {
+            if value(&windows[at]) > value(&windows[best]) {
+                best = at;
+            }
+        }
+        let w = windows.remove(best);
+        if taken[w.matched] {
+            continue;
+        }
+        // Overlapping and adjoining windows are shown as one, so only new
+        // lines are paid for, and a heading only for a window on its own.
+        let cost = |start: usize, end: usize| {
+            let joins =
+                (start.saturating_sub(1)..=(end + 1).min(lines.len() - 1)).any(|line| taken[line]);
+            if !joins {
+                return estimate_tokens(&w.render(&lines, start, end));
+            }
+            let fresh: String = (start..=end)
+                .filter(|&line| !taken[line])
+                .flat_map(|line| [lines[line], "\n"])
+                .collect();
+            estimate_tokens(&fresh)
+        };
+        let fits = |start: usize, end: usize| used + cost(start, end) <= budget;
         let (mut start, mut end) = (w.start, w.end);
         if !fits(start, end) {
             (start, end) = (w.matched, w.matched);
@@ -499,10 +694,36 @@ fn build_excerpt(
                 }
             }
         }
-        blocks[index] = w.render(&lines, start, end);
-        used += estimate_tokens(&blocks[index]);
+        used += cost(start, end);
+        taken[start..=end].fill(true);
+        shown |= matches.lines[start..=end].iter().fold(0, |all, &l| all | l);
+        chosen.push((start, end, w.label));
     }
-    let mut body = blocks.concat();
+
+    chosen.sort_by_key(|&(start, end, _)| (start, end));
+    let mut merged: Vec<Window> = Vec::with_capacity(chosen.len());
+    for (start, end, label) in chosen {
+        match merged.last_mut() {
+            Some(last) if start <= last.end + 1 => {
+                last.end = last.end.max(end);
+                if last.label.is_empty() {
+                    last.label = label;
+                }
+            }
+            _ => merged.push(Window {
+                start,
+                end,
+                matched: start,
+                terms: 0,
+                density: 0.0,
+                label,
+            }),
+        }
+    }
+    let mut body: String = merged
+        .iter()
+        .map(|w| w.render(&lines, w.start, w.end))
+        .collect();
 
     // The package and imports, if the first window is further down the file.
     if !body.is_empty() && merged.first().is_some_and(|w| w.start > 15) {

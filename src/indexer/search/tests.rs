@@ -377,7 +377,7 @@ fn a_query_of_thousands_of_words_matches_by_its_first_ones() {
     let files: Vec<&PreparedFile> = cache.files.iter().map(Arc::as_ref).collect();
     let query: String = (0..20_000).map(|i| format!("err{i} ")).collect();
     let kept = limit_query(&query);
-    let found = ranked(&files, &kept, &[], 10, 3);
+    let found = ranked(&files, &kept, &[], 10, 3, || None);
     assert_eq!(found.len(), 10);
     assert!(found[0].terms.len() <= MAX_DISTINCT_QUERY_WORDS);
     let (terms, tokens) = build_terms(&kept, &[]);
@@ -392,4 +392,114 @@ fn a_query_of_thousands_of_words_matches_by_its_first_ones() {
     assert_eq!(tokens.len(), MAX_DISTINCT_QUERY_WORDS);
     assert!(terms.len() <= MAX_QUERY_TERMS + MAX_DISTINCT_QUERY_WORDS);
     assert_eq!(terms.iter().filter(|t| t.primary).count(), tokens.len());
+}
+
+#[test]
+fn an_occurrence_inside_a_word_counts_for_less_than_a_word() {
+    let (_root, index) = project(&[
+        (
+            "a.go",
+            "package a\n\nfunc a() { catalog, dialog := 1, 2 }\n",
+        ),
+        ("b.go", "package a\n\nfunc b() { open(\"log\", 2) }\n"),
+        // A part of an identifier starts a word.
+        (
+            "c.go",
+            "package a\n\nfunc c() { flushLog, syncLog := 1, 2 }\n",
+        ),
+    ]);
+    let found = search(&index, "log");
+    assert_eq!(paths(&found), ["c.go", "b.go", "a.go"], "{found:?}");
+}
+
+/// Writes the files and commits them.
+fn commit(root: &std::path::Path, files: &[(&str, &str)], message: &str) {
+    for (rel, content) in files {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+    for args in [&["add", "-A"][..], &["commit", "-qm", message]] {
+        git(root, args);
+    }
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "git {args:?}: {done:?}");
+}
+
+#[test]
+fn a_task_ranks_files_that_similar_commits_changed() {
+    let root = tempfile::tempdir().unwrap();
+    git(root.path(), &["init", "-q"]);
+    let code = "package billing\n\n// Round currency amounts.\nfunc Apply() {}\n";
+    commit(
+        root.path(),
+        &[("billing/invoice.go", code), ("billing/ledger.go", code)],
+        "add billing",
+    );
+    let index = Indexer::new(root.path(), 2, Box::new(MemoryStorage::default()));
+    index.index("").unwrap();
+    let task = "the currency amounts round wrongly";
+    assert_eq!(search(&index, task)[0].file_path, "billing/invoice.go");
+
+    // A commit moves HEAD, so the history is read again.
+    let longer = format!("{code}\n// Totals are kept per account.\n");
+    commit(
+        root.path(),
+        &[("billing/ledger.go", &longer)],
+        "keep currency amounts exact when they round",
+    );
+    index.index("").unwrap();
+    let found = search(&index, task);
+    assert_eq!(found[0].file_path, "billing/ledger.go", "{found:?}");
+
+    // Two words name something rather than describe a task.
+    let found = search(&index, "currency round");
+    assert_eq!(found[0].file_path, "billing/invoice.go", "{found:?}");
+}
+
+#[test]
+fn history_raises_matching_files_only_and_skips_sweeping_commits() {
+    let commit = |files: &[&str]| {
+        (
+            "round totals".to_string(),
+            files.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        )
+    };
+    let sweep: Vec<String> = (0..40).map(|i| format!("swept{i}.go")).collect();
+    let history = History::new(vec![
+        commit(&["a.go", "unmatched.go"]),
+        ("round totals".to_string(), sweep),
+    ]);
+    let (mut a, mut swept) = (2.0, 4.0);
+    history.rerank(
+        "round the totals",
+        &mut [("a.go", &mut a), ("swept0.go", &mut swept)],
+    );
+    assert_eq!((a, swept), (4.0, 4.0));
+}
+
+#[test]
+fn regex_anchors_match_at_each_line() {
+    let (_root, index) = project(&[(
+        "a.go",
+        "package a\r\n\r\nimport \"os\"\r\n\r\nfunc f() {}\r\n",
+    )]);
+    for pattern in ["^import", "\"os\"$", "^func f\\(\\) \\{\\}$"] {
+        let options = SearchOptions {
+            query: pattern.to_string(),
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let found = index.search(&options);
+        assert_eq!(found.len(), 1, "{pattern}: {found:?}");
+    }
 }

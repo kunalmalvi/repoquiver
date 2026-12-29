@@ -11,6 +11,8 @@ use super::lines::{
     is_python_function, python_body_end, strip_strings_and_comment,
 };
 use super::re2;
+use crate::indexer::code_only;
+use crate::model::{FileSnapshot, Symbol};
 
 static LONG_PARAMETER_LIST: LazyLock<Regex> =
     LazyLock::new(|| re2(r"(?:func|function|def|fn)\s+(?:\([^)]*\)\s*)?\w+\s*\(([^)]{70,})\)"));
@@ -24,6 +26,17 @@ static TYPE_BLOCK_START: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DECISION: LazyLock<Regex> =
     LazyLock::new(|| re2(r"\b(if|else\s+if|elif|for|while|case|catch|except)\b|&&|\|\|"));
+
+/// Decisions that only some languages spell this way.
+static PYTHON_DECISION: LazyLock<Regex> = LazyLock::new(|| re2(r"\b(and|or)\b"));
+static RUBY_DECISION: LazyLock<Regex> =
+    LazyLock::new(|| re2(r"\b(elsif|unless|until|when|rescue|and|or)\b"));
+static PHP_DECISION: LazyLock<Regex> = LazyLock::new(|| re2(r"\b(elseif|foreach|and|or)\b"));
+static CSHARP_DECISION: LazyLock<Regex> = LazyLock::new(|| re2(r"\bforeach\b"));
+static SWIFT_DECISION: LazyLock<Regex> = LazyLock::new(|| re2(r"\bguard\b"));
+/// A Rust match arm, and the catch-all one, which decides nothing.
+static RUST_ARM: LazyLock<Regex> = LazyLock::new(|| re2(r"=>"));
+static RUST_CATCH_ALL: LazyLock<Regex> = LazyLock::new(|| re2(r"(^|[\s|,{(])_\s*=>"));
 
 /// One hint.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -47,7 +60,73 @@ pub struct FunctionComplexity {
     pub complexity: usize,
 }
 
-/// Estimates the cyclomatic complexity of each function in a file.
+/// The estimated cyclomatic complexity of each function and method the parser
+/// found, in line order: one, plus its branch keywords, `&&`, `||` and their
+/// equivalents in other languages. A nested function is counted by itself, not
+/// with the one around it. Ternaries are not counted.
+pub fn function_complexity(file: &FileSnapshot) -> Vec<FunctionComplexity> {
+    let mut functions: Vec<(usize, usize)> = functions_of(file)
+        .map(|s| (s.location.line, s.location.end_line.max(s.location.line)))
+        .collect();
+    // Outer before inner, and one entry for two names of the same function.
+    functions.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+    functions.dedup();
+
+    let code = code_only(file);
+    let mut results: Vec<FunctionComplexity> = functions
+        .iter()
+        .map(|&(start_line, end_line)| FunctionComplexity {
+            start_line,
+            end_line,
+            complexity: 1,
+        })
+        .collect();
+    // The functions around the current line, innermost last.
+    let mut open: Vec<usize> = Vec::new();
+    let mut next = 0;
+    for (number, line) in (1..).zip(code.split('\n')) {
+        while next < functions.len() && functions[next].0 <= number {
+            open.push(next);
+            next += 1;
+        }
+        while open.last().is_some_and(|&at| functions[at].1 < number) {
+            open.pop();
+        }
+        if let Some(&at) = open.last() {
+            results[at].complexity += decisions(&file.language, line);
+        }
+    }
+    results
+}
+
+/// The symbols of a file that have a body of statements.
+fn functions_of(file: &FileSnapshot) -> impl Iterator<Item = &Symbol> {
+    let code = !matches!(file.language.as_str(), "sql" | "proto" | "graphql");
+    file.symbols.iter().filter(move |s| {
+        code && matches!(
+            s.kind.as_str(),
+            "function" | "method" | "async_function" | "async_method"
+        )
+    })
+}
+
+/// The decision points on one line of code.
+fn decisions(language: &str, line: &str) -> usize {
+    let count = |pattern: &Regex| pattern.find_iter(line).count();
+    count(&DECISION)
+        + match language {
+            "py" => count(&PYTHON_DECISION),
+            "rb" => count(&RUBY_DECISION),
+            "php" => count(&PHP_DECISION),
+            "cs" => count(&CSHARP_DECISION),
+            "swift" => count(&SWIFT_DECISION),
+            "rs" => count(&RUST_ARM).saturating_sub(count(&RUST_CATCH_ALL)),
+            _ => 0,
+        }
+}
+
+/// [`function_complexity`] for text with no parsed symbols, which finds only
+/// functions that begin with a keyword such as `func`, `def` or `fn`.
 pub fn compute_cyclomatic_complexity(content: &str) -> Vec<FunctionComplexity> {
     let normalized = content.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
@@ -61,6 +140,18 @@ pub struct RefactoringDetector;
 impl RefactoringDetector {
     pub fn new() -> Self {
         Self
+    }
+
+    /// [`RefactoringDetector::analyze_file`] for a parsed file, whose symbols
+    /// say where its functions are.
+    pub fn analyze_snapshot(&self, file: &FileSnapshot) -> Vec<Refactoring> {
+        let mut results = self.analyze_file(&file.content);
+        if functions_of(file).next().is_some() {
+            results.retain(|r| r.title != HIGH_COMPLEXITY);
+            check_cyclomatic_complexity(function_complexity(file), &mut results);
+            results.sort_by_key(|r| (r.line, r.title));
+        }
+        results
     }
 
     /// Hints ordered by line, then title.
@@ -101,7 +192,7 @@ impl RefactoringDetector {
         check_dead_code(&lines, &mut results);
         check_deep_nesting(&lines, &mut results);
         check_god_object(&lines, &mut results);
-        check_cyclomatic_complexity(&lines, &mut results);
+        check_cyclomatic_complexity(complexity_of(&lines), &mut results);
         check_duplicate_code(&lines, &mut results);
         check_branch_density(&lines, &mut results);
 
@@ -322,8 +413,10 @@ fn complexity_of(lines: &[&str]) -> Vec<FunctionComplexity> {
     results
 }
 
-fn check_cyclomatic_complexity(lines: &[&str], results: &mut Vec<Refactoring>) {
-    for function in complexity_of(lines) {
+const HIGH_COMPLEXITY: &str = "High Cyclomatic Complexity";
+
+fn check_cyclomatic_complexity(functions: Vec<FunctionComplexity>, results: &mut Vec<Refactoring>) {
+    for function in functions {
         let complexity = function.complexity;
         if complexity > 15 {
             results.push(Refactoring {
@@ -333,7 +426,7 @@ fn check_cyclomatic_complexity(lines: &[&str], results: &mut Vec<Refactoring>) {
                 } else {
                     "suggestion"
                 },
-                title: "High Cyclomatic Complexity",
+                title: HIGH_COMPLEXITY,
                 description: format!(
                     "Function has cyclomatic complexity {complexity} (>15); consider decomposing branches"
                 ),

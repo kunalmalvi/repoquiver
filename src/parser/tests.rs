@@ -247,9 +247,11 @@ func Run() {}
     );
     assert_eq!(
         describe(&result),
-        "struct:Store type:Id interface:Reader method:Reader.Read constant:Max constant:Next \
-         variable:Default method:Store.Save function:helper function:Run"
+        "struct:Store type:Id interface:Reader method:Reader.Read constant:Max constant:min \
+         constant:Next variable:Default variable:hidden method:Store.Save function:helper \
+         function:Run"
     );
+    assert!(!symbol_named(&result, "hidden").exported);
     let store = symbol_named(&result, "Store");
     assert_eq!(store.signature, "type Store struct");
     assert_eq!(store.doc, "Store persists values.");
@@ -310,9 +312,9 @@ function outer() { const local = 1; const nested = () => local; }
     let result = clean("a.ts", source);
     assert_eq!(
         describe(&result),
-        "variable:fs class:A method:A.handle method:A.#secret method:A.run interface:I type:U \
-         type:E function:fn function:inner export:extra variable:text function:outer \
-         function:nested"
+        "variable:fs class:A method:A.handle method:A.#secret method:A.run interface:I \
+         method:I.m type:U type:E function:fn function:inner export:extra variable:text \
+         function:outer function:nested"
     );
     assert_eq!(
         sorted(&result.imports),
@@ -2091,7 +2093,7 @@ fn python_comment_runs_read_as_before_when_blanked() {
         let tree = super::tree::parse(super::Lang::Python, text, &[], deadline).unwrap();
         let mut plain = super::tree::Builder::new("a.py", "python");
         super::extract(&source, tree.root_node(), &mut plain);
-        let spans = super::tree::non_code_spans(&source, tree.root_node());
+        let spans = super::tree::non_code_spans(&source, tree.root_node(), &mut Vec::new());
 
         let result = parse("a.py", text);
         assert_eq!(result.symbols, plain.result.symbols, "{text}");
@@ -2136,4 +2138,71 @@ fn long_signatures_are_cut_as_if_read_whole() {
     }
     let long = format!("fn f() {}", "x ".repeat(5_000));
     assert_eq!(super::text::normalize_signature(&long), whole(&long));
+}
+
+#[test]
+fn methods_assigned_to_objects_and_prototypes_are_definitions() {
+    let source = "var app = exports = module.exports = {};\n\
+        var res = Object.create(http.ServerResponse.prototype);\n\
+        app.use = function use(fn) {};\n\
+        res.set =\nres.header = function header(field) {};\n\
+        View.prototype.render = (options) => {};\n\
+        app.locals.title = function () {};\n\
+        res.limit = 3;\n\
+        res._hidden = function () {};\n\
+        exports.named = function () {};\n\
+        function local() { this.done = function () {}; res.inner = () => {}; }\n";
+    let result = clean("lib.js", source);
+    assert_eq!(
+        describe(&result),
+        "variable:app variable:res method:app.use method:res.set method:res.header \
+         method:View.render method:res._hidden export:named function:local"
+    );
+    let header = symbol_named(&result, "res.header");
+    assert_eq!((header.location.line, header.location.end_line), (5, 5));
+    assert!(header.exported);
+    assert!(!symbol_named(&result, "res._hidden").exported);
+}
+
+#[test]
+fn interface_members_are_definitions() {
+    let source = "export interface Schema<T> extends Base {\n  parse(data: unknown): T;\n  \
+        optional(): this;\n  readonly def: T;\n}\n";
+    let result = clean("schema.ts", source);
+    assert_eq!(
+        describe(&result),
+        "interface:Schema method:Schema.parse method:Schema.optional"
+    );
+    assert_eq!(symbol_named(&result, "Schema.parse").location.line, 2);
+}
+
+#[test]
+fn python_module_globals_are_definitions() {
+    let source = "from x import y\n\nLIMIT = 2\napp = make(__name__)\ncurrent: Proxy = proxy()\n\
+        _cache = {}\na, b = 1, 2\nlater: int\n__all__ = ['app']\n\n\
+        def f():\n    inner = 1\n\nclass C:\n    attribute = 1\n";
+    let result = clean("m.py", source);
+    assert_eq!(
+        describe(&result),
+        "constant:LIMIT variable:app variable:current variable:_cache function:f class:C"
+    );
+    assert!(symbol_named(&result, "current").exported);
+    assert!(!symbol_named(&result, "_cache").exported);
+}
+
+#[test]
+fn java_constants_and_annotation_elements_are_definitions() {
+    let source = "class C {\n  public static final int MAX = 1, MIN = 0;\n  \
+        private final int field = 2;\n  static int counter;\n  \
+        static final Runnable TASK = new Runnable() {\n    public void run() {}\n  };\n}\n\
+        interface I {\n  String NAME = \"n\";\n}\n\
+        @interface Since {\n  double value();\n}\n";
+    let result = clean("C.java", source);
+    assert_eq!(
+        describe(&result),
+        "class:C constant:C.MAX constant:C.MIN constant:C.TASK interface:I constant:I.NAME \
+         interface:Since method:Since.value"
+    );
+    assert!(symbol_named(&result, "C.MAX").exported);
+    assert!(symbol_named(&result, "I.NAME").exported);
 }

@@ -388,10 +388,17 @@ fn unterminated_line(source: &Source, node: Node, inside: &Quoted) -> Option<usi
 }
 
 /// Start and end byte offsets, in pairs and in order, of the comments and
-/// literal text in the tree.
-pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
+/// literal text in the tree. The walk visits every node, so it also gathers the
+/// outermost Rust paths outside `use` declarations into `paths`.
+pub(super) fn non_code_spans<'t>(
+    source: &Source,
+    root: Node<'t>,
+    paths: &mut Vec<Node<'t>>,
+) -> Vec<u32> {
     let classes = node_classes(source.lang);
     let mut spans = Vec::new();
+    // Where the last path or `use` declaration ends.
+    let mut path_end = 0;
     // Kotlin splits "$name" into a "$" fragment followed by a fragment that
     // starts with the name.
     let mut dollar_end = None;
@@ -405,6 +412,15 @@ pub(super) fn non_code_spans(source: &Source, root: Node) -> Vec<u32> {
             .unwrap_or_default();
         match class {
             NodeClass::Code => return true,
+            NodeClass::Path | NodeClass::Use => {
+                if node.start_byte() >= path_end {
+                    path_end = node.end_byte();
+                    if class == NodeClass::Path {
+                        paths.push(node);
+                    }
+                }
+                return true;
+            }
             NodeClass::String => {
                 quoted.plain = node.end_byte();
                 return true;
@@ -446,6 +462,10 @@ enum NodeClass {
     /// A quoted string, which holds `NonCode` nodes.
     String,
     TemplateString,
+    /// A Rust `a::b`.
+    Path,
+    /// A Rust `use`, whose paths are read as imports.
+    Use,
 }
 
 /// The class of each node kind of a grammar, by kind number.
@@ -464,6 +484,10 @@ fn node_classes(lang: Lang) -> &'static [NodeClass] {
                     kind if named && kinds.contains(&kind) => NodeClass::NonCode,
                     "string" if named => NodeClass::String,
                     "template_string" => NodeClass::TemplateString,
+                    "scoped_identifier" | "scoped_type_identifier" if lang == Lang::Rust => {
+                        NodeClass::Path
+                    }
+                    "use_declaration" if lang == Lang::Rust => NodeClass::Use,
                     _ => NodeClass::Code,
                 }
             })

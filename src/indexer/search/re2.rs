@@ -53,9 +53,22 @@ const TRAILING_BACKSLASH: &str = "trailing backslash at end of expression";
 const TOO_LARGE: &str = "expression too large";
 
 /// Compiles a pattern written in Go's syntax.
+#[cfg(test)]
 pub(super) fn compile(pattern: &str) -> Result<Regex, Error> {
+    build(pattern, false)
+}
+
+/// The same for searching code: `^` and `$` match at each line, as in grep,
+/// whether lines end in "\n" or "\r\n".
+pub(super) fn compile_for_lines(pattern: &str) -> Result<Regex, Error> {
+    build(pattern, true)
+}
+
+fn build(pattern: &str, lines: bool) -> Result<Regex, Error> {
     let translated = Translator::new(pattern).translate()?;
     RegexBuilder::new(&translated)
+        .multi_line(lines)
+        .crlf(lines)
         .size_limit(SIZE_LIMIT)
         .nest_limit(MAX_NESTING)
         .build()

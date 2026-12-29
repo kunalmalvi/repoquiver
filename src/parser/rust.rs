@@ -40,6 +40,64 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder
     walk(source, root, Scope::default(), out);
 }
 
+/// Paths written in full, as in `crate::flags::parse()` or `globset::Glob`,
+/// which use a module without a `use` statement.
+pub(super) fn qualified_paths(source: &Source, paths: &[Node], out: &mut Builder) {
+    for &node in paths {
+        let path = source.of(node);
+        if path.len() > MAX_NAME_BYTES || !names_a_module(path) {
+            continue;
+        }
+        // Finding a parent walks down from the root, so only for the paths that
+        // need to know how deep in `mod` blocks they are.
+        let mut nesting = 0;
+        let mut at = path.starts_with("super::").then_some(node);
+        while let Some(current) = at {
+            nesting += usize::from(current.kind() == "mod_item");
+            at = current.parent();
+        }
+        out.add_sub_import(&outside_inline_mods(path, nesting));
+    }
+}
+
+/// Whether a path starts where a module of the project may: not in the standard
+/// library, and not at a type such as `Vec::new`.
+fn names_a_module(path: &str) -> bool {
+    const STANDARD: [&str; 24] = [
+        "std",
+        "core",
+        "alloc",
+        "io",
+        "fmt",
+        "mem",
+        "ptr",
+        "env",
+        "fs",
+        "path",
+        "str",
+        "cmp",
+        "iter",
+        "thread",
+        "sync",
+        "process",
+        "time",
+        "collections",
+        "convert",
+        "ops",
+        "slice",
+        "Self",
+        "cell",
+        "ffi",
+    ];
+    let first = path.split("::").next().unwrap_or_default();
+    path.contains("::")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+        && !STANDARD.contains(&first)
+        && first.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+}
+
 /// Recursion only happens through macro bodies, at most `MAX_MACRO_DEPTH` deep.
 fn walk<'t>(source: &Source<'t>, root: Node<'t>, scope: Scope<'t>, out: &mut Builder) {
     preorder(root, scope, |node, scope, next| {

@@ -1,7 +1,9 @@
 //! The tool table: names, descriptions, input schemas, and handlers, in
 //! registration order.
 
-use super::args::Args;
+use serde_json::Value;
+
+use super::args::{self, Args};
 use super::handlers::{analysis, git, lifecycle, navigation, projects, review, sessions};
 use super::json::Json;
 use super::{Runtime, ToolResult};
@@ -62,9 +64,9 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_repo_map",
         access: Access::Read,
-        description: "Architectural skeleton of the repository ranked by PageRank centrality over the local import graph, showing top files and public symbol signatures within a token budget.",
+        description: "Architectural skeleton of the repository: files ranked by PageRank over the local import graph (adjusted for exports, tests and generated code), with symbol signatures, exported ones first, within a token budget.",
         params: &[
-            text("focus_files", "Optional comma-separated file paths to bias centrality toward"),
+            text("focus_files", "Optional comma-separated indexed files to bias the ranking toward"),
             number("max_files", "Maximum files to include (default 40, max 150)"),
             number("max_tokens", "Token budget for the map (default 3000, max 30000)"),
             text("scope", "Optional directory to restrict the map to"),
@@ -91,9 +93,9 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "find_references",
         access: Access::Read,
-        description: "Find all word-boundary references and call sites of a symbol across the indexed codebase, skipping comments and strings, and tagging each hit with its enclosing caller symbol. Type-aware through language servers when the server runs with --lsp.",
+        description: "Find where a symbol is used: call sites and references outside comments and strings, each with its enclosing function. Matches that imports and syntax show belong to something else are left out and counted; with --lsp, language servers decide.",
         params: &[
-            text("file_path", "Optional defining file path to prioritize its importers"),
+            text("file_path", "Optional defining file, listed first with its importers. Use Type.name to pick one of several definitions"),
             flag("include_tests", "Include references inside test files (default true)"),
             number("limit", "Maximum non-test references to return (default 60, max 300)"),
             text("scope", "Optional directory to restrict the search to"),
@@ -105,11 +107,11 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "analyze_impact",
         access: Access::Read,
-        description: "Blast-radius analysis before modifying a file or symbol: direct and transitive dependents, symbol callers, affected test files, git co-change coupling, and risk level.",
+        description: "Blast-radius analysis before modifying a file or symbol: direct and transitive dependents, affected test files, files committed together with it, and a risk level counted from dependents and references. With symbol, also its callers.",
         params: &[
             number("depth", "Maximum transitive dependent hops (default 3, max 6)"),
             text("file_path", "Target file to analyze"),
-            text("symbol", "Optional symbol inside the file to trace exact callers"),
+            text("symbol", "Optional symbol inside the file whose callers to list (matched by name without --lsp)"),
         ],
         required: &["file_path"],
         handler: navigation::analyze_impact,
@@ -117,11 +119,11 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "review_changes",
         access: Access::Read,
-        description: "One-shot change review of uncommitted worktree changes or a commit/branch range: changed hunks, modified symbols, external callers, affected tests, and static analysis findings.",
+        description: "One-shot change review of uncommitted worktree changes or a commit/branch range: changed files, modified symbols, outside callers, affected tests, and heuristic findings on changed lines.",
         params: &[
-            text("from", "Base ref (default HEAD when reviewing WORKTREE, or parent of 'to')"),
-            flag("include_analysis", "Run security & maintainability checks on changed files (default true)"),
-            text("to", "Target ref (default WORKTREE for uncommitted changes, or HEAD/branch/commit)"),
+            text("from", "Base ref (default HEAD for the working tree, or the parent of 'to')"),
+            flag("include_analysis", "Run heuristic security and quality checks on changed lines (default true)"),
+            text("to", "Target ref. Omit it, or give WORKTREE, to include uncommitted changes; 'from' may also be written a..b"),
         ],
         required: &[],
         handler: review::review_changes,
@@ -129,12 +131,12 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "search_codebase",
         access: Access::Read,
-        description: "Ranked search over file paths, symbol definitions, and file contents. Supports identifiers, phrases, globs (*.test.ts), language/exclude filters, and regular expressions (regex=true).",
+        description: "Ranked search over file paths, symbol definitions, and file contents. Supports identifiers, phrases, globs (*.test.ts), language/exclude filters, and regular expressions (regex=true, ^ and $ match per line). For a query describing a task, files changed by similar past commits rank higher.",
         params: &[
             text("exclude", "Optional comma-separated path substrings or globs to exclude (e.g. '*_test.go,vendor')"),
             text("language", "Optional language filter (e.g. go, ts, js, py, rs, java, cpp)"),
             number("limit", "Maximum files to return (default 10, max 100)"),
-            text("query", "Identifier, words, glob pattern, or regex pattern (with regex=true)"),
+            text("query", "Identifier, words, file-name glob (searched as text when no file matches), or regex (with regex=true)"),
             flag("regex", "Treat query as a Go RE2 regular expression instead of ranked terms (default false)"),
             text("scope", "Directory or file to search within (relative to the project)"),
         ],
@@ -144,7 +146,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_task_context",
         access: Access::Read,
-        description: "Best first call for a new task. Finds relevant code using ranked search + 1-hop import graph expansion and packs it into a token budget using full files, symbol-boundary excerpts, and signature outlines.",
+        description: "Best first call for a new task. Ranks files by the task's words, similar past commits and imports, then shares the token budget among the best ones as whole files, excerpts or outlines.",
         params: &[
             flag("exclude_tests", "Exclude test files from packed context (default false)"),
             text("file_path", "Optional file the task centers on; it and its imports/importers are prioritized"),
@@ -171,7 +173,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_project_graph",
         access: Access::Read,
-        description: "Overview of indexed files grouped by directory, with language, symbol counts, and local import counts.",
+        description: "Overview of indexed files: file counts per directory, then each file's language, symbol count, and local import counts.",
         params: &[
             number("limit", "Maximum files to list (default 100)"),
             text("scope", "Directory to restrict the overview to"),
@@ -202,7 +204,7 @@ pub(super) const TOOLS: [Tool; 40] = [
         name: "create_session",
         access: Access::Write,
         description: "Start a persistent conversation session for this project. Sessions survive server restarts.",
-        params: &[text("project_id", "Project identifier (defaults to the project path)")],
+        params: &[text("project_id", "Label stored with the session (defaults to the project path). Sessions are always kept in this project")],
         required: &[],
         handler: sessions::create_session,
     },
@@ -256,9 +258,9 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "optimize_context",
         access: Access::Free,
-        description: "Shrink text: drop decorative comments and extra blank lines, then cut it to a token budget.",
+        description: "Shrink text: squeeze blank lines, drop comments according to level, then cut off the end of what exceeds a token budget.",
         params: &[
-            text("level", "low, medium (default), or high (high also removes ordinary comments)"),
+            text("level", "low (blank lines only), medium (default; also separator comments), or high (also whole-line comments; # only in text that looks like Python, Ruby or shell)"),
             number("max_tokens", "Token budget (default 32000)"),
             text("text", "Text to optimize"),
         ],
@@ -284,19 +286,19 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_project_info",
         access: Access::Free,
-        description: "Describe one sub-project: type, language, and workspaces.",
-        params: &[text("path", "Sub-project directory")],
+        description: "Describe one directory as a project: type, main language, and npm/yarn workspaces from package.json.",
+        params: &[text("path", "Directory inside the current project")],
         required: &["path"],
         handler: projects::get_project_info,
     },
     Tool {
         name: "analyze_code",
         access: Access::Read,
-        description: "Static analysis of one file: purpose and complexity summary, security & quality issues (secrets, SQL/command injection, insecure TLS, weak crypto, swallowed errors, unclosed resources, deep nesting), cyclomatic complexity, duplicates, and refactoring hints.",
+        description: "Static analysis of one file: purpose (judged from its path), cyclomatic complexity per function (estimate), heuristic security and quality findings (hardcoded secrets, SQL/command injection, insecure TLS, MD5/SHA-1, empty catch or unused Go err, unclosed Go resources, deep brace nesting), duplicate blocks, and refactoring hints.",
         params: &[
             text("file_path", "File to analyze"),
             flag("include_patterns", "Include issue detection (default true)"),
-            flag("include_summary", "Include the summary (default true)"),
+            flag("include_summary", "Include the summary and complexity (default true)"),
         ],
         required: &["file_path"],
         handler: analysis::analyze_code,
@@ -316,7 +318,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_code_summary",
         access: Access::Read,
-        description: "Short summary of one file: language, size, purpose, detected concepts, and top-level symbol signatures.",
+        description: "Short summary of one file: language, line count, purpose (judged from its path), topics detected by keyword, and symbol signatures.",
         params: &[text("file_path", "File to summarize")],
         required: &["file_path"],
         handler: analysis::get_code_summary,
@@ -362,7 +364,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_git_blame",
         access: Access::Free,
-        description: "Structured git blame for a file or line range, showing commit hash, author, date, commit summary, and code.",
+        description: "Structured git blame for a file (lines 1-200 unless a range is given), showing commit hash, author, date, commit summary, and code.",
         params: &[
             number("end_line", "Optional 1-based end line (inclusive)"),
             text("file_path", "File path"),
@@ -374,7 +376,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_code_hotspots",
         access: Access::Read,
-        description: "Identify maintenance hotspots combining git churn (commit frequency + lines changed) with file size, symbol count, and cyclomatic complexity.",
+        description: "Rank maintenance hotspots by git churn (commits and lines changed), weighted by the file's most complex function and the number of files importing it. Also shows line and symbol counts.",
         params: &[number("days", "Lookback window in days (default 90, max 3650)"), number("limit", "Maximum hotspot files to return (default 15, max 50)")],
         required: &[],
         handler: git::get_code_hotspots,
@@ -393,7 +395,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_contributors",
         access: Access::Free,
-        description: "Commit counts per author.",
+        description: "Commit counts per author on the current branch.",
         params: &[],
         required: &[],
         handler: git::get_contributors,
@@ -441,7 +443,7 @@ pub(super) const TOOLS: [Tool; 40] = [
         params: &[
             text("language", "Primary language (detected when omitted)"),
             text("last_work", "Short note about what was done, shown in list_projects"),
-            text("path", "Project directory (default: project root)"),
+            text("path", "Directory inside the current project (default: project root)"),
         ],
         required: &[],
         handler: projects::register_project,
@@ -450,19 +452,19 @@ pub(super) const TOOLS: [Tool; 40] = [
         name: "get_project_activity",
         access: Access::Read,
         description: "Sessions, indexing, and recent-work notes for a project.",
-        params: &[text("path", "Project directory (default: project root)")],
+        params: &[text("path", "Directory inside the current project (default: project root)")],
         required: &[],
         handler: projects::get_project_activity,
     },
     Tool {
         name: "sync_after_edit",
         access: Access::Write,
-        description: "Autonomous post-edit lifecycle tool. Call automatically after modifying files to incrementally re-index changes, rebuild the import graph, check security/quality regressions, identify affected tests, and persist project memory without user intervention.",
+        description: "Call after modifying files: refreshes the index, runs heuristic security/quality checks on the touched files (findings that were there before included), lists dependents, affected tests and import cycles, and records a session note.",
         params: &[
-            text("files", "Optional comma-separated list of modified/created/deleted file paths (auto-detected if omitted)"),
-            flag("record_memory", "Persist summary and verification outcome into autonomous project memory (default true)"),
-            flag("run_checks", "Run security and affected-test checks on touched files (default true)"),
-            text("summary", "Short summary of the change completed by the AI assistant for persistent memory"),
+            text("files", "Optional comma-separated modified/created/deleted file paths (uncommitted changes from git if omitted)"),
+            flag("record_memory", "Record the summary and counts as a session note and in project history (default true)"),
+            flag("run_checks", "Look for findings, dependents and affected tests of touched files (default true)"),
+            text("summary", "Short summary of the completed change, kept for later sessions"),
         ],
         required: &[],
         handler: lifecycle::sync_after_edit,
@@ -470,8 +472,8 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_harness_brief",
         access: Access::Read,
-        description: "Zero-input autonomous startup brief for AI coding harnesses: returns live architecture skeleton, recent AI session memory, git status, and index health in one call.",
-        params: &[number("max_tokens", "Token budget for the brief (default 2500, max 12000)")],
+        description: "Start-of-session brief in one call: map of the most central files, recent session notes, git status, and index health.",
+        params: &[number("max_tokens", "Approximate token budget (default 2500, 500-12000); the map lists at most 20 files")],
         required: &[],
         handler: lifecycle::get_harness_brief,
     },
@@ -530,7 +532,53 @@ pub(super) fn listing() -> Vec<(&'static str, Json)> {
     tools.into_iter().map(|t| (t.name, t.entry())).collect()
 }
 
+/// The string parameters that also take an array of strings.
+const LISTS: [&str; 3] = ["exclude", "files", "focus_files"];
+
+/// Arguments a handler reads that are not listed: older names it still takes.
+const UNLISTED: [(&str, &str); 1] = [("semantic_search", "scope")];
+
 impl Tool {
+    /// A note naming the arguments of a call that have no effect, or "".
+    pub(super) fn ignored(&self, args: &Args) -> String {
+        let mut unused = Vec::new();
+        for (name, value) in args.iter().filter(|(_, value)| !value.is_null()) {
+            let Some(param) = self.params.iter().find(|p| p.name == name) else {
+                if !UNLISTED.contains(&(self.name, name.as_str())) {
+                    unused.push(format!("{name} (no such parameter)"));
+                }
+                continue;
+            };
+            // Read the same whatever the default: the value was understood.
+            let read = match param.kind {
+                "number" => args::int(args, name, 0) == args::int(args, name, 1),
+                "boolean" => args::flag(args, name, false) == args::flag(args, name, true),
+                _ => match value {
+                    Value::Array(items) => {
+                        LISTS.contains(&param.name) && items.iter().all(Value::is_string)
+                    }
+                    other => other.is_string(),
+                },
+            };
+            if !read {
+                unused.push(format!("{name} (not a {})", param.kind));
+            }
+        }
+        if unused.is_empty() {
+            return String::new();
+        }
+        let names: Vec<&str> = self.params.iter().map(|p| p.name).collect();
+        let takes = match names.as_slice() {
+            [] => "no arguments".to_string(),
+            names => names.join(", "),
+        };
+        format!(
+            "\n\nNote: ignored {}. {} takes: {takes}.",
+            unused.join(", "),
+            self.name
+        )
+    }
+
     fn entry(&self) -> Json {
         let properties = self
             .params
@@ -543,11 +591,15 @@ impl Tool {
                 (p.name.to_string(), property)
             })
             .collect();
+        // Hosts decide from these what to run without asking. No tool edits or
+        // deletes the user's files, or talks to anything outside this machine.
+        let read_only = self.access != Access::Write;
+        let idempotent = read_only || matches!(self.name, "index_project" | "register_project");
         let annotations = Json::object([
-            ("readOnlyHint", false.into()),
-            ("destructiveHint", true.into()),
-            ("idempotentHint", false.into()),
-            ("openWorldHint", true.into()),
+            ("readOnlyHint", read_only.into()),
+            ("destructiveHint", false.into()),
+            ("idempotentHint", idempotent.into()),
+            ("openWorldHint", false.into()),
         ]);
         let schema = Json::object([
             ("properties", Json::Object(properties)),

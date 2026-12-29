@@ -58,8 +58,10 @@ impl Graph {
         }
     }
 
-    /// Replaces the resolved dependencies of every file.
-    pub fn set_resolved(&mut self, mut resolved: Resolution) {
+    /// Replaces the resolved dependencies of every file. True when any of them
+    /// is not what it was.
+    pub fn set_resolved(&mut self, mut resolved: Resolution) -> bool {
+        let mut changed = false;
         for (path, file) in self.files.iter_mut() {
             let imports = resolved.imports.remove(path).unwrap_or_default();
             let weak = resolved.weak.remove(path).unwrap_or_default();
@@ -74,8 +76,10 @@ impl Graph {
                 file.weak_imports = weak;
                 file.star_sources = star_sources;
                 file.relationships_resolved = true;
+                changed = true;
             }
         }
+        changed
     }
 }
 

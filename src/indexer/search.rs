@@ -1,5 +1,6 @@
 //! Ranked, glob, and regular-expression search over the indexed files.
 
+pub(super) mod history;
 mod re2;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,8 @@ use super::symbols::enclosing_symbol;
 use super::{in_scope, is_generated, normalize_language_filter, parallel_map, Indexer};
 use rayon::prelude::*;
 
+use self::history::History;
+use crate::git;
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::is_test_path;
 use crate::util;
@@ -40,6 +43,9 @@ const MAX_QUERY_TERMS: usize = 256;
 const MAX_GLOB_BYTES: usize = 1024;
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
+/// What an occurrence in the middle of a word is worth, like "log" in
+/// "catalog", next to one that starts a word.
+const MID_WORD_WEIGHT: f64 = 0.3;
 
 /// An extra search term, such as a concept keyword, with its importance (query
 /// words weigh 1).
@@ -69,6 +75,9 @@ pub struct SearchOptions {
     pub extra_terms: Vec<WeightedTerm>,
     /// Matching lines per file; 0 means 3 (5 for [`Indexer::regex_search`]).
     pub max_lines: usize,
+    /// Ranks only, leaving out the matching lines, for a caller that reads the
+    /// files itself.
+    pub(crate) rank_only: bool,
 }
 
 /// One matching line in a file.
@@ -97,6 +106,9 @@ pub struct SearchResult {
     pub lines: Vec<LineMatch>,
     /// The query terms found in the file.
     pub terms: Vec<String>,
+    /// How much each of `terms` tells files apart: rare words more than common
+    /// ones.
+    pub(crate) weights: Vec<f64>,
 }
 
 /// What ranking needs of every indexed file. Entries of unchanged files are
@@ -237,12 +249,13 @@ struct TermHit {
     symbol_score: f64,
     /// Whether the best matching symbol has a name.
     named_symbol: bool,
-    content_count: usize,
+    /// Occurrences in the content, those inside a word counting for less.
+    content_count: f64,
 }
 
 impl TermHit {
     fn any(&self) -> bool {
-        self.path_score > 0.0 || self.symbol_score > 0.0 || self.content_count > 0
+        self.path_score > 0.0 || self.symbol_score > 0.0 || self.content_count > 0.0
     }
 }
 
@@ -259,13 +272,16 @@ impl Indexer {
     /// Ranks indexed files against a query. Each term is scored in the file
     /// path, symbol names, and content, rare terms weigh more (BM25-style IDF),
     /// files containing more of the query are favored, and adjacent query words
-    /// that appear together earn a bonus. A query that looks like a glob lists
+    /// that appear together earn a bonus. For a query that describes a task
+    /// rather than naming something, matching files that the git history ties
+    /// to it rank higher. A query that looks like a glob lists
     /// the matching files. An invalid regular expression finds nothing; use
     /// [`Indexer::regex_search`] to learn why. Only as much of a long query is
     /// read as [`limit_query`] keeps.
     pub fn search(&self, options: &SearchOptions) -> Vec<SearchResult> {
         let limit = bounded_limit(options.limit);
         let max_lines = match options.max_lines {
+            _ if options.rank_only => 0,
             0 => DEFAULT_LINE_MATCHES,
             lines => lines,
         };
@@ -287,7 +303,14 @@ impl Indexer {
             }
         }
         let query = limit_query(query);
-        ranked(&files, &query, &options.extra_terms, limit, max_lines)
+        ranked(
+            &files,
+            &query,
+            &options.extra_terms,
+            limit,
+            max_lines,
+            || self.history(),
+        )
     }
 
     /// Runs a regular expression over the indexed files, ranked by the number
@@ -309,6 +332,20 @@ impl Indexer {
         let cache = self.search_data();
         let files = candidates(&cache, &scope, options);
         regex_matches(&files, options.query.trim(), limit, max_lines)
+    }
+
+    /// The project's recent commits, read again when HEAD moves.
+    fn history(&self) -> Option<Arc<History>> {
+        // No log: not a repository, or nothing has been committed. Looked at
+        // each time, so that `git init` needs no restart.
+        let stamp = history::head_stamp(&self.root);
+        if stamp == 0 {
+            return None;
+        }
+        Some(self.history_cache.get_or_build(stamp, || {
+            let log = git::message_history(&self.root, history::HISTORY_COMMITS);
+            History::new(log.unwrap_or_default())
+        }))
     }
 
     fn search_data(&self) -> Arc<SearchCache> {
@@ -351,6 +388,7 @@ fn ranked<'a>(
     extra_terms: &[WeightedTerm],
     limit: usize,
     max_lines: usize,
+    history: impl FnOnce() -> Option<Arc<History>>,
 ) -> Vec<SearchResult> {
     let (terms, tokens) = build_terms(query, extra_terms);
     if terms.is_empty() {
@@ -407,15 +445,16 @@ fn ranked<'a>(
         let mut score = 0.0;
         let mut matched_weight = 0.0;
         let mut matched = Vec::new();
+        let mut weights = Vec::new();
         let mut best_symbol_score = 0.0;
         let mut named_symbol = false;
         for (at, hit) in &found.terms {
             let (term, idf) = (&terms[*at], idf[*at]);
             let mut content = 0.0;
-            if hit.content_count > 0 {
+            if hit.content_count > 0.0 {
                 // BM25 term frequency: repeated mentions saturate, and long
                 // files need more mentions to score the same as short ones.
-                let frequency = hit.content_count as f64;
+                let frequency = hit.content_count;
                 let length_ratio = prepared.lowered_len as f64 / average_length;
                 content = frequency * (BM25_K1 + 1.0)
                     / (frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * length_ratio));
@@ -425,6 +464,7 @@ fn ranked<'a>(
                 matched_weight += term.weight;
             }
             matched.push(term.text.clone());
+            weights.push(idf * term.weight);
             if hit.symbol_score > best_symbol_score {
                 best_symbol_score = hit.symbol_score;
                 named_symbol = hit.named_symbol;
@@ -453,6 +493,7 @@ fn ranked<'a>(
             language: file.language.clone(),
             score,
             terms: matched,
+            weights,
             ..SearchResult::default()
         };
         if named_symbol {
@@ -470,6 +511,15 @@ fn ranked<'a>(
         .filter_map(|(&prepared, found)| rank(prepared, found))
         .collect();
 
+    if tokens.len() >= history::TASK_WORDS {
+        if let Some(history) = history() {
+            let mut scores: Vec<(&str, &mut f64)> = results
+                .iter_mut()
+                .map(|(result, prepared)| (prepared.file.path.as_str(), &mut result.score))
+                .collect();
+            history.rerank(query, &mut scores);
+        }
+    }
     results.sort_by(|(a, _), (b, _)| by_score_then_path(a, b));
     results.truncate(limit);
     // Drop the long tail of incidental matches; they bury the useful hits.
@@ -483,6 +533,9 @@ fn ranked<'a>(
     results
         .into_iter()
         .map(|(mut result, prepared)| {
+            if max_lines == 0 {
+                return result;
+            }
             let (lines, best) = best_lines(&prepared.file, &terms, &exact, max_lines);
             result.lines = lines;
             if result.best_match.is_empty() {
@@ -514,7 +567,7 @@ fn regex_matches(
     if pattern.is_empty() {
         return Ok(Vec::new());
     }
-    let regex = re2::compile(pattern)?;
+    let regex = re2::compile_for_lines(pattern)?;
     let found = parallel_map(files, |f| regex_file(&regex, &f.file, max_lines));
     let mut results: Vec<SearchResult> = found.into_iter().flatten().collect();
     results.sort_by(by_score_then_path);
@@ -522,9 +575,8 @@ fn regex_matches(
     Ok(results)
 }
 
-/// The matches in one file. As always, a file is only looked at line by line
-/// if the pattern also matches its content as a whole, so `^` and `$` without
-/// the `m` flag anchor to the file.
+/// The matches in one file. A file is only looked at line by line if the
+/// pattern also matches its content as a whole.
 fn regex_file(regex: &Regex, file: &FileSnapshot, max_lines: usize) -> Option<SearchResult> {
     if !regex.is_match(&file.content) {
         return None;
@@ -560,6 +612,7 @@ fn regex_file(regex: &Regex, file: &FileSnapshot, max_lines: usize) -> Option<Se
         symbol: first.symbol,
         lines,
         terms: Vec::new(),
+        weights: Vec::new(),
     })
 }
 
@@ -1068,9 +1121,35 @@ fn score_term(prepared: &PreparedFile, text: &str, term: &str) -> TermHit {
     }
     hit.symbol_score *= symbol_density(prepared.symbols.len());
     if term.len() >= 2 {
-        hit.content_count = text.matches(term).take(50).count();
+        hit.content_count = count_in_content(prepared, text, term);
     }
     hit
+}
+
+/// The first 50 occurrences of `term`, each worth 1 where it starts a word or a
+/// part of an identifier.
+fn count_in_content(prepared: &PreparedFile, text: &str, term: &str) -> f64 {
+    // Only then are positions in the lower-cased text those in the file, whose
+    // capitals show where the parts of an identifier start.
+    let original = prepared
+        .ascii_case
+        .then(|| prepared.file.content.as_bytes());
+    let bytes = text.as_bytes();
+    text.match_indices(term)
+        .take(50)
+        .map(|(at, _)| {
+            let starts_word = at == 0
+                || !bytes[at - 1].is_ascii_alphanumeric()
+                || original.is_some_and(|original| {
+                    original[at].is_ascii_uppercase() && original[at - 1].is_ascii_lowercase()
+                });
+            if starts_word {
+                1.0
+            } else {
+                MID_WORD_WEIGHT
+            }
+        })
+        .sum()
 }
 
 /// Discounts symbol matches in files with thousands of definitions (generated
@@ -1207,6 +1286,9 @@ fn is_stop_word(word: &str) -> bool {
     const STOP_WORDS: &str = "a about all an and any are as at be by can code do does file files \
         find for from how i in into is it its me my of on or show that the their there this to was \
         we what when where which who why will with work works you should would could please need \
-        want make fix add change update implement using use used";
+        want make fix add change update implement using use used also am been being both but did \
+        done each either had has have if may might more most must neither no nor not now only onto \
+        other out over per should so some still such than them then these they those too under \
+        until up via was were while whose yet";
     STOP_WORDS.split_ascii_whitespace().any(|w| w == word)
 }

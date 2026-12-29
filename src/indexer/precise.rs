@@ -35,6 +35,8 @@ pub(super) struct FileHits {
     pub more_defs: usize,
     pub more_refs: usize,
     pub more_tests: usize,
+    /// Lines naming the symbol that were found to mean something else.
+    pub ruled_out: usize,
 }
 
 impl FileHits {
