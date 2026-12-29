@@ -4,6 +4,13 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- The Claude Code edit guard reported "signature changed" when only a constant's value, the body of a one-line function or the layout of a parameter list changed, and listed files of other languages as callers.
+- The edit guard read the index as the server last saved it, up to 10 seconds old, so quick successive edits drew warnings about callers just fixed and missed callers just written.
+- The `post-edit-sync` prompt, run without arguments, asked for a sync with an empty summary.
+
 ## [2.3.0] - 2026-12-29
 
 ### Added
