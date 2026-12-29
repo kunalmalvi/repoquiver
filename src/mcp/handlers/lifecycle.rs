@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
+use rayon::prelude::*;
 
 use super::{describe_removed, truncate};
 use crate::git::LineRange;
@@ -55,16 +56,22 @@ fn touched_files(runtime: &Runtime, list: &str) -> Vec<String> {
 /// nothing, and code that still names what the files defined.
 fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
     let root = runtime.indexer.root();
-    let deleted: Vec<FileSnapshot> = touched
+    let gone: Vec<&str> = touched
         .iter()
+        .map(String::as_str)
         .filter(|path| !source_language(path).is_empty())
         .filter(|path| root.join(path).symlink_metadata().is_err())
-        .filter_map(|path| {
-            // The last committed text, where there is one.
-            let git = runtime.git();
-            let content = git.and_then(|git| git.get_file_at("HEAD", path).ok());
-            parse_version(path, &content.unwrap_or_default())
-        })
+        .collect();
+    // The last committed text of each, where there is one.
+    let mut committed = runtime
+        .git()
+        .and_then(|git| git.get_files_at("HEAD", &gone).ok())
+        .unwrap_or_default();
+    committed.resize(gone.len(), None);
+    let deleted: Vec<FileSnapshot> = gone
+        .into_iter()
+        .zip(committed)
+        .filter_map(|(path, content)| parse_version(path, &content.unwrap_or_default()))
         .collect();
     let broken_imports = runtime.indexer.broken_imports(&deleted);
     let whole = [LineRange {
@@ -72,17 +79,26 @@ fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
         end: usize::MAX,
     }];
     // Within a package no import breaks, but calls into the file still do.
-    for file in &deleted {
-        let index = &runtime.indexer;
-        if index.get_file_info(&file.path).is_some() {
-            continue;
-        }
-        let importers: Vec<&str> = broken_imports
-            .iter()
-            .filter(|b| b.target == file.path)
-            .map(|b| b.importer.as_str())
-            .collect();
-        for mut removed in index.removed_symbols(file, None, &whole, &importers) {
+    // Each file is checked against the whole index, so they are checked side by
+    // side: a renamed directory deletes hundreds.
+    let removed_by_file: Vec<_> = deleted
+        .par_iter()
+        .map(|file| {
+            let index = &runtime.indexer;
+            if index.get_file_info(&file.path).is_some() {
+                return (Vec::new(), Vec::new());
+            }
+            let importers: Vec<&str> = broken_imports
+                .iter()
+                .filter(|b| b.target == file.path)
+                .map(|b| b.importer.as_str())
+                .collect();
+            let removed = index.removed_symbols(file, None, &whole, &importers);
+            (importers, removed)
+        })
+        .collect();
+    for (file, (importers, removed)) in deleted.iter().zip(removed_by_file) {
+        for mut removed in removed {
             // An importer is already reported for its import.
             removed
                 .uses

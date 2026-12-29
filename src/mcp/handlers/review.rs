@@ -265,18 +265,30 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let mut breakage = Vec::new();
     out.push_str("\n## Modified Files & Symbols\n");
     let mut shortened = false;
-    for change in &changed {
+    let lost_by_change: Vec<Vec<BrokenImport>> = changed
+        .iter()
+        .map(|change| {
+            broken
+                .iter()
+                .filter(|b| b.target == change.hunk.old_path)
+                .cloned()
+                .collect()
+        })
+        .collect();
+    // Each looks through the whole index, so they run side by side.
+    let removed_by_change: Vec<Vec<RemovedSymbol>> = changed
+        .par_iter()
+        .zip(&lost_by_change)
+        .map(|(change, lost)| change.removed(index, lost))
+        .collect();
+    for ((change, lost), mut removed) in changed.iter().zip(&lost_by_change).zip(removed_by_change)
+    {
         let hunk = change.hunk;
         let _ = writeln!(
             out,
             "\n- {} [{}, +{}/-{}]",
             hunk.path, hunk.status, hunk.additions, hunk.deletions
         );
-        let lost: Vec<BrokenImport> = broken
-            .iter()
-            .filter(|b| b.target == hunk.old_path)
-            .cloned()
-            .collect();
         let detailed = out.len() < DETAILS_UP_TO;
         if !detailed && !shortened {
             shortened = true;
@@ -340,7 +352,6 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             }
         }
 
-        let mut removed = change.removed(index, &lost);
         // Those still in use first, so that the limit does not hide them.
         removed.sort_by_key(|r| r.uses.is_empty());
         if !removed.is_empty() {
@@ -362,7 +373,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         }
         if !lost.is_empty() {
             out.push_str("  Broken imports:\n");
-            for import in &lost {
+            for import in lost {
                 let place = match import.line {
                     0 => import.importer.clone(),
                     line => format!("{}:{line}", import.importer),
