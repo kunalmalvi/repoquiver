@@ -1,5 +1,6 @@
 //! Git tools.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use super::{git_unavailable, short_hash, truncate};
@@ -15,7 +16,7 @@ const MAX_DIFF_CHARS: usize = 60000;
 type Reply = Result<ToolResult, ToolResult>;
 
 fn analyzer(runtime: &Runtime) -> Result<&GitAnalyzer, ToolResult> {
-    runtime.git.as_ref().ok_or_else(|| git_unavailable(runtime))
+    runtime.git().ok_or_else(|| git_unavailable(runtime))
 }
 
 /// The project-relative form of the path git is to be asked about.
@@ -27,22 +28,28 @@ fn relative(runtime: &Runtime, path: &str) -> Result<String, ToolResult> {
 }
 
 fn failed(what: &str) -> impl Fn(anyhow::Error) -> ToolResult + '_ {
-    move |e| ToolResult::error(format!("Failed to {what}: {e:#}"))
+    move |e| {
+        let why = format!("{e:#}")
+            .replace("git command failed: ", "")
+            .replace("fatal: ", "");
+        ToolResult::error(format!("Failed to {what}: {why}"))
+    }
 }
 
 fn require(args: &Args, field: &str) -> Result<(), ToolResult> {
     args::require(args, &[field]).map_err(ToolResult::error)
 }
 
+/// One line per commit: `hash date time author: message`.
 fn format_commits(title: &str, commits: &[Commit]) -> String {
-    let mut out = format!("{title}:\n\n");
+    let mut out = format!("{title}:\n");
     for commit in commits {
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "{} | {} | {}\n  {}\n\n",
+            "{} {} {}: {}",
             short_hash(&commit.hash),
-            commit.author,
             commit.date.format("%Y-%m-%d %H:%M"),
+            commit.author,
             commit.message
         );
     }
@@ -118,7 +125,11 @@ fn file_history(runtime: &Runtime, args: &Args) -> Reply {
         .get_file_history(&path, args::bounded(args, "limit", 10, 1, 200))
         .map_err(failed("get file history"))?;
     Ok(ToolResult::text(if commits.is_empty() {
-        format!("No commits touch {path} (it may be untracked).")
+        if runtime.config().project_path.join(&path).exists() {
+            format!("No commits touch {path} (it may be untracked).")
+        } else {
+            format!("No commits touch {path}, and there is no such file.")
+        }
     } else {
         let title = format!(
             "History for {path} ({} commits, follows renames)",
@@ -153,37 +164,64 @@ fn blame(runtime: &Runtime, args: &Args) -> Reply {
     } else if end - start > 400 {
         end = start.saturating_add(400);
     }
+    let file = runtime.config().project_path.join(&path);
+    if file.is_dir() {
+        return Err(ToolResult::error(format!(
+            "{path} is a directory; git blame needs a file."
+        )));
+    }
     let line = |n: i64| usize::try_from(n).unwrap_or(0);
     let mut result = git.get_blame_lines(&path, line(start), line(end));
     // A file shorter than the default range is retried without one.
     if result.is_err() && asked_start == 0 && asked_end == 0 {
         result = git.get_blame_lines(&path, 0, 0);
     }
-    let lines = result.map_err(failed("get git blame"))?;
+    let lines = result.map_err(|e| {
+        // git words this in several ways: untracked, never there, deleted.
+        if !file.exists() {
+            ToolResult::error(format!(
+                "No such file: {path}. get_file_history shows the commits of a deleted file."
+            ))
+        } else if e.to_string().contains("no such path") {
+            ToolResult::error(format!(
+                "{path} has no committed history (it is new or untracked), so there is nothing to blame."
+            ))
+        } else {
+            failed("get git blame")(e)
+        }
+    })?;
     if lines.is_empty() {
         return Ok(ToolResult::text(format!(
             "No blame information for {path}."
         )));
     }
 
-    let mut out = format!("Git blame for {path} ({} lines):\n\n", lines.len());
+    // Lines of one commit in a row are listed under it, and its message is
+    // given the first time only.
+    let mut out = format!(
+        "Git blame for {path} ({} lines; each commit is followed by its lines):\n",
+        lines.len()
+    );
     let mut previous = "";
+    let mut described = HashSet::new();
     for blamed in lines.iter().take(400) {
-        let date = blamed
-            .date
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "L{:<4} {} | {:<18} | {date} | {}",
-            blamed.line,
-            short_hash(&blamed.hash),
-            truncate(&blamed.author, 18),
-            blamed.code
-        );
-        if previous != blamed.hash && !blamed.summary.is_empty() {
-            let _ = writeln!(out, "      commit: {}", truncate(&blamed.summary, 100));
+        if previous != blamed.hash {
+            let date = blamed
+                .date
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let _ = write!(
+                out,
+                "\n{} {date} {}",
+                short_hash(&blamed.hash),
+                blamed.author
+            );
+            if described.insert(&blamed.hash) && !blamed.summary.is_empty() {
+                let _ = write!(out, ": {}", truncate(&blamed.summary, 100));
+            }
+            out.push('\n');
         }
+        let _ = writeln!(out, "{}| {}", blamed.line, blamed.code);
         previous = &blamed.hash;
     }
     if lines.len() > 400 {

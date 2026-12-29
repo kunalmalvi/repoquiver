@@ -1,24 +1,28 @@
 //! Keeps the index current while the server runs. Every query also rescans on
 //! demand, so watching is an optimization: whatever cannot be watched is
 //! logged and skipped.
+//!
+//! Changes are collected until the tree is quiet, but a query does not wait for
+//! that: it first has the watcher apply what it holds.
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use crossbeam_channel::{at, bounded, never, select, Receiver, Sender, TrySendError};
+use crossbeam_channel::{at, bounded, never, select, unbounded, Receiver, Sender, TrySendError};
 use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 
 use crate::indexer::{is_secret_file, Indexer};
-use crate::util::{base, ext, to_slash};
+use crate::parser::detect_language;
+use crate::util::{base, to_slash};
 use crate::{log_info, log_warn};
 
 /// How long the tree must be quiet before changes are indexed.
@@ -30,6 +34,8 @@ const MAX_PENDING_EVENTS: usize = 4096;
 const QUEUE_CAPACITY: usize = 16384;
 /// Parsing recurses, so the threads that index need more than the default.
 const STACK_SIZE: usize = 16 << 20;
+/// The longest a query waits for changes to be applied.
+const CATCH_UP_PATIENCE: Duration = Duration::from_secs(60);
 
 /// What last happened to a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,12 +46,22 @@ enum Change {
     Removed,
 }
 
+/// How far the event loop has got with what was reported to it.
+#[derive(Default)]
+struct Progress {
+    /// Events queued, each counted before it is sent.
+    queued: AtomicU64,
+    /// How many of them the index reflects.
+    applied: AtomicU64,
+}
+
 /// Watches a project tree and feeds changes to its indexer.
 pub struct FileWatcher {
     indexer: Arc<Indexer>,
     events: Receiver<notify::Result<Event>>,
     /// Set when an event did not fit the queue.
     lost: Arc<AtomicBool>,
+    progress: Arc<Progress>,
     state: Mutex<State>,
 }
 
@@ -65,14 +81,20 @@ impl FileWatcher {
         let (sender, events) = bounded(QUEUE_CAPACITY);
         let lost = Arc::new(AtomicBool::new(false));
         let overflowed = lost.clone();
+        let progress = Arc::new(Progress::default());
+        let counted = progress.clone();
         let watcher = RecommendedWatcher::new(
             move |message: notify::Result<Event>| {
                 // The indexer's own reads are reported too; drop them early.
                 if matches!(&message, Ok(event) if !is_change(&event.kind)) {
                     return;
                 }
-                if let Err(TrySendError::Full(_)) = sender.try_send(message) {
-                    overflowed.store(true, Ordering::SeqCst);
+                counted.queued.fetch_add(1, Ordering::SeqCst);
+                if let Err(error) = sender.try_send(message) {
+                    counted.queued.fetch_sub(1, Ordering::SeqCst);
+                    if matches!(error, TrySendError::Full(_)) {
+                        overflowed.store(true, Ordering::SeqCst);
+                    }
                 }
             },
             Config::default(),
@@ -81,6 +103,7 @@ impl FileWatcher {
             indexer,
             events,
             lost,
+            progress,
             state: Mutex::new(State::Ready(watcher)),
         })
     }
@@ -115,14 +138,34 @@ impl FileWatcher {
             watcher,
             pending: BTreeMap::new(),
             recovering: Arc::default(),
+            progress: self.progress.clone(),
         };
+        let (requests, requested) = unbounded();
         let thread = thread::Builder::new()
             .name("file-watcher".to_string())
             .stack_size(STACK_SIZE)
-            .spawn(move || event_loop.run(&events, &stopped, &lost))?;
+            .spawn(move || event_loop.run(&events, &stopped, requested, &lost))?;
         *state = State::Running { stop, thread };
+        self.indexer.set_catch_up(Some(self.catch_up(requests)));
         log_info!("file watcher started for {}", root.display());
         Ok(())
+    }
+
+    /// What a query calls to see the changes still waiting for quiet: asks the
+    /// event loop to apply them, and waits until it has.
+    fn catch_up(&self, requests: Sender<Sender<()>>) -> Arc<dyn Fn() + Send + Sync> {
+        let (progress, lost) = (self.progress.clone(), self.lost.clone());
+        Arc::new(move || {
+            let queued = progress.queued.load(Ordering::SeqCst);
+            if progress.applied.load(Ordering::SeqCst) >= queued && !lost.load(Ordering::SeqCst) {
+                return;
+            }
+            let (done, wait) = bounded(1);
+            if requests.send(done).is_ok() {
+                // Disconnects at once when the watcher stops.
+                let _ = wait.recv_timeout(CATCH_UP_PATIENCE);
+            }
+        })
     }
 
     /// Applies one event immediately, without debouncing or ignore rules.
@@ -140,6 +183,7 @@ impl FileWatcher {
     pub fn close(&self) -> Result<()> {
         let previous = std::mem::replace(&mut *self.lock(), State::Closed);
         if let State::Running { stop, thread } = previous {
+            self.indexer.set_catch_up(None);
             drop(stop);
             if thread.join().is_err() {
                 bail!("file watcher thread panicked");
@@ -170,30 +214,39 @@ struct EventLoop {
     pending: BTreeMap<PathBuf, Change>,
     /// Set while a rescan is waiting to start.
     recovering: Arc<AtomicBool>,
+    progress: Arc<Progress>,
 }
 
 impl EventLoop {
-    /// Runs until the sender of `stopped` is dropped.
+    /// Runs until the sender of `stopped` is dropped. Each sender received from
+    /// `requests` is answered once everything reported so far is applied.
     fn run(
         mut self,
         events: &Receiver<notify::Result<Event>>,
         stopped: &Receiver<()>,
+        mut requests: Receiver<Sender<()>>,
         lost: &AtomicBool,
     ) {
         let mut deadline: Option<Instant> = None;
+        let mut received = 0;
         loop {
             let timer = deadline.map_or_else(never, at);
+            let mut waiting = None;
             select! {
                 recv(stopped) -> _ => return,
                 recv(events) -> message => {
                     let Ok(message) = message else { return };
-                    if self.accept(message) {
-                        if self.pending.len() >= MAX_PENDING_EVENTS {
-                            self.flush();
-                            deadline = None;
-                        } else {
-                            deadline = Some(Instant::now() + DEBOUNCE);
-                        }
+                    received += 1;
+                    self.take(message, &mut deadline);
+                }
+                recv(requests) -> request => {
+                    match request {
+                        Ok(done) => waiting = Some(done),
+                        Err(_) => requests = never(),
+                    }
+                    for message in events.try_iter().take(QUEUE_CAPACITY) {
+                        received += 1;
+                        self.take(message, &mut deadline);
                     }
                 }
                 recv(timer) -> _ => {
@@ -203,6 +256,28 @@ impl EventLoop {
             }
             if lost.swap(false, Ordering::SeqCst) {
                 self.recover(&"event queue overflow");
+            }
+            if waiting.is_some() {
+                self.flush();
+                deadline = None;
+            }
+            if self.pending.is_empty() {
+                self.progress.applied.store(received, Ordering::SeqCst);
+            }
+            if let Some(done) = waiting {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Accepts one event, and indexes what is pending if there is enough of it.
+    fn take(&mut self, message: notify::Result<Event>, deadline: &mut Option<Instant>) {
+        if self.accept(message) {
+            if self.pending.len() >= MAX_PENDING_EVENTS {
+                self.flush();
+                *deadline = None;
+            } else {
+                *deadline = Some(Instant::now() + DEBOUNCE);
             }
         }
     }
@@ -224,25 +299,42 @@ impl EventLoop {
             return false;
         };
         let path = &under_root(&self.root, self.resolved.as_deref(), path);
+        let is_dir = path.symlink_metadata().is_ok_and(|info| info.is_dir());
         // A project reached through a linked root is not followed.
-        if should_ignore(&self.root, path) || is_editor_temp_file(path) {
+        if should_ignore(&self.root, path, is_dir) {
             return false;
         }
-        if change == Change::Created && path.symlink_metadata().is_ok_and(|info| info.is_dir()) {
+        // Which files are listed, or how imports resolve, may change although
+        // no indexed file does: the next query has to scan.
+        // Only a tsconfig can name another file to read, and that is JSON.
+        let extended = path.extension().is_some_and(|ext| ext == "json");
+        if decides_the_index(path) || (extended && self.indexer.resolves_through(path)) {
+            self.indexer.invalidate();
+        }
+        // A directory, and what was removed, may be anything: `mv src src.bak`.
+        if change != Change::Removed && !is_dir && is_editor_temp_file(path) {
+            return false;
+        }
+        if change == Change::Created && is_dir {
             if !WHOLE_TREE {
                 if let Err(error) = add_tree(&mut self.watcher, &self.root, path) {
-                    log_warn!("failed to watch new directory {}: {error}", path.display());
+                    // One that is gone again is not missed.
+                    if path.is_dir() {
+                        log_warn!("failed to watch new directory {}: {error}", path.display());
+                    }
                 }
             }
             // Files may have appeared before their directory was watched.
+            let root = &self.root;
             for entry in WalkDir::new(path)
                 .follow_root_links(false)
                 .into_iter()
+                .filter_entry(|e| !e.file_type().is_dir() || !should_ignore(root, e.path(), true))
                 .flatten()
             {
                 if entry.file_type().is_file()
                     && is_indexable(entry.path())
-                    && !is_editor_temp_file(entry.path())
+                    && !should_ignore(root, entry.path(), false)
                 {
                     note(&mut self.pending, entry.into_path(), Change::Created);
                 }
@@ -262,6 +354,7 @@ impl EventLoop {
     /// before that scan starts share it.
     fn recover(&self, reason: &dyn Display) {
         log_warn!("file watcher error (scheduling recovery reconciliation): {reason}");
+        self.indexer.invalidate();
         if self.recovering.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -351,20 +444,8 @@ fn process_batch(indexer: &Indexer, batch: &BTreeMap<PathBuf, Change>) {
             }
         }
     }
-    if !replaced.is_empty() {
-        if let Err(error) = indexer.prune(&replaced) {
-            log_warn!("failed to remove replaced paths from index: {error}");
-        }
-    }
-    if !removed.is_empty() {
-        if let Err(error) = indexer.remove_files(&removed) {
-            log_warn!("failed to remove deleted paths from index: {error}");
-        }
-    }
-    if !changed.is_empty() {
-        if let Err(error) = indexer.update_files(&changed) {
-            log_warn!("failed to update index: {error}");
-        }
+    if let Err(error) = indexer.apply_changes(&replaced, &removed, &changed) {
+        log_warn!("failed to update index: {error}");
     }
 }
 
@@ -406,13 +487,18 @@ fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<()> {
         if !entry.file_type().is_dir() {
             continue;
         }
-        if should_ignore(root, entry.path()) {
+        if should_ignore(root, entry.path(), true) {
             walk.skip_current_dir();
             continue;
         }
         if let Err(error) = watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
             if entry.path() == root {
                 return Err(error.into());
+            }
+            // Removed or renamed since it was listed, which is reported too.
+            if !entry.path().is_dir() {
+                walk.skip_current_dir();
+                continue;
             }
             if !warned {
                 log_warn!("not watching some directories ({error}); changes there are picked up on the next query");
@@ -424,22 +510,43 @@ fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether a path is outside the project, hidden, a dependency directory, or
-/// a secret. Only the part below `root` counts.
-fn should_ignore(root: &Path, path: &Path) -> bool {
+/// Whether a path is outside the project, in a hidden or dependency directory,
+/// or a secret. Only the part below `root` counts. A hidden file is indexed
+/// like any other, as `.eslintrc.js` is.
+fn should_ignore(root: &Path, path: &Path, is_dir: bool) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return true;
     };
-    if relative.as_os_str().is_empty() {
-        return false;
-    }
-    // Hidden directories include .git and the server's own data directory, and
-    // ".." starts with a dot too.
-    let skipped = relative.components().any(|part| {
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
         let name = part.as_os_str().to_string_lossy();
-        name.starts_with('.') || matches!(&*name, "node_modules" | "vendor" | "__pycache__")
-    });
-    skipped || is_secret_file(&to_slash(relative))
+        if name == ".." {
+            return true;
+        }
+        // Hidden directories include .git and the server's own data directory.
+        if (is_dir || parts.peek().is_some())
+            && (name.starts_with('.')
+                || matches!(&*name, "node_modules" | "vendor" | "__pycache__"))
+        {
+            return true;
+        }
+    }
+    is_secret_file(&to_slash(relative))
+}
+
+/// Whether a change to this file can change which files are indexed or how
+/// their imports resolve.
+fn decides_the_index(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        ".gitignore" | "go.mod" | "Cargo.toml" | "package.json" | "pnpm-workspace.yaml"
+    ) || name.ends_with(".csproj")
+        || name.ends_with(".props")
+        || (name.ends_with(".json")
+            && (name.starts_with("tsconfig") || name.starts_with("jsconfig")))
 }
 
 fn is_editor_temp_file(path: &Path) -> bool {
@@ -454,40 +561,7 @@ fn is_editor_temp_file(path: &Path) -> bool {
 }
 
 fn is_indexable(path: &Path) -> bool {
-    matches!(
-        ext(&to_slash(path)).to_lowercase().as_str(),
-        ".go"
-            | ".js"
-            | ".jsx"
-            | ".ts"
-            | ".tsx"
-            | ".mjs"
-            | ".cjs"
-            | ".mts"
-            | ".cts"
-            | ".vue"
-            | ".svelte"
-            | ".py"
-            | ".rs"
-            | ".java"
-            | ".c"
-            | ".h"
-            | ".cpp"
-            | ".cc"
-            | ".cxx"
-            | ".hpp"
-            | ".hh"
-            | ".cs"
-            | ".rb"
-            | ".php"
-            | ".kt"
-            | ".kts"
-            | ".swift"
-            | ".proto"
-            | ".graphql"
-            | ".gql"
-            | ".sql"
-    )
+    !detect_language(&to_slash(path)).is_empty()
 }
 
 #[cfg(test)]
@@ -565,6 +639,65 @@ mod tests {
 
         fs::remove_file(root.path().join("pkg/new.go")).expect("remove");
         wait_for("a deletion", || !indexed(&indexer, "pkg/new.go"));
+    }
+
+    /// Events keep coming, so the tree is never quiet: only the query's call
+    /// can apply what is pending.
+    #[test]
+    fn a_query_need_not_wait_for_the_tree_to_be_quiet() {
+        let (root, indexer) = project(&[("main.go", "package main\n")]);
+        let _watcher = started(root.path(), &indexer);
+        let stop = Arc::new(AtomicBool::new(false));
+        let busy = {
+            let (stop, root) = (stop.clone(), root.path().to_path_buf());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    write(&root, "busy.log", "line\n");
+                    thread::sleep(DEBOUNCE / 10);
+                }
+            })
+        };
+        write(root.path(), "new.go", "package main\n");
+        wait_for("the edit", || {
+            indexer.catch_up();
+            indexed(&indexer, "new.go")
+        });
+        stop.store(true, Ordering::SeqCst);
+        busy.join().expect("busy");
+    }
+
+    #[test]
+    fn follows_hidden_files_and_directories_with_temporary_names() {
+        let (root, indexer) = project(&[("src/a.js", "let a\n")]);
+        let _watcher = started(root.path(), &indexer);
+        write(root.path(), ".eslintrc.js", "module.exports = {};\n");
+        wait_for("a hidden file", || indexed(&indexer, ".eslintrc.js"));
+        fs::rename(root.path().join("src"), root.path().join("src.bak")).expect("rename");
+        wait_for("a directory named like a backup", || {
+            indexed(&indexer, "src.bak/a.js") && !indexed(&indexer, "src/a.js")
+        });
+        write(root.path(), "src.bak/b.js", "let b\n");
+        wait_for("a file in it", || indexed(&indexer, "src.bak/b.js"));
+    }
+
+    #[test]
+    fn a_change_to_what_imports_resolve_through_is_seen_without_refreshing() {
+        let (root, indexer) = project(&[
+            ("go.mod", "module example.com/other\n"),
+            ("lib/lib.go", "package lib\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/app/lib\"\n",
+            ),
+        ]);
+        let _watcher = started(root.path(), &indexer);
+        indexer.ensure_fresh(None).expect("scan");
+        write(root.path(), "go.mod", "module example.com/app\n");
+        wait_for("the import to resolve", || {
+            indexer.catch_up();
+            indexer.ensure_fresh(None).expect("scan");
+            !indexer.get_related("main.go", 1, "dependencies").is_empty()
+        });
     }
 
     #[test]
@@ -673,10 +806,19 @@ mod tests {
         let root = Path::new("/home/build/app");
         assert!(!should_ignore(
             root,
-            Path::new("/home/build/app/src/main.go")
+            Path::new("/home/build/app/src/main.go"),
+            false
         ));
-        assert!(!should_ignore(root, root));
+        assert!(!should_ignore(root, root, true));
         let root = Path::new("/repo");
+        // The scanner indexes hidden files, so the watcher follows them.
+        for followed in [".eslintrc.js", "src/.hidden.go"] {
+            assert!(
+                !should_ignore(root, &root.join(followed), false),
+                "{followed}"
+            );
+        }
+        assert!(should_ignore(root, &root.join(".github"), true));
         for ignored in [
             ".git/HEAD",
             ".repoquiver/index/x",
@@ -685,13 +827,16 @@ mod tests {
             "node_modules/a/b.js",
             "a/vendor/b.go",
             "__pycache__/x.py",
-            "src/.hidden.go",
             "config/secrets.json",
         ] {
-            assert!(should_ignore(root, &root.join(ignored)), "{ignored}");
+            assert!(should_ignore(root, &root.join(ignored), false), "{ignored}");
         }
-        assert!(should_ignore(root, Path::new("/elsewhere/file.go")));
-        assert!(should_ignore(root, Path::new("/repo/../elsewhere.go")));
+        assert!(should_ignore(root, Path::new("/elsewhere/file.go"), false));
+        assert!(should_ignore(
+            root,
+            Path::new("/repo/../elsewhere.go"),
+            false
+        ));
     }
 
     #[test]
@@ -817,6 +962,7 @@ mod tests {
             watcher: RecommendedWatcher::new(|_| {}, Config::default()).expect("watcher"),
             pending: BTreeMap::new(),
             recovering: Arc::default(),
+            progress: Arc::default(),
         };
         let overflow = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         assert!(!event_loop.accept(Ok(overflow)));

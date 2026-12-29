@@ -77,8 +77,7 @@ pub(super) fn recent_notes(runtime: &Runtime) -> String {
     let committed = |id: &str| {
         let path = format!("{}/sessions/{id}.json", crate::datadir::NAME);
         runtime
-            .git
-            .as_ref()
+            .git()
             .is_some_and(|git| git.get_file_at("HEAD", &path).is_ok())
     };
     let mut lines = Vec::new();

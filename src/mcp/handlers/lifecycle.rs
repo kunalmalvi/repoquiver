@@ -6,6 +6,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
+use rayon::prelude::*;
 
 use super::{describe_removed, sessions, truncate};
 use crate::git::LineRange;
@@ -19,6 +20,10 @@ use crate::mcp::{Runtime, ToolResult};
 use crate::model::FileSnapshot;
 use crate::parser::{detect_language as source_language, is_test_path};
 use crate::session::SessionFull;
+use crate::util::group_paths;
+
+/// The touched files a sync names.
+const TOUCHED_LISTED: usize = 20;
 
 /// The summary the post-edit hook passes: a label, not a note about the work.
 const HOOK_SUMMARY: &str = "PostToolUse auto-sync";
@@ -45,7 +50,7 @@ fn touched_files(runtime: &Runtime, list: &[String]) -> (Vec<String>, Vec<String
         }
     }
     if list.is_empty() {
-        if let Some(status) = runtime.git.as_ref().and_then(|git| git.get_status().ok()) {
+        if let Some(status) = runtime.git().and_then(|git| git.get_status().ok()) {
             touched.extend(status.modified);
             touched.extend(status.added);
             touched.extend(status.untracked);
@@ -60,16 +65,22 @@ fn touched_files(runtime: &Runtime, list: &[String]) -> (Vec<String>, Vec<String
 /// nothing, and code that still names what the files defined.
 fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
     let root = runtime.indexer.root();
-    let deleted: Vec<FileSnapshot> = touched
+    let gone: Vec<&str> = touched
         .iter()
+        .map(String::as_str)
         .filter(|path| !source_language(path).is_empty())
         .filter(|path| root.join(path).symlink_metadata().is_err())
-        .filter_map(|path| {
-            // The last committed text, where there is one.
-            let git = runtime.git.as_ref();
-            let content = git.and_then(|git| git.get_file_at("HEAD", path).ok());
-            parse_version(path, &content.unwrap_or_default())
-        })
+        .collect();
+    // The last committed text of each, where there is one.
+    let mut committed = runtime
+        .git()
+        .and_then(|git| git.get_files_at("HEAD", &gone).ok())
+        .unwrap_or_default();
+    committed.resize(gone.len(), None);
+    let deleted: Vec<FileSnapshot> = gone
+        .into_iter()
+        .zip(committed)
+        .filter_map(|(path, content)| parse_version(path, &content.unwrap_or_default()))
         .collect();
     let broken_imports = runtime.indexer.broken_imports(&deleted);
     let whole = [LineRange {
@@ -77,17 +88,26 @@ fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
         end: usize::MAX,
     }];
     // Within a package no import breaks, but calls into the file still do.
-    for file in &deleted {
-        let index = &runtime.indexer;
-        if index.get_file_info(&file.path).is_some() {
-            continue;
-        }
-        let importers: Vec<&str> = broken_imports
-            .iter()
-            .filter(|b| b.target == file.path)
-            .map(|b| b.importer.as_str())
-            .collect();
-        for mut removed in index.removed_symbols(file, None, &whole, &importers) {
+    // Each file is checked against the whole index, so they are checked side by
+    // side: a renamed directory deletes hundreds.
+    let removed_by_file: Vec<_> = deleted
+        .par_iter()
+        .map(|file| {
+            let index = &runtime.indexer;
+            if index.get_file_info(&file.path).is_some() {
+                return (Vec::new(), Vec::new());
+            }
+            let importers: Vec<&str> = broken_imports
+                .iter()
+                .filter(|b| b.target == file.path)
+                .map(|b| b.importer.as_str())
+                .collect();
+            let removed = index.removed_symbols(file, None, &whole, &importers);
+            (importers, removed)
+        })
+        .collect();
+    for (file, (importers, removed)) in deleted.iter().zip(removed_by_file) {
+        for mut removed in removed {
             // An importer is already reported for its import.
             removed
                 .uses
@@ -316,11 +336,16 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
              itself); it has saved nothing yet, so imports, dependents and tests were not checked\n",
         );
     }
+    let shown = &touched[..touched.len().min(TOUCHED_LISTED)];
+    let more = match touched.len() - shown.len() {
+        0 => String::new(),
+        more => format!(", +{more} more"),
+    };
     let _ = writeln!(
         out,
-        "Touched files ({}): {}",
+        "Touched files ({}): {}{more}",
         touched.len(),
-        touched.join(", ")
+        shown.join(", ")
     );
     let missing: Vec<&str> = touched
         .iter()
@@ -370,6 +395,8 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         out.push_str(
             "\nNo issues detected by enabled RepoQuiver heuristic rules on touched files.\n",
         );
+    } else if run_checks && touched.is_empty() && !outside.is_empty() {
+        out.push_str("\nNo file in the project was named, so there was nothing to check.\n");
     } else if run_checks {
         out.push_str("\nThere was no file content to check.\n");
     }
@@ -381,21 +408,27 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
     }
     if !checks.tests.is_empty() {
         out.push_str("\n## Recommended Tests to Run\n");
-        for test in checks.tests.iter().take(10) {
+        let shown: Vec<&str> = checks.tests.iter().take(10).map(String::as_str).collect();
+        for test in group_paths(shown) {
             let _ = writeln!(out, "- {test}");
         }
     }
     if record_memory && !recorded {
         let _ = writeln!(out, "\nSession memory could NOT be updated: {summary}");
     } else if record_memory {
+        // A summary made up from the touched files would only repeat them.
+        let noted = match args::string(args, "summary", "") {
+            "" => String::new(),
+            given => format!(": {given}"),
+        };
         match runtime.sessions.persist_reason() {
             None => {
-                let _ = writeln!(out, "\nSession memory updated: {summary}");
+                let _ = writeln!(out, "\nSession memory updated{noted}");
             }
             Some(reason) => {
                 let _ = writeln!(
                     out,
-                    "\nSession memory is NOT saved to disk ({reason}): {summary}"
+                    "\nSession memory is NOT saved to disk ({reason}){noted}"
                 );
             }
         }
@@ -434,7 +467,7 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
     if let Some(project) = recorded.filter(|p| !p.last_work.is_empty()) {
         let _ = writeln!(out, "Last recorded work: {}", project.last_work);
     }
-    if let Some(status) = runtime.git.as_ref().and_then(|git| git.get_status().ok()) {
+    if let Some(status) = runtime.git().and_then(|git| git.get_status().ok()) {
         let dirty = status.modified.len()
             + status.added.len()
             + status.deleted.len()
@@ -455,7 +488,14 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
     });
     if map.total_files > 0 {
         out.push_str("\n## Top Architectural Modules\n");
-        out.push_str(&map.rendered);
+        // The map's own title repeats this heading and the file count above.
+        let titled = map.rendered.starts_with("# Repository Map");
+        let body = map
+            .rendered
+            .split_once("\n\n")
+            .filter(|_| titled)
+            .map_or(&*map.rendered, |(_, body)| body);
+        out.push_str(body);
     }
     out.push_str(&notes);
     out.push_str(next);

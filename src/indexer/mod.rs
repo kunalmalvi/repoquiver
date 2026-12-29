@@ -22,7 +22,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ use crate::graph::Graph;
 use crate::lsp::ReferenceProvider;
 use crate::model::FileSnapshot;
 use crate::storage::{self, Storage};
+use crate::util;
 use crate::{log_info, log_warn};
 
 pub use changes::{parse_version, BrokenImport, RemovedSymbol};
@@ -208,12 +209,18 @@ impl Store {
 
     /// Swaps in a new graph. The caller holds `index_lock`.
     fn replace(&self, graph: Graph) {
+        self.replace_unsaved(graph);
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// As [`Store::replace`], for a graph that says nothing the saved one does
+    /// not: it is written with the next change.
+    fn replace_unsaved(&self, graph: Graph) {
         let files = graph.files();
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         let generation = current.snapshot.generation + 1;
         current.graph = graph;
         current.snapshot = Arc::new(Snapshot { generation, files });
-        self.dirty.store(true, Ordering::SeqCst);
     }
 
     /// Writes pending changes. The caller holds `index_lock`.
@@ -255,14 +262,28 @@ struct ScanState {
     last: Option<(Instant, DateTime<Local>)>,
     /// How many files the last full scan found, when more than it indexes.
     over_cap: Option<usize>,
+    /// The invalidations the last full scan started after.
+    invalidations: u64,
 }
+
+/// Files outside the index that imports were resolved through, as they were.
+#[derive(Default)]
+struct LinkInputs {
+    /// Those resolution asked for. `None` until it has run in this process.
+    reads: Option<util::Reads>,
+    /// The settings files the last full scan listed.
+    listed: Vec<(String, Option<util::Stamp>)>,
+}
+
+/// Brings the index up to date with changes that have been reported but not yet
+/// applied.
+type CatchUp = Arc<dyn Fn() + Send + Sync>;
 
 type Flusher = (Sender<()>, JoinHandle<()>);
 
 /// The index of one project. All methods may be called from any thread.
 pub struct Indexer {
     root: PathBuf,
-    git_repo: bool,
     pool: Option<rayon::ThreadPool>,
     store: Arc<Store>,
     scan_state: Mutex<ScanState>,
@@ -276,6 +297,11 @@ pub struct Indexer {
     max_files: usize,
     /// Directories scanned by name, the latest first.
     pinned: Mutex<Vec<String>>,
+    inputs: Mutex<LinkInputs>,
+    /// How often the index was said to have missed changes.
+    invalidations: AtomicU64,
+    /// Set while a file watcher feeds this index.
+    catch_up: Mutex<Option<CatchUp>>,
     rank_cache: Derived<Vec<repomap::Ranked>>,
     search_cache: Derived<search::SearchCache>,
     history_cache: Derived<search::history::History>,
@@ -374,7 +400,6 @@ impl Indexer {
         });
         let flusher = persistent.then(|| spawn_flusher(store.clone())).flatten();
         Indexer {
-            git_repo: discover::is_git_work_tree(&root),
             root,
             pool,
             store,
@@ -385,6 +410,9 @@ impl Indexer {
             facts: Mutex::default(),
             max_files: MAX_FILES,
             pinned: Mutex::default(),
+            inputs: Mutex::default(),
+            invalidations: AtomicU64::new(0),
+            catch_up: Mutex::default(),
             rank_cache: Derived::default(),
             search_cache: Derived::default(),
             history_cache: Derived::default(),
@@ -398,6 +426,33 @@ impl Indexer {
     /// before serving queries.
     pub fn set_reference_provider(&self, provider: Arc<dyn ReferenceProvider>) {
         *self.precise.write().unwrap_or_else(PoisonError::into_inner) = Some(provider);
+    }
+
+    /// Has the next query scan the project, whatever the refresh interval:
+    /// changes may have been missed.
+    pub(crate) fn invalidate(&self) {
+        self.invalidations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Sets how [`Indexer::catch_up`] applies the changes a watcher holds.
+    pub(crate) fn set_catch_up(&self, catch_up: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.catch_up) = catch_up;
+    }
+
+    /// Applies the changes a file watcher has seen but is still collecting, so
+    /// that a query made right after an edit sees it. Does nothing without one.
+    /// Must not be called while holding the index lock.
+    pub(crate) fn catch_up(&self) {
+        let catch_up = lock(&self.catch_up).clone();
+        if let Some(catch_up) = catch_up {
+            catch_up();
+        }
+    }
+
+    /// Whether resolving imports last asked for the file at `path`.
+    pub(crate) fn resolves_through(&self, path: &Path) -> bool {
+        let inputs = lock(&self.inputs);
+        inputs.reads.iter().flatten().any(|(read, _)| read == path)
     }
 
     /// Saves pending changes and releases the on-disk index. Later calls do
@@ -615,16 +670,15 @@ impl Indexer {
             section("Exports", &self.exports_of(&file));
         }
         if wants("dependencies") {
-            section("Depends on (local files)", &file.resolved_imports);
-            let dependents: Vec<String> = self
-                .get_related(&file.path, 1, "dependents")
-                .into_iter()
-                .map(|r| r.file_path)
-                .collect();
-            section("Used by", &dependents);
+            let depends = util::group_paths(file.resolved_imports.iter().map(String::as_str));
+            section("Depends on (local files)", &depends);
+            let dependents = self.get_related(&file.path, 1, "dependents");
+            let used_by = util::group_paths(dependents.iter().map(|r| r.file_path.as_str()));
+            section("Used by", &used_by);
         }
         if context_type == "all" && !file.symbols.is_empty() {
             out.push_str("\nSymbols:\n");
+            let mut previous_doc = "";
             for symbol in &file.symbols {
                 let location = &symbol.location;
                 let lines = if location.end_line > location.line {
@@ -635,13 +689,17 @@ impl Indexer {
                 if symbol.signature.is_empty() {
                     let label = symbol.qualified_name();
                     out.push_str(&format!("  - {} {label} ({lines})\n", symbol.kind));
+                } else if states_kind(&symbol.signature, &symbol.kind) {
+                    out.push_str(&format!("  - {} ({lines})\n", symbol.signature));
                 } else {
                     let signature = &symbol.signature;
                     out.push_str(&format!("  - [{}] {signature} ({lines})\n", symbol.kind));
                 }
-                if !symbol.doc.is_empty() {
+                // One comment often heads a group of definitions.
+                if !symbol.doc.is_empty() && symbol.doc != previous_doc {
                     out.push_str(&format!("      {}\n", symbol.doc));
                 }
+                previous_doc = &symbol.doc;
             }
         }
         out
@@ -709,6 +767,26 @@ impl Indexer {
         stats.largest = all;
         stats
     }
+}
+
+/// Whether a signature has the keyword that says what kind of symbol it is, as
+/// "def", "class" or "const" do.
+fn states_kind(signature: &str, kind: &str) -> bool {
+    let keywords: &[&str] = match kind {
+        "function" | "method" => &["def", "fn", "func", "function"],
+        "constant" => &["const"],
+        "class" => &["class"],
+        "struct" => &["struct"],
+        "interface" => &["interface"],
+        "enum" => &["enum"],
+        "trait" => &["trait"],
+        "type" => &["type"],
+        _ => &[],
+    };
+    signature
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .take(6)
+        .any(|word| keywords.contains(&word))
 }
 
 /// Appends the files reached from `start`, one distance at a time and in path

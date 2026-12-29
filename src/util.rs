@@ -2,17 +2,114 @@
 //! slash-separated path handling and string quoting. Also the guarded reads for
 //! files that a project names.
 
-use std::fs::{self, OpenOptions};
+use std::cell::RefCell;
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Caps a file read by name, such as a manifest or a config file.
 pub const MAX_NAMED_FILE_BYTES: u64 = 4 << 20;
+
+/// A file modified this recently may be written again without its size or times
+/// changing, because coarse timestamps can hide a second write.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Nanoseconds since the Unix epoch.
+pub(crate) fn unix_nanos(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_nanos() as i64,
+        Err(before) => -(before.duration().as_nanos() as i64),
+    }
+}
+
+/// The inode change time in nanoseconds, which moves when a file is written,
+/// renamed over another, or has its times or permissions set. 0 where the
+/// system has none.
+pub(crate) fn change_time(meta: &Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// Whether a file modified then could still change unnoticed.
+pub(crate) fn just_written(modified: SystemTime) -> bool {
+    !SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > RACY_WINDOW)
+}
+
+/// What a file looked like, to tell whether it has changed since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    length: u64,
+    modified: i64,
+    changed: i64,
+    /// It had just been written, so a later look cannot rely on the rest.
+    pub recent: bool,
+}
+
+impl Stamp {
+    /// `None` when there is nothing at `path`.
+    pub(crate) fn of(path: &Path) -> Option<Stamp> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        Some(Stamp {
+            length: meta.len(),
+            modified: unix_nanos(modified),
+            changed: change_time(&meta),
+            recent: meta.is_file() && just_written(modified),
+        })
+    }
+
+    /// Whether `path`, stamped `before`, may hold something else now.
+    pub(crate) fn differs(before: Option<Stamp>, path: &Path) -> bool {
+        match (before, Stamp::of(path)) {
+            (Some(before), Some(now)) => {
+                before.recent
+                    || (Stamp {
+                        recent: false,
+                        ..now
+                    }) != before
+            }
+            (before, now) => before.is_some() != now.is_some(),
+        }
+    }
+}
+
+/// The files [`read_within`] was asked for, and what each looked like then.
+pub(crate) type Reads = Vec<(PathBuf, Option<Stamp>)>;
+
+thread_local! {
+    static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
+}
+
+/// Runs `run`, noting every file it asks [`read_within`] for on this thread,
+/// whether or not the file exists.
+pub(crate) fn recording_reads<T>(run: impl FnOnce() -> T) -> (T, Reads) {
+    READS.set(Some(Vec::new()));
+    let result = run();
+    (result, READS.take().unwrap_or_default())
+}
 
 /// Reads a file of a project. A repository can commit a link to a device, to
 /// the server's stdin or to a file elsewhere, so this reads only a regular file
 /// of at most `limit` bytes that is inside `root` once links are resolved.
 pub fn read_within(root: &Path, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    READS.with_borrow_mut(|reads| {
+        if let Some(reads) = reads {
+            reads.push((path.to_path_buf(), Stamp::of(path)));
+        }
+    });
     let real = fs::canonicalize(path)?;
     if !real.starts_with(fs::canonicalize(root)?) {
         return Err(io::Error::new(
@@ -64,6 +161,36 @@ pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         return Err(too_large());
     }
     Ok(data)
+}
+
+/// The fewest paths of one directory that [`group_paths`] writes together.
+const PATHS_TO_GROUP: usize = 3;
+
+/// Paths for a list in a reply, with those of one directory written together,
+/// as `dir/{a.go, b.go, c.go}`, so that the directory is not repeated. They
+/// keep the order in which each directory first appears.
+pub(crate) fn group_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut directories: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for path in paths {
+        let split = path.rfind('/').map_or(0, |slash| slash + 1);
+        let (directory, name) = path.split_at(split);
+        let index = *at.entry(directory).or_insert_with(|| {
+            directories.push((directory, Vec::new()));
+            directories.len() - 1
+        });
+        directories[index].1.push(name);
+    }
+    let mut lines = Vec::new();
+    for (directory, names) in directories {
+        let plain = |name: &&str| !name.contains([',', '{', '}']);
+        if !directory.is_empty() && names.len() >= PATHS_TO_GROUP && names.iter().all(plain) {
+            lines.push(format!("{directory}{{{}}}", names.join(", ")));
+        } else {
+            lines.extend(names.iter().map(|name| format!("{directory}{name}")));
+        }
+    }
+    lines
 }
 
 /// The final extension of a path including its dot, or "". Unlike

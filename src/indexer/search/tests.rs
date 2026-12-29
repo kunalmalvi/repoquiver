@@ -397,10 +397,16 @@ fn a_query_of_thousands_of_words_matches_by_its_first_ones() {
 #[test]
 fn an_occurrence_inside_a_word_counts_for_less_than_a_word() {
     let (_root, index) = project(&[
-        ("a.go", "package a\n\nvar catalog, dialog = 1, 2\n"),
-        ("b.go", "package a\n\nvar sink = open(\"log\", 2)\n"),
+        (
+            "a.go",
+            "package a\n\nfunc a() { catalog, dialog := 1, 2 }\n",
+        ),
+        ("b.go", "package a\n\nfunc b() { open(\"log\", 2) }\n"),
         // A part of an identifier starts a word.
-        ("c.go", "package a\n\nvar flushLog, syncLog = 1, 2\n"),
+        (
+            "c.go",
+            "package a\n\nfunc c() { flushLog, syncLog := 1, 2 }\n",
+        ),
     ]);
     let found = search(&index, "log");
     assert_eq!(paths(&found), ["c.go", "b.go", "a.go"], "{found:?}");

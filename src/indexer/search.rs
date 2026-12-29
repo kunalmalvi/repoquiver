@@ -336,10 +336,12 @@ impl Indexer {
 
     /// The project's recent commits, read again when HEAD moves.
     fn history(&self) -> Option<Arc<History>> {
-        if !self.git_repo {
+        // No log: not a repository, or nothing has been committed. Looked at
+        // each time, so that `git init` needs no restart.
+        let stamp = history::head_stamp(&self.root);
+        if stamp == 0 {
             return None;
         }
-        let stamp = history::head_stamp(&self.root);
         Some(self.history_cache.get_or_build(stamp, || {
             let log = git::message_history(&self.root, history::HISTORY_COMMITS);
             History::new(log.unwrap_or_default())

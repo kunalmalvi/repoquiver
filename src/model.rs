@@ -81,6 +81,14 @@ pub struct FileSnapshot {
     pub size: i64,
     /// Modification time in nanoseconds since the Unix epoch.
     pub mod_time: i64,
+    /// The inode change time, which a rename over the file or a restored
+    /// modification time moves; 0 where the system has none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub change_time: i64,
+    /// Read so soon after a write that a further one may have left the size and
+    /// times as they are, so it is read again by the next scan.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recheck: bool,
     pub resolved_imports: Vec<String>,
     /// Distinguishes "no local dependencies" from "not yet resolved".
     pub relationships_resolved: bool,
@@ -100,6 +108,10 @@ pub struct FileSnapshot {
     pub non_code: Vec<u32>,
     pub degraded: bool,
     pub parser_version: u32,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 impl FileSnapshot {

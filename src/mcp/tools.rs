@@ -121,9 +121,9 @@ pub(super) const TOOLS: [Tool; 40] = [
         access: Access::Read,
         description: "One-shot change review of uncommitted worktree changes or a commit/branch range: changed files, modified symbols, outside callers, affected tests, and heuristic findings on changed lines.",
         params: &[
-            text("from", "Base ref (default HEAD when reviewing WORKTREE, or parent of 'to')"),
+            text("from", "Base ref (default HEAD for the working tree, or the parent of 'to')"),
             flag("include_analysis", "Run heuristic security and quality checks on changed lines (default true)"),
-            text("to", "Target ref, or WORKTREE for uncommitted changes (default: WORKTREE when from is also omitted, otherwise HEAD)"),
+            text("to", "Target ref. Omit it, or give WORKTREE, to include uncommitted changes; 'from' may also be written a..b"),
         ],
         required: &[],
         handler: review::review_changes,

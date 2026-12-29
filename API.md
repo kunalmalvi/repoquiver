@@ -45,7 +45,7 @@ With [type-aware references](docs/type-aware-references.md) on, `find_references
 
 | Tool | Parameters (default) | Result |
 |---|---|---|
-| `review_changes` | `from`, `to` (`WORKTREE` when `from` is also omitted, else `HEAD`), `include_analysis` (true) | Changed files and symbols, outside callers, affected tests, findings on changed lines. A commit range is read at `to`; callers and tests are those of the working tree |
+| `review_changes` | `from`, `to` (omit `to` to include uncommitted work), `include_analysis` (true) | Changed files and symbols, outside callers, affected tests, findings on changed lines. A commit range is read at `to`; callers and tests are those of the working tree |
 | `sync_after_edit` | `files` (uncommitted changes), `summary`, `record_memory` (true), `run_checks` (true) | Re-indexes, checks the touched files (all findings, not only new ones) and import cycles, lists tests to run, records a session note |
 
 ## Git

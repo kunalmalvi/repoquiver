@@ -6,14 +6,15 @@ use std::fmt::Write;
 use super::{limited_query, notes, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
 use crate::contextpack;
 use crate::indexer::{
-    format_duration, language_name, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions,
-    RepoMapOptions, SearchOptions, SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE,
+    format_duration, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions,
+    SearchOptions, SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE,
     MAX_SYMBOL_QUERY_BYTES,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{cap_output, Runtime, ToolResult};
 use crate::model::Symbol;
-use crate::util::{quote, take_bytes};
+use crate::parser::detect_language as source_language;
+use crate::util::{group_paths, quote, take_bytes};
 
 /// The partly parsed files that `index_project` names.
 const MAX_PARTLY_PARSED_SHOWN: usize = 10;
@@ -21,6 +22,62 @@ const MAX_PARTLY_PARSED_SHOWN: usize = 10;
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
     ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
+}
+
+/// The most files suggested for a path that names none.
+const MAX_PATHS_SUGGESTED: usize = 3;
+
+/// The reply about a file that is not in the index, saying why, or which file
+/// was probably meant.
+fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
+    let mut message = format!("File not found in index: {path}");
+    let Ok(relative) = index.resolve_path(path) else {
+        return ToolResult::error(message);
+    };
+    match std::fs::metadata(index.root().join(&relative)) {
+        Ok(found) if found.is_dir() => {
+            let _ = write!(
+                message,
+                "\nIt is a directory: pass a file, or list its files with get_project_graph(scope={}).",
+                quote(&relative)
+            );
+        }
+        Ok(_) if source_language(&relative).is_empty() => {
+            message.push_str("\nIt exists, but only source files are indexed.");
+        }
+        // The note about the file limit, added to every reply, says why.
+        Ok(_) if !index.truncation_note().is_empty() => {}
+        Ok(_) => {
+            let _ = write!(
+                message,
+                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, minified, or over {} KiB.",
+                MAX_FILE_SIZE >> 10
+            );
+        }
+        Err(_) => {
+            let name = relative.rsplit('/').next().unwrap_or(&relative);
+            let ending = format!("/{relative}");
+            let files = index.files(0);
+            let mut similar: Vec<&str> = files
+                .iter()
+                .map(|file| file.path.as_str())
+                .filter(|path| path.ends_with(&ending))
+                .collect();
+            if similar.is_empty() {
+                similar.extend(
+                    files
+                        .iter()
+                        .map(|file| file.path.as_str())
+                        .filter(|path| path.rsplit('/').next() == Some(name)),
+                );
+            }
+            if !similar.is_empty() {
+                let shown = &similar[..similar.len().min(MAX_PATHS_SUGGESTED)];
+                let _ = write!(message, "\nDid you mean: {}?", shown.join(", "));
+            }
+        }
+    }
+    ToolResult::error(message)
 }
 
 /// The optional `scope` argument, checked to lie inside the project.
@@ -153,7 +210,24 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     Ok(ToolResult::text(out))
 }
 
-/// `  - file:line [kind in caller -> target, as alias, matched by name only]: text`
+/// Lists hits, naming a file once when several are in a row there:
+/// `  - file:line [..]: text`, or `  - file` followed by `      line [..]: text`.
+fn write_hits(out: &mut String, hits: &[ReferenceHit], write: fn(&mut String, &ReferenceHit)) {
+    for in_file in hits.chunk_by(|a, b| a.file_path == b.file_path) {
+        if let [hit] = in_file {
+            let _ = write!(out, "  - {}:", hit.file_path);
+            write(out, hit);
+            continue;
+        }
+        let _ = writeln!(out, "  - {}", in_file[0].file_path);
+        for hit in in_file {
+            out.push_str("      ");
+            write(out, hit);
+        }
+    }
+}
+
+/// `line [kind in caller -> target, as alias, matched by name only]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -168,11 +242,12 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     if hit.by_name {
         caller.push_str(", matched by name only");
     }
-    let _ = writeln!(
-        out,
-        "  - {}:{} [{}{caller}]: {}",
-        hit.file_path, hit.line, hit.kind, hit.text
-    );
+    let _ = writeln!(out, "{} [{}{caller}]: {}", hit.line, hit.kind, hit.text);
+}
+
+/// `line [kind]: text`
+fn write_unconfirmed(out: &mut String, hit: &ReferenceHit) {
+    let _ = writeln!(out, "{} [{}]: {}", hit.line, hit.kind, hit.text);
 }
 
 pub(crate) fn find_references(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -239,9 +314,9 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         } else {
             writeln!(out, "\nDefinitions ({listed}):")
         };
-        for d in &result.definitions {
-            let _ = writeln!(out, "  - {}:{}: {}", d.file_path, d.line, d.text);
-        }
+        write_hits(&mut out, &result.definitions, |out, d| {
+            let _ = writeln!(out, "{}: {}", d.line, d.text);
+        });
     }
     for (title, hits) in [
         ("Usages", &result.references),
@@ -249,27 +324,23 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     ] {
         if !hits.is_empty() {
             let _ = writeln!(out, "\n{title} ({}):", hits.len());
-            for hit in hits {
-                write_usage(&mut out, hit);
-            }
+            write_hits(&mut out, hits, write_usage);
         }
     }
     let unconfirmed = result.unconfirmed_total;
+    if result.references.is_empty() && result.test_refs.is_empty() && unconfirmed == 0 {
+        out.push_str("\nNo usages found beyond the definition.\n");
+    }
     if unconfirmed > 0 {
         let _ = writeln!(
             out,
             "\nMatched by name only, not reported by the language server ({unconfirmed}):"
         );
-        for (shown, hit) in result.unconfirmed.iter().enumerate() {
-            if shown >= MAX_UNCONFIRMED_SHOWN {
-                let _ = writeln!(out, "  ... +{} more", unconfirmed - shown);
-                break;
-            }
-            let _ = writeln!(
-                out,
-                "  - {}:{} [{}]: {}",
-                hit.file_path, hit.line, hit.kind, hit.text
-            );
+        let shown = result.unconfirmed.len().min(MAX_UNCONFIRMED_SHOWN);
+        write_hits(&mut out, &result.unconfirmed[..shown], write_unconfirmed);
+        // Of very many, not all are kept: the count says how many there were.
+        if unconfirmed > shown && result.unconfirmed.len() > shown {
+            let _ = writeln!(out, "  ... +{} more", unconfirmed - shown);
         }
     }
     if result.truncated {
@@ -296,9 +367,7 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         depth,
         deadline: None,
     }) else {
-        return Err(ToolResult::error(format!(
-            "File not found in index: {file_path}"
-        )));
+        return Err(not_indexed(index, file_path));
     };
 
     let mut out = String::new();
@@ -366,20 +435,19 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     if !report.direct_dependents.is_empty() {
         out.push_str("\nDirect dependents (distance 1):\n");
-        for dependent in &report.direct_dependents {
+        for dependent in group_paths(report.direct_dependents.iter().map(String::as_str)) {
             let _ = writeln!(out, "  - {dependent}");
         }
     }
     let transitive = &report.transitive_dependents;
     if !transitive.is_empty() {
         let _ = writeln!(out, "\nTransitive dependents (distance 2..{depth}):");
-        for dependent in transitive.iter().take(25) {
-            let _ = writeln!(
-                out,
-                "  - {} (distance {})",
-                dependent.file_path, dependent.distance
-            );
-        }
+        let shown: Vec<(usize, &str)> = transitive
+            .iter()
+            .take(25)
+            .map(|d| (d.distance, d.file_path.as_str()))
+            .collect();
+        write_by_distance(&mut out, &shown, 2);
         if transitive.len() > 25 {
             let _ = writeln!(out, "  ... +{} more", transitive.len() - 25);
         }
@@ -393,23 +461,21 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             refs.references.len(),
             refs.test_refs.len()
         );
-        for hit in refs.references.iter().take(25) {
-            write_usage(&mut out, hit);
-        }
+        let shown = refs.references.len().min(25);
+        write_hits(&mut out, &refs.references[..shown], write_usage);
         if refs.references.len() > 25 {
             let _ = writeln!(out, "  ... +{} more references", refs.references.len() - 25);
         }
     }
     if !report.affected_tests.is_empty() {
         out.push_str("\nAffected tests to run:\n");
-        for test in &report.affected_tests {
+        for test in group_paths(report.affected_tests.iter().map(String::as_str)) {
             let _ = writeln!(out, "  - {test}");
         }
     }
 
     let mut coupled = runtime
-        .git
-        .as_ref()
+        .git()
         .and_then(|git| git.get_co_changed_files(&report.target_file, 50, 8).ok())
         .unwrap_or_default();
     // One shared commit, such as the first one, is not coupling.
@@ -516,6 +582,9 @@ fn task_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
         runtime
             .resolve_path(anchor, false)
             .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
+        if index.get_file_info(anchor).is_none() {
+            return Err(not_indexed(index, anchor));
+        }
     }
     let scope = scope(runtime, args)?;
     // No concept expansion here: a task description already carries enough
@@ -571,9 +640,7 @@ fn related(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         .resolve_path(file_path, false)
         .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
     if index.get_file_info(file_path).is_none() {
-        return Err(ToolResult::error(format!(
-            "File not found in index: {file_path}"
-        )));
+        return Err(not_indexed(index, file_path));
     }
     let related = index.get_related(file_path, depth, direction);
     if related.is_empty() {
@@ -586,15 +653,30 @@ fn related(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         ("dependency", "\nDepends on:\n"),
         ("dependent", "\nUsed by:\n"),
     ] {
-        let mut of_kind = related.iter().filter(|r| r.kind == kind).peekable();
-        if of_kind.peek().is_some() {
+        let of_kind: Vec<(usize, &str)> = related
+            .iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| (r.distance, r.file_path.as_str()))
+            .collect();
+        if !of_kind.is_empty() {
             out.push_str(title);
-        }
-        for item in of_kind {
-            let _ = writeln!(out, "  - {} (distance {})", item.file_path, item.distance);
+            write_by_distance(&mut out, &of_kind, 1);
         }
     }
     Ok(ToolResult::text(out))
+}
+
+/// Lists files that are in order of distance, saying where one further than
+/// `nearest` begins.
+fn write_by_distance(out: &mut String, files: &[(usize, &str)], nearest: usize) {
+    for group in files.chunk_by(|a, b| a.0 == b.0) {
+        if group[0].0 > nearest {
+            let _ = writeln!(out, "  distance {}:", group[0].0);
+        }
+        for path in group_paths(group.iter().map(|(_, path)| *path)) {
+            let _ = writeln!(out, "  - {path}");
+        }
+    }
 }
 
 pub(crate) fn get_project_graph(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -621,7 +703,8 @@ fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResul
         *dependents.entry(dependency).or_default() += 1;
     }
     let (mut shown, mut total) = (0, 0);
-    let mut directories: BTreeMap<String, usize> = BTreeMap::new();
+    // The files left out, by directory.
+    let mut unlisted: BTreeMap<String, usize> = BTreeMap::new();
     let mut listed = String::new();
     for file in &files {
         let inside = prefix.is_empty()
@@ -633,16 +716,15 @@ fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResul
             continue;
         }
         total += 1;
-        *directories.entry(crate::util::dir(&file.path)).or_default() += 1;
         if shown >= limit {
+            *unlisted.entry(crate::util::dir(&file.path)).or_default() += 1;
             continue;
         }
         shown += 1;
         let _ = writeln!(
             listed,
-            "- {} [{}] {} symbols, imports {} local, used by {}",
+            "{} {}/{}/{}",
             file.path,
-            language_name(&file.language),
             file.symbols.len(),
             file.resolved_imports.len(),
             dependents.get(file.path.as_str()).copied().unwrap_or(0)
@@ -655,12 +737,14 @@ fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResul
     if shown < total {
         let _ = write!(out, " (showing {shown}; raise limit or set scope)");
     }
-    out.push_str("\n\nDirectories:\n");
-    for (directory, count) in &directories {
-        let _ = writeln!(out, "  {directory}/ ({count} files)");
-    }
-    out.push_str("\nFiles:\n");
+    out.push_str("\n\nFiles (path symbols/local imports/used by):\n");
     out.push_str(&listed);
+    if !unlisted.is_empty() {
+        out.push_str("\nNot listed, by directory:\n");
+        for (directory, count) in &unlisted {
+            let _ = writeln!(out, "  {directory}/ {count}");
+        }
+    }
     Ok(ToolResult::text(out))
 }
 
@@ -670,11 +754,17 @@ pub(crate) fn index_project(runtime: &Runtime, args: &Args) -> ToolResult {
 
 fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let index = &runtime.indexer;
-    let target = args::string(args, "path", "");
+    let mut target = args::string(args, "path", "");
+    let directory;
     if !target.is_empty() {
-        runtime
+        let (absolute, relative) = runtime
             .resolve_path(target, true)
             .map_err(|e| ToolResult::error(format!("Invalid path: {e}")))?;
+        // A file is rescanned with the rest of its directory.
+        if absolute.is_file() {
+            directory = crate::util::dir(&relative);
+            target = if directory == "." { "" } else { &directory };
+        }
     }
     let result = index
         .index(target)
@@ -759,14 +849,11 @@ fn file_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
         .resolve_path(file_path, false)
         .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
     if index.get_file_info(file_path).is_none() {
-        return Err(ToolResult::error(format!(
-            "File not found in index: {file_path}"
-        )));
+        return Err(not_indexed(index, file_path));
     }
     let mut out = index.get_file_context(file_path, context_type);
     let history = runtime
-        .git
-        .as_ref()
+        .git()
         .filter(|_| context_type == "all")
         .zip(index.resolve_path(file_path).ok())
         .and_then(|(git, relative)| git.get_file_history(&relative, 3).ok())
