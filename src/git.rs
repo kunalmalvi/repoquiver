@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -25,6 +25,9 @@ const MAX_OUTPUT_BYTES: usize = 16 << 20;
 const MAX_PATH_ARG_BYTES: usize = 24 << 10;
 /// The most untracked files a review reads.
 const MAX_UNTRACKED_FILES: usize = 200;
+/// The files read by one `cat-file --batch`, and the most bytes kept of them.
+const BATCH_FILES: usize = 64;
+const MAX_BATCH_BYTES: usize = 80 << 20;
 const COMMIT_FORMAT: &str = "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%s%x1e";
 
 /// The special "to" value that diffs against uncommitted files.
@@ -744,6 +747,53 @@ impl GitAnalyzer {
         run_git_raw(&self.repo_path, ["cat-file", "blob", &object])
     }
 
+    /// Several project files as `commit` has them, in the order asked for,
+    /// read with one git process for many. `None` for each that it does not
+    /// hold or that is refused.
+    pub fn get_files_at(&self, commit: &str, paths: &[&str]) -> Result<Vec<Option<Vec<u8>>>> {
+        if !valid_revision(commit) {
+            bail!("invalid commit reference: {commit}");
+        }
+        let mut found = vec![None; paths.len()];
+        let mut single = Vec::new();
+        let mut batched = Vec::new();
+        for (at, path) in paths.iter().enumerate() {
+            match visible_path(path) {
+                // Such a name cannot be written on the input.
+                Ok(path) if path.contains(['\n', '\r']) => single.push(at),
+                Ok(path) => batched.push((at, path)),
+                Err(_) => {}
+            }
+        }
+        for chunk in batched.chunks(BATCH_FILES) {
+            let input: String = chunk
+                .iter()
+                .map(|(_, path)| format!("{commit}:./{path}\n"))
+                .collect();
+            let mut command = command(&self.repo_path);
+            harden::override_repository(&mut command, &self.repo_path, false, GIT_TIMEOUT)?;
+            command.args(["cat-file", "--batch"]).stdin(Stdio::piped());
+            let output = capture(
+                command,
+                Some(input.into_bytes()),
+                GIT_TIMEOUT,
+                MAX_BATCH_BYTES,
+            )?;
+            let mut replies = batch_replies(&output);
+            for &(at, _) in chunk {
+                match replies.next() {
+                    Some(content) => found[at] = content.map(<[u8]>::to_vec),
+                    // Cut off by the limit.
+                    None => single.push(at),
+                }
+            }
+        }
+        for at in single {
+            found[at] = self.get_file_at(commit, paths[at]).ok();
+        }
+        Ok(found)
+    }
+
     /// Commits per author name.
     pub fn get_contributors(&self) -> Result<BTreeMap<String, usize>> {
         let output = self.run_scoped(&["log", "--format=%an%x1f%ae"])?;
@@ -815,6 +865,28 @@ impl GitAnalyzer {
         }
         Ok(hash)
     }
+}
+
+/// The entries of `cat-file --batch` output, each "<id> <type> <size>\n", the
+/// content and a newline, or "<name> missing\n". `None` for what is not a
+/// file. Ends early where the output was cut off.
+fn batch_replies(mut output: &[u8]) -> impl Iterator<Item = Option<&[u8]>> {
+    std::iter::from_fn(move || {
+        let end = output.iter().position(|&b| b == b'\n')?;
+        let (header, rest) = output.split_at(end);
+        output = &rest[1..];
+        let mut fields = header.rsplit(|&b| b == b' ');
+        let size = fields.next().and_then(|field| {
+            let field = std::str::from_utf8(field).ok()?;
+            field.parse::<usize>().ok()
+        });
+        let Some(size) = size else {
+            return Some(None);
+        };
+        let (content, rest) = output.split_at_checked(size)?;
+        output = rest.strip_prefix(b"\n").unwrap_or(rest);
+        Some((fields.next() == Some(b"blob")).then_some(content))
+    })
 }
 
 /// Reads "a..b" or "a...b" given where one revision belongs, as `git diff`
@@ -1348,13 +1420,23 @@ where
     let mut command = command(dir);
     harden::override_repository(&mut command, dir, submodules, timeout)?;
     command.args(args);
-    capture(command, timeout, MAX_OUTPUT_BYTES)
+    capture(command, None, timeout, MAX_OUTPUT_BYTES)
 }
 
-/// Runs a prepared git command and returns at most `limit` bytes of its output.
-fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Vec<u8>> {
+/// Runs a prepared git command, writing `input` to it, and returns at most
+/// `limit` bytes of its output. A command with input has its stdin piped.
+fn capture(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Vec<u8>> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        // Written from another thread so that neither pipe can fill up.
+        thread::spawn(move || stdin.write_all(&input));
+    }
 
     let deadline = Instant::now() + timeout;
     let (sender, receiver) = mpsc::channel();

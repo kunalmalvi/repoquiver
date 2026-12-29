@@ -74,7 +74,7 @@ pub(super) fn override_repository(
     while let Some((dir, depth)) = pending.pop() {
         let mut list = self::command(&dir);
         list.args(["config", "--list", "--show-scope", "-z"]);
-        settings.add(&capture(list, timeout, MAX_OUTPUT_BYTES)?);
+        settings.add(&capture(list, None, timeout, MAX_OUTPUT_BYTES)?);
         if submodules {
             let found = checked_out_submodules(&dir, timeout)?;
             if depth >= MAX_SUBMODULE_DEPTH && !found.is_empty() {
@@ -99,7 +99,7 @@ pub(super) fn override_repository(
 fn checked_out_submodules(dir: &Path, timeout: Duration) -> Result<BTreeSet<PathBuf>> {
     let mut list = command(dir);
     list.args(["ls-files", "--stage", "-z"]);
-    let listed = capture(list, timeout, MAX_INDEX_LISTING_BYTES)?;
+    let listed = capture(list, None, timeout, MAX_INDEX_LISTING_BYTES)?;
     if listed.len() >= MAX_INDEX_LISTING_BYTES {
         bail!("the git index is too large to check for submodules");
     }

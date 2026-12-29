@@ -94,14 +94,28 @@ impl Changed<'_> {
     }
 }
 
-/// The old version of a file the change removed lines from, moved or deleted.
-fn old_version(git: &GitAnalyzer, base: &str, hunk: &FileDiffHunks) -> Option<FileSnapshot> {
-    let unchanged = hunk.removed.is_empty() && !matches!(&*hunk.status, "deleted" | "renamed");
-    if hunk.status == "added" || unchanged || detect_language(&hunk.old_path).is_empty() {
-        return None;
+/// The old version of each file the change removed lines from, moved or
+/// deleted, in the order of `hunks`.
+fn old_versions(
+    git: &GitAnalyzer,
+    base: &str,
+    hunks: &[FileDiffHunks],
+) -> Vec<Option<FileSnapshot>> {
+    let wanted: Vec<usize> = (0..hunks.len())
+        .filter(|&at| {
+            let hunk = &hunks[at];
+            let unchanged =
+                hunk.removed.is_empty() && !matches!(&*hunk.status, "deleted" | "renamed");
+            hunk.status != "added" && !unchanged && !detect_language(&hunk.old_path).is_empty()
+        })
+        .collect();
+    let paths: Vec<&str> = wanted.iter().map(|&at| &*hunks[at].old_path).collect();
+    let contents = git.get_files_at(base, &paths).unwrap_or_default();
+    let mut versions: Vec<Option<FileSnapshot>> = hunks.iter().map(|_| None).collect();
+    for (at, content) in wanted.into_iter().zip(contents) {
+        versions[at] = content.and_then(|content| parse_version(&hunks[at].old_path, &content));
     }
-    let content = git.get_file_at(base, &hunk.old_path).ok()?;
-    parse_version(&hunk.old_path, &content)
+    versions
 }
 
 /// Callers of the listed exported symbols, in listing order, up to
@@ -176,12 +190,13 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     };
     let changed: Vec<Changed> = hunks
         .iter()
-        .map(|hunk| Changed {
+        .zip(old_versions(git, &changes.base, hunks))
+        .map(|(hunk, before)| Changed {
             hunk,
             file: (hunk.status != "deleted")
                 .then(|| index.get_file_info(&hunk.path))
                 .flatten(),
-            before: old_version(git, &changes.base, hunk),
+            before,
         })
         .collect();
     let gone: Vec<FileSnapshot> = changed
