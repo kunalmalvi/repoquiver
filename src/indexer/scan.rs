@@ -20,14 +20,14 @@ use super::search::history::git_dir;
 use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILE_SIZE};
 use crate::config::DEFAULT_REFRESH_INTERVAL;
 use crate::graph::Graph;
-use crate::model::{FileSnapshot, Symbol};
+use crate::model::{FileSnapshot, PackedFacts, Symbol};
 use crate::smartsearch::redact_secrets;
 use crate::util::{self, unix_nanos, Stamp};
 use crate::{log_debug, log_info, log_warn, parser};
 
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 6;
+const PARSER_VERSION: u32 = 7;
 
 /// Tells one listing of a project from another.
 fn listing_hash(found: &Discovered) -> u64 {
@@ -589,6 +589,7 @@ impl Indexer {
             file.star_exports = parsed.star_exports;
             file.lexed = parsed.lexed;
             file.non_code = parsed.non_code;
+            file.facts = PackedFacts::new(&parsed.facts);
             file.degraded = parsed.degraded;
             if file.degraded {
                 lock(&self.retried).insert(rel.to_string());

@@ -2,9 +2,12 @@
 
 mod alias;
 mod imports;
+mod modules;
 mod receiver;
 #[cfg(test)]
 mod tests;
+pub(super) mod types;
+mod verdict;
 mod visibility;
 
 use std::borrow::Cow;
@@ -15,11 +18,14 @@ use std::time::Instant;
 
 use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
+use self::types::{Evaluator, Family, Shared, TypeIndex};
+use self::verdict::Targets;
 use self::visibility::{FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
     dependents_unknown, in_scope, normalize_language_filter, parallel_map, Indexer, RelatedResult,
+    Snapshot,
 };
 use rayon::prelude::*;
 
@@ -49,6 +55,9 @@ const MAX_OCCURRENCES_PER_LINE: usize = 8;
 const MIN_DEFINITION_LIMIT: usize = 100;
 /// Files searched at once for references, between cuts to what is listed.
 const REFERENCE_BATCH: usize = 256;
+/// Files read by a search past which the memory its type inference freed is
+/// given back.
+const RELEASE_AFTER_FILES: usize = 1000;
 
 /// What [`Indexer::find_symbols`] looks for.
 #[derive(Clone, Debug, Default)]
@@ -330,12 +339,20 @@ impl Indexer {
             .clone();
         let mut searches: Vec<NameSearch> = requests
             .iter()
-            .map(|options| self.name_search(files, options, provider.is_some(), cancel))
+            .map(|options| self.name_search(&snapshot, options, provider.is_some(), cancel))
             .collect();
         if let Some(provider) = provider {
             self.refine(provider, files, &mut searches, cancel);
         }
-        searches.into_iter().map(summarize).collect()
+        let read: usize = searches.iter().map(|s| s.files_read).sum();
+        let results = searches.into_iter().map(summarize).collect();
+        if read > RELEASE_AFTER_FILES {
+            // The allocator keeps what each thread freed for that thread. Not
+            // waited for: a thread of the pool may wait on the caller.
+            rayon::spawn_broadcast(|_| super::release_free_memory());
+            super::release_free_memory();
+        }
+        results
     }
 
     /// The matches of one request by name alone. An unusable request (no name,
@@ -344,11 +361,12 @@ impl Indexer {
     /// which has to be compared with all of them.
     fn name_search(
         &self,
-        files: &[Arc<FileSnapshot>],
+        snapshot: &Snapshot,
         options: &ReferenceOptions,
         servers: bool,
         cancel: &Cancel,
     ) -> NameSearch {
+        let files = &snapshot.files;
         let symbol = options.symbol.trim();
         let mut search = NameSearch {
             symbol: symbol.to_string(),
@@ -403,6 +421,11 @@ impl Indexer {
         };
         let type_name = member.as_ref().map(|_| parent);
         let visibility = Visibility::new(files, name, &search.def_file, type_name, &defines);
+        let types = self
+            .type_index
+            .get_or_build(snapshot.generation, || TypeIndex::build(files));
+        let shared = Shared::new(files.len());
+        let targets = targets(files, &types, &shared, name, &search.def_file, &defines);
         // Only what is imported by name can be renamed, not a type's members.
         let aliases = if parent.is_empty() || module {
             aliases_of(files, name, &definers)
@@ -472,11 +495,24 @@ impl Indexer {
                 }
                 // Aliases are told apart from all the other hits of the file.
                 let room = if aliases.is_some() { Room::ALL } else { room };
-                let member = member.as_ref();
-                scan_lines(file, name, &declared, member, &visibility, room, &mut hits);
+                let query = Query {
+                    name,
+                    member: member.as_ref(),
+                    visibility: &visibility,
+                    targets: &targets,
+                };
+                let types = Family::of(&file.language)
+                    .filter(|&family| targets.covers(family))
+                    .map(|family| (Evaluator::new(files, &types, &shared).scanning(at), family));
+                let types = types.as_ref().map(|(e, family)| (e, at, *family));
+                scan_lines(file, &query, types, &declared, room, &mut hits);
             }
             if let Some(aliases) = aliases {
-                scan_aliases(file, aliases, &mut hits);
+                let covered = Family::of(&file.language).filter(|&f| targets.covers(f));
+                let evaluator =
+                    covered.map(|_| Evaluator::new(files, &types, &shared).scanning(at));
+                let judge = evaluator.as_ref().map(|e| (e, at, &targets));
+                scan_aliases(file, aliases, judge, &mut hits);
             }
             hits
         };
@@ -495,6 +531,7 @@ impl Indexer {
             }
         }
         search.buckets = buckets;
+        search.files_read = order.len();
         search
     }
 
@@ -955,42 +992,54 @@ impl<'a> CodeText<'a> {
     }
 }
 
-/// How many more hits of each sort a search can list.
+/// How many more hits of each sort a search can list. Hits matched by name
+/// only have room of their own: confirmed ones are listed first.
 #[derive(Clone, Copy)]
 struct Room {
     definitions: usize,
-    references: usize,
-    tests: usize,
+    /// Confirmed and name-only.
+    references: [usize; 2],
+    tests: [usize; 2],
 }
 
 impl Room {
     const ALL: Room = Room {
         definitions: usize::MAX,
-        references: usize::MAX,
-        tests: usize::MAX,
+        references: [usize::MAX; 2],
+        tests: [usize::MAX; 2],
     };
 
     /// What [`summarize`] lists under `limit`.
     fn listed(limit: usize) -> Room {
         Room {
             definitions: limit.max(MIN_DEFINITION_LIMIT),
-            references: limit,
-            tests: limit / 2 + 10,
+            references: [limit; 2],
+            tests: [limit / 2 + 10; 2],
         }
     }
 
     /// Cuts the next file's hits to what still fits and leaves the rest only
     /// counted.
     fn take(&mut self, hits: &mut FileHits) {
-        let cut = |room: &mut usize, list: &mut Vec<ReferenceHit>, dropped: &mut usize| {
-            if list.len() > *room {
-                *dropped += list.len() - *room;
-                list.truncate(*room);
+        if hits.defs.len() > self.definitions {
+            hits.more_defs += hits.defs.len() - self.definitions;
+            hits.defs.truncate(self.definitions);
+            hits.defs.shrink_to_fit();
+        }
+        self.definitions -= hits.defs.len();
+        let cut = |room: &mut [usize; 2], list: &mut Vec<ReferenceHit>, dropped: &mut usize| {
+            let before = list.len();
+            list.retain(|hit| {
+                let room = &mut room[usize::from(hit.by_name)];
+                let kept = *room > 0;
+                *room = room.saturating_sub(1);
+                kept
+            });
+            if list.len() < before {
+                *dropped += before - list.len();
                 list.shrink_to_fit();
             }
-            *room -= list.len();
         };
-        cut(&mut self.definitions, &mut hits.defs, &mut hits.more_defs);
         cut(&mut self.references, &mut hits.refs, &mut hits.more_refs);
         cut(&mut self.tests, &mut hits.tests, &mut hits.more_tests);
     }
@@ -1006,25 +1055,72 @@ struct Declared {
     others: HashMap<usize, bool>,
 }
 
-/// Sorts the occurrences of `name` in a file into definitions, usages, and test
-/// usages. Declaring something else of that name is not a usage. With `member`,
-/// uses of another type's member are left out and doubtful ones are marked.
+/// What one request looks for in each file.
+struct Query<'a> {
+    name: &'a str,
+    /// The type of a `Type.name` query.
+    member: Option<&'a Member<'a>>,
+    visibility: &'a Visibility<'a>,
+    targets: &'a Targets,
+}
+
+/// The definitions asked for, as type inference sees them.
+fn targets(
+    files: &[Arc<FileSnapshot>],
+    types: &TypeIndex,
+    shared: &Shared,
+    name: &str,
+    def_file: &str,
+    defines: &dyn Fn(&Symbol) -> bool,
+) -> Targets {
+    let mut found: Vec<(usize, &Symbol)> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| Family::of(&f.language).is_some())
+        .flat_map(|(at, f)| f.symbols.iter().map(move |s| (at, s)))
+        .filter(|(_, s)| s.name == name && defines(s))
+        .collect();
+    if found.iter().any(|&(at, _)| files[at].path == def_file) {
+        found.retain(|&(at, _)| files[at].path == def_file);
+    }
+    let evaluator = Evaluator::new(files, types, shared);
+    Targets::new(
+        &evaluator,
+        name,
+        found.into_iter().map(|(at, s)| (at, s.parent.clone())),
+    )
+}
+
+/// Sorts the occurrences of the name in a file into definitions, usages, and
+/// test usages. Declaring something else of that name is not a usage. With
+/// type inference, or else the text of a `Type.name` query's receivers, uses of
+/// something else are left out and doubtful ones are marked.
 fn scan_lines(
     file: &FileSnapshot,
-    name: &str,
+    query: &Query,
+    types: Option<(&Evaluator, usize, Family)>,
     declared: &Declared,
-    member: Option<&Member>,
-    visibility: &Visibility,
     room: Room,
     hits: &mut FileHits,
 ) {
+    let Query {
+        name,
+        member,
+        visibility,
+        targets,
+    } = *query;
     let is_test = is_test_path(&file.path);
     let text = CodeText::new(file);
     let code_lines: Vec<&str> = text.code().split('\n').collect();
     let lines = text.raw().split('\n').zip(&code_lines);
     let context = FileContext::new(file, &text, visibility);
+    let mut offset = 0;
+    // Confirmed and name-only hits kept so far, of references and of tests.
+    let mut kept_count = [[0; 2]; 2];
     for (index, (raw, &code)) in lines.enumerate() {
         let line = index + 1;
+        let start = offset;
+        offset += code.len() + 1;
         let mut hit = ReferenceHit {
             file_path: file.path.clone(),
             line,
@@ -1068,9 +1164,35 @@ fn scan_lines(
                 ruled_out = true;
                 continue;
             }
-            let found = member.map_or(Receiver::Target, |member| {
-                member.classify(file, &context, &code_lines, index, at)
-            });
+            // In JavaScript `$` is part of a name.
+            let dollar = matches!(file.language.as_str(), "js" | "ts")
+                && (code[..at].ends_with('$') && !name.starts_with('$')
+                    || code[at + name.len()..].starts_with('$') && !name.ends_with('$'));
+            if dollar {
+                continue;
+            }
+            let found = match types {
+                Some((evaluator, position, family)) => {
+                    let before = code[..at].trim_end();
+                    let access = before.ends_with('.') && !before.ends_with("..")
+                        || family == Family::Rust && before.ends_with("::");
+                    let found = targets.judge(evaluator, position, start + at, access);
+                    // A class body names its own members.
+                    let body = family == Family::Python
+                        && !access
+                        && enclosing_symbol(file, line).is_some_and(|s| {
+                            s.kind == "class" && member.is_some_and(|m| m.parent() == s.name)
+                        });
+                    if body && found == Receiver::Unknown {
+                        Receiver::Target
+                    } else {
+                        found
+                    }
+                }
+                None => member.map_or(Receiver::Target, |member| {
+                    member.classify(file, &context, &code_lines, index, at)
+                }),
+            };
             // The line is listed for its most telling occurrence.
             if verdict.is_none_or(|best| found > best) {
                 (column, verdict) = (at, Some(found));
@@ -1082,7 +1204,7 @@ fn scan_lines(
         let enclosing = enclosing_symbol(file, line);
         match verdict {
             None | Some(Receiver::Other) => {
-                hits.ruled_out += usize::from(ruled_out && verdict.is_none());
+                hits.ruled_out += usize::from(ruled_out || verdict.is_some());
                 continue;
             }
             Some(Receiver::Unknown) => {
@@ -1102,10 +1224,13 @@ fn scan_lines(
         } else {
             (&mut hits.refs, &mut hits.more_refs, room.references)
         };
-        if kept.len() >= room {
+        let doubt = usize::from(hit.by_name);
+        let count = &mut kept_count[usize::from(is_test)][doubt];
+        if *count >= room[doubt] {
             *more += 1;
             continue;
         }
+        *count += 1;
         hit.column = column + 1;
         hit.kind = classify_reference(code, column, name);
         hit.enclosing_symbol = enclosing.map(Symbol::qualified_name).unwrap_or_default();
@@ -1115,7 +1240,12 @@ fn scan_lines(
 }
 
 /// Adds the uses of a symbol under other names to a file's hits.
-fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileHits) {
+fn scan_aliases(
+    file: &FileSnapshot,
+    aliases: &BTreeSet<Alias>,
+    judge: Option<(&Evaluator, usize, &Targets)>,
+    hits: &mut FileHits,
+) {
     let is_test = is_test_path(&file.path);
     let text = CodeText::new(file);
     let mut listed: HashSet<usize> = hits
@@ -1126,8 +1256,11 @@ fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileH
         .map(|hit| hit.line)
         .collect();
     let lines = text.raw().split('\n').zip(text.code().split('\n'));
+    let mut offset = 0;
     for (index, (raw, code)) in lines.enumerate() {
         let line = index + 1;
+        let start = offset;
+        offset += code.len() + 1;
         for alias in aliases {
             // A file declaring the name itself means its own, unless the
             // alias is qualified as `module.name`.
@@ -1138,10 +1271,18 @@ fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileH
             let Some(at) = find_identifier(code, &alias.text) else {
                 continue;
             };
-            if !listed.insert(line) {
+            if listed.contains(&line) {
                 continue;
             }
             let column = at + alias.text.len() - alias.name.len();
+            let found = judge.map_or(Receiver::Target, |(evaluator, position, targets)| {
+                let access = code[..column].trim_end().ends_with('.');
+                targets.judge_alias(evaluator, position, start + column, access, &alias.name)
+            });
+            if found == Receiver::Other {
+                continue;
+            }
+            listed.insert(line);
             let hit = ReferenceHit {
                 file_path: file.path.clone(),
                 line,
@@ -1152,6 +1293,7 @@ fn scan_aliases(file: &FileSnapshot, aliases: &BTreeSet<Alias>, hits: &mut FileH
                     .unwrap_or_default(),
                 text: snippet(raw),
                 is_test,
+                by_name: found == Receiver::Unknown,
                 alias: alias.name.clone(),
                 ..ReferenceHit::default()
             };
@@ -1215,6 +1357,8 @@ fn summarize(search: NameSearch) -> ReferenceResult {
             .cmp(&a.priority)
             .then_with(|| a.file_path.cmp(&b.file_path))
     });
+    // Matched by name only, listed after the confirmed ones.
+    let (mut named, mut named_tests) = (Vec::new(), Vec::new());
     for bucket in buckets {
         result.ruled_out += bucket.ruled_out;
         let dropped = bucket.dropped();
@@ -1235,19 +1379,43 @@ fn summarize(search: NameSearch) -> ReferenceResult {
         result
             .definitions
             .extend(bucket.defs.into_iter().take(room));
-        for hit in bucket.refs {
-            if result.references.len() < listed.references {
-                result.references.push(hit);
-            } else {
-                result.truncated = true;
+        for (hits, confirmed, doubtful, room) in [
+            (
+                bucket.refs,
+                &mut result.references,
+                &mut named,
+                listed.references,
+            ),
+            (
+                bucket.tests,
+                &mut result.test_refs,
+                &mut named_tests,
+                listed.tests,
+            ),
+        ] {
+            for hit in hits {
+                let by_name = hit.by_name;
+                let list = if by_name {
+                    &mut *doubtful
+                } else {
+                    &mut *confirmed
+                };
+                if list.len() < room[usize::from(by_name)] {
+                    list.push(hit);
+                } else {
+                    result.truncated = true;
+                }
             }
         }
-        for hit in bucket.tests {
-            if result.test_refs.len() < listed.tests {
-                result.test_refs.push(hit);
-            } else {
-                result.truncated = true;
-            }
+    }
+    for (list, doubtful, room) in [
+        (&mut result.references, named, listed.references),
+        (&mut result.test_refs, named_tests, listed.tests),
+    ] {
+        list.extend(doubtful);
+        if list.len() > room[0] {
+            list.truncate(room[0]);
+            result.truncated = true;
         }
     }
     result

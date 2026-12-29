@@ -53,6 +53,8 @@ impl FileHits {
 /// One reference request and what has been found for it.
 #[derive(Default)]
 pub(super) struct NameSearch {
+    /// How many files were read for it.
+    pub files_read: usize,
     /// The symbol as asked for.
     pub symbol: String,
     /// The bare name, empty when there is nothing to search for.
