@@ -39,6 +39,10 @@ pub const MAX_DISTINCT_QUERY_WORDS: usize = 128;
 const MAX_WORD_BYTES: usize = 256;
 /// Parts of identifiers are no longer added as terms past this many.
 const MAX_QUERY_TERMS: usize = 256;
+/// The pieces of a query searched for as written, each a pass over every file.
+const MAX_LITERALS: usize = 8;
+/// A longer piece is not one of these.
+const MAX_LITERAL_BYTES: usize = 64;
 /// A longer query is not read as a glob, which is matched against every path.
 const MAX_GLOB_BYTES: usize = 1024;
 const BM25_K1: f64 = 1.2;
@@ -240,6 +244,8 @@ struct Term {
     weight: f64,
     /// Part of the query itself; coverage is measured over these.
     primary: bool,
+    /// Code with symbols in it, matched as written rather than as a word.
+    literal: bool,
 }
 
 /// How one term matched one file.
@@ -404,7 +410,7 @@ fn ranked<'a>(
                 terms: terms
                     .iter()
                     .enumerate()
-                    .map(|(at, t)| (at, score_term(file, text, &t.text)))
+                    .map(|(at, t)| (at, score_term(file, text, t)))
                     .filter(|(_, hit)| hit.any())
                     .collect(),
                 quotes_phrase: !pairs.is_empty() && text.contains(&phrase),
@@ -850,8 +856,72 @@ fn add_term(terms: &mut Vec<Term>, text: &str, weight: f64, primary: bool) {
             text,
             weight: weight.max(0.0),
             primary,
+            literal: false,
         }),
     }
+}
+
+/// The pieces of a query that splitting it into words would lose, lower-cased:
+/// the names "C++", "C#" and ".NET", and the whole of each piece of a query with
+/// no words to search for, such as "->" or "p->y".
+fn literals(query: &str, wordless: bool) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let pieces = query.split(|c: char| c.is_whitespace() || "(),;\"'`".contains(c));
+    for piece in pieces {
+        if piece.len() < 2 || piece.len() > MAX_LITERAL_BYTES {
+            continue;
+        }
+        let mut piece = piece.to_lowercase();
+        if piece.contains(char::is_alphanumeric) {
+            // The punctuation of the sentence around it.
+            piece.truncate(piece.trim_end_matches(['.', '!', '?']).len());
+            if piece.ends_with(':') && !piece.ends_with("::") {
+                piece.pop();
+            }
+        }
+        // "C/C++" and "C#-style" name a language beside other words.
+        let names = piece
+            .split(['/', '-'])
+            .filter(|part| is_language_name(part));
+        for literal in wordless.then_some(piece.as_str()).into_iter().chain(names) {
+            let new = !found.iter().any(|f| f == literal);
+            if literal.len() >= 2 && found.len() < MAX_LITERALS && new {
+                found.push(literal.to_string());
+            }
+        }
+        if found.len() == MAX_LITERALS {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether a lower-cased piece is a name like "c++", "g++", "c#" or ".net".
+fn is_language_name(piece: &str) -> bool {
+    let name = piece.trim_end_matches(|c: char| c.is_ascii_digit());
+    let letters = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphabetic());
+    name == ".net"
+        || name.strip_suffix("++").is_some_and(letters)
+        || name
+            .strip_suffix('#')
+            .is_some_and(|text| text.len() == 1 && letters(text))
+}
+
+/// Where `literal` is written in `text` other than inside a longer name: "c++"
+/// is not found in "rc++", nor ".net" in ".netloc".
+fn literal_positions<'a>(text: &'a str, literal: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let in_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = text.as_bytes();
+    let starts_word = literal.bytes().next().is_some_and(in_word);
+    let dot_name = literal == ".net";
+    text.match_indices(literal)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            let before = starts_word && at > 0 && in_word(bytes[at - 1]);
+            let after = bytes.get(at + literal.len());
+            let longer = dot_name && after.is_some_and(u8::is_ascii_alphabetic);
+            !(before || longer)
+        })
 }
 
 /// The part of a query that [`Indexer::search`] reads: all of it, unless it
@@ -927,6 +997,17 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
                 }
             }
         }
+    }
+    // Beside words they only add to the score of the files that have them, so
+    // that coverage is still measured over the words.
+    let wordless = terms.is_empty();
+    for text in literals(query, wordless) {
+        terms.push(Term {
+            text,
+            weight: 1.0,
+            primary: wordless,
+            literal: true,
+        });
     }
     for term in extra_terms {
         let weight = if term.weight <= 0.0 { 0.3 } else { term.weight };
@@ -1077,7 +1158,11 @@ pub(super) fn squash(text: &str) -> String {
 }
 
 /// `text` is the file's lower-cased content.
-fn score_term(prepared: &PreparedFile, text: &str, term: &str) -> TermHit {
+fn score_term(prepared: &PreparedFile, text: &str, term: &Term) -> TermHit {
+    if term.literal {
+        return score_literal(prepared, text, &term.text);
+    }
+    let term = term.text.as_str();
     let mut hit = TermHit::default();
     let name = util::base(&prepared.lower_path);
     let stem = name.strip_suffix(util::ext(name)).unwrap_or(name);
@@ -1126,6 +1211,35 @@ fn score_term(prepared: &PreparedFile, text: &str, term: &str) -> TermHit {
     hit
 }
 
+/// As [`score_term`], for code that has no parts or stem to match.
+fn score_literal(prepared: &PreparedFile, text: &str, literal: &str) -> TermHit {
+    let written = |name: &str| literal_positions(name, literal).next().is_some();
+    let mut hit = TermHit {
+        path_score: if written(&prepared.lower_path) {
+            1.0
+        } else {
+            0.0
+        },
+        content_count: literal_positions(text, literal).take(50).count() as f64,
+        ..TermHit::default()
+    };
+    for (symbol, lower, _) in prepared.symbols() {
+        let score = if lower == literal {
+            3.0
+        } else if written(lower) {
+            1.5
+        } else {
+            0.0
+        };
+        if score > hit.symbol_score {
+            hit.symbol_score = score;
+            hit.named_symbol = !symbol.name.is_empty();
+        }
+    }
+    hit.symbol_score *= symbol_density(prepared.symbols.len());
+    hit
+}
+
 /// The first 50 occurrences of `term`, each worth 1 where it starts a word or a
 /// part of an identifier.
 fn count_in_content(prepared: &PreparedFile, text: &str, term: &str) -> f64 {
@@ -1163,7 +1277,17 @@ fn symbol_density(count: usize) -> f64 {
 /// names, so that "index project handler" points at handleIndexProject rather
 /// than indexedFile.
 fn best_symbol<'a>(prepared: &'a PreparedFile, terms: &[Term]) -> Option<&'a Symbol> {
-    let texts: Vec<String> = terms.iter().map(|t| squash(&t.text)).collect();
+    // Squashed, "c++" would be any name with a "c".
+    let texts: Vec<String> = terms
+        .iter()
+        .map(|t| {
+            if t.literal {
+                String::new()
+            } else {
+                squash(&t.text)
+            }
+        })
+        .collect();
     let mut best = None;
     let mut best_score = 0.0;
     for (symbol, _, name) in prepared.symbols() {
@@ -1236,7 +1360,12 @@ fn best_lines(
         let lower = text.to_lowercase();
         let mut score = 0.0;
         for term in terms {
-            if lower.contains(&term.text) {
+            let found = if term.literal {
+                literal_positions(&lower, &term.text).next().is_some()
+            } else {
+                lower.contains(&term.text)
+            };
+            if found {
                 score += term.weight;
             }
         }
