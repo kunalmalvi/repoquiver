@@ -27,7 +27,12 @@ fn relative(runtime: &Runtime, path: &str) -> Result<String, ToolResult> {
 }
 
 fn failed(what: &str) -> impl Fn(anyhow::Error) -> ToolResult + '_ {
-    move |e| ToolResult::error(format!("Failed to {what}: {e:#}"))
+    move |e| {
+        let why = format!("{e:#}")
+            .replace("git command failed: ", "")
+            .replace("fatal: ", "");
+        ToolResult::error(format!("Failed to {what}: {why}"))
+    }
 }
 
 fn require(args: &Args, field: &str) -> Result<(), ToolResult> {
@@ -118,7 +123,11 @@ fn file_history(runtime: &Runtime, args: &Args) -> Reply {
         .get_file_history(&path, args::bounded(args, "limit", 10, 1, 200))
         .map_err(failed("get file history"))?;
     Ok(ToolResult::text(if commits.is_empty() {
-        format!("No commits touch {path} (it may be untracked).")
+        if runtime.config().project_path.join(&path).exists() {
+            format!("No commits touch {path} (it may be untracked).")
+        } else {
+            format!("No commits touch {path}, and there is no such file.")
+        }
     } else {
         let title = format!(
             "History for {path} ({} commits, follows renames)",
@@ -153,13 +162,29 @@ fn blame(runtime: &Runtime, args: &Args) -> Reply {
     } else if end - start > 400 {
         end = start.saturating_add(400);
     }
+    let file = runtime.config().project_path.join(&path);
+    if file.is_dir() {
+        return Err(ToolResult::error(format!(
+            "{path} is a directory; git blame needs a file."
+        )));
+    }
     let line = |n: i64| usize::try_from(n).unwrap_or(0);
     let mut result = git.get_blame_lines(&path, line(start), line(end));
     // A file shorter than the default range is retried without one.
     if result.is_err() && asked_start == 0 && asked_end == 0 {
         result = git.get_blame_lines(&path, 0, 0);
     }
-    let lines = result.map_err(failed("get git blame"))?;
+    let lines = result.map_err(|e| {
+        if !e.to_string().contains("no such path") {
+            failed("get git blame")(e)
+        } else if file.exists() {
+            ToolResult::error(format!(
+                "{path} has no committed history (it is new or untracked), so there is nothing to blame."
+            ))
+        } else {
+            ToolResult::error(format!("No such file: {path}"))
+        }
+    })?;
     if lines.is_empty() {
         return Ok(ToolResult::text(format!(
             "No blame information for {path}."

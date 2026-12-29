@@ -168,10 +168,11 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let added: usize = hunks.iter().map(|h| h.additions).sum();
     let deleted: usize = hunks.iter().map(|h| h.deletions).sum();
-    let range = if from.is_empty() && to.is_empty() {
-        "working tree vs HEAD".to_string()
-    } else {
-        format!("{from}..{to}")
+    let range = match (from, to) {
+        ("", "") => "working tree vs HEAD".to_string(),
+        (given, "") if given.contains("..") => given.to_string(),
+        (from, "") => format!("{from}..working tree"),
+        (from, to) => format!("{from}..{to}"),
     };
     let changed: Vec<Changed> = hunks
         .iter()

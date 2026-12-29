@@ -13,6 +13,7 @@ use crate::indexer::{
 use crate::mcp::args::{self, Args};
 use crate::mcp::{cap_output, Runtime, ToolResult};
 use crate::model::Symbol;
+use crate::parser::detect_language as source_language;
 use crate::util::{quote, take_bytes};
 
 /// The partly parsed files that `index_project` names.
@@ -21,6 +22,62 @@ const MAX_PARTLY_PARSED_SHOWN: usize = 10;
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
     ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
+}
+
+/// The most files suggested for a path that names none.
+const MAX_PATHS_SUGGESTED: usize = 3;
+
+/// The reply about a file that is not in the index, saying why, or which file
+/// was probably meant.
+fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
+    let mut message = format!("File not found in index: {path}");
+    let Ok(relative) = index.resolve_path(path) else {
+        return ToolResult::error(message);
+    };
+    match std::fs::metadata(index.root().join(&relative)) {
+        Ok(found) if found.is_dir() => {
+            let _ = write!(
+                message,
+                "\nIt is a directory: pass a file, or list its files with get_project_graph(scope={}).",
+                quote(&relative)
+            );
+        }
+        Ok(_) if source_language(&relative).is_empty() => {
+            message.push_str("\nIt exists, but only source files are indexed.");
+        }
+        // The note about the file limit, added to every reply, says why.
+        Ok(_) if !index.truncation_note().is_empty() => {}
+        Ok(_) => {
+            let _ = write!(
+                message,
+                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, minified, or over {} KiB.",
+                MAX_FILE_SIZE >> 10
+            );
+        }
+        Err(_) => {
+            let name = relative.rsplit('/').next().unwrap_or(&relative);
+            let ending = format!("/{relative}");
+            let files = index.files(0);
+            let mut similar: Vec<&str> = files
+                .iter()
+                .map(|file| file.path.as_str())
+                .filter(|path| path.ends_with(&ending))
+                .collect();
+            if similar.is_empty() {
+                similar.extend(
+                    files
+                        .iter()
+                        .map(|file| file.path.as_str())
+                        .filter(|path| path.rsplit('/').next() == Some(name)),
+                );
+            }
+            if !similar.is_empty() {
+                let shown = &similar[..similar.len().min(MAX_PATHS_SUGGESTED)];
+                let _ = write!(message, "\nDid you mean: {}?", shown.join(", "));
+            }
+        }
+    }
+    ToolResult::error(message)
 }
 
 /// The optional `scope` argument, checked to lie inside the project.
@@ -246,6 +303,9 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         }
     }
     let unconfirmed = result.unconfirmed_total;
+    if result.references.is_empty() && result.test_refs.is_empty() && unconfirmed == 0 {
+        out.push_str("\nNo usages found beyond the definition.\n");
+    }
     if unconfirmed > 0 {
         let _ = writeln!(
             out,
@@ -287,9 +347,7 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         depth,
         deadline: None,
     }) else {
-        return Err(ToolResult::error(format!(
-            "File not found in index: {file_path}"
-        )));
+        return Err(not_indexed(index, file_path));
     };
 
     let mut out = String::new();
@@ -502,6 +560,9 @@ fn task_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
         runtime
             .resolve_path(anchor, false)
             .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
+        if index.get_file_info(anchor).is_none() {
+            return Err(not_indexed(index, anchor));
+        }
     }
     let scope = scope(runtime, args)?;
     // No concept expansion here: a task description already carries enough
@@ -557,9 +618,7 @@ fn related(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         .resolve_path(file_path, false)
         .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
     if index.get_file_info(file_path).is_none() {
-        return Err(ToolResult::error(format!(
-            "File not found in index: {file_path}"
-        )));
+        return Err(not_indexed(index, file_path));
     }
     let related = index.get_related(file_path, depth, direction);
     if related.is_empty() {
@@ -656,11 +715,17 @@ pub(crate) fn index_project(runtime: &Runtime, args: &Args) -> ToolResult {
 
 fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let index = &runtime.indexer;
-    let target = args::string(args, "path", "");
+    let mut target = args::string(args, "path", "");
+    let directory;
     if !target.is_empty() {
-        runtime
+        let (absolute, relative) = runtime
             .resolve_path(target, true)
             .map_err(|e| ToolResult::error(format!("Invalid path: {e}")))?;
+        // A file is rescanned with the rest of its directory.
+        if absolute.is_file() {
+            directory = crate::util::dir(&relative);
+            target = if directory == "." { "" } else { &directory };
+        }
     }
     let result = index
         .index(target)
@@ -745,9 +810,7 @@ fn file_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
         .resolve_path(file_path, false)
         .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
     if index.get_file_info(file_path).is_none() {
-        return Err(ToolResult::error(format!(
-            "File not found in index: {file_path}"
-        )));
+        return Err(not_indexed(index, file_path));
     }
     let mut out = index.get_file_context(file_path, context_type);
     let history = runtime

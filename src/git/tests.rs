@@ -210,7 +210,7 @@ fn rejects_option_injection_and_escapes() {
     let unknown = message(analyzer.get_changed_files("nope").unwrap_err());
     assert_eq!(
         unknown,
-        "cannot resolve commit \"nope\": git command failed: fatal: Needed a single revision"
+        "cannot resolve commit \"nope\": no such commit, branch or tag"
     );
     assert_eq!(
         message(analyzer.get_file_history("../outside.go", 5).unwrap_err()),

@@ -282,8 +282,7 @@ impl GitAnalyzer {
     /// diff to files or directories relative to the project. Secret files are
     /// left out.
     pub fn get_diff(&self, from: &str, to: &str, paths: &[&str]) -> Result<String> {
-        let from = from.trim();
-        let mut to = to.trim();
+        let (from, mut to, merge_base) = split_range(from.trim(), to.trim());
         let mut path_args = vec!["--".to_string()];
         for path in paths {
             path_args.push(visible_path(path)?);
@@ -301,6 +300,8 @@ impl GitAnalyzer {
         let to = self.resolve_commit(to)?;
         let from = if from.is_empty() {
             self.parent_of(&to)?
+        } else if merge_base {
+            self.merge_base(self.resolve_commit(from)?, &to, &mut Vec::new())
         } else {
             self.resolve_commit(from)?
         };
@@ -608,14 +609,14 @@ impl GitAnalyzer {
         Ok(files)
     }
 
-    /// What a review looks at, with the refs of [`GitAnalyzer::get_diff`].
-    /// With both empty it compares the working tree with HEAD. Unlike
-    /// `get_diff` it compares from the merge base, like "from...to", so that
-    /// what only `from` has gained since is not shown as removed. The working
-    /// tree includes its untracked files.
+    /// What a review looks at, with the refs of [`GitAnalyzer::get_diff`],
+    /// except that an empty `to` means the working tree (with `from` empty too,
+    /// it is compared with HEAD). Unlike `get_diff` it compares from the merge
+    /// base, like "from...to", so that what only `from` has gained since is not
+    /// shown as removed. The working tree includes its untracked files.
     pub fn get_changes(&self, from: &str, to: &str) -> Result<ChangeSet> {
-        let (from, to) = (from.trim(), to.trim());
-        let working = is_working_tree(to) || (from.is_empty() && to.is_empty());
+        let (from, to, _) = split_range(from.trim(), to.trim());
+        let working = is_working_tree(to) || to.is_empty();
         let mut changes = ChangeSet::default();
         let revs = if working {
             let from = self.resolve_commit(if from.is_empty() { "HEAD" } else { from })?;
@@ -625,7 +626,7 @@ impl GitAnalyzer {
             };
             vec![changes.base.clone()]
         } else {
-            let to = self.resolve_commit(if to.is_empty() { "HEAD" } else { to })?;
+            let to = self.resolve_commit(to)?;
             changes.base = if from.is_empty() {
                 self.parent_of(&to)?
             } else {
@@ -757,7 +758,7 @@ impl GitAnalyzer {
         Ok(contributors)
     }
 
-    /// Commits on any branch whose message matches, ignoring case.
+    /// Commits on any branch whose message contains the text, ignoring case.
     pub fn search_commits(&self, query: &str, limit: usize) -> Result<Vec<Commit>> {
         let query = query.trim();
         if query.is_empty() {
@@ -765,8 +766,16 @@ impl GitAnalyzer {
         }
         let limit = normalize_limit(limit).to_string();
         let grep = format!("--grep={query}");
-        let output =
-            self.run_scoped(&["log", "--all", "-i", &grep, COMMIT_FORMAT, "-n", &limit])?;
+        let output = self.run_scoped(&[
+            "log",
+            "--all",
+            "-i",
+            "--fixed-strings",
+            &grep,
+            COMMIT_FORMAT,
+            "-n",
+            &limit,
+        ])?;
         Ok(parse_commits(&output, ""))
     }
 
@@ -786,13 +795,44 @@ impl GitAnalyzer {
         if !valid_revision(revision) {
             bail!("invalid commit reference: {revision}");
         }
+        let unknown = || {
+            let quoted = util::quote(revision);
+            format!("cannot resolve commit {quoted}: no such commit, branch or tag")
+        };
         let hash = self
             .run(&["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
-            .map_err(|error| anyhow!("cannot resolve commit {}: {error}", util::quote(revision)))?;
+            .map_err(|error| {
+                // What git says of an unknown name ("Needed a single revision")
+                // explains nothing; anything else may.
+                if error.to_string().ends_with("Needed a single revision") {
+                    anyhow!(unknown())
+                } else {
+                    error.context(unknown())
+                }
+            })?;
         if hash.is_empty() {
-            bail!("cannot resolve commit {}", util::quote(revision));
+            bail!(unknown());
         }
         Ok(hash)
+    }
+}
+
+/// Reads "a..b" or "a...b" given where one revision belongs, as `git diff`
+/// takes it: the two sides, and whether to compare from their merge base.
+fn split_range<'a>(from: &'a str, to: &'a str) -> (&'a str, &'a str, bool) {
+    let range = match (from.is_empty(), to.is_empty()) {
+        (false, true) => from,
+        (true, false) => to,
+        _ => return (from, to, false),
+    };
+    let (sides, merge_base) = match range.split_once("...") {
+        Some(sides) => (Some(sides), true),
+        None => (range.split_once(".."), false),
+    };
+    let or_head = |side: &'a str| if side.is_empty() { "HEAD" } else { side };
+    match sides {
+        Some((a, b)) => (or_head(a), or_head(b), merge_base),
+        None => (from, to, false),
     }
 }
 
