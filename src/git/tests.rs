@@ -81,6 +81,8 @@ fn commits_and_history() {
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].files, ["a.go"]);
     assert_eq!(analyzer.search_commits("PIPE", 10).unwrap().len(), 1);
+    // Text, not a pattern: "[pipe]" as a pattern would match both commits.
+    assert!(analyzer.search_commits("[pipe]", 10).unwrap().is_empty());
     assert_eq!(analyzer.get_recent_changes(0).unwrap().len(), 2);
     assert_eq!(analyzer.get_contributors().unwrap()["Test User"], 2);
     let error = analyzer.search_commits("  ", 10).unwrap_err().to_string();

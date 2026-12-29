@@ -765,8 +765,16 @@ impl GitAnalyzer {
         }
         let limit = normalize_limit(limit).to_string();
         let grep = format!("--grep={query}");
-        let output =
-            self.run_scoped(&["log", "--all", "-i", &grep, COMMIT_FORMAT, "-n", &limit])?;
+        let output = self.run_scoped(&[
+            "log",
+            "--all",
+            "-i",
+            "--fixed-strings",
+            &grep,
+            COMMIT_FORMAT,
+            "-n",
+            &limit,
+        ])?;
         Ok(parse_commits(&output, ""))
     }
 
