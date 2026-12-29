@@ -1,15 +1,20 @@
 version: 2
 updates:
-  # A dependency update also needs THIRD_PARTY_NOTICES.md regenerated:
+  # One pull request a month for each, rather than one for every package.
+  # A cargo update also needs THIRD_PARTY_NOTICES.md regenerated:
   # python3 scripts/third-party-notices.py
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
+      interval: "monthly"
+    groups:
+      cargo:
+        patterns: ["*"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
-    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns: ["*"]

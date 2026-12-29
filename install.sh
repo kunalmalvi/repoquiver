@@ -74,10 +74,6 @@ suggest_release_binary() {
     x86_64|amd64) arch=amd64 ;;
     arm64|aarch64) arch=arm64 ;;
   esac
-  # macOS binaries are published with major versions only.
-  if [[ "${os}" == darwin ]]; then
-    version="${version%%.*}.0.0"
-  fi
   if [[ -n "${os}" && -n "${arch}" ]]; then
     asset="repoquiver-${version}-${os}-${arch}${ext}"
   fi

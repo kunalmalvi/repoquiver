@@ -333,12 +333,7 @@ fn dry_run_without_an_installed_binary_builds_in_the_checkout() {
 
 #[test]
 fn without_cargo_the_release_binary_is_suggested() {
-    // macOS binaries are published with major versions only.
-    let version = match cfg!(target_os = "macos") {
-        true => concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".0.0"),
-        false => env!("CARGO_PKG_VERSION"),
-    };
-    let asset = format!("repoquiver-{version}-");
+    let asset = format!("repoquiver-{}-", env!("CARGO_PKG_VERSION"));
     for script in scripts() {
         let sandbox = Sandbox::new(script);
         sandbox.remove_cargo();

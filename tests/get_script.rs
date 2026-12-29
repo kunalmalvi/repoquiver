@@ -24,9 +24,10 @@ const PLATFORMS: [&str; 6] = [
     "windows-arm64",
 ];
 
-/// The releases of the stand-in, listed newest first as GitHub does. Only the
-/// first version has macOS binaries, and the newest is a pre-release. Sorted as
-/// text, 1.9.0 would come after 1.10.0.
+/// The releases of the stand-in, listed newest first as GitHub does, each with
+/// whether it has macOS binaries: only the first does, so that the fallback for
+/// a release without one is tried. The newest is a pre-release. Sorted as text,
+/// 1.9.0 would come after 1.10.0.
 const RELEASES: [(&str, bool); 4] = [
     ("1.11.0-rc.1", false),
     ("1.10.0", false),
@@ -403,10 +404,11 @@ fn only_https_and_local_mirrors_are_used() {
     }
 }
 
-/// `uname` is replaced, so that the rules for macOS are tried on Linux too.
+/// `uname` is replaced, so that a system is tried that the newest release has no
+/// binary for.
 #[cfg(unix)]
 #[test]
-fn macos_falls_back_to_the_newest_release_with_its_binaries() {
+fn falls_back_to_the_newest_release_with_a_binary_for_the_system() {
     use std::os::unix::fs::PermissionsExt;
     for shell in shells() {
         let sandbox = Sandbox::new(shell);
@@ -417,15 +419,13 @@ fn macos_falls_back_to_the_newest_release_with_its_binaries() {
 
         let message = succeeded(&sandbox.run(&[]));
         sandbox.has_installed("1.0.0", "darwin-arm64");
-        for want in [
-            "Release v1.10.0 has no darwin-arm64 binary; installing v1.0.0",
-            "macOS binaries are published with x.0.0 versions only",
-        ] {
-            assert!(message.contains(want), "{message}");
-        }
+        assert!(
+            message.contains("Release v1.10.0 has no darwin-arm64 binary; installing v1.0.0"),
+            "{message}"
+        );
         refused(
             &sandbox.run(&[("REPOQUIVER_VERSION", "1.10.0")]),
-            "x.0.0 versions only",
+            "cannot download",
         );
     }
 }
