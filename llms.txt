@@ -1,6 +1,6 @@
 # RepoQuiver
 
-> Local Model Context Protocol (MCP) server that indexes a codebase for AI coding agents: symbols and references, import graph, ranked search, token-budgeted context, git history and session memory. 16 languages, 40 tools, 5 resources, 3 prompts, over stdio. One Rust binary.
+> Local Model Context Protocol (MCP) server that indexes a codebase for AI coding agents: symbols and references, import graph, ranked search, token-budgeted context, git history and session memory. 16 languages, 36 tools, 5 resources, 3 prompts, over stdio. One Rust binary.
 
 ## Install (for an agent asked to set this up)
 

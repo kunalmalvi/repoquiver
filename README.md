@@ -34,9 +34,9 @@
 
 <table align="center">
   <tr>
-    <td align="center" width="20%"><h2>40</h2><sub>tools for your agent</sub></td>
+    <td align="center" width="20%"><h2>36</h2><sub>tools for your agent</sub></td>
     <td align="center" width="20%"><h2>16</h2><sub>languages</sub></td>
-    <td align="center" width="20%"><h2>0.6&nbsp;s</h2><sub>restart on<br/>9,000 files</sub></td>
+    <td align="center" width="20%"><h2>0.7&nbsp;s</h2><sub>restart on<br/>10,000 files</sub></td>
     <td align="center" width="20%"><h2>0</h2><sub>network requests,<br/>API keys or accounts</sub></td>
     <td align="center" width="20%"><h2>1</h2><sub>binary, nothing<br/>else to run</sub></td>
   </tr>
@@ -191,7 +191,7 @@ RepoQuiver, after your edit of src/charge.ts:
 Tests to run: tests/checkout.test.ts
 ```
 
-When there is nothing to act on, it says nothing and costs no context. It compares with the last commit, so it needs git.
+When there is nothing to act on, it says nothing and costs no context. It compares with the last commit, so it needs git. We run it inside real Claude Code to check that the note reaches the model ([`scripts/test-claude-code.py`](scripts/test-claude-code.py)).
 
 ### 🔥 Find the code that will bite you
 
@@ -237,7 +237,7 @@ irm https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.ps1 | iex
 Prefer to build it? `cargo install --git https://github.com/kunalmalvi/repoquiver --locked`
 
 > [!NOTE]
-> On macOS the command installs the newest version that has a Mac binary (they come with x.0.0 versions, currently 2.0.0). Build with Cargo to get the latest.
+> On macOS the command installs the newest version that has a Mac binary (they come with x.0.0 versions). Build with Cargo to get a later one.
 
 **2. Connect your AI tool.** `init` detects what you use.
 
@@ -251,6 +251,8 @@ repoquiver doctor --project /path/to/your/repo           # check
 
 > Give me the RepoQuiver brief for this project.
 
+Claude Code asks once whether to use a server that comes with a project. Choose to use it; the preselected answer is to continue without.
+
 Changed your mind? `repoquiver uninstall --project /path/to/your/repo` removes what `init` added.
 
 <details>
@@ -262,7 +264,7 @@ Set `REPOQUIVER_VERSION` or `REPOQUIVER_INSTALL_DIR` for the one-command install
 
 #### Release binary
 
-Files are named `repoquiver-<version>-<os>-<arch>`: `linux` and `windows` on `amd64` and `arm64` (`.exe` on Windows). macOS (`darwin`) binaries come with major versions only, such as [2.0.0](https://github.com/kunalmalvi/repoquiver/releases/tag/v2.0.0); for a newer version on macOS, build with Cargo. Save the file on your `PATH` as `repoquiver` and make it executable on Linux and macOS.
+Files are named `repoquiver-<version>-<os>-<arch>`: `linux` and `windows` on `amd64` and `arm64` (`.exe` on Windows). macOS (`darwin`) binaries come with major versions only, such as [3.0.0](https://github.com/kunalmalvi/repoquiver/releases/tag/v3.0.0); for a later version on macOS, build with Cargo. Save the file on your `PATH` as `repoquiver` and make it executable on Linux and macOS.
 
 Check a download against `checksums.txt` from the same release, or verify where it was built:
 
@@ -319,7 +321,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 `init` adds only its own entries and leaves the rest of your files alone.
 
 > [!TIP]
-> Every tool offered to an agent takes part of its context. All 40 cost about 5,400 tokens per session. `--tools core` offers the ten a normal workflow needs, for about 2,000.
+> Claude Code loads tool definitions only when it needs them. Other clients may load all of them into every session: all 36 cost about 4,900 tokens. `--tools core` offers the ten a normal workflow needs, for about 2,000.
 
 ## 💬 What you can ask
 
@@ -334,7 +336,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 | "Why is this line here?" | `get_git_blame`, `get_file_history` |
 
 <details>
-<summary><b>🧰 All 40 tools</b></summary>
+<summary><b>🧰 All 36 tools</b></summary>
 
 | Area | Tools |
 |---|---|
@@ -344,8 +346,8 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 | Change safely | `analyze_impact`, `review_changes`, `sync_after_edit`, `analyze_code`, `detect_patterns` |
 | Git history | `get_git_info`, `get_diff`, `get_changed_files`, `get_commits`, `search_commits`, `get_file_history`, `get_git_blame`, `get_contributors`, `get_code_hotspots` |
 | Memory | `create_session`, `get_session`, `list_sessions`, `add_message`, `get_conversation_history` |
-| Projects and monorepos | `list_projects`, `search_projects`, `register_project`, `get_project_activity`, `detect_monorepo`, `get_project_info` |
-| Index and context | `index_project`, `get_token_stats`, `estimate_tokens`, `optimize_context` |
+| Projects and monorepos | `list_projects`, `search_projects`, `get_project_activity`, `detect_monorepo` |
+| Index and context | `index_project`, `get_token_stats` |
 
 There are also 5 resources (`repoquiver://brief`, `repo-map`, `git-status`, `sync-history`, `audit`) and 3 prompts (`autonomous-start`, `safe-change-workflow`, `post-edit-sync`). [API.md](API.md) documents every parameter.
 
@@ -392,19 +394,19 @@ More in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## ⚡ Performance
 
-Measured with 2.3.0 on **10,000 files** (200 MB of Rust, C, JavaScript, TypeScript, Python and Go) on a shared 8-CPU Linux machine:
+Measured with 3.0.0 on **10,000 files** (200 MB of Rust, C, JavaScript, TypeScript, Python and Go) on a shared 8-CPU Linux machine:
 
 | Operation | Time or size |
 |---|---|
-| First answer, project never indexed | **5 s** |
-| Restart, index already on disk | **0.6 s** |
-| Edit visible to a query | **0.25 s** |
+| First answer, project never indexed | **7 s** |
+| Restart, index already on disk | **0.7 s** |
+| Edit visible to a query | **0.3 s** |
 | `find_symbol` | 40 ms |
-| `find_references` | 20 to 60 ms |
-| `search_codebase` | 85 ms |
-| `get_task_context` | 125 ms |
-| Peak memory | about 600 MB |
-| Index on disk | 46 MB |
+| `find_references` | 20 ms; up to 200 ms for very common names |
+| `search_codebase` | 80 ms |
+| `get_task_context` | 120 ms |
+| Peak memory | about 700 MB |
+| Index on disk | 65 MB |
 
 Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
 
@@ -425,7 +427,7 @@ The threat model is in [SECURITY.md](SECURITY.md).
 
 We would rather you hear these from us.
 
-- **Without `--lsp`**, references come from the source text. Imports and syntax rule out many same-named matches, but a method called on a value of unknown type is still listed.
+- **Without `--lsp`**, references come from the source text. On six open-source projects, the lines marked as proven were 99 to 100% correct. All listed lines, including those matched by name only, were 46 to 95% correct, lowest where types cannot be read from the code, as in Express.
 - **Finding files for a task** works best in a repository with git history. Without it, ranking relies on words and imports.
 - **Dependency links are read from the source text.** A Go import links to the files of the package that declare a name the file selects, or that have an `init`. Without types, a method or field name links to every such file, and within a package only when one file declares it. Names created by macros or code generators are not seen.
 - **Removed functions and broken imports** in `review_changes` are found by name, so check them before acting.
@@ -448,7 +450,7 @@ Flags override environment variables, which override the YAML file given by `--c
 | `--watch` | `WATCH` | `watch` | `true` | Watch files and re-index changes |
 | `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once and rely on `--watch` ([limits](API.md#conventions)) |
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
-| `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 40 |
+| `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 36 |
 | `--verbose` | `VERBOSE` | `verbose` | `false` | Debug logging to stderr |
 | — | `WORKERS` | `workers` | CPU count, at most `8` | Parser threads (1–64) |
 | — | `HISTORY_DIR` | `history_dir` | user config directory | Cross-project history |

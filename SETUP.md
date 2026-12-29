@@ -130,7 +130,7 @@ printf '%s\n' \
   | repoquiver --project /absolute/path/to/repo
 ```
 
-The first reply names the server `RepoQuiver` and its version; the second lists 40 tools.
+The first reply names the server `RepoQuiver` and its version; the second lists 36 tools.
 
 ## Troubleshooting
 

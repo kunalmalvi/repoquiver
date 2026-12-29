@@ -75,7 +75,7 @@ docker run --rm -i -u "$(id -u):$(id -g)" \
 
 `.github/workflows/ci.yml` runs:
 
-- on Linux and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 40 tools, `doctor --json`, `init --dry-run`);
+- on Linux and Windows: format check (Linux), clippy with warnings as errors, build, tests, and a smoke test of the binary (`--version`, 36 tools, `doctor --json`, `init --dry-run`);
 - a check with the minimum Rust version;
 - `cargo audit`, and a check that `THIRD_PARTY_NOTICES.md` matches `Cargo.lock`;
 - the language server tests on the same systems, with pinned server versions;
