@@ -20,6 +20,8 @@ mod harden;
 pub(crate) use harden::command;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A search waits for the history, and does without it past this.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
 /// Keeps one command line under the Windows 32k limit.
 const MAX_PATH_ARG_BYTES: usize = 24 << 10;
@@ -1275,6 +1277,35 @@ fn os_arg(name: &[u8]) -> OsString {
 #[cfg(not(unix))]
 fn os_arg(name: &[u8]) -> OsString {
     String::from_utf8_lossy(name).into_owned().into()
+}
+
+/// The message and the files of each of the last `limit` commits that are not
+/// merges, latest first, for ranking search results. Only files below `dir`
+/// are named, relative to it.
+pub(crate) fn message_history(dir: &Path, limit: usize) -> Result<Vec<(String, Vec<String>)>> {
+    let limit = limit.to_string();
+    let args = [
+        "log",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-merges",
+        "--no-renames",
+        "--name-only",
+        "--relative",
+        "--format=%x1e%s %b%x1f",
+        "-n",
+        &limit,
+        "--",
+        ".",
+    ];
+    Ok(lossy(run_git_within(HISTORY_TIMEOUT, dir, args)?)
+        .split('\x1e')
+        .filter_map(|record| record.split_once('\x1f'))
+        .map(|(message, names)| {
+            let files = names.lines().filter(|name| !name.is_empty());
+            (message.to_string(), files.map(native_to_slash).collect())
+        })
+        .collect())
 }
 
 /// The trimmed output of a git command.
