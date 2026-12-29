@@ -63,9 +63,16 @@ pub struct FlagSet {
 pub struct Parsed {
     specs: &'static [Spec],
     given: HashMap<&'static str, String>,
+    rest: Vec<String>,
 }
 
 impl Parsed {
+    /// The arguments from the first that is not a flag onwards, none of them
+    /// read.
+    pub fn rest(&self) -> &[String] {
+        &self.rest
+    }
+
     /// Whether the flag was on the command line.
     pub fn given(&self, name: &str) -> bool {
         self.given.contains_key(name)
@@ -99,17 +106,21 @@ fn boolean(value: &str) -> Option<bool> {
 
 impl FlagSet {
     /// Parses up to the first argument that is not a flag, or `--`. Whatever
-    /// follows is ignored.
+    /// follows is left in [`Parsed::rest`].
     pub fn parse(&self, args: &[String]) -> Result<Parsed, Stop> {
         let mut given = HashMap::new();
+        let mut unread = Vec::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let Some(rest) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+                unread.push(arg.clone());
+                unread.extend(args.by_ref().cloned());
                 break;
             };
             let name = rest.strip_prefix('-').unwrap_or(rest);
             if name.is_empty() {
-                break; // "--"
+                unread.extend(args.by_ref().cloned()); // "--"
+                break;
             }
             if name.starts_with(['-', '=']) {
                 return Err(invalid(format!("bad flag syntax: {arg}")));
@@ -147,6 +158,7 @@ impl FlagSet {
         Ok(Parsed {
             specs: self.specs,
             given,
+            rest: unread,
         })
     }
 

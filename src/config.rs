@@ -9,6 +9,29 @@ use serde::Deserialize;
 
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The keys a config file may set, the fields of `FileConfig`.
+const FILE_KEYS: [&str; 8] = [
+    "project_path",
+    "watch",
+    "verbose",
+    "workers",
+    "refresh_interval",
+    "history_dir",
+    "lsp",
+    "tools",
+];
+
+/// The keys of a config file that set nothing.
+fn unknown_keys(data: &str) -> Vec<String> {
+    let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Mapping>(data).unwrap_or_default();
+    parsed
+        .keys()
+        .filter_map(|key| key.as_str())
+        .filter(|key| !FILE_KEYS.contains(key))
+        .map(str::to_string)
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub project_path: PathBuf,
@@ -75,6 +98,14 @@ impl Config {
             serde_yaml_ng::from_str(&data)
                 .with_context(|| format!("failed to parse config file {}", file.display()))?
         };
+        let unknown = unknown_keys(&data);
+        if !unknown.is_empty() {
+            crate::log_warn!(
+                "config file {}: ignoring unknown keys: {}",
+                file.display(),
+                unknown.join(", ")
+            );
+        }
         let mut config = Config::default();
         if let Some(value) = parsed.project_path {
             config.project_path = PathBuf::from(value);
@@ -315,6 +346,10 @@ mod tests {
             "workers: 100\nrefresh_interval: 5\nlsp: true\nport: 9\n",
         )
         .unwrap();
+        assert_eq!(
+            unknown_keys(&std::fs::read_to_string(&file).unwrap()),
+            ["port"]
+        );
         let config = Config::load(&file).unwrap();
         assert_eq!((config.workers, config.lsp), (64, true));
         assert_eq!(config.refresh_interval, Some(Duration::from_secs(5)));

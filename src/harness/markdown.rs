@@ -13,6 +13,16 @@ RepoQuiver is connected via MCP and watches this repository automatically. Opera
 1. **Orient automatically**: On your first turn or when starting a new task, call `get_harness_brief()` (or read `repoquiver://brief`) and `get_task_context(task, file_path)` instead of scanning files manually.
 2. **Navigate by symbols**: Use `find_symbol(query, include_body=true)` and `find_references(symbol)` for exact definitions and call sites.
 3. **Check blast radius before edits**: Before modifying shared or core files, call `analyze_impact(file_path, symbol)` to inspect transitive dependents, callers, and affected test files.
+4. **Always sync & verify after edits**: Immediately after editing, creating, or deleting code files, ALWAYS call `sync_after_edit(files, summary)` automatically. It updates the symbol/import graph, runs heuristic security and quality checks on the touched files (findings that were there before included), lists circular imports and affected tests to run, and records a session note for later. Review the findings and fix those your change introduced before replying."#;
+
+/// The rule text of releases up to 2.2.0, still recognised as ours.
+pub(super) const RELEASED_RULES: &str = r#"## RepoQuiver Autonomous Codebase Intelligence
+
+RepoQuiver is connected via MCP and watches this repository automatically. Operate it completely autonomously without asking the user to run, index, or update it:
+
+1. **Orient automatically**: On your first turn or when starting a new task, call `get_harness_brief()` (or read `repoquiver://brief`) and `get_task_context(task, file_path)` instead of scanning files manually.
+2. **Navigate by symbols**: Use `find_symbol(query, include_body=true)` and `find_references(symbol)` for exact definitions and call sites.
+3. **Check blast radius before edits**: Before modifying shared or core files, call `analyze_impact(file_path, symbol)` to inspect transitive dependents, callers, and affected test files.
 4. **Always sync & verify after edits**: Immediately after editing, creating, or deleting code files, ALWAYS call `sync_after_edit(files, summary)` automatically. It incrementally updates the symbol/import graph, checks for security regressions or circular imports, lists affected tests to run, and persists project memory for future sessions. Fix any reported regressions before replying."#;
 
 /// The rule text the web workbench of earlier versions wrote.
@@ -166,10 +176,13 @@ fn closes_comment(line: &[u8]) -> bool {
     ends.any(|(at, _)| line[..at].ends_with(b"--"))
 }
 
+/// Every rule text RepoQuiver has written.
+const WRITTEN_RULES: [&str; 3] = [AUTONOMOUS_RULES, RELEASED_RULES, WORKBENCH_RULES];
+
 /// Whether the text between two markers is a rule exactly as RepoQuiver wrote it.
 fn is_generated_block(block: &[u8]) -> bool {
     let text = normalize_text(block);
-    [AUTONOMOUS_RULES, WORKBENCH_RULES]
+    WRITTEN_RULES
         .into_iter()
         .any(|rules| text == normalize_text(marked(rules).as_bytes()))
 }
@@ -421,7 +434,7 @@ fn generated_cursor_rule(rules: &str) -> String {
 /// which makes it safe to replace or delete.
 fn is_generated_cursor_rule(text: &[u8]) -> bool {
     let text = normalize_text(text);
-    [AUTONOMOUS_RULES, WORKBENCH_RULES]
+    WRITTEN_RULES
         .into_iter()
         .any(|rules| text == normalize_text(generated_cursor_rule(rules).as_bytes()))
 }

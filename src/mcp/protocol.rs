@@ -574,7 +574,8 @@ fn admit_stateless(method: &str, params: Option<&Json>, version: &str) -> Result
 }
 
 fn capabilities() -> Json {
-    let listed = || Json::object([("listChanged", true.into())]);
+    // The lists never change while the server runs.
+    let listed = || Json::object([("listChanged", false.into())]);
     Json::object([
         ("prompts", listed()),
         ("resources", listed()),
@@ -731,8 +732,9 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, usize> {
     }
 }
 
-/// The arguments of a tool call. Only scalars matter to any tool, so arrays
-/// and objects are replaced by null rather than copied.
+/// The arguments of a tool call. Tools read scalars and lists of strings, so
+/// an object, or anything nested, is not copied: an empty object stands for it,
+/// which a tool can tell apart from an argument that was not given.
 fn tool_arguments(arguments: Option<&Json>) -> Map<String, Value> {
     let Some(Json::Object(members)) = arguments else {
         return Map::new();
@@ -744,7 +746,17 @@ fn tool_arguments(arguments: Option<&Json>) -> Map<String, Value> {
                 Json::Bool(flag) => Value::Bool(*flag),
                 Json::String(text) => Value::String(text.clone()),
                 Json::Number(literal) => literal.parse().map(Value::Number).unwrap_or(Value::Null),
-                Json::Null | Json::Array(_) | Json::Object(_) => Value::Null,
+                Json::Array(items) => Value::Array(
+                    items
+                        .iter()
+                        .map(|item| match item {
+                            Json::String(text) => Value::String(text.clone()),
+                            _ => Value::Null,
+                        })
+                        .collect(),
+                ),
+                Json::Object(_) => Value::Object(Map::new()),
+                Json::Null => Value::Null,
             };
             (name.clone(), value)
         })

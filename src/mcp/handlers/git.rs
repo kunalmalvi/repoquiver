@@ -6,7 +6,7 @@ use super::{git_unavailable, short_hash, truncate};
 use crate::git::{Commit, GitAnalyzer};
 use crate::mcp::args::{self, Args};
 use crate::mcp::{cap_output, Runtime, ToolResult};
-use crate::smartsearch::compute_cyclomatic_complexity;
+use crate::smartsearch::function_complexity;
 use crate::util::quote;
 
 /// Diffs are rarely read in full, so they are capped tighter than other output.
@@ -225,7 +225,7 @@ fn hotspots(runtime: &Runtime, args: &Args) -> Reply {
         .into_iter()
         .map(|churn| {
             let indexed = index.get_file_info(&churn.path).map(|file| {
-                let complexity = compute_cyclomatic_complexity(&file.content)
+                let complexity = function_complexity(&file)
                     .iter()
                     .map(|f| f.complexity)
                     .max()
@@ -268,7 +268,15 @@ fn hotspots(runtime: &Runtime, args: &Args) -> Reply {
             spot.churn.commits, spot.churn.additions, spot.churn.deletions
         );
         if let Some((lines, symbols, complexity, dependents)) = spot.indexed {
-            let _ = write!(out, " | size: {lines} lines, {symbols} symbols | max complexity: {complexity} | used by: {dependents}");
+            // No function, so no complexity to report rather than zero.
+            let complexity = match complexity {
+                0 => String::new(),
+                highest => format!(" | max complexity: {highest}"),
+            };
+            let _ = write!(
+                out,
+                " | size: {lines} lines, {symbols} symbols{complexity} | used by: {dependents}"
+            );
         }
         out.push('\n');
     }

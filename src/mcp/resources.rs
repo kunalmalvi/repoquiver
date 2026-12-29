@@ -19,7 +19,7 @@ const RESOURCES: [Resource; 5] = [
     Resource {
         uri: "repoquiver://brief",
         name: "Autonomous Project Brief",
-        description: "Startup brief with PageRank architecture skeleton, storage persistence status, recent session memory, and git status.",
+        description: "Startup brief with PageRank architecture skeleton, storage persistence status, recent session notes, and git status.",
         mime: "text/markdown",
     },
     Resource {
@@ -37,13 +37,13 @@ const RESOURCES: [Resource; 5] = [
     Resource {
         uri: "repoquiver://sync-history",
         name: "Post-Edit Sync History",
-        description: "JSON log of recent sync_after_edit runs, touched files, findings counts, and durations.",
+        description: "JSON log of the sync_after_edit runs of this server process: touched files, findings counts, and durations. Not kept across restarts; runs of the `repoquiver sync` command are not in it.",
         mime: "application/json",
     },
     Resource {
         uri: "repoquiver://audit",
         name: "Repository Health & Audit",
-        description: "JSON audit snapshot covering circular local imports, heuristic security/quality counts, storage persistence, and largest files.",
+        description: "JSON snapshot: circular local imports, counts of heuristic findings by category in the first 250 files, storage persistence, and largest files by estimated tokens.",
         mime: "application/json",
     },
 ];
@@ -82,13 +82,14 @@ fn audit(runtime: &Runtime) -> Result<String, String> {
     let status = index.status();
     let stats = index.stats();
     let cycles = index.find_import_cycles(20);
-    let (mut security, mut quality, mut style) = (0, 0, 0);
+    let (mut security, mut quality, mut style, mut maintainability) = (0, 0, 0, 0);
     let scanned = index.files(250);
     for file in &scanned {
         for m in PatternDetector::new().analyze_source(&file.path, &file.content) {
             match m.category {
                 "security" => security += 1,
                 "quality" => quality += 1,
+                "maintainability" => maintainability += 1,
                 _ => style += 1,
             }
         }
@@ -99,6 +100,7 @@ fn audit(runtime: &Runtime) -> Result<String, String> {
             "note",
             "Heuristic pattern counts; does not replace dedicated SAST or test execution.".into(),
         ),
+        ("maintainabilityCount", Json::from(maintainability as usize)),
         ("qualityCount", Json::from(quality as usize)),
         ("securityCount", Json::from(security as usize)),
         ("styleCount", Json::from(style as usize)),
@@ -124,12 +126,17 @@ fn audit(runtime: &Runtime) -> Result<String, String> {
         ("largestFiles", Json::Array(largest)),
         ("storagePersistIssue", status.persist_reason.into()),
         ("storagePersistent", status.persistent.into()),
-        ("tokenEstimator", "approx-chars-div-4".into()),
+        ("tokenEstimator", "fitted-unit-weights".into()),
         (
             "workspace",
             status.root.to_string_lossy().into_owned().into(),
         ),
     ])))
+}
+
+/// A count, or null for one that was not taken.
+fn count(value: Option<usize>) -> Json {
+    value.map_or(Json::Null, Into::into)
 }
 
 fn sync_history(runtime: &Runtime) -> String {
@@ -138,9 +145,9 @@ fn sync_history(runtime: &Runtime) -> String {
             ("timestamp", e.timestamp.as_str().into()),
             ("summary", e.summary.as_str().into()),
             ("touchedFiles", Json::strings(&e.touched_files)),
-            ("findingsCount", e.findings_count.into()),
+            ("findingsCount", count(e.findings_count)),
             ("cycleCount", e.cycle_count.into()),
-            ("affectedTests", e.affected_tests.into()),
+            ("affectedTests", count(e.affected_tests)),
             ("durationMs", Json::Number(e.duration_ms.to_string())),
         ])
     };

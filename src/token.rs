@@ -298,7 +298,7 @@ fn is_directive(trimmed: &str) -> bool {
         "#!",
         "//go:",
         "//line ",
-        "# -",
+        "# -*-",
         "# coding:",
         "//export ",
         "#[",

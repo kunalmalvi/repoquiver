@@ -94,6 +94,21 @@ impl Changed<'_> {
     }
 }
 
+/// A file as `commit` has it, when the index would take it.
+fn version_at(
+    index: &Indexer,
+    git: &GitAnalyzer,
+    commit: &str,
+    path: &str,
+) -> Option<Arc<FileSnapshot>> {
+    // On disk but not indexed: ignored, vendored, or otherwise left out.
+    if index.get_file_info(path).is_none() && index.root().join(path).exists() {
+        return None;
+    }
+    let content = git.get_file_at(commit, path).ok()?;
+    parse_version(path, &content).map(Arc::new)
+}
+
 /// The old version of a file the change removed lines from, moved or deleted.
 fn old_version(git: &GitAnalyzer, base: &str, hunk: &FileDiffHunks) -> Option<FileSnapshot> {
     let unchanged = hunk.removed.is_empty() && !matches!(&*hunk.status, "deleted" | "renamed");
@@ -171,18 +186,32 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let added: usize = hunks.iter().map(|h| h.additions).sum();
     let deleted: usize = hunks.iter().map(|h| h.deletions).sum();
-    let range = if from.is_empty() && to.is_empty() {
-        "working tree vs HEAD".to_string()
-    } else {
-        format!("{from}..{to}")
+    // The commit reviewed, unless the working tree is. As `get_changes` reads
+    // the two refs.
+    let working = ["worktree", "working"]
+        .iter()
+        .any(|name| to.eq_ignore_ascii_case(name))
+        || (from.is_empty() && to.is_empty());
+    let target = match to {
+        _ if working => None,
+        "" => Some("HEAD"),
+        to => Some(to),
+    };
+    let range = match (target, from) {
+        (None, "") => "working tree vs HEAD".to_string(),
+        (None, from) => format!("working tree vs {from}"),
+        (Some(target), "") => format!("{target}^..{target}"),
+        (Some(target), from) => format!("{from}..{target}"),
     };
     let changed: Vec<Changed> = hunks
         .iter()
         .map(|hunk| Changed {
             hunk,
-            file: (hunk.status != "deleted")
-                .then(|| index.get_file_info(&hunk.path))
-                .flatten(),
+            file: match target {
+                _ if hunk.status == "deleted" => None,
+                Some(commit) => version_at(index, git, commit, &hunk.path),
+                None => index.get_file_info(&hunk.path),
+            },
             before: old_version(git, &changes.base, hunk),
         })
         .collect();
@@ -196,6 +225,12 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let (references, exported) = callers(index, &changed, runtime.servers.is_some());
 
     let mut out = format!("# Change Review ({range})\n\n");
+    if let Some(target) = target {
+        let _ = writeln!(
+            out,
+            "Symbols and findings are read from {target}; callers, dependents and tests are those of the working tree."
+        );
+    }
     let _ = writeln!(
         out,
         "Changed files: {} (+{added} / -{deleted} lines)",
@@ -385,7 +420,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 ));
             }
         }
-        for r in RefactoringDetector::new().analyze_file(&file.content) {
+        for r in RefactoringDetector::new().analyze_snapshot(file) {
             if r.severity == "warning" && change.is_changed_line(r.line) {
                 findings.push(format!(
                     "[warning/{}] {}:{} {}: {}",

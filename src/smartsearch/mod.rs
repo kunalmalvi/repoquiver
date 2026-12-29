@@ -14,7 +14,8 @@ pub use advisor::{ContextAdvisor, ContextSuggestion};
 pub(crate) use pattern::redact_secrets;
 pub use pattern::{PatternDetector, PatternMatch};
 pub use refactor::{
-    compute_cyclomatic_complexity, FunctionComplexity, Refactoring, RefactoringDetector,
+    compute_cyclomatic_complexity, function_complexity, FunctionComplexity, Refactoring,
+    RefactoringDetector,
 };
 pub use semantic::{CodeConcept, SemanticSearch, CONCEPTS};
 pub use summarizer::{FileSummary, Summarizer};

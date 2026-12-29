@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use super::{limited_query, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
+use super::{limited_query, notes, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
 use crate::contextpack;
 use crate::indexer::{
     format_duration, language_name, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions,
@@ -52,10 +52,10 @@ fn repo_map(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let scope = scope(runtime, args)?;
     let max_tokens = args::bounded(args, "max_tokens", 3000, 300, 30000);
     let max_files = args::bounded(args, "max_files", 40, 1, 150);
-    let focus_files = args::string(args, "focus_files", "")
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
+    let focus = args::list(args, "focus_files");
+    let note = notes::unused_focus(index, &focus, scope);
+    let focus_files = focus
+        .iter()
         .filter_map(|part| runtime.resolve_path(part, false).ok())
         .map(|(_, relative)| relative)
         .collect();
@@ -68,7 +68,7 @@ fn repo_map(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     Ok(if map.total_files == 0 {
         ToolResult::text("No indexed files match the requested scope.")
     } else {
-        ToolResult::text(map.rendered)
+        ToolResult::text(note + &map.rendered)
     })
 }
 
@@ -190,7 +190,7 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             .map_err(|e| ToolResult::error(format!("Invalid file_path: {e}")))?;
     }
     let symbol = args::string(args, "symbol", "");
-    let result = index.find_references(&ReferenceOptions {
+    let mut result = index.find_references(&ReferenceOptions {
         symbol: symbol.to_string(),
         file_path: file_path.to_string(),
         scope: scope.to_string(),
@@ -198,6 +198,8 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         limit: args::bounded(args, "limit", 60, 1, 300),
         ..ReferenceOptions::default()
     });
+    let note = notes::reference_file(index, file_path, symbol, &result);
+    result.notes.extend(note);
     if result.total_hits == 0 && result.unconfirmed_total == 0 {
         let mut lines = vec![format!("No references found for {}.", quote(symbol))];
         lines.extend(result.notes);
@@ -306,6 +308,7 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let _ = writeln!(out, "Impact analysis for {target}");
     let _ = writeln!(out, "Risk level: {}", report.risk_level.to_uppercase());
+    out.push_str(&notes::impact_symbol(&report));
     let undefined = report
         .symbol_references
         .as_ref()
@@ -404,13 +407,15 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         }
     }
 
-    let coupled = runtime
+    let mut coupled = runtime
         .git
         .as_ref()
         .and_then(|git| git.get_co_changed_files(&report.target_file, 50, 8).ok())
         .unwrap_or_default();
+    // One shared commit, such as the first one, is not coupling.
+    coupled.retain(|file| file.co_change_count > 1);
     if !coupled.is_empty() {
-        out.push_str("\nHistorical co-change coupling (files often modified together in git):\n");
+        out.push_str("\nHistorical co-change coupling (committed together at least twice):\n");
         for file in &coupled {
             let _ = writeln!(
                 out,
@@ -467,7 +472,7 @@ fn search(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         query: query.to_string(),
         scope: scope.to_string(),
         language: args::string(args, "language", "").to_string(),
-        exclude: args::string(args, "exclude", "").to_string(),
+        exclude: args::list(args, "exclude").join(","),
         regex,
         limit: args::bounded(args, "limit", 10, 1, 100),
         ..SearchOptions::default()
@@ -486,7 +491,8 @@ fn search(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         return Ok(ToolResult::text(format!("{note}No results for {}. Try fewer or different words, adjust filters, or use semantic_search for concepts.", quote(&shown))));
     }
     let title = format!(
-        "{note}Found {} results for {}",
+        "{note}{}Found {} results for {}",
+        notes::glob_fallback(query, regex, &results),
         results.len(),
         quote(&shown)
     );

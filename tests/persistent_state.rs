@@ -130,7 +130,7 @@ fn a_sync_beside_a_server_does_not_index_the_project_again() {
     assert!(text.contains("it has saved nothing yet"), "{text}");
     assert!(!text.contains("Affected test files"), "{text}");
     assert!(!root.join(".repoquiver/index.bin").exists());
-    assert!(text.contains("Autonomous memory updated"), "{text}");
+    assert!(text.contains("Session memory updated"), "{text}");
     drop(holder);
 
     let indexer = Indexer::new_indexer(&config).unwrap();

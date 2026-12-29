@@ -118,6 +118,8 @@ pub struct IndexStats {
     pub total_tokens: usize,
     /// File counts by display name.
     pub languages: BTreeMap<String, usize>,
+    /// Estimated tokens by the same names.
+    pub language_tokens: BTreeMap<String, usize>,
     pub largest: Vec<FileTokens>,
 }
 
@@ -695,6 +697,7 @@ impl Indexer {
             stats.total_bytes += u64::try_from(file.size).unwrap_or_default();
             stats.total_tokens += tokens;
             let language = language_name(&file.language).to_string();
+            *stats.language_tokens.entry(language.clone()).or_default() += tokens;
             *stats.languages.entry(language).or_default() += 1;
             all.push(FileTokens {
                 path: file.path.clone(),
@@ -771,6 +774,12 @@ fn spawn_flusher(store: Arc<Store>) -> Option<Flusher> {
 }
 
 pub use crate::estimate::estimate_tokens;
+
+/// A file's text with its comments and literals blanked, where the parser found
+/// them, so that only code is left to count.
+pub fn code_only(file: &FileSnapshot) -> String {
+    symbols::CodeText::new(file).code().to_string()
+}
 
 /// The display name of an index language key.
 pub fn language_name(key: &str) -> &str {

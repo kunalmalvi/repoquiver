@@ -33,6 +33,21 @@ pub(super) fn string<'a>(args: &'a Args, key: &str, default: &'a str) -> &'a str
     }
 }
 
+/// The items of a comma-separated string, or of the array that some clients
+/// send instead.
+pub(super) fn list(args: &Args, key: &str) -> Vec<String> {
+    let items: Vec<&str> = match args.get(key) {
+        Some(Value::Array(values)) => values.iter().filter_map(Value::as_str).collect(),
+        _ => raw(args, key).split(',').collect(),
+    };
+    items
+        .into_iter()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// A number, or a string starting with one.
 pub(super) fn int(args: &Args, key: &str, default: i64) -> i64 {
     match args.get(key) {

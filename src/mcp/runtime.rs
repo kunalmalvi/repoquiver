@@ -1,6 +1,7 @@
 //! The state the tools share, and access to project files.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -29,9 +30,10 @@ pub(super) struct SyncEvent {
     pub timestamp: String,
     pub summary: String,
     pub touched_files: Vec<String>,
-    pub findings_count: usize,
+    /// `None` when the sync did not look.
+    pub findings_count: Option<usize>,
     pub cycle_count: usize,
-    pub affected_tests: usize,
+    pub affected_tests: Option<usize>,
     pub duration_ms: u128,
 }
 
@@ -44,6 +46,8 @@ pub struct Runtime {
     pub(super) projects: Option<project::Index>,
     pub(super) git: Option<GitAnalyzer>,
     syncs: Mutex<Vec<SyncEvent>>,
+    /// Set when watching was asked for and could not be started.
+    watch_failed: AtomicBool,
 }
 
 impl Runtime {
@@ -114,7 +118,18 @@ impl Runtime {
             projects,
             git,
             syncs: Mutex::default(),
+            watch_failed: AtomicBool::new(false),
         })
+    }
+
+    /// Records that the configured file watcher did not start.
+    pub fn note_watch_failed(&self) {
+        self.watch_failed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether changed files are being watched for.
+    pub(super) fn watching(&self) -> bool {
+        self.config.watch && !self.watch_failed.load(Ordering::Relaxed)
     }
 
     /// The index, shared with the file watcher.
