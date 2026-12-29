@@ -130,6 +130,7 @@ impl Runtime {
     /// Records that the configured file watcher did not start.
     pub fn note_watch_failed(&self) {
         self.watch_failed.store(true, Ordering::Relaxed);
+        self.indexer.watch_incomplete();
     }
 
     /// Whether changed files are being watched for.

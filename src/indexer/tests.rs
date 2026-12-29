@@ -191,6 +191,25 @@ fn rescan_detects_edits_additions_and_deletions() {
 }
 
 #[test]
+fn rescans_stay_on_where_the_watcher_sees_only_part() {
+    let root = sample_project();
+    let indexer = Indexer::new(root.path(), 2, Box::new(MemoryStorage::default()));
+    indexer.ensure_fresh(None).unwrap();
+    write_file(
+        root.path(),
+        "lib/more.go",
+        "package lib\n\nfunc More() {}\n",
+    );
+    indexer.ensure_fresh(None).unwrap();
+    assert!(indexer.get_file_info("lib/more.go").is_none());
+
+    indexer.watch_incomplete();
+    std::thread::sleep(crate::config::DEFAULT_REFRESH_INTERVAL);
+    indexer.ensure_fresh(None).unwrap();
+    assert!(indexer.get_file_info("lib/more.go").is_some());
+}
+
+#[test]
 fn ensure_fresh_honors_the_interval() {
     let root = sample_project();
     let indexer = new_indexer(root.path());

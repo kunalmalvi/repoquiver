@@ -455,7 +455,7 @@ Flags override environment variables, which override the YAML file given by `--c
 |---|---|---|---|---|
 | `--project` | `PROJECT_PATH` | `project_path` | `.` | Repository to index |
 | `--watch` | `WATCH` | `watch` | `true` | Watch files and re-index changes |
-| `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once |
+| `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once and rely on `--watch` ([limits](API.md#conventions)) |
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
 | `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 40 |
 | `--verbose` | `VERBOSE` | `verbose` | `false` | Debug logging to stderr |

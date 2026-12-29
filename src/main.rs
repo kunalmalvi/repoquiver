@@ -153,7 +153,7 @@ const SERVE_FLAGS: &[Spec] = &[
     text(
         "refresh-interval",
         "",
-        "max index staleness before a query rescans, e.g. 2s, 0, off",
+        "max index staleness before a query rescans, e.g. 2s, 0, off (rely on --watch)",
     ),
     text(
         "tools",
