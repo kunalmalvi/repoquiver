@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{SecondsFormat, Utc};
 
-use super::{describe_removed, truncate};
+use super::{describe_removed, sessions, truncate};
 use crate::git::LineRange;
-use crate::indexer::{format_duration, parse_version, ImpactOptions, RepoMapOptions};
+use crate::indexer::{
+    estimate_tokens, format_duration, parse_version, ImpactOptions, RepoMapOptions,
+};
 use crate::log_debug;
 use crate::mcp::args::{self, Args};
 use crate::mcp::runtime::{detect_language, SyncEvent};
@@ -18,24 +20,31 @@ use crate::model::FileSnapshot;
 use crate::parser::{detect_language as source_language, is_test_path};
 use crate::session::SessionFull;
 
+/// The summary the post-edit hook passes: a label, not a note about the work.
+const HOOK_SUMMARY: &str = "PostToolUse auto-sync";
+
 /// What a sync found in the touched files.
 #[derive(Default)]
 struct Checks {
+    /// Files that are there but could not be checked, and why.
+    unread: Vec<String>,
     findings: Vec<String>,
     tests: BTreeSet<String>,
     dependents: BTreeSet<String>,
 }
 
-/// The files named in `list`, or else those git says are changed.
-fn touched_files(runtime: &Runtime, list: &str) -> Vec<String> {
-    let mut touched: BTreeSet<String> = list
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| runtime.resolve_path(part, false).ok())
-        .map(|(_, relative)| relative)
-        .collect();
-    if touched.is_empty() {
+/// The files named in `list`, or else, when none is named, those git says are
+/// changed. Also the names left out for lying outside the project.
+fn touched_files(runtime: &Runtime, list: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut touched = BTreeSet::new();
+    let mut outside = Vec::new();
+    for part in list {
+        match runtime.resolve_path(part, false) {
+            Ok((_, relative)) => drop(touched.insert(relative)),
+            Err(_) => outside.push(part.clone()),
+        }
+    }
+    if list.is_empty() {
         if let Some(status) = runtime.git.as_ref().and_then(|git| git.get_status().ok()) {
             touched.extend(status.modified);
             touched.extend(status.added);
@@ -44,7 +53,7 @@ fn touched_files(runtime: &Runtime, list: &str) -> Vec<String> {
             touched.extend(status.renamed_from);
         }
     }
-    touched.into_iter().collect()
+    (touched.into_iter().collect(), outside)
 }
 
 /// Reports what deleting touched files broke: imports that now point at
@@ -121,8 +130,15 @@ fn check(runtime: &Runtime, touched: &[String]) -> Checks {
     let mut checks = Checks::default();
     check_deleted(runtime, touched, &mut checks);
     for relative in touched {
-        let Ok((absolute, _, content)) = runtime.read_file(relative) else {
-            continue;
+        let (absolute, _, content) = match runtime.read_file(relative) {
+            Ok(file) => file,
+            Err(why) => {
+                // A deleted file is what `check_deleted` looks at.
+                if runtime.indexer.root().join(relative).exists() {
+                    checks.unread.push(format!("{relative} ({why})"));
+                }
+                continue;
+            }
         };
         for m in PatternDetector::new().analyze_source(relative, &content) {
             if m.category == "security" || m.severity == "warning" {
@@ -149,7 +165,8 @@ fn check(runtime: &Runtime, touched: &[String]) -> Checks {
 }
 
 /// Records the sync in project history and in the project's latest session.
-fn remember(runtime: &Runtime, summary: &str, note: &str) {
+/// False when the session did not take the note.
+fn remember(runtime: &Runtime, summary: &str, note: &str) -> bool {
     let root = runtime.indexer.root();
     let path = root.to_string_lossy();
     if let Some(projects) = &runtime.projects {
@@ -162,14 +179,20 @@ fn remember(runtime: &Runtime, summary: &str, note: &str) {
         .find(|s| s.project_id == path)
         .or_else(|| runtime.sessions.create_session(&path).ok());
     let Some(session) = session else {
-        return;
+        return false;
     };
-    let added = runtime.sessions.add_message(&session.id, "assistant", note);
-    // A full session takes no more notes: carry on in a new one.
-    if added.is_err_and(|e| e.is::<SessionFull>()) {
-        if let Ok(next) = runtime.sessions.create_session(&path) {
-            let _ = runtime.sessions.add_message(&next.id, "assistant", note);
+    match runtime.sessions.add_message(&session.id, "assistant", note) {
+        Ok(()) => true,
+        // A full session takes no more notes: carry on in a new one.
+        Err(e) if e.is::<SessionFull>() => {
+            runtime.sessions.create_session(&path).is_ok_and(|next| {
+                runtime
+                    .sessions
+                    .add_message(&next.id, "assistant", note)
+                    .is_ok()
+            })
         }
+        Err(_) => false,
     }
 }
 
@@ -205,7 +228,7 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
     let index = &runtime.indexer;
     let record_memory = args::flag(args, "record_memory", true);
     let run_checks = args::flag(args, "run_checks", true);
-    let touched = touched_files(runtime, args::string(args, "files", ""));
+    let (touched, outside) = touched_files(runtime, &args::list(args, "files"));
     let indexed = match refresh(runtime, &touched) {
         Ok(indexed) => indexed,
         Err(e) => return ToolResult::error(e),
@@ -220,26 +243,39 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         Checks::default()
     };
     let summary = match args::string(args, "summary", "") {
+        "" if touched.is_empty() && !outside.is_empty() => {
+            "No file in the project was named".to_string()
+        }
         "" if touched.is_empty() && indexed => {
-            format!("Verified index ({} files up to date)", index.node_count())
+            format!(
+                "Refreshed the index ({} files); no changed files",
+                index.node_count()
+            )
         }
         "" if touched.is_empty() => "No modified files".to_string(),
         "" => format!("Updated {}", touched[..touched.len().min(5)].join(", ")),
         given => given.to_string(),
     };
-    if record_memory {
-        let tests = if indexed {
-            checks.tests.len().to_string()
-        } else {
-            "unknown".to_string()
-        };
+    // Counts that were not looked for are not zero.
+    let findings_count = run_checks.then_some(checks.findings.len());
+    let tests_count = (run_checks && indexed).then_some(checks.tests.len());
+    let recorded = record_memory && {
+        let count = |n: Option<usize>| n.map_or_else(|| "unknown".to_string(), |n| n.to_string());
         let note = format!(
-            "[sync_after_edit] {summary} | touched={} | issues={} | affected_tests={tests}",
+            "[sync_after_edit] {summary} | touched={} | issues={} | affected_tests={}",
             touched.len(),
-            checks.findings.len(),
+            count(findings_count),
+            count(tests_count),
         );
-        remember(runtime, &summary, &note);
-    }
+        // A placeholder must not replace the last real note about the work.
+        let unnamed = touched.is_empty() && args::string(args, "summary", "").is_empty();
+        let work = if unnamed || summary == HOOK_SUMMARY {
+            ""
+        } else {
+            &summary
+        };
+        remember(runtime, work, &note)
+    };
 
     let cycles = index.find_import_cycles(10);
     let elapsed = started.elapsed();
@@ -247,9 +283,9 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         summary: summary.clone(),
         touched_files: touched.clone(),
-        findings_count: checks.findings.len(),
+        findings_count,
         cycle_count: cycles.len(),
-        affected_tests: checks.tests.len(),
+        affected_tests: tests_count,
         duration_ms: elapsed.as_millis(),
     });
 
@@ -286,31 +322,56 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
         touched.len(),
         touched.join(", ")
     );
-    let _ = write!(
-        out,
-        "Heuristic alerts in touched files: {}",
-        checks.findings.len()
-    );
-    if indexed {
-        let _ = writeln!(
-            out,
-            " | Local import cycles: {}\nImpacted dependents: {} | Affected test files: {}",
-            cycles.len(),
-            checks.dependents.len(),
-            checks.tests.len()
+    let missing: Vec<&str> = touched
+        .iter()
+        .filter(|path| index.root().join(path).symlink_metadata().is_err())
+        .map(String::as_str)
+        .collect();
+    for (label, files) in [
+        ("Not on disk (deleted, or a wrong path)", missing.join(", ")),
+        ("Ignored, outside the project", outside.join(", ")),
+        ("Not checked", checks.unread.join(", ")),
+    ] {
+        if !files.is_empty() {
+            let _ = writeln!(out, "{label}: {files}");
+        }
+    }
+    if !run_checks {
+        out.push_str(
+            "Checks skipped (run_checks=false): findings, dependents and affected tests were not looked for\n",
         );
+        if indexed {
+            let _ = writeln!(out, "Local import cycles: {}", cycles.len());
+        }
     } else {
-        out.push('\n');
+        let _ = write!(
+            out,
+            "Heuristic alerts in touched files: {}",
+            checks.findings.len()
+        );
+        if indexed {
+            let _ = writeln!(
+                out,
+                " | Local import cycles: {}\nImpacted dependents: {} | Affected test files: {}",
+                cycles.len(),
+                checks.dependents.len(),
+                checks.tests.len()
+            );
+        } else {
+            out.push('\n');
+        }
     }
     if !checks.findings.is_empty() {
         out.push_str("\n## Heuristic Findings to Review\n");
         for finding in checks.findings.iter().take(15) {
             let _ = writeln!(out, "- {finding}");
         }
-    } else if run_checks {
+    } else if run_checks && touched.len() > missing.len() + checks.unread.len() {
         out.push_str(
             "\nNo issues detected by enabled RepoQuiver heuristic rules on touched files.\n",
         );
+    } else if run_checks {
+        out.push_str("\nThere was no file content to check.\n");
     }
     if !cycles.is_empty() {
         out.push_str("\n## Circular Local Imports Detected\n");
@@ -324,10 +385,12 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
             let _ = writeln!(out, "- {test}");
         }
     }
-    if record_memory {
+    if record_memory && !recorded {
+        let _ = writeln!(out, "\nSession memory could NOT be updated: {summary}");
+    } else if record_memory {
         match runtime.sessions.persist_reason() {
             None => {
-                let _ = writeln!(out, "\nAutonomous memory updated: {summary}");
+                let _ = writeln!(out, "\nSession memory updated: {summary}");
             }
             Some(reason) => {
                 let _ = writeln!(
@@ -353,13 +416,13 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    let mut out = format!("# Autonomous RepoQuiver Brief — {name}\n");
+    let mut out = format!("# RepoQuiver Brief — {name}\n");
     let _ = writeln!(out, "Workspace: {}", root.display());
     let _ = writeln!(
         out,
         "Indexed files: {} | Auto-Watch: {} | Storage: {storage}",
         index.node_count(),
-        runtime.config.watch
+        runtime.watching()
     );
     if let Some(reason) = runtime.sessions.persist_reason() {
         let _ = writeln!(out, "Sessions: NOT saved, kept in memory only ({reason})");
@@ -382,8 +445,11 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
             status.branch
         );
     }
+    let notes = sessions::recent_notes(runtime);
+    let next = "\n## Recommended Post-Edit Step\nCall sync_after_edit(files, summary) after editing files to incrementally refresh the graph, run heuristic checks, list affected tests, and record session memory.\n";
+    let spent = estimate_tokens(&out) + estimate_tokens(&notes) + estimate_tokens(next);
     let map = index.build_repo_map(RepoMapOptions {
-        max_tokens: max_tokens.saturating_sub(300).max(600),
+        max_tokens: max_tokens.saturating_sub(spent).max(200),
         max_files: 20,
         ..RepoMapOptions::default()
     });
@@ -391,7 +457,8 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
         out.push_str("\n## Top Architectural Modules\n");
         out.push_str(&map.rendered);
     }
-    out.push_str("\n## Recommended Post-Edit Step\nCall sync_after_edit(files, summary) after editing files to incrementally refresh the graph, run heuristic checks, list affected tests, and record session memory.\n");
+    out.push_str(&notes);
+    out.push_str(next);
     Ok(out)
 }
 

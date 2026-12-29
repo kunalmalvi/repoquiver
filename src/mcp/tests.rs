@@ -1,3 +1,5 @@
+mod honesty;
+
 use super::protocol;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -251,7 +253,7 @@ fn other_tools_respond() {
         (
             "get_harness_brief",
             json!({"max_tokens": 1500}),
-            "Autonomous RepoQuiver Brief",
+            "RepoQuiver Brief",
         ),
         (
             "sync_after_edit",
