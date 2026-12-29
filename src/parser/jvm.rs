@@ -66,16 +66,26 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                 next.extend(body.into_iter().flat_map(named).map(|c| (c, members)));
                 return;
             }
+            // `static final` fields, and the fields of an interface, which
+            // always are, are the constants other code names.
+            "field_declaration" | "constant_declaration"
+                if scope.member && !scope.class.is_empty() =>
+            {
+                java_constants(source, node, scope.class, out);
+            }
             "method_declaration"
             | "constructor_declaration"
             | "compact_constructor_declaration"
+            | "annotation_type_element_declaration"
                 if scope.member =>
             {
                 let Some(name_node) = field(node, "name") else {
                     return;
                 };
                 let name = source.of(name_node);
-                let exported = has_modifier(source, node, &["public"]);
+                // An annotation's elements are public without saying so.
+                let exported = has_modifier(source, node, &["public"])
+                    || node.kind() == "annotation_type_element_declaration";
                 let found = Declaration {
                     node,
                     name,
@@ -96,6 +106,36 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
         }
         next.extend(named(node).into_iter().map(|c| (c, inner)));
     });
+}
+
+fn java_constants(source: &Source, node: Node, class: &str, out: &mut Builder) {
+    let interface = node.kind() == "constant_declaration";
+    let has = |modifier| has_modifier(source, node, &[modifier]);
+    let constant = interface || has("static") && has("final");
+    if !constant {
+        return;
+    }
+    let exported = interface || has_modifier(source, node, &["public"]);
+    let mut cursor = node.walk();
+    let declarators: Vec<Node> = node
+        .children_by_field_name("declarator", &mut cursor)
+        .collect();
+    for declarator in declarators {
+        let Some(name_node) = field(declarator, "name") else {
+            continue;
+        };
+        let found = Declaration {
+            node,
+            name: source.of(name_node),
+            name_node,
+            kind: "constant",
+            parent: class,
+            exported,
+            body: field(declarator, "value"),
+            comments: COMMENTS,
+        };
+        found.emit(source, false, out);
+    }
 }
 
 /// `a.b.C`, `a.b.*`, or a static member.

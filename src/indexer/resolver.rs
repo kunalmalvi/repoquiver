@@ -200,6 +200,13 @@ pub(super) fn resolve_all(
                 link(into, from, found.iter().map(String::as_str));
             }
         }
+        if file.language == "rs" {
+            // Paths written in full use a module without a `use` statement.
+            for path in &file.sub_imports {
+                let found = paths.resolve_one(from, "rs", path);
+                link(&mut weak, from, found.iter().map(String::as_str));
+            }
+        }
         if !file.star_exports.is_empty() {
             let sources = file
                 .star_exports

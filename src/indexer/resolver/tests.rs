@@ -595,6 +595,66 @@ fn rust_modules() {
 }
 
 #[test]
+fn rust_crates_without_src_and_paths_written_in_full() {
+    expect_indexed(
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='tool'\n[dependencies]\nhelper = { path = \"helper\" }\n",
+            ),
+            (
+                "app/main.rs",
+                "mod flags;\nmod messages;\nfn main() { flags::run(); helper::text::trim(); }\n",
+            ),
+            (
+                "app/flags/mod.rs",
+                "pub mod defs;\nuse crate::flags::defs::Flag;\npub struct Mode;\n\
+                 pub fn run() { let _ = Vec::<u8>::new(); std::fs::read(\"x\"); }\n",
+            ),
+            (
+                "app/flags/defs.rs",
+                "use crate::Root;\npub struct Flag;\nfn f() -> crate::messages::Text { super::Mode }\n\
+                 #[cfg(test)]\nmod tests { fn t() { super::helper(); } }\n",
+            ),
+            ("app/messages.rs", "pub struct Text;\n"),
+            ("helper/Cargo.toml", "[package]\nname='helper'\n"),
+            ("helper/src/lib.rs", "pub mod text;\n"),
+            ("helper/src/text.rs", "pub fn trim() {}\n"),
+        ],
+        &[
+            (
+                "app/main.rs",
+                "app/flags/mod.rs app/messages.rs helper/src/text.rs",
+            ),
+            ("app/flags/mod.rs", "app/flags/defs.rs"),
+            (
+                "app/flags/defs.rs",
+                "app/flags/mod.rs app/main.rs app/messages.rs",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn requiring_a_directory_above_reaches_the_root_index() {
+    expect_indexed(
+        &[
+            ("index.js", "module.exports = require('./lib/app');\n"),
+            ("lib/app.js", "exports.listen = function () {};\n"),
+            (
+                "examples/hello/index.js",
+                "var app = require('../../')();\n",
+            ),
+            ("test/app.js", "var app = require('..');\n"),
+        ],
+        &[
+            ("examples/hello/index.js", "index.js"),
+            ("test/app.js", "index.js"),
+        ],
+    );
+}
+
+#[test]
 fn go_modules_in_a_monorepo() {
     expect_indexed(
         &[

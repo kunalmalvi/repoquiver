@@ -177,11 +177,19 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder
                 if !scope.local && name == "__all__" {
                     listed_names(source, field(node, "right"), &mut api);
                 }
-                if !scope.local && is_constant(name) {
-                    out.add_export(name);
+                // Module globals such as `app = Flask(__name__)` are imported
+                // by name like any other definition.
+                let constant = is_constant(name);
+                let assigned = field(node, "right").is_some() && name != "__all__";
+                if !scope.local && !name.is_empty() && (constant || assigned) {
+                    let exported = constant || !name.starts_with('_');
+                    if exported {
+                        out.add_export(name);
+                    }
                     let doc = source.doc_comment(start_line(node) - 1, &["#"]);
                     let signature = source.snippet(node.start_byte(), node.end_byte());
-                    let entry = symbol(name, "constant", None, true, signature, doc);
+                    let kind = if constant { "constant" } else { "variable" };
+                    let entry = symbol(name, kind, None, exported, signature, doc);
                     out.add_symbol(entry, node, left);
                 }
             }

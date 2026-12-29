@@ -250,7 +250,7 @@ fn interface_methods(source: &Source, body: Node, interface: &str, out: &mut Bui
     }
 }
 
-/// One symbol per exported name of a constant or variable spec.
+/// One symbol per name of a constant or variable spec.
 fn values(source: &Source, spec: Node, kind: &str, keyword: &str, doc: String, out: &mut Builder) {
     let signature =
         source.prefixed_snippet(&format!("{keyword} "), spec.start_byte(), spec.end_byte());
@@ -258,11 +258,14 @@ fn values(source: &Source, spec: Node, kind: &str, keyword: &str, doc: String, o
     let names: Vec<Node> = spec.children_by_field_name("name", &mut cursor).collect();
     for node in names {
         let name = source.of(node);
-        if node.kind() != "identifier" || !is_exported(name) {
+        if node.kind() != "identifier" || name == "_" {
             continue;
         }
-        out.push_export(name);
-        let entry = symbol(name, kind, None, true, signature.clone(), doc.clone());
+        let exported = is_exported(name);
+        if exported {
+            out.push_export(name);
+        }
+        let entry = symbol(name, kind, None, exported, signature.clone(), doc.clone());
         out.push(entry, start_line(node), spec.end_position().row + 1);
     }
 }
