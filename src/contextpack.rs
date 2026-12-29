@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
+use crate::estimate::prefix_within;
 use crate::indexer::{
     enclosing_symbol, estimate_tokens, Indexer, SearchOptions, SearchResult, WeightedTerm,
 };
@@ -346,6 +347,7 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
             scope: request.scope.clone(),
             limit,
             extra_terms: request.extra_terms.clone(),
+            rank_only: true,
             ..SearchOptions::default()
         })
     };
@@ -443,8 +445,10 @@ fn pack(
         depends_on: Vec::new(),
     };
     let content = item.file.content.trim_end_matches('\n');
-    let tokens = estimate_tokens(content);
-    if tokens <= available.min(whole_up_to) {
+    // Stops reading as soon as the file is too large.
+    let whole = available.min(whole_up_to);
+    if prefix_within(content, whole) == content.len() {
+        let tokens = estimate_tokens(content);
         return Some(entry(Mode::Full, content.to_string(), tokens));
     }
     let excerpt_budget = available.min(excerpt_up_to);

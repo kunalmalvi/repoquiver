@@ -75,6 +75,9 @@ pub struct SearchOptions {
     pub extra_terms: Vec<WeightedTerm>,
     /// Matching lines per file; 0 means 3 (5 for [`Indexer::regex_search`]).
     pub max_lines: usize,
+    /// Ranks only, leaving out the matching lines, for a caller that reads the
+    /// files itself.
+    pub(crate) rank_only: bool,
 }
 
 /// One matching line in a file.
@@ -278,6 +281,7 @@ impl Indexer {
     pub fn search(&self, options: &SearchOptions) -> Vec<SearchResult> {
         let limit = bounded_limit(options.limit);
         let max_lines = match options.max_lines {
+            _ if options.rank_only => 0,
             0 => DEFAULT_LINE_MATCHES,
             lines => lines,
         };
@@ -527,6 +531,9 @@ fn ranked<'a>(
     results
         .into_iter()
         .map(|(mut result, prepared)| {
+            if max_lines == 0 {
+                return result;
+            }
             let (lines, best) = best_lines(&prepared.file, &terms, &exact, max_lines);
             result.lines = lines;
             if result.best_match.is_empty() {
