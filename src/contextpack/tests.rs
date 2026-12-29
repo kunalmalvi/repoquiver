@@ -225,8 +225,9 @@ fn the_budget_is_shared_among_the_best_files() {
         .collect();
     let (_root, index) = indexed(&files);
     let context = build(&index, &task("export the invoice", 4000)).unwrap();
-    let with_code = context.entries.iter().filter(|e| e.mode != Mode::Outline);
-    assert!(with_code.count() >= 6, "{:?}", paths(&context));
+    // Not two files whole and a line or two of the rest.
+    let shown = context.entries.iter().filter(|e| e.tokens >= 150);
+    assert!(shown.count() >= 6, "{:?}", context.entries);
     assert!(context.used <= context.budget);
 }
 

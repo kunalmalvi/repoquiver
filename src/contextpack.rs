@@ -638,6 +638,8 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
     let mut windows = matches.windows(file);
 
     let mut chosen: Vec<(usize, usize, String)> = Vec::new();
+    // The lines in a chosen window, which cost nothing more.
+    let mut taken = vec![false; lines.len()];
     let mut shown = 0;
     let mut used = 0;
     while !windows.is_empty() && used + MIN_WINDOW <= budget {
@@ -653,15 +655,24 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
             }
         }
         let w = windows.remove(best);
-        if chosen
-            .iter()
-            .any(|&(start, end, _)| (start..=end).contains(&w.matched))
-        {
+        if taken[w.matched] {
             continue;
         }
-        let fits = |start: usize, end: usize| {
-            used + estimate_tokens(&w.render(&lines, start, end)) <= budget
+        // Overlapping and adjoining windows are shown as one, so only new
+        // lines are paid for, and a heading only for a window on its own.
+        let cost = |start: usize, end: usize| {
+            let joins =
+                (start.saturating_sub(1)..=(end + 1).min(lines.len() - 1)).any(|line| taken[line]);
+            if !joins {
+                return estimate_tokens(&w.render(&lines, start, end));
+            }
+            let fresh: String = (start..=end)
+                .filter(|&line| !taken[line])
+                .flat_map(|line| [lines[line], "\n"])
+                .collect();
+            estimate_tokens(&fresh)
         };
+        let fits = |start: usize, end: usize| used + cost(start, end) <= budget;
         let (mut start, mut end) = (w.start, w.end);
         if !fits(start, end) {
             (start, end) = (w.matched, w.matched);
@@ -683,7 +694,8 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
                 }
             }
         }
-        used += estimate_tokens(&w.render(&lines, start, end));
+        used += cost(start, end);
+        taken[start..=end].fill(true);
         shown |= matches.lines[start..=end].iter().fold(0, |all, &l| all | l);
         chosen.push((start, end, w.label));
     }
