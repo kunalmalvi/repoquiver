@@ -306,7 +306,18 @@ impl EventLoop {
         let is_dir = path.symlink_metadata().is_ok_and(|info| info.is_dir());
         // A project reached through a linked root is not followed.
         if should_ignore(&self.root, path, is_dir) {
-            return false;
+            // A hidden directory may have taken the name of an indexed file
+            // before this is looked at. The file must still leave the index.
+            let replaced_file = is_dir
+                && change != Change::Written
+                && self
+                    .indexer
+                    .get_file_info(&path.to_string_lossy())
+                    .is_some();
+            if replaced_file {
+                note(&mut self.pending, path.to_path_buf(), change);
+            }
+            return replaced_file;
         }
         // Which files are listed, or how imports resolve, may change although
         // no indexed file does: the next query has to scan.
@@ -981,6 +992,35 @@ mod tests {
         write(root.path(), "failed.go", "package main\n");
         assert!(!event_loop.accept(Err(notify::Error::generic("read failed"))));
         wait_for("the second rescan", || indexed(&indexer, "failed.go"));
+    }
+
+    /// The event for a removed file can be looked at after a directory has
+    /// taken its name, which for a hidden name is a directory to ignore.
+    #[test]
+    fn a_hidden_file_replaced_by_a_directory_leaves_the_index() {
+        let (root, indexer) = project(&[(".eslintrc.js", "module.exports = {};\n")]);
+        let path = root.path().join(".eslintrc.js");
+        fs::remove_file(&path).expect("remove");
+        fs::create_dir(&path).expect("mkdir");
+        let mut event_loop = EventLoop {
+            indexer: indexer.clone(),
+            root: root.path().to_path_buf(),
+            resolved: None,
+            watcher: RecommendedWatcher::new(|_| {}, Config::default()).expect("watcher"),
+            pending: BTreeMap::new(),
+            recovering: Arc::default(),
+            progress: Arc::default(),
+        };
+        let removed = Event::new(EventKind::Remove(RemoveKind::File)).add_path(path.clone());
+        assert!(event_loop.accept(Ok(removed)));
+        event_loop.flush();
+        assert!(!indexed(&indexer, ".eslintrc.js"));
+
+        // Other hidden directories stay ignored.
+        let other = root.path().join(".cache");
+        fs::create_dir(&other).expect("mkdir");
+        let created = Event::new(EventKind::Create(CreateKind::Folder)).add_path(other);
+        assert!(!event_loop.accept(Ok(created)));
     }
 
     #[test]

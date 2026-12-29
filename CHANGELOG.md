@@ -30,6 +30,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `get_project_activity` counted some sessions it did not list.
 - Go files with Windows line endings could get wrong dependency links.
 - With `--refresh-interval off`, several kinds of change went unnoticed.
+- A file replaced by a hidden directory could stay in the index of a watching server.
 - Cancelled searches, reference lookups and reviews now stop early.
 
 ### Performance
