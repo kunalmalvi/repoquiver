@@ -306,7 +306,9 @@ impl EventLoop {
         }
         // Which files are listed, or how imports resolve, may change although
         // no indexed file does: the next query has to scan.
-        if decides_the_index(path) || self.indexer.resolves_through(path) {
+        // Only a tsconfig can name another file to read, and that is JSON.
+        let extended = path.extension().is_some_and(|ext| ext == "json");
+        if decides_the_index(path) || (extended && self.indexer.resolves_through(path)) {
             self.indexer.invalidate();
         }
         // A directory, and what was removed, may be anything: `mv src src.bak`.
@@ -316,7 +318,10 @@ impl EventLoop {
         if change == Change::Created && is_dir {
             if !WHOLE_TREE {
                 if let Err(error) = add_tree(&mut self.watcher, &self.root, path) {
-                    log_warn!("failed to watch new directory {}: {error}", path.display());
+                    // One that is gone again is not missed.
+                    if path.is_dir() {
+                        log_warn!("failed to watch new directory {}: {error}", path.display());
+                    }
                 }
             }
             // Files may have appeared before their directory was watched.
@@ -489,6 +494,11 @@ fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<()> {
         if let Err(error) = watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
             if entry.path() == root {
                 return Err(error.into());
+            }
+            // Removed or renamed since it was listed, which is reported too.
+            if !entry.path().is_dir() {
+                walk.skip_current_dir();
+                continue;
             }
             if !warned {
                 log_warn!("not watching some directories ({error}); changes there are picked up on the next query");

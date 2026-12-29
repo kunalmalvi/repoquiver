@@ -5,7 +5,7 @@
 //! off), so everything it knows afterwards came from the file watcher.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -40,6 +40,16 @@ fn write(root: &Path, name: &str, content: &str) {
     let path = root.join(name);
     fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
     fs::write(path, content).expect("write");
+}
+
+/// Windows refuses to rename or remove a directory while the server reads a
+/// file in it, which it soon stops doing.
+fn retried(change: impl Fn() -> std::io::Result<()>) {
+    let started = Instant::now();
+    while let Err(error) = change() {
+        assert!(started.elapsed() < PATIENCE, "{error}");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn git(root: &Path, args: &[&str]) {
@@ -158,7 +168,7 @@ fn change(root: &Path, random: &mut Random, number: usize) -> String {
             let Some(file) = file else {
                 return String::new();
             };
-            fs::remove_file(at(&file)).expect("remove");
+            retried(|| fs::remove_file(at(&file)));
             format!("delete {file}")
         }
         4 => {
@@ -167,19 +177,19 @@ fn change(root: &Path, random: &mut Random, number: usize) -> String {
             };
             let ext = file.rsplit('.').next().expect("extension");
             let new = format!("{dir}/moved{number}.{ext}");
-            fs::rename(at(&file), at(&new)).expect("rename");
+            retried(|| fs::rename(at(&file), at(&new)));
             format!("rename {file} {new}")
         }
         5 => {
             // Names that an editor might give its temporary files.
             let suffix = [".bak", "~", ".tmp", "_old"][random.below(4)];
             let new = format!("{dir}{number}{suffix}");
-            fs::rename(at(&dir), at(&new)).expect("rename dir");
+            retried(|| fs::rename(at(&dir), at(&new)));
             format!("rename dir {dir} {new}")
         }
         6 => {
             let new = format!("{dir}_was{number}");
-            fs::rename(at(&dir), at(&new)).expect("rename dir");
+            retried(|| fs::rename(at(&dir), at(&new)));
             write(root, &format!("{dir}/again.{language}"), &body);
             format!("rename dir {dir} {new} and reuse the name")
         }
@@ -187,14 +197,14 @@ fn change(root: &Path, random: &mut Random, number: usize) -> String {
             if all.len() < 6 {
                 return String::new();
             }
-            fs::remove_dir_all(at(&dir)).expect("remove dir");
+            retried(|| fs::remove_dir_all(at(&dir)));
             format!("delete dir {dir}")
         }
         8 => {
             let Some(file) = file else {
                 return String::new();
             };
-            fs::remove_file(at(&file)).expect("remove");
+            retried(|| fs::remove_file(at(&file)));
             write(root, &format!("{file}/inside{number}.{language}"), &body);
             format!("replace {file} with a directory")
         }
@@ -218,7 +228,7 @@ fn change(root: &Path, random: &mut Random, number: usize) -> String {
             };
             let temporary = format!("{file}.tmp");
             write(root, &temporary, &body);
-            fs::rename(at(&temporary), at(&file)).expect("replace");
+            retried(|| fs::rename(at(&temporary), at(&file)));
             format!("save {file} atomically")
         }
         12 => {
@@ -304,13 +314,14 @@ fn answers(runtime: &Runtime, root: &Path) -> String {
 fn check(seed: u64, rounds: usize) {
     let dir = tempfile::tempdir().expect("temp dir");
     let history = tempfile::tempdir().expect("temp dir");
-    let root: PathBuf = fs::canonicalize(dir.path()).expect("canonicalize");
+    let root = dir.path().to_path_buf();
     project(&root);
     git(&root, &["init", "-q"]);
 
     let server = runtime(&root, history.path());
     let watcher = FileWatcher::new(server.indexer()).expect("watcher");
-    watcher.start(&root).expect("watch");
+    // As the server does: the path with its links resolved.
+    watcher.start(&server.config().project_path).expect("watch");
     call(&server, "get_token_stats", json!({}));
 
     let mut random = Random(seed);

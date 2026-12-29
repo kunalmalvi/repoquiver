@@ -182,8 +182,9 @@ impl Indexer {
         if let Some(settings) = settings {
             lock(&self.inputs).listed = settings;
         }
-        if result.changed() || touched || relink {
-            self.install_locked(graph, result.changed() || touched);
+        let files_changed = result.changed() || touched;
+        if files_changed || relink {
+            self.install_locked(graph, files_changed || rechecked);
         } else if rechecked {
             self.store.replace_unsaved(graph);
         }
