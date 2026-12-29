@@ -168,25 +168,16 @@ Add a `currency` parameter, then ask *"review my changes"*:
 
 ### 🧠 References that understand types
 
-Two types, two methods called `Close`, and both values come from constructors: `conn := db.Open()`, `local := cache.New()`. The text alone cannot say which is which, and RepoQuiver says so:
+Two types, two methods called `Close`, and both values come from constructors: `conn := db.Open()`, `local := cache.New()`. RepoQuiver reads what those functions are declared to return, so `Conn.Close` lists only the call on `conn`:
 
 ```text
-Usages (2):
-  - main.go:11 [call in main, matched by name only]: defer conn.Close()
-  - main.go:12 [call in main, matched by name only]: local.Close()
-```
-
-Turn on `--lsp` and the language server settles it:
-
-```text
-Type-aware results from gopls.
+Note: not listed: 1 other lines where the name means something else (another type's member, a local, a key, another definition); search_codebase shows every match.
 
 Usages (1):
   - main.go:11 [call in main]: defer conn.Close()
-
-Matched by name only, not reported by the language server (1):
-  - main.go:12 [call]: local.Close()
 ```
+
+This works for Java, Go, Rust, TypeScript, JavaScript and Python, from what the project itself declares. Where that does not settle it, such as a value from a library call, the line is kept, marked `matched by name only`, and listed after the confirmed ones. Turn on `--lsp` to have an installed language server settle those too.
 
 ### 🛂 Guard every edit
 
