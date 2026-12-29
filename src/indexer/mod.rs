@@ -22,7 +22,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,6 +37,7 @@ use crate::graph::Graph;
 use crate::lsp::ReferenceProvider;
 use crate::model::FileSnapshot;
 use crate::storage::{self, Storage};
+use crate::util;
 use crate::{log_info, log_warn};
 
 pub use changes::{parse_version, BrokenImport, RemovedSymbol};
@@ -206,12 +207,18 @@ impl Store {
 
     /// Swaps in a new graph. The caller holds `index_lock`.
     fn replace(&self, graph: Graph) {
+        self.replace_unsaved(graph);
+        self.dirty.store(true, Ordering::SeqCst);
+    }
+
+    /// As [`Store::replace`], for a graph that says nothing the saved one does
+    /// not: it is written with the next change.
+    fn replace_unsaved(&self, graph: Graph) {
         let files = graph.files();
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         let generation = current.snapshot.generation + 1;
         current.graph = graph;
         current.snapshot = Arc::new(Snapshot { generation, files });
-        self.dirty.store(true, Ordering::SeqCst);
     }
 
     /// Writes pending changes. The caller holds `index_lock`.
@@ -253,14 +260,28 @@ struct ScanState {
     last: Option<(Instant, DateTime<Local>)>,
     /// How many files the last full scan found, when more than it indexes.
     over_cap: Option<usize>,
+    /// The invalidations the last full scan started after.
+    invalidations: u64,
 }
+
+/// Files outside the index that imports were resolved through, as they were.
+#[derive(Default)]
+struct LinkInputs {
+    /// Those resolution asked for. `None` until it has run in this process.
+    reads: Option<util::Reads>,
+    /// The settings files the last full scan listed.
+    listed: Vec<(String, Option<util::Stamp>)>,
+}
+
+/// Brings the index up to date with changes that have been reported but not yet
+/// applied.
+type CatchUp = Arc<dyn Fn() + Send + Sync>;
 
 type Flusher = (Sender<()>, JoinHandle<()>);
 
 /// The index of one project. All methods may be called from any thread.
 pub struct Indexer {
     root: PathBuf,
-    git_repo: bool,
     pool: Option<rayon::ThreadPool>,
     store: Arc<Store>,
     scan_state: Mutex<ScanState>,
@@ -274,6 +295,11 @@ pub struct Indexer {
     max_files: usize,
     /// Directories scanned by name, the latest first.
     pinned: Mutex<Vec<String>>,
+    inputs: Mutex<LinkInputs>,
+    /// How often the index was said to have missed changes.
+    invalidations: AtomicU64,
+    /// Set while a file watcher feeds this index.
+    catch_up: Mutex<Option<CatchUp>>,
     rank_cache: Derived<Vec<repomap::Ranked>>,
     search_cache: Derived<search::SearchCache>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
@@ -371,7 +397,6 @@ impl Indexer {
         });
         let flusher = persistent.then(|| spawn_flusher(store.clone())).flatten();
         Indexer {
-            git_repo: discover::is_git_work_tree(&root),
             root,
             pool,
             store,
@@ -382,6 +407,9 @@ impl Indexer {
             facts: Mutex::default(),
             max_files: MAX_FILES,
             pinned: Mutex::default(),
+            inputs: Mutex::default(),
+            invalidations: AtomicU64::new(0),
+            catch_up: Mutex::default(),
             rank_cache: Derived::default(),
             search_cache: Derived::default(),
             cycle_cache: Mutex::default(),
@@ -394,6 +422,33 @@ impl Indexer {
     /// before serving queries.
     pub fn set_reference_provider(&self, provider: Arc<dyn ReferenceProvider>) {
         *self.precise.write().unwrap_or_else(PoisonError::into_inner) = Some(provider);
+    }
+
+    /// Has the next query scan the project, whatever the refresh interval:
+    /// changes may have been missed.
+    pub(crate) fn invalidate(&self) {
+        self.invalidations.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Sets how [`Indexer::catch_up`] applies the changes a watcher holds.
+    pub(crate) fn set_catch_up(&self, catch_up: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.catch_up) = catch_up;
+    }
+
+    /// Applies the changes a file watcher has seen but is still collecting, so
+    /// that a query made right after an edit sees it. Does nothing without one.
+    /// Must not be called while holding the index lock.
+    pub(crate) fn catch_up(&self) {
+        let catch_up = lock(&self.catch_up).clone();
+        if let Some(catch_up) = catch_up {
+            catch_up();
+        }
+    }
+
+    /// Whether resolving imports last asked for the file at `path`.
+    pub(crate) fn resolves_through(&self, path: &Path) -> bool {
+        let inputs = lock(&self.inputs);
+        inputs.reads.iter().flatten().any(|(read, _)| read == path)
     }
 
     /// Saves pending changes and releases the on-disk index. Later calls do

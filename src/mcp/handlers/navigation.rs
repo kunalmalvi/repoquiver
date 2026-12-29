@@ -398,8 +398,7 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
 
     let coupled = runtime
-        .git
-        .as_ref()
+        .git()
         .and_then(|git| git.get_co_changed_files(&report.target_file, 50, 8).ok())
         .unwrap_or_default();
     if !coupled.is_empty() {
@@ -752,8 +751,7 @@ fn file_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
     }
     let mut out = index.get_file_context(file_path, context_type);
     let history = runtime
-        .git
-        .as_ref()
+        .git()
         .filter(|_| context_type == "all")
         .zip(index.resolve_path(file_path).ok())
         .and_then(|(git, relative)| git.get_file_history(&relative, 3).ok())

@@ -151,7 +151,7 @@ fn sync_history(runtime: &Runtime) -> String {
 fn git_status(runtime: &Runtime) -> String {
     let unavailable =
         |reason: String| Json::object([("available", false.into()), ("reason", reason.into())]);
-    let payload = match &runtime.git {
+    let payload = match runtime.git() {
         None => unavailable(
             "Workspace is not a git repository or git binary is unavailable".to_string(),
         ),

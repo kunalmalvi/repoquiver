@@ -151,10 +151,7 @@ pub(crate) fn review_changes(runtime: &Runtime, args: &Args) -> ToolResult {
 }
 
 fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
-    let git = runtime
-        .git
-        .as_ref()
-        .ok_or_else(|| git_unavailable(runtime))?;
+    let git = runtime.git().ok_or_else(|| git_unavailable(runtime))?;
     let index = runtime.fresh_index().map_err(ToolResult::error)?;
     let from = args::string(args, "from", "");
     let to = args::string(args, "to", "");

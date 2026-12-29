@@ -125,6 +125,8 @@ fn target_file(
     args: &Args,
 ) -> Result<(std::path::PathBuf, String, String), ToolResult> {
     args::require(args, &["file_path"]).map_err(ToolResult::error)?;
+    // What the index knows about the file has to be as current as its text.
+    runtime.fresh_index().map_err(ToolResult::error)?;
     runtime
         .read_file(args::string(args, "file_path", ""))
         .map_err(|e| ToolResult::error(format!("Failed to read file: {e}")))

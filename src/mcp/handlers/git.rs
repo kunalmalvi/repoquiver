@@ -15,7 +15,7 @@ const MAX_DIFF_CHARS: usize = 60000;
 type Reply = Result<ToolResult, ToolResult>;
 
 fn analyzer(runtime: &Runtime) -> Result<&GitAnalyzer, ToolResult> {
-    runtime.git.as_ref().ok_or_else(|| git_unavailable(runtime))
+    runtime.git().ok_or_else(|| git_unavailable(runtime))
 }
 
 /// The project-relative form of the path git is to be asked about.

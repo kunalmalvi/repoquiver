@@ -36,7 +36,7 @@ fn touched_files(runtime: &Runtime, list: &str) -> Vec<String> {
         .map(|(_, relative)| relative)
         .collect();
     if touched.is_empty() {
-        if let Some(status) = runtime.git.as_ref().and_then(|git| git.get_status().ok()) {
+        if let Some(status) = runtime.git().and_then(|git| git.get_status().ok()) {
             touched.extend(status.modified);
             touched.extend(status.added);
             touched.extend(status.untracked);
@@ -57,7 +57,7 @@ fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
         .filter(|path| root.join(path).symlink_metadata().is_err())
         .filter_map(|path| {
             // The last committed text, where there is one.
-            let git = runtime.git.as_ref();
+            let git = runtime.git();
             let content = git.and_then(|git| git.get_file_at("HEAD", path).ok());
             parse_version(path, &content.unwrap_or_default())
         })
@@ -371,7 +371,7 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
     if let Some(project) = recorded.filter(|p| !p.last_work.is_empty()) {
         let _ = writeln!(out, "Last recorded work: {}", project.last_work);
     }
-    if let Some(status) = runtime.git.as_ref().and_then(|git| git.get_status().ok()) {
+    if let Some(status) = runtime.git().and_then(|git| git.get_status().ok()) {
         let dirty = status.modified.len()
             + status.added.len()
             + status.deleted.len()

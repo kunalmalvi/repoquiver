@@ -1,7 +1,7 @@
 //! Finds the files to index.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -12,6 +12,9 @@ use super::{in_scope, lock};
 use crate::parser;
 
 const GIT_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Keeps one command line under the Windows 32k limit.
+const MAX_PATH_ARG_BYTES: usize = 24 << 10;
+#[cfg(test)]
 const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Directories that are never indexed, even when committed.
@@ -35,22 +38,43 @@ pub(super) fn is_skipped_dir(name: &str) -> bool {
     is_hidden(name) || ALWAYS_SKIPPED.contains(&name) || FALLBACK_SKIPPED.contains(&name)
 }
 
+/// Whether a file that is not indexed decides how imports resolve, and is found
+/// by looking for it rather than asked for by name.
+fn is_settings_file(path: &str) -> bool {
+    let name = crate::util::base(path);
+    name == "go.mod" || name.ends_with(".csproj") || name.ends_with(".props")
+}
+
+/// What a listing of the project found.
+pub(super) struct Discovered {
+    /// Indexable files, in path order.
+    pub files: Vec<String>,
+    /// How many there were, when more than were asked for.
+    pub over_cap: Option<usize>,
+    /// The settings files, in path order.
+    pub settings: Vec<String>,
+}
+
 /// Lists indexable files under `dir` as slash-separated paths relative to
 /// `root`. Inside a git repository it asks git, which applies .gitignore
 /// exactly; otherwise it walks the tree and applies .gitignore.
 ///
 /// At most `max` are listed, those in the `pinned` directories first, in their
-/// order. When there were more, their number is returned too.
+/// order.
 pub(super) fn discover_files(
     root: &Path,
     dir: &Path,
     pinned: &[String],
     max: usize,
-) -> io::Result<(Vec<String>, Option<usize>)> {
-    let mut files = match git_list_files(root, dir) {
+) -> io::Result<Discovered> {
+    let listed = match git_list_files(root, dir) {
         Some(files) => files,
         None => walk_files(root, dir)?,
     };
+    let (mut files, mut settings): (Vec<String>, Vec<String>) = listed
+        .into_iter()
+        .partition(|file| !detect_language(file).is_empty());
+    settings.sort_unstable();
     files.sort_unstable();
     let over = (files.len() > max).then_some(files.len());
     if over.is_some() {
@@ -64,31 +88,22 @@ pub(super) fn discover_files(
         files.truncate(max);
         files.sort_unstable();
     }
-    Ok((files, over))
+    Ok(Discovered {
+        files,
+        over_cap: over,
+        settings,
+    })
 }
 
 /// Runs git in `root` and returns its output, or `None` when git is missing,
 /// fails, or takes longer than `timeout`.
-fn run_git(
-    root: &Path,
-    args: &[&str],
-    input: Option<Vec<u8>>,
-    timeout: Duration,
-) -> Option<Vec<u8>> {
-    let mut command = crate::git::command(root);
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
+fn run_git(root: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = crate::git::command(root)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
-        // Written from another thread so that neither pipe can fill up.
-        std::thread::spawn(move || stdin.write_all(&input));
-    }
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
@@ -116,33 +131,61 @@ fn git_list_files(root: &Path, dir: &Path) -> Option<Vec<String>> {
         scope if scope.is_empty() => ".".to_string(),
         scope => scope,
     };
-    let args = [
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-        &scope,
-    ];
-    let output = run_git(root, &args, None, GIT_LIST_TIMEOUT)?;
+    let args: Vec<&str> = LIST_ARGS.iter().copied().chain([&*scope]).collect();
+    let output = run_git(root, &args, GIT_LIST_TIMEOUT)?;
     let mut seen = HashSet::new();
     Some(
         entries(&output)
             .map(str::trim)
             .filter(|e| !e.is_empty() && seen.insert(*e))
-            .filter(|e| !skip_path(e) && !detect_language(e).is_empty())
+            .filter(|e| !skip_path(e) && (!detect_language(e).is_empty() || is_settings_file(e)))
             .map(str::to_string)
             .collect(),
     )
 }
 
+/// What a full scan asks git for, before the paths.
+const LIST_ARGS: [&str; 6] = [
+    "ls-files",
+    "-z",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+    "--",
+];
+
+/// Those of `rels` that [`git_list_files`] would list: not ignored, and not
+/// inside another repository or a submodule.
+fn git_listed(root: &Path, rels: &[&str]) -> Option<HashSet<String>> {
+    let mut listed = HashSet::new();
+    let mut rest = rels;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let fits = rest
+            .iter()
+            .take_while(|rel| {
+                bytes += rel.len() + 1;
+                bytes < MAX_PATH_ARG_BYTES
+            })
+            .count()
+            .max(1);
+        let (chunk, after) = rest.split_at(fits);
+        rest = after;
+        let mut args = vec!["--literal-pathspecs"];
+        args.extend(LIST_ARGS);
+        args.extend(chunk);
+        let output = run_git(root, &args, GIT_LIST_TIMEOUT)?;
+        listed.extend(entries(&output).map(str::to_string));
+    }
+    Some(listed)
+}
+
 /// Whether `root` is inside a git work tree.
+#[cfg(test)]
 pub(super) fn is_git_work_tree(root: &Path) -> bool {
     run_git(
         root,
         &["rev-parse", "--is-inside-work-tree"],
-        None,
         GIT_PROBE_TIMEOUT,
     )
     .is_some_and(|output| output.trim_ascii() == b"true")
@@ -150,39 +193,32 @@ pub(super) fn is_git_work_tree(root: &Path) -> bool {
 
 /// The paths a full scan would not list, so incremental updates from the file
 /// watcher agree with it.
-pub(super) fn excluded(root: &Path, git_repo: bool, rels: &[String]) -> HashSet<String> {
+pub(super) fn excluded(root: &Path, rels: &[String]) -> HashSet<String> {
     let mut result = HashSet::new();
-    let mut ignores = IgnoreTree::new(root);
     let mut pending = Vec::new();
     for rel in rels {
-        // check-ignore rejects a whole batch containing a path beyond a link.
         if skip_path(rel) || detect_language(rel).is_empty() || linked_parent(root, rel, None) {
             result.insert(rel.clone());
-        } else if git_repo {
-            pending.push(rel.as_str());
         } else {
-            let parents = rel.rsplit_once('/').map_or("", |(parents, _)| parents);
-            if ignores.excludes(rel, false)
-                || parents.split('/').any(|p| FALLBACK_SKIPPED.contains(&p))
-            {
-                result.insert(rel.clone());
-            }
+            pending.push(rel.as_str());
         }
     }
     if pending.is_empty() {
         return result;
     }
-    let mut input = pending.join("\0");
-    input.push('\0');
-    let args = ["check-ignore", "-z", "--stdin"];
-    // Exit status 1 means "nothing is ignored"; any other failure keeps the
-    // files, and the next full scan corrects the index if needed.
-    if let Some(output) = run_git(root, &args, Some(input.into_bytes()), GIT_LIST_TIMEOUT) {
-        result.extend(
-            entries(&output)
-                .filter(|e| !e.is_empty())
-                .map(str::to_string),
-        );
+    // Asked as a full scan asks, so that both list the same files.
+    if let Some(listed) = git_listed(root, &pending) {
+        let missing = pending.into_iter().filter(|rel| !listed.contains(*rel));
+        result.extend(missing.map(str::to_string));
+        return result;
+    }
+    let mut ignores = IgnoreTree::new(root);
+    for rel in pending {
+        let parents = rel.rsplit_once('/').map_or("", |(parents, _)| parents);
+        if ignores.excludes(rel, false) || parents.split('/').any(|p| FALLBACK_SKIPPED.contains(&p))
+        {
+            result.insert(rel.to_string());
+        }
     }
     result
 }
@@ -243,7 +279,7 @@ fn walk_files(root: &Path, dir: &Path) -> io::Result<Vec<String>> {
                 walker.skip_current_dir();
             }
         } else if let Some(rel) = rel.filter(|_| entry.file_type().is_file()) {
-            if !detect_language(&rel).is_empty()
+            if (!detect_language(&rel).is_empty() || is_settings_file(&rel))
                 && !skip_path(&rel)
                 && !ignores.matches(&rel, false)
             {

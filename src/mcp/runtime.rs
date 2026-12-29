@@ -1,7 +1,7 @@
 //! The state the tools share, and access to project files.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -42,7 +42,8 @@ pub struct Runtime {
     pub(super) servers: Option<Arc<lsp::Manager>>,
     pub(super) sessions: SessionManager,
     pub(super) projects: Option<project::Index>,
-    pub(super) git: Option<GitAnalyzer>,
+    /// Set once the project is known to be in a git repository.
+    git: OnceLock<GitAnalyzer>,
     syncs: Mutex<Vec<SyncEvent>>,
 }
 
@@ -101,9 +102,13 @@ impl Runtime {
             .and_then(project::Index::new)
             .map_err(|e| log_warn!("project history is unavailable: {e:#}"))
             .ok();
-        let git = GitAnalyzer::new(&config.project_path)
-            .map_err(|e| log_info!("git tools disabled: {e:#}"))
-            .ok();
+        let git = OnceLock::new();
+        match GitAnalyzer::new(&config.project_path) {
+            Ok(found) => {
+                let _ = git.set(found);
+            }
+            Err(e) => log_info!("git tools disabled: {e:#}"),
+        }
 
         log_info!("runtime initialized for {}", config.project_path.display());
         Ok(Runtime {
@@ -162,9 +167,21 @@ impl Runtime {
         self.indexer.close()
     }
 
-    /// The index after bringing it up to date with the files on disk, subject
-    /// to the configured refresh interval.
+    /// The project's repository, if it is in one. Looked for again while none
+    /// was found, so that `git init` does not call for a restart.
+    pub(super) fn git(&self) -> Option<&GitAnalyzer> {
+        if self.git.get().is_none() {
+            let found = GitAnalyzer::new(&self.config.project_path).ok()?;
+            let _ = self.git.set(found);
+        }
+        self.git.get()
+    }
+
+    /// The index after bringing it up to date with the files on disk: with
+    /// what a watcher has seen, and otherwise subject to the configured refresh
+    /// interval.
     pub(super) fn fresh_index(&self) -> Result<&Indexer, String> {
+        self.indexer.catch_up();
         self.indexer
             .ensure_fresh(self.config.refresh_interval)
             .map_err(|e| format!("failed to refresh the index: {e:#}"))?;
