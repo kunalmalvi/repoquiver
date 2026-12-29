@@ -366,10 +366,15 @@ fn a_bad_download_installs_nothing() {
         let platform = format!("{OS}-{ARCH}");
         succeeded(&sandbox.run(&[("REPOQUIVER_VERSION", "1.0.0")]));
 
-        let release = sandbox.dir("mirror").join("download").join("v1.10.0");
-        let file = release.join(asset_name("1.10.0", &platform));
+        // A release with a binary for this system: macOS has only the first.
+        let version = if OS == "darwin" { "1.0.0" } else { "1.10.0" };
+        let release = sandbox
+            .dir("mirror")
+            .join("download")
+            .join(format!("v{version}"));
+        let file = release.join(asset_name(version, &platform));
         fs::write(&file, b"tampered with").unwrap();
-        let choose: &[(&str, &str)] = &[("REPOQUIVER_VERSION", "1.10.0")];
+        let choose: &[(&str, &str)] = &[("REPOQUIVER_VERSION", version)];
         refused(&sandbox.run(choose), "checksum mismatch");
         sandbox.has_installed("1.0.0", &platform);
 
