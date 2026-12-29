@@ -227,6 +227,14 @@ impl<'a> Visibility<'a> {
             .map(|f| f.path.as_str())
             .collect();
         let reaching = importers(files, &definers);
+        // Frameworks such as Nuxt import a module's exports by themselves, so
+        // where nothing imports them that way says nothing.
+        if language == "js"
+            && found.iter().any(|(_, s)| s.exported)
+            && (reaching.is_empty() || imports_by_itself(files))
+        {
+            return visibility;
+        }
         let mut rivals = importers(files, &others);
         rivals.extend(others.iter().copied());
         let packages = if language == "go" {
@@ -307,7 +315,7 @@ impl<'a> Visibility<'a> {
                 let qualified = ["::", "->"].iter().any(|s| before.ends_with(s))
                     // `value.<T>name()`
                     || *family == "java" && type_arguments(before);
-                qualified || self.bare_method(family, parent, context, index, before, after)
+                qualified || self.bare_method(family, parent, context, lines, index, at)
             }
             Target::Module(module) => {
                 self.module_use(module, context, lines, index, at, before, after)
@@ -322,10 +330,12 @@ impl<'a> Visibility<'a> {
         family: &str,
         parent: &str,
         context: &FileContext,
+        lines: &[&str],
         index: usize,
-        before: &str,
-        after: &str,
+        at: usize,
     ) -> bool {
+        let before = lines[index][..at].trim_end();
+        let after = lines[index][at + self.name.len()..].trim_start();
         match family {
             // Only the body of the class itself sees its members by name.
             "py" => {
@@ -335,15 +345,13 @@ impl<'a> Visibility<'a> {
             }
             // Destructuring and import clauses name methods without a dot.
             "js" => {
-                let destructured = before.contains('{')
-                    && after.contains('}')
-                    && after[after.find('}').unwrap_or(0)..].contains('=');
+                let pattern = destructured(lines, index, at + self.name.len());
                 // `name() {` in an object implements the method.
                 let shorthand = (before.is_empty()
                     || before.ends_with(['{', ',', '*'])
                     || matches!(trailing_word(before), "async" | "get" | "set"))
                     && method_body(after);
-                destructured || shorthand || context.imports().names.contains_key(self.name)
+                pattern || shorthand || context.imports().names.contains_key(self.name)
             }
             "java" => {
                 // `@Since(value = 1)` names an annotation's element.
@@ -528,6 +536,14 @@ fn importable(file: &FileSnapshot, symbol: &Symbol) -> bool {
         "rs" => !file.content.contains("include!("),
         _ => true,
     }
+}
+
+/// Whether the project has a tool that imports exported names unasked.
+fn imports_by_itself(files: &[Arc<FileSnapshot>]) -> bool {
+    files.iter().any(|f| {
+        let name = base(&f.path);
+        name.starts_with("nuxt.config.") || name == "auto-imports.d.ts"
+    })
 }
 
 /// The files that import one of `targets`, directly or through others.

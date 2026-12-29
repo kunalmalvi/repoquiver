@@ -927,3 +927,29 @@ fn an_object_given_methods_does_not_claim_variables_of_its_name() {
     // Kept: `app` here holds a `Server`, whatever `app.js` calls `app`.
     assert_eq!(marked(&found.references), "server.js:5?");
 }
+
+#[test]
+fn exports_that_a_framework_imports_by_itself_are_matched_everywhere() {
+    let (_root, index) = project(&[
+        ("nuxt.config.ts", "export default {}\n"),
+        ("composables/useCart.ts", "export function useCart() {}\n"),
+        ("pages/cart.ts", "const cart = useCart()\n"),
+        (
+            "pages/other.ts",
+            "import { useCart } from '../composables/useCart'\nuseCart()\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "useCart", "composables/useCart.ts"),
+        "pages/cart.ts:1 pages/other.ts:1 pages/other.ts:2"
+    );
+}
+
+#[test]
+fn methods_destructured_over_lines_are_uses() {
+    let (_root, index) = project(&[(
+        "a.ts",
+        "class Cache {\n  load() {}\n}\nconst {\n  load,\n} = new Cache()\n",
+    )]);
+    assert_eq!(used_from(&index, "Cache.load", "a.ts"), "a.ts:5?");
+}
