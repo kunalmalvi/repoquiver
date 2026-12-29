@@ -236,9 +236,6 @@ irm https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.ps1 | iex
 
 Prefer to build it? `cargo install --git https://github.com/kunalmalvi/repoquiver --locked`
 
-> [!NOTE]
-> On macOS the command installs the newest version that has a Mac binary (they come with x.0.0 versions). Build with Cargo to get a later one.
-
 **2. Connect your AI tool.** `init` detects what you use.
 
 ```bash
@@ -264,7 +261,7 @@ Set `REPOQUIVER_VERSION` or `REPOQUIVER_INSTALL_DIR` for the one-command install
 
 #### Release binary
 
-Files are named `repoquiver-<version>-<os>-<arch>`: `linux` and `windows` on `amd64` and `arm64` (`.exe` on Windows). macOS (`darwin`) binaries come with major versions only, such as [3.0.0](https://github.com/kunalmalvi/repoquiver/releases/tag/v3.0.0); for a later version on macOS, build with Cargo. Save the file on your `PATH` as `repoquiver` and make it executable on Linux and macOS.
+Files are named `repoquiver-<version>-<os>-<arch>`: `linux`, `darwin` (macOS) and `windows` on `amd64` and `arm64` (`.exe` on Windows). Save the file on your `PATH` as `repoquiver` and make it executable on Linux and macOS.
 
 Check a download against `checksums.txt` from the same release, or verify where it was built:
 
@@ -493,7 +490,7 @@ No tool edits your source files. RepoQuiver writes its index under `.repoquiver/
 <details>
 <summary><b>Does it work on macOS?</b></summary>
 
-Yes. Build it with Cargo or `install.sh`. Prebuilt macOS binaries are published with major versions.
+Yes. The one-command installer works on macOS as on Linux.
 </details>
 
 ## 🛠️ Contributing

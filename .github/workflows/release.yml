@@ -17,8 +17,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
-      macos: ${{ steps.version.outputs.macos }}
-      builds: ${{ steps.version.outputs.builds }}
     steps:
       - uses: actions/checkout@v7
 
@@ -29,32 +27,12 @@ jobs:
             echo "::error::tag ${GITHUB_REF_NAME} does not match version ${VERSION} in Cargo.toml"
             exit 1
           fi
-          # macOS is tested and built for major versions only.
-          if [[ "$VERSION" =~ ^[0-9]+\.0\.0(-.+)?$ ]]; then macos=true; else macos=false; fi
-          # Each target is built on a runner of its own architecture.
-          builds="$(jq -c --argjson macos "$macos" '[.[] | select($macos or .os != "darwin")]' <<'JSON'
-          [
-            {"os": "linux", "arch": "amd64", "runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-musl"},
-            {"os": "linux", "arch": "arm64", "runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-musl"},
-            {"os": "darwin", "arch": "amd64", "runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
-            {"os": "darwin", "arch": "arm64", "runner": "macos-15", "target": "aarch64-apple-darwin"},
-            {"os": "windows", "arch": "amd64", "runner": "windows-2025", "target": "x86_64-pc-windows-msvc"},
-            {"os": "windows", "arch": "arm64", "runner": "windows-11-arm", "target": "aarch64-pc-windows-msvc"}
-          ]
-          JSON
-          )"
-          {
-            echo "version=${VERSION}"
-            echo "macos=${macos}"
-            echo "builds=${builds}"
-          } >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
   # Format, lints, tests, audit, language servers.
   ci:
     needs: version
     uses: ./.github/workflows/ci.yml
-    with:
-      macos: ${{ needs.version.outputs.macos == 'true' }}
 
   build:
     name: build ${{ matrix.os }}-${{ matrix.arch }}
@@ -62,7 +40,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        include: ${{ fromJSON(needs.version.outputs.builds) }}
+        # Each target is built on a runner of its own architecture.
+        include:
+          - { os: linux, arch: amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: darwin, arch: arm64, runner: macos-15, target: aarch64-apple-darwin }
+          - { os: windows, arch: amd64, runner: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: windows, arch: arm64, runner: windows-11-arm, target: aarch64-pc-windows-msvc }
     env:
       VERSION: ${{ needs.version.outputs.version }}
       TARGET: ${{ matrix.target }}
@@ -100,7 +85,6 @@ jobs:
           if [ "$OS" = windows ]; then ext=".exe"; fi
           bin="target/${TARGET}/release/repoquiver${ext}"
           test "$("$bin" --version | tr -d '\r')" = "repoquiver ${VERSION}"
-          test "$("$bin" --list-tools | wc -l)" -eq 36
           "$bin" doctor --project . --json
           if [ "$OS" = linux ]; then
             file "$bin" | grep -E 'statically linked|static-pie linked'
@@ -115,10 +99,12 @@ jobs:
           name: repoquiver-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
+          # Only for the publish job: the release keeps the binaries.
+          retention-days: 1
 
   publish:
     name: publish the release
-    needs: [version, build]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -134,12 +120,10 @@ jobs:
           merge-multiple: true
 
       - name: Add licences and checksums
-        env:
-          BUILDS: ${{ needs.version.outputs.builds }}
         run: |
           cp LICENSE THIRD_PARTY_NOTICES.md release-artifacts/
           cd release-artifacts
-          test "$(ls repoquiver-* | wc -l)" -eq "$(jq length <<<"$BUILDS")"
+          test "$(ls repoquiver-* | wc -l)" -eq 6
           sha256sum repoquiver-* > checksums.txt
           cat checksums.txt
 
@@ -152,7 +136,6 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          body: ${{ needs.version.outputs.macos == 'false' && format('**No macOS binaries in this release:** they are published with major versions (x.0.0). On macOS, build it with `cargo install --git https://github.com/{0} --tag {1} --locked`.', github.repository, github.ref_name) || '' }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
           files: |

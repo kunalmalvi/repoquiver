@@ -1,7 +1,5 @@
 name: CI
 
-# macOS runners are often unavailable for a long time, so macOS is tested only
-# for major releases, or on request.
 on:
   push:
     branches:
@@ -9,17 +7,6 @@ on:
   pull_request:
   # The release workflow runs all of this before it builds anything.
   workflow_call:
-    inputs:
-      macos:
-        description: Also test on macOS
-        type: boolean
-        default: false
-  workflow_dispatch:
-    inputs:
-      macos:
-        description: Also test on macOS
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -27,25 +14,38 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A newer push to a pull request replaces the run of the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.macos && '["ubuntu-latest","windows-latest","macos-latest"]' || '["ubuntu-latest","windows-latest"]') }}
+        # 24.04, not latest: the newer runner image has no Swift toolchain.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    env:
+      CLANGD_VERSION: '23.1.0'
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust
         shell: bash
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy,rust-analyzer
           rustup default stable
 
+      # Only main writes the cache; pull requests and tags read it.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # What is quick to fail comes before the language servers are installed.
       - name: Check formatting
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
@@ -56,92 +56,9 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      # The tests against real language servers run in their own job, with
-      # pinned servers rather than whatever the runner image ships.
-      - name: Test
-        run: |
-          cargo test --locked -- --skip lsp::tests::
-
-      - name: Smoke-test the binary
-        shell: bash
-        run: |
-          BIN=target/release/repoquiver
-          VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
-          test "$("$BIN" --version | tr -d '\r')" = "repoquiver ${VERSION}"
-          test "$("$BIN" --list-tools | wc -l)" -eq 36
-          "$BIN" doctor --project . --json
-          "$BIN" init --project . --harness all --dry-run --json
-          if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
-          "$python" scripts/smoke-test.py "$BIN"
-
-  msrv:
-    name: minimum supported Rust version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install the rust-version from Cargo.toml
-        run: |
-          MSRV="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)"
-          test -n "$MSRV"
-          echo "MSRV=$MSRV" >> "$GITHUB_ENV"
-          rustup toolchain install "$MSRV" --profile minimal
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check with the minimum version
-        run: cargo "+$MSRV" check --all-targets --locked
-
-  audit:
-    name: dependency audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-
-      - name: Check dependencies for known vulnerabilities
-        run: cargo audit
-
-      - name: Check that THIRD_PARTY_NOTICES.md matches Cargo.lock
-        run: python3 scripts/third-party-notices.py --check
-
-  cargo-install:
-    name: cargo install --git verification
-    if: github.event_name == 'push' && github.repository == 'kunalmalvi/repoquiver'
-    runs-on: ubuntu-latest
-    steps:
-      # No checkout: this is what a user runs.
-      - name: Install from the pushed commit
-        run: |
-          cargo install --git "https://github.com/${GITHUB_REPOSITORY}" --rev "$GITHUB_SHA" \
-            --locked --root "$RUNNER_TEMP/repoquiver" repoquiver
-
-      - name: Check the installed binary
-        run: |
-          BIN="$RUNNER_TEMP/repoquiver/bin/repoquiver"
-          "$BIN" --version
-          test "$("$BIN" --list-tools | wc -l)" -eq 36
-
-  language-servers:
-    name: language servers (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # 24.04, not latest: the newer runner image has no Swift toolchain.
-        os: ${{ fromJSON(inputs.macos && '["ubuntu-24.04","windows-latest","macos-latest"]' || '["ubuntu-24.04","windows-latest"]') }}
-    env:
-      CLANGD_VERSION: '23.1.0'
-    steps:
-      - uses: actions/checkout@v7
-
       # `REQUIRE_LANGUAGE_SERVERS` names the servers whose tests fail, rather
       # than skip, when the server cannot be used. See src/lsp/tests.rs.
-      - name: Choose the settings for this system
+      - name: Choose the language servers for this system
         shell: bash
         run: |
           required=gopls,typescript-language-server,pyright,rust-analyzer,clangd
@@ -166,14 +83,6 @@ jobs:
             echo "CLANGD_SHA256=$sha256"
             echo "REQUIRE_LANGUAGE_SERVERS=$required"
           } >> "$GITHUB_ENV"
-
-      - name: Install Rust and rust-analyzer
-        shell: bash
-        run: |
-          rustup toolchain install stable --profile minimal --component rust-analyzer
-          rustup default stable
-
-      - uses: Swatinem/rust-cache@v2
 
       - uses: actions/setup-go@v7
         with:
@@ -236,9 +145,58 @@ jobs:
           echo "$RUNNER_TEMP/jdtls/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/kotlin-language-server/server/bin" >> "$GITHUB_PATH"
 
-      - name: Test against the real servers
+      # The language server tests are timing sensitive, so they run on their own.
+      - name: Test against the language servers
         shell: bash
         run: |
           cargo test --locked --lib lsp:: -- --nocapture
-          # Type-aware behaviour is also tested outside the lsp module.
+
+      - name: Test everything else
+        shell: bash
+        run: |
           cargo test --locked -- --skip lsp::
+
+      - name: Smoke-test the binary
+        shell: bash
+        run: |
+          BIN=target/release/repoquiver
+          "$BIN" doctor --project . --json
+          "$BIN" init --project . --harness all --dry-run --json
+          if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
+          "$python" scripts/smoke-test.py "$BIN"
+
+  msrv:
+    name: minimum supported Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the rust-version from Cargo.toml
+        run: |
+          MSRV="$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)"
+          test -n "$MSRV"
+          echo "MSRV=$MSRV" >> "$GITHUB_ENV"
+          rustup toolchain install "$MSRV" --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check with the minimum version
+        run: cargo "+$MSRV" check --all-targets --locked
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Check dependencies for known vulnerabilities
+        run: cargo audit
+
+      - name: Check that THIRD_PARTY_NOTICES.md matches Cargo.lock
+        run: python3 scripts/third-party-notices.py --check

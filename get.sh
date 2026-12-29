@@ -120,20 +120,13 @@ main() {
         newest=$(newest_with "")
         if [ "$version" != "$newest" ]; then
             say "Release v$newest has no $os-$arch binary; installing v$version, the newest that has one."
-            if [ "$os" = darwin ]; then
-                say "(macOS binaries are published with x.0.0 versions only.)"
-            fi
         fi
     fi
 
     asset=repoquiver-$version-$os-$arch
     say "Downloading $asset"
-    if ! fetch "$downloads/v$version/$asset" "$work/$asset"; then
-        if [ "$os" = darwin ]; then
-            say "macOS binaries are published with x.0.0 versions only." >&2
-        fi
+    fetch "$downloads/v$version/$asset" "$work/$asset" ||
         fail "cannot download $downloads/v$version/$asset"
-    fi
     fetch "$downloads/v$version/checksums.txt" "$work/checksums.txt" ||
         fail "cannot download $downloads/v$version/checksums.txt"
     expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1 }' "$work/checksums.txt")
