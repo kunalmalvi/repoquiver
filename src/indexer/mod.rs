@@ -306,6 +306,7 @@ pub struct Indexer {
     search_cache: Derived<search::SearchCache>,
     history_cache: Derived<search::history::History>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
+    type_index: Derived<symbols::types::TypeIndex>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
     flusher: Mutex<Option<Flusher>>,
 }
@@ -417,6 +418,7 @@ impl Indexer {
             search_cache: Derived::default(),
             history_cache: Derived::default(),
             cycle_cache: Mutex::default(),
+            type_index: Derived::default(),
             precise: RwLock::new(None),
             flusher: Mutex::new(flusher),
         }

@@ -354,9 +354,10 @@ fn receivers_are_told_apart_only_when_the_text_is_certain() {
     assert_eq!(lines(&found.definitions), "types.ts:2");
     assert_eq!(
         marked(&found.references),
-        // The interface's `save(): void` is a declaration; `this.save` in Mem,
-        // a subclass of which could override it, is kept but doubtful.
-        "types.ts:3 types.ts:7? use.ts:2 use.ts:4? use.ts:5? use.ts:7? use.ts:8 use.ts:10? use.ts:11 use.ts:12?"
+        // The interface's `save(): void` is a declaration, and `this.save` in
+        // Mem is Mem's own. A `Cache` has the shape of `Saver` and of `Mem`,
+        // so values declared as either are kept, but doubtful, and listed last.
+        "types.ts:3 use.ts:2 use.ts:8 use.ts:11 use.ts:4? use.ts:5? use.ts:7? use.ts:10? use.ts:12?"
     );
 
     let found = with_tests(&index, "Cache.Put");
@@ -364,10 +365,8 @@ fn receivers_are_told_apart_only_when_the_text_is_certain() {
     assert_eq!(marked(&found.references), "go/a.go:19 go/a.go:24?");
 
     let found = with_tests(&index, "Cache.load");
-    assert_eq!(
-        marked(&found.references),
-        "p.py:6 p.py:13? p.py:16 p.py:17?"
-    );
+    // `self.load` in Mem is Mem's own; so is `Mem().load()` and `m.load()`.
+    assert_eq!(marked(&found.references), "p.py:6 p.py:16 p.py:17?");
 }
 
 #[test]
@@ -386,7 +385,8 @@ fn module_qualified_functions_keep_their_definition() {
     ]);
     let found = with_tests(&index, "a.load");
     assert_eq!(lines(&found.definitions), "a.py:1");
-    assert_eq!(marked(&found.references), "b.py:2? b.py:3 b.py:4?");
+    // All come from `a`, by import.
+    assert_eq!(marked(&found.references), "b.py:2 b.py:3 b.py:4");
 }
 
 /// Odd receivers must not panic, whatever the bytes around them.
@@ -859,10 +859,10 @@ fn methods_are_not_named_bare_or_by_other_things() {
             "pub struct Cache;\nimpl Cache {\n    pub fn len(&self) -> usize { 0 }\n}\nfn f(c: Cache, s: S) {\n    let len = s.len;\n    c.len();\n    String::len(\"\");\n    Cache::len(&c);\n}\n",
         ),
     ]);
-    // A string literal's own `join` cannot be told apart from the blank.
+    // The class body names its own method, and `''` is a `str`.
     assert_eq!(
         used_from(&index, "Cache.join", "cache.py"),
-        "cache.py:7? cache.py:12? cache.py:13?"
+        "cache.py:7 cache.py:13?"
     );
     assert_eq!(used_from(&index, "Cache.max", "cache.ts"), "cache.ts:7");
     assert_eq!(used_from(&index, "Cache.default", "cache.ts"), "");
@@ -924,8 +924,8 @@ fn an_object_given_methods_does_not_claim_variables_of_its_name() {
         ),
     ]);
     let found = with_tests(&index, "Server.start");
-    // Kept: `app` here holds a `Server`, whatever `app.js` calls `app`.
-    assert_eq!(marked(&found.references), "server.js:5?");
+    // `app` here holds a `Server`, whatever `app.js` calls `app`.
+    assert_eq!(marked(&found.references), "server.js:5");
 }
 
 #[test]
@@ -939,9 +939,10 @@ fn exports_that_a_framework_imports_by_itself_are_matched_everywhere() {
             "import { useCart } from '../composables/useCart'\nuseCart()\n",
         ),
     ]);
+    // The framework's auto-import is assumed, not proven.
     assert_eq!(
         used_from(&index, "useCart", "composables/useCart.ts"),
-        "pages/cart.ts:1 pages/other.ts:1 pages/other.ts:2"
+        "pages/cart.ts:1? pages/other.ts:1 pages/other.ts:2"
     );
 }
 

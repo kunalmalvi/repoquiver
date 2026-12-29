@@ -1,0 +1,426 @@
+//! Whether an occurrence of a name is a use of the definitions searched for, by
+//! the type of its receiver. A use is left out only when the receiver provably
+//! is something else, listed as confirmed when it provably is the right thing,
+//! and otherwise as matched by name only.
+
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock, PoisonError};
+
+use super::receiver::Receiver;
+use super::types::{is_wrapper, wrapper_method, Evaluator, Family, Origin, Shape, TypeId, Value};
+use crate::model::TypeExpr;
+
+/// Platform classes that nothing extends.
+const JAVA_FINAL: [&str; 10] = [
+    "Boolean",
+    "Byte",
+    "Character",
+    "Double",
+    "Float",
+    "Integer",
+    "Long",
+    "Short",
+    "String",
+    "StringBuilder",
+];
+
+/// The definitions searched for.
+#[derive(Default)]
+pub(super) struct Targets {
+    pub name: String,
+    /// The types declaring a definition asked for.
+    pub types: Vec<TypeId>,
+    /// The files defining one outside any type.
+    pub modules: HashSet<usize>,
+    /// The languages defining one.
+    families: Vec<Family>,
+    /// The ancestors of `types`.
+    ancestors: OnceLock<HashSet<TypeId>>,
+    /// Those of `types` that are interfaces.
+    interfaces: OnceLock<Vec<TypeId>>,
+    /// The member names of each of `types`.
+    shapes: OnceLock<Vec<Arc<Shape>>>,
+    /// Every type descending from one of `types`.
+    descendants: OnceLock<Vec<TypeId>>,
+    /// Whether `types` or a type descending from one has ancestors outside the
+    /// project.
+    library_ancestry: OnceLock<bool>,
+}
+
+impl Targets {
+    /// `definitions` are the files and parent names of the definitions.
+    pub(super) fn new(
+        evaluator: &Evaluator,
+        name: &str,
+        definitions: impl Iterator<Item = (usize, String)>,
+    ) -> Targets {
+        let mut targets = Targets {
+            name: name.to_string(),
+            ..Targets::default()
+        };
+        let mut seen = HashSet::new();
+        for (file, parent) in definitions {
+            let family = Family::of(&evaluator.files[file].language);
+            if let Some(family) = family.filter(|f| !targets.families.contains(f)) {
+                targets.families.push(family);
+            }
+            if parent.is_empty() {
+                targets.modules.insert(file);
+                continue;
+            }
+            let owner = evaluator.own(file, &parent).unwrap_or_else(|| TypeId {
+                file,
+                name: parent.as_str().into(),
+            });
+            if seen.insert(owner.clone()) {
+                targets.types.push(owner);
+            }
+        }
+        targets
+    }
+
+    /// Whether types tell anything about uses in a file of this language: a
+    /// name shared with another language is matched as before.
+    pub(super) fn covers(&self, family: Family) -> bool {
+        self.families.contains(&family)
+    }
+
+    fn is_target(&self, class: &TypeId) -> bool {
+        self.types.contains(class)
+    }
+
+    fn descendants(&self, evaluator: &Evaluator) -> &[TypeId] {
+        self.descendants
+            .get_or_init(|| evaluator.descendants(&self.types))
+    }
+
+    /// Whether one of `types` descends from `class`, which is not itself one.
+    fn is_ancestor(&self, evaluator: &Evaluator, class: &TypeId) -> bool {
+        self.ancestors
+            .get_or_init(|| {
+                let mut found = HashSet::new();
+                for target in &self.types {
+                    let lineage = evaluator.lineage(target);
+                    found.extend(lineage.types.iter().filter(|t| *t != target).cloned());
+                }
+                found
+            })
+            .contains(class)
+    }
+
+    /// Whether a value of one of `types` may have the shape `class` asks for.
+    fn fits(&self, evaluator: &Evaluator, class: &TypeId) -> bool {
+        let wanted = evaluator.shape(class);
+        self.shapes
+            .get_or_init(|| self.types.iter().map(|t| evaluator.shape(t)).collect())
+            .iter()
+            .any(|having| {
+                having.open
+                    || wanted.names.len() <= having.names.len()
+                        && wanted.names.iter().all(|n| having.names.contains(n))
+            })
+    }
+
+    /// The verdict on the occurrence at byte `offset` of `file`; `member` when
+    /// a `.` or `::` precedes it.
+    pub(super) fn judge(
+        &self,
+        evaluator: &Evaluator,
+        file: usize,
+        offset: usize,
+        member: bool,
+    ) -> Receiver {
+        let facts = evaluator.facts(file);
+        match use_at(evaluator, file, offset) {
+            Some(expr) => {
+                let declared = match facts.exprs.get(expr as usize) {
+                    Some(TypeExpr::NotAName) => return Receiver::Other,
+                    Some(TypeExpr::Declaration) if self.types.is_empty() => return Receiver::Other,
+                    Some(TypeExpr::SelfType(_) | TypeExpr::SelfClass(_)) => false,
+                    _ => true,
+                };
+                let value = evaluator.eval(file, expr);
+                self.of_value(evaluator, &value, declared)
+            }
+            None if member => Receiver::Unknown,
+            None => self.bare(evaluator, file, offset),
+        }
+    }
+
+    /// The verdict on the occurrence of `alias`, another name for the symbol.
+    pub(super) fn judge_alias(
+        &self,
+        evaluator: &Evaluator,
+        file: usize,
+        offset: usize,
+        member: bool,
+        alias: &str,
+    ) -> Receiver {
+        let origin = match use_at(evaluator, file, offset) {
+            Some(expr) => match evaluator.eval(file, expr) {
+                Value::Module(files) => evaluator.module_origin(&files, alias, 0),
+                Value::Outside | Value::External(..) => Origin::Outside,
+                // A typed value's own member is not a module's name.
+                Value::Instance(id, _) | Value::Class(id)
+                    if !evaluator.lookup(&id, alias).declarers.is_empty() =>
+                {
+                    return Receiver::Other
+                }
+                _ => return Receiver::Unknown,
+            },
+            None if member => return Receiver::Unknown,
+            None if shadowed(evaluator, file, offset, alias) => return Receiver::Other,
+            None => evaluator.origin(file, alias, 0),
+        };
+        match origin {
+            Origin::Defined(at) if self.modules.contains(&at) => Receiver::Target,
+            Origin::Defined(_) | Origin::Outside => Receiver::Other,
+            Origin::Unknown => Receiver::Unknown,
+        }
+    }
+
+    /// A name on its own.
+    fn bare(&self, evaluator: &Evaluator, file: usize, offset: usize) -> Receiver {
+        if self.modules.is_empty() {
+            return Receiver::Unknown;
+        }
+        if shadowed(evaluator, file, offset, &self.name) {
+            return if self.types.is_empty() {
+                Receiver::Other
+            } else {
+                Receiver::Unknown
+            };
+        }
+        match evaluator.origin(file, &self.name, 0) {
+            Origin::Defined(at) if self.modules.contains(&at) => Receiver::Target,
+            // A member's name alone may be meant by other rules.
+            Origin::Defined(_) | Origin::Outside if self.types.is_empty() => Receiver::Other,
+            _ => Receiver::Unknown,
+        }
+    }
+
+    /// The verdict on `value.name`; `declared` unless the value is `this`.
+    fn of_value(&self, evaluator: &Evaluator, value: &Value, declared: bool) -> Receiver {
+        match value {
+            Value::Instance(id, exact) => self.of_type(evaluator, id, *exact, declared),
+            Value::Class(id) => self.of_type(evaluator, id, true, false),
+            Value::Module(files) => {
+                let member = evaluator.module_member(files, &self.name, 0);
+                if let Value::Method(id, _) = &member {
+                    if self.is_target(id) {
+                        return Receiver::Target;
+                    }
+                }
+                match evaluator.module_origin(files, &self.name, 0) {
+                    Origin::Defined(at) if self.modules.contains(&at) => Receiver::Target,
+                    Origin::Defined(_) | Origin::Outside => Receiver::Other,
+                    Origin::Unknown => Receiver::Unknown,
+                }
+            }
+            Value::Outside => Receiver::Other,
+            Value::External(kind, exact) => self.of_external(evaluator, kind, *exact),
+            Value::Container(kind, element) => {
+                if is_wrapper(kind) && !wrapper_method(&self.name) {
+                    self.of_value(evaluator, element, declared)
+                } else {
+                    self.of_external(evaluator, kind, false)
+                }
+            }
+            Value::Function(..) | Value::Method(..) | Value::Yields(_) | Value::Unknown => {
+                Receiver::Unknown
+            }
+        }
+    }
+
+    /// `x.name` where `x` is of type `class`, or is the type. Worked out once
+    /// per type and search.
+    fn of_type(
+        &self,
+        evaluator: &Evaluator,
+        class: &TypeId,
+        exact: bool,
+        declared: bool,
+    ) -> Receiver {
+        let key = (class.clone(), exact, declared);
+        let verdicts = &evaluator.shared.verdicts;
+        let known = verdicts.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&found) = known.get(&key) {
+            return found;
+        }
+        drop(known);
+        let found = self.judge_type(evaluator, class, exact, declared);
+        verdicts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, found);
+        found
+    }
+
+    fn judge_type(
+        &self,
+        evaluator: &Evaluator,
+        class: &TypeId,
+        exact: bool,
+        declared: bool,
+    ) -> Receiver {
+        let found = evaluator.lookup(class, &self.name);
+        if found.declarers.iter().any(|(t, ..)| self.is_target(t)) {
+            return Receiver::Target;
+        }
+        // A member holding a definition asked for, as in `self.open = open`.
+        if let (false, Some(&(_, file, value))) = (self.modules.is_empty(), found.declarers.first())
+        {
+            let holds = match evaluator.eval(file, value) {
+                Value::Function(at, _) => self.modules.contains(&at),
+                Value::Class(id) => self.modules.contains(&id.file) && *id.name == *self.name,
+                _ => false,
+            };
+            if holds {
+                return Receiver::Unknown;
+            }
+        }
+        // A value declared as an ancestor may be of the type asked for.
+        if !exact && self.is_ancestor(evaluator, class) {
+            return Receiver::Unknown;
+        }
+        let family = Family::of(&evaluator.files[class.file].language);
+        // An implementation's method is the interface's too: calls on it are
+        // not provably of something else. Go's types satisfy an interface by
+        // having its methods.
+        let interfaces = self.interfaces.get_or_init(|| {
+            let types = self.types.iter();
+            types
+                .filter(|t| evaluator.is_interface(t))
+                .cloned()
+                .collect()
+        });
+        if !interfaces.is_empty() {
+            let lineage = evaluator.lineage(class);
+            let implemented = interfaces.iter().any(|t| {
+                t != class
+                    && (lineage.types.contains(t)
+                        || family == Some(Family::Go) && {
+                            let wanted = evaluator.shape(t);
+                            let having = evaluator.shape(class);
+                            having.open || wanted.names.is_subset(&having.names)
+                        })
+            });
+            if implemented {
+                return Receiver::Unknown;
+            }
+        }
+        // Go's interfaces, TypeScript's types, and Python's protocols are
+        // satisfied by any type with their members.
+        let structural = match family {
+            Some(Family::Go) => evaluator.is_interface(class),
+            Some(Family::Script) => declared && !exact,
+            Some(Family::Python) => evaluator.is_protocol(class),
+            _ => false,
+        };
+        if structural && self.fits(evaluator, class) {
+            return Receiver::Unknown;
+        }
+        // A subclass of both may put a type asked for first.
+        let mixed = || {
+            family == Some(Family::Python)
+                && !exact
+                && !self.types.is_empty()
+                && self
+                    .descendants(evaluator)
+                    .iter()
+                    .any(|s| evaluator.lineage(s).types.contains(class))
+        };
+        if !found.declarers.is_empty() {
+            return if mixed() {
+                Receiver::Unknown
+            } else {
+                Receiver::Other
+            };
+        }
+        let statically = matches!(family, Some(Family::Go | Family::Rust | Family::Java));
+        if found.unknown {
+            Receiver::Unknown
+        } else if found.external {
+            // The member is the library ancestor's.
+            if mixed() {
+                Receiver::Unknown
+            } else {
+                Receiver::Other
+            }
+        } else if statically && self.types.is_empty() {
+            // A closed type without the member cannot hold a function.
+            Receiver::Other
+        } else {
+            Receiver::Unknown
+        }
+    }
+
+    /// `x.name` where `x` is a library value.
+    fn of_external(&self, evaluator: &Evaluator, kind: &str, exact: bool) -> Receiver {
+        let family = self
+            .types
+            .first()
+            .and_then(|t| Family::of(&evaluator.files[t.file].language));
+        // A project trait can add methods to any type.
+        if family == Some(Family::Rust) && evaluator.trait_adds(kind, &self.name) {
+            return Receiver::Unknown;
+        }
+        // Nothing extends these.
+        let sealed = family == Some(Family::Java) && JAVA_FINAL.contains(&kind);
+        if exact || sealed || self.types.is_empty() {
+            return Receiver::Other;
+        }
+        // A Rust struct is never another, so only a trait it implements can
+        // stand for it.
+        if family == Some(Family::Rust) {
+            let implemented = self
+                .types
+                .iter()
+                .chain(self.descendants(evaluator))
+                .any(|s| evaluator.writes_supertype(s, kind));
+            return if implemented {
+                Receiver::Unknown
+            } else {
+                Receiver::Other
+            };
+        }
+        // Java's `Object` is every class; a Go value may be of a library
+        // interface.
+        if family == Some(Family::Go) || family == Some(Family::Java) && kind == "Object" {
+            return Receiver::Unknown;
+        }
+        // An abstract type of the library may be what a project type extends.
+        let library = *self.library_ancestry.get_or_init(|| {
+            let outside = |s: &TypeId| {
+                let supers = evaluator.supertypes(s);
+                supers.external || supers.unknown
+            };
+            self.types.iter().any(outside) || self.descendants(evaluator).iter().any(outside)
+        });
+        if library {
+            Receiver::Unknown
+        } else {
+            Receiver::Other
+        }
+    }
+}
+
+/// The expression recorded for the name at byte `offset`.
+fn use_at(evaluator: &Evaluator, file: usize, offset: usize) -> Option<u32> {
+    let uses = &evaluator.facts(file).uses;
+    let offset = u32::try_from(offset).ok()?;
+    let at = uses.binary_search_by_key(&offset, |u| u.0).ok()?;
+    Some(uses[at].1)
+}
+
+/// Whether a local called `name` holds at `offset`.
+fn shadowed(evaluator: &Evaluator, file: usize, offset: usize, name: &str) -> bool {
+    let facts = evaluator.facts(file);
+    facts.locals.iter().any(|&(local, start, end)| {
+        let named = matches!(
+            facts.exprs.get(local as usize),
+            Some(TypeExpr::Name(n)) if n == name
+        );
+        named && (start as usize..end as usize).contains(&offset)
+    })
+}

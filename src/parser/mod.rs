@@ -10,6 +10,7 @@ mod component;
 mod csharp;
 mod declaration;
 mod ecmascript;
+mod facts;
 mod golang;
 mod jvm;
 mod php;
@@ -282,6 +283,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     }
     out.result.lexed = true;
     out.result.non_code = spans;
+    out.result.facts = facts::extract(&source, root);
     out.finish()
 }
 
