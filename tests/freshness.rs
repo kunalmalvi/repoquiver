@@ -38,15 +38,21 @@ impl Random {
 
 fn write(root: &Path, name: &str, content: &str) {
     let path = root.join(name);
-    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-    fs::write(path, content).expect("write");
+    retried(|| {
+        fs::create_dir_all(path.parent().expect("parent"))?;
+        fs::write(&path, content)
+    });
 }
 
-/// Windows refuses to rename or remove a directory while the server reads a
-/// file in it, which it soon stops doing.
+/// Windows refuses some changes while the server reads a file they touch, which
+/// it soon stops doing.
 fn retried(change: impl Fn() -> std::io::Result<()>) {
     let started = Instant::now();
     while let Err(error) = change() {
+        // Gone already: an earlier attempt got that far.
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return;
+        }
         assert!(started.elapsed() < PATIENCE, "{error}");
         thread::sleep(Duration::from_millis(20));
     }
