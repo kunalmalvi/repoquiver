@@ -4,6 +4,33 @@ All notable changes to RepoQuiver are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-29
+
+### Added
+- The Claude Code edit hook now tells the agent what an edit broke: definitions removed while still in use, changed signatures with callers, risky lines and tests to run. It says nothing otherwise. Before, its output was discarded. Run `repoquiver init` again to get it.
+- `scripts/eval-retrieval.py` measures how well search finds the files that past commits changed.
+
+### Better answers
+- `get_task_context` shares its budget among the best files and picks excerpts by the task's rarest words. On 600 commits from six open-source projects, the files changed by a commit were listed within 4,000 tokens 78% of the time, up from 57%.
+- `search_codebase`, `semantic_search` and `get_task_context` also rank by which files similar past commits changed. Common words and mid-word matches count for less.
+- `find_references` leaves out matches that imports and syntax show refer to something else, and says how many.
+- `find_symbol` finds functions assigned to JavaScript objects and prototypes, TypeScript interface methods, Python module variables, unexported Go constants and variables, and Java constants and annotation elements.
+- `require('../..')` and more Rust paths are linked.
+
+### Fixed
+- Tools that claimed more than they did: cyclomatic complexity was missing or wrong outside a few languages; the brief promised session notes and showed none; `search_commits` treated text as a pattern; `get_token_stats` listed file counts as tokens by language; all tools were marked destructive.
+- Array arguments, such as `files: [...]`, were silently ignored. Ignored arguments are now named in the reply.
+- `repoquiver init some/dir --dry-run` wrote to the current directory. Stray arguments are now refused.
+- A running server could disagree with a fresh one after changes to `go.mod`, `tsconfig.json` or `package.json`, to hidden directories, or when a directory replaced a file.
+- `review_changes` with only `from` left out uncommitted work.
+- `^` and `$` in regular-expression searches matched only the start and end of a file.
+- A scoped repository map did not count importers outside the scope.
+
+### Changed
+- Replies use about 17% fewer tokens.
+- Reviews and syncs over many files run in parallel.
+- Existing indexes are parsed again once.
+
 ## [2.2.0] - 2026-12-28
 
 ### Added

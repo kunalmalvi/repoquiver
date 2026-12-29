@@ -486,3 +486,20 @@ fn history_raises_matching_files_only_and_skips_sweeping_commits() {
     );
     assert_eq!((a, swept), (4.0, 4.0));
 }
+
+#[test]
+fn regex_anchors_match_at_each_line() {
+    let (_root, index) = project(&[(
+        "a.go",
+        "package a\r\n\r\nimport \"os\"\r\n\r\nfunc f() {}\r\n",
+    )]);
+    for pattern in ["^import", "\"os\"$", "^func f\\(\\) \\{\\}$"] {
+        let options = SearchOptions {
+            query: pattern.to_string(),
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let found = index.search(&options);
+        assert_eq!(found.len(), 1, "{pattern}: {found:?}");
+    }
+}

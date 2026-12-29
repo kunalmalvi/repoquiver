@@ -88,24 +88,24 @@ impl Indexer {
         let scope = self.resolve_scope(&options.scope).unwrap_or_default();
 
         let snapshot = self.snapshot();
-        let files: Vec<&FileSnapshot> = snapshot
-            .files
-            .iter()
-            .map(Arc::as_ref)
-            .filter(|f| in_scope(&f.path, &scope))
-            .collect();
+        // Ranked among all files, so that importers outside the scope count.
+        let files: Vec<&FileSnapshot> = snapshot.files.iter().map(Arc::as_ref).collect();
         let focus: HashSet<String> = options
             .focus_files
             .iter()
             .filter_map(|p| self.resolve_path(p).ok())
-            .filter(|rel| files.iter().any(|f| &f.path == rel))
+            .filter(|rel| in_scope(rel, &scope) && files.iter().any(|f| &f.path == rel))
             .collect();
-        let scored = if scope.is_empty() && focus.is_empty() {
+        let all = if focus.is_empty() {
             self.rank_cache
                 .get_or_build(snapshot.generation, || score(&files, &focus))
         } else {
             Arc::new(score(&files, &focus))
         };
+        let scored: Vec<&Ranked> = all
+            .iter()
+            .filter(|ranked| in_scope(&files[ranked.at].path, &scope))
+            .collect();
 
         let mut result = RepoMapResult {
             total_files: scored.len(),

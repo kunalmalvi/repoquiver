@@ -188,6 +188,129 @@ fn callers(
     (found, wanted)
 }
 
+/// The items shown of each kind in the note on one edit.
+const EDIT_ITEMS: usize = 5;
+
+/// What the uncommitted edit of one file means for the rest of the project,
+/// kept short enough to follow every edit: definitions removed while still in
+/// use, changed signatures with callers elsewhere, and findings on the changed
+/// lines. Empty when there is nothing to act on, or no git to compare with.
+/// The index must already hold the edit.
+pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
+    let index = &runtime.indexer;
+    let Some(changes) = runtime.git().and_then(|git| {
+        let changes = git.get_changes("", "").ok()?;
+        Some((git, changes))
+    }) else {
+        return String::new();
+    };
+    let (git, changes) = changes;
+    let Some(hunk) = changes.files.iter().find(|h| h.path == path) else {
+        return String::new();
+    };
+    let before = old_versions(git, &changes.base, std::slice::from_ref(hunk))
+        .pop()
+        .flatten();
+    let change = Changed {
+        hunk,
+        file: index.get_file_info(&hunk.path),
+        before,
+    };
+    let mut lines = Vec::new();
+    let mut tests: BTreeSet<String> = BTreeSet::new();
+    let removed = change.removed(index, &[]);
+    for symbol in removed
+        .iter()
+        .filter(|r| !r.uses.is_empty())
+        .take(EDIT_ITEMS)
+    {
+        lines.push(describe_removed(symbol));
+        let users = symbol.uses.iter().map(|(user, _)| user);
+        tests.extend(users.filter(|user| is_test_path(user)).cloned());
+    }
+    // Callers matter when the declaration changed, not on every edit of a body.
+    let redeclared = change.touched().into_iter().filter(|symbol| {
+        symbol.exported
+            && change.before.as_ref().is_some_and(|before| {
+                let name = symbol.qualified_name();
+                let mut old = before.symbols.iter().filter(|s| s.qualified_name() == name);
+                old.clone().next().is_some() && old.all(|s| s.signature != symbol.signature)
+            })
+    });
+    for symbol in redeclared.take(EDIT_ITEMS) {
+        let found = index.find_references(&ReferenceOptions {
+            symbol: symbol.qualified_name(),
+            file_path: path.to_string(),
+            include_tests: true,
+            limit: 30,
+            ..ReferenceOptions::default()
+        });
+        let users: Vec<_> = found
+            .references
+            .iter()
+            .chain(&found.test_refs)
+            .filter(|r| r.file_path != path)
+            .collect();
+        if users.is_empty() {
+            continue;
+        }
+        tests.extend(
+            users
+                .iter()
+                .filter(|r| r.is_test)
+                .map(|r| r.file_path.clone()),
+        );
+        let places: Vec<String> = users
+            .iter()
+            .take(EDIT_ITEMS)
+            .map(|r| format!("{}:{}", r.file_path, r.line))
+            .collect();
+        let more = match users.len() - places.len() {
+            0 => String::new(),
+            more => format!(" +{more} more"),
+        };
+        let signature = label(symbol);
+        lines.push(format!(
+            "signature changed: {} (used in {}{more})",
+            truncate(&signature, SIGNATURE_SHOWN),
+            places.join(", ")
+        ));
+    }
+    if let Some(file) = &change.file {
+        let found = PatternDetector::new().analyze_source(&file.path, &file.content);
+        let found = found.iter().filter(|m| {
+            (m.category == "security" || m.severity == "warning") && change.is_changed_line(m.line)
+        });
+        for m in found.take(EDIT_ITEMS) {
+            lines.push(format!(
+                "{path}:{} {}: {}",
+                m.line,
+                m.pattern,
+                truncate(&m.content, 120)
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    if let Some(impact) = index.analyze_impact(&ImpactOptions {
+        file_path: path.to_string(),
+        depth: 2,
+        ..ImpactOptions::default()
+    }) {
+        tests.extend(impact.affected_tests);
+    }
+    let mut note = format!("RepoQuiver, after your edit of {path}:\n");
+    for line in lines {
+        let _ = writeln!(note, "- {line}");
+    }
+    if !tests.is_empty() {
+        let shown: Vec<&str> = tests.iter().take(EDIT_ITEMS).map(String::as_str).collect();
+        let _ = writeln!(note, "Tests to run: {}", shown.join(", "));
+    }
+    note
+}
+
 pub(crate) fn review_changes(runtime: &Runtime, args: &Args) -> ToolResult {
     review(runtime, args).unwrap_or_else(|reply| reply)
 }

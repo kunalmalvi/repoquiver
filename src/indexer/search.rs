@@ -567,7 +567,7 @@ fn regex_matches(
     if pattern.is_empty() {
         return Ok(Vec::new());
     }
-    let regex = re2::compile(pattern)?;
+    let regex = re2::compile_for_lines(pattern)?;
     let found = parallel_map(files, |f| regex_file(&regex, &f.file, max_lines));
     let mut results: Vec<SearchResult> = found.into_iter().flatten().collect();
     results.sort_by(by_score_then_path);
@@ -575,9 +575,8 @@ fn regex_matches(
     Ok(results)
 }
 
-/// The matches in one file. As always, a file is only looked at line by line
-/// if the pattern also matches its content as a whole, so `^` and `$` without
-/// the `m` flag anchor to the file.
+/// The matches in one file. A file is only looked at line by line if the
+/// pattern also matches its content as a whole.
 fn regex_file(regex: &Regex, file: &FileSnapshot, max_lines: usize) -> Option<SearchResult> {
     if !regex.is_match(&file.content) {
         return None;

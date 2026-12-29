@@ -111,6 +111,19 @@ pub fn tool_names() -> [&'static str; 40] {
 }
 
 impl Runtime {
+    /// What the edit of `file` (absolute, or relative to the project) means for
+    /// the rest of it, after a `sync_after_edit`. Empty when there is nothing
+    /// to act on or the file is outside the project. It never panics.
+    pub fn edit_notes(&self, file: &str) -> String {
+        let Ok((_, relative)) = self.resolve_path(file, false) else {
+            return String::new();
+        };
+        guarded("edit_notes", || {
+            ToolResult::text(handlers::review::edit_notes(self, &relative))
+        })
+        .text
+    }
+
     /// `text`, followed by a note when the index does not hold every file.
     fn noting_truncation(&self, mut text: String) -> String {
         let note = self.indexer.truncation_note();

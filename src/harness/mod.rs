@@ -345,7 +345,7 @@ fn install_files(options: &Options) -> Result<InstallResult> {
         ("env", Value::Object(env)),
     ]);
     let hook_command = format!(
-        r#"{} sync --project {} --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
+        r#"{} sync --hook --project {} --summary "PostToolUse auto-sync" 2>/dev/null || true"#,
         shell_word(binary),
         shell_word(&root_text)
     );
@@ -583,8 +583,14 @@ static GENERATED_HOOK: LazyLock<Regex> = LazyLock::new(|| {
     let curl = format!(
         r#"curl -fsS -X POST (?:{single}|{double}) -H "Content-Type: application/json" -d '\{{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"\}}'"#
     );
-    Regex::new(&format!(r"^(?:{sync}|{curl}) >/dev/null 2>&1 \|\| true$"))
-        .expect("the pattern is constant")
+    // The current form leaves standard output to the agent.
+    let hook = format!(
+        r#"(?:{single}|{bare}) sync --hook --project (?:{single}|{double}) --summary "PostToolUse auto-sync""#
+    );
+    Regex::new(&format!(
+        r"^(?:(?:{sync}|{curl}) >/dev/null 2>&1|{hook} 2>/dev/null) \|\| true$"
+    ))
+    .expect("the pattern is constant")
 });
 
 fn is_generated_hook(hook: &Value) -> bool {

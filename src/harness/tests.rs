@@ -352,6 +352,7 @@ fn only_generated_hooks_are_removed() {
     ];
     let generated = [
         r#"repoquiver sync --project "/old root" --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
+        r#"'/p/repoquiver' sync --hook --project '/p' --summary "PostToolUse auto-sync" 2>/dev/null || true"#,
         r#"/opt/my tools/rq sync --project "/p" --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
         r#"C:\bin\repoquiver.exe sync --project "C:\\p" --summary "PostToolUse auto-sync" >/dev/null 2>&1 || true"#,
         r#"curl -fsS -X POST "http://localhost:3000/api/harness/sync" -H "Content-Type: application/json" -d '{"trigger":"post-edit-hook","summary":"RepoQuiver PostToolUse auto-sync"}' >/dev/null 2>&1 || true"#,
@@ -430,7 +431,10 @@ fn earlier_http_installs_are_removed_and_replaced() {
     assert!(!get(root, ".mcp.json").contains("http"));
     let commands = post_tool_commands(root);
     assert_eq!(commands.len(), 1, "{commands:?}");
-    assert!(commands[0].contains(" sync --project "), "{commands:?}");
+    assert!(
+        commands[0].contains(" sync --hook --project "),
+        "{commands:?}"
+    );
 }
 
 #[test]

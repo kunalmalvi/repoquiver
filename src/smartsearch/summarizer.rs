@@ -59,13 +59,12 @@ impl Summarizer {
 
     pub fn generate_quick_summary(&self, summary: &FileSummary) -> String {
         let mut output = format!(
-            "File: {}\nLanguage: {} | Lines: {}\nStructure: {} (from size, imports, exports and topics, not code complexity)\n\nPurpose: {}\n\n",
-            summary.file_path,
-            summary.language,
-            summary.line_count,
-            summary.complexity,
-            summary.purpose
+            "File: {}\nLanguage: {} | Lines: {}\nStructure: {} (from size, imports, exports and topics, not code complexity)\n\n",
+            summary.file_path, summary.language, summary.line_count, summary.complexity,
         );
+        if !summary.purpose.is_empty() {
+            output.push_str(&format!("Purpose: {}\n\n", summary.purpose));
+        }
         if !summary.main_features.is_empty() {
             output.push_str("Features:\n");
             for feature in &summary.main_features {
@@ -116,7 +115,7 @@ fn purpose(file_path: &str, evidence: &[Evidence], symbols: &[Symbol]) -> String
             );
             format!("{label} (suggested by its path)")
         }
-        None => "Not determined from the file path".to_string(),
+        None => String::new(),
     }
 }
 

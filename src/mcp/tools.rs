@@ -93,9 +93,9 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "find_references",
         access: Access::Read,
-        description: "Find word-boundary references and call sites of a symbol name across the indexed codebase, skipping comments and strings, and tagging each hit with its enclosing caller symbol. Matched by name, unless the server runs with --lsp and uses language servers.",
+        description: "Find where a symbol is used: call sites and references outside comments and strings, each with its enclosing function. Matches that imports and syntax show belong to something else are left out and counted; with --lsp, language servers decide.",
         params: &[
-            text("file_path", "Optional defining file, listed first with its importers. Does not filter out same-named symbols; use Type.name for that"),
+            text("file_path", "Optional defining file, listed first with its importers. Use Type.name to pick one of several definitions"),
             flag("include_tests", "Include references inside test files (default true)"),
             number("limit", "Maximum non-test references to return (default 60, max 300)"),
             text("scope", "Optional directory to restrict the search to"),
@@ -131,7 +131,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "search_codebase",
         access: Access::Read,
-        description: "Ranked search over file paths, symbol definitions, and file contents. Supports identifiers, phrases, globs (*.test.ts), language/exclude filters, and regular expressions (regex=true).",
+        description: "Ranked search over file paths, symbol definitions, and file contents. Supports identifiers, phrases, globs (*.test.ts), language/exclude filters, and regular expressions (regex=true, ^ and $ match per line). For a query describing a task, files changed by similar past commits rank higher.",
         params: &[
             text("exclude", "Optional comma-separated path substrings or globs to exclude (e.g. '*_test.go,vendor')"),
             text("language", "Optional language filter (e.g. go, ts, js, py, rs, java, cpp)"),
@@ -146,7 +146,7 @@ pub(super) const TOOLS: [Tool; 40] = [
     Tool {
         name: "get_task_context",
         access: Access::Read,
-        description: "Best first call for a new task. Finds relevant code using ranked search + 1-hop import graph expansion and packs it into a token budget using full files, symbol-boundary excerpts, and signature outlines.",
+        description: "Best first call for a new task. Ranks files by the task's words, similar past commits and imports, then shares the token budget among the best ones as whole files, excerpts or outlines.",
         params: &[
             flag("exclude_tests", "Exclude test files from packed context (default false)"),
             text("file_path", "Optional file the task centers on; it and its imports/importers are prioritized"),

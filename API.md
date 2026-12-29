@@ -121,7 +121,7 @@ Counts are estimates fitted to common tokenizers, within about 5% on average for
 repoquiver [serve] [--project DIR] [--config FILE] [--watch=BOOL] [--refresh-interval D] [--tools core|all] [--lsp] [--verbose]
 repoquiver init      [--project DIR] [--harness NAME] [--tools core|all] [--lsp] [--dry-run] [--json]
 repoquiver uninstall [--project DIR] [--harness NAME] [--dry-run] [--json]
-repoquiver sync      [--project DIR] [--files a,b] [--summary TEXT]
+repoquiver sync      [--project DIR] [--files a,b] [--summary TEXT] [--hook]
 repoquiver doctor    [--project DIR] [--json]
 repoquiver --version | --list-tools | help
 ```
@@ -129,3 +129,5 @@ repoquiver --version | --list-tools | help
 An argument that is not a flag is refused. A boolean flag takes its value with `=`.
 
 While a server holds the index, `sync` does not index the project again: it checks the touched files against the index the server last saved.
+
+With `--hook`, `sync` runs as a Claude Code `PostToolUse` hook. It reads the edited file's name from the JSON on stdin and prints nothing unless the uncommitted change to that file removed something still in use, changed a public signature that has callers, or added a risky line. Then it prints the note in `hookSpecificOutput.additionalContext`, which Claude Code gives to the model. It needs git.

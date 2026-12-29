@@ -85,11 +85,17 @@ An AI agent is only as good as what it can see. Left alone, it searches for word
   <tr>
     <td valign="top">
       <h3><a href="#-find-the-code-that-will-bite-you">🔥 Hotspots</a></h3>
-      The files where bugs are most likely to come from.
+      Files that change often, are complex and have many importers.
     </td>
     <td valign="top">
       <h3><a href="#-catch-risky-code">🚨 Risk checks</a></h3>
-      Secrets, injection and weak crypto, flagged as you go.
+      Secrets, injection and weak crypto, flagged as your agent edits.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top" colspan="2">
+      <h3><a href="#-guard-every-edit">🛂 Edit guard for Claude Code</a></h3>
+      Speaks up right after an edit that breaks something, and stays quiet otherwise.
     </td>
   </tr>
   <tr>
@@ -106,20 +112,21 @@ An AI agent is only as good as what it can see. Left alone, it searches for word
 
 ### 🎯 The right code, in one call
 
-Here RepoQuiver reads its own source: 134 files, about **517,000 tokens**. One `get_task_context` call picked out what matters in about **3,800**.
+Here RepoQuiver reads its own source: 142 files, about **570,000 tokens**. One `get_task_context` call picked out what matters in about **3,600**.
 
 ```text
-# Context for: stop git from running commands configured by a hostile repository
+# Context for: reject a session message that would push the session file over its size limit
 
-~3776 of 4000 tokens used: 0 full, 5 excerpts, 0 outlines; 31 more candidates omitted.
+~3608 of 4000 tokens used: 0 full, 7 excerpts, 0 outlines; 29 more candidates omitted.
 
-1. src/git.rs (excerpt, ~696 tokens) - matches git, runn, command, repository; dependency of src/git/harden.rs
-2. scripts/smoke-test.py (excerpt, ~960 tokens) - matches git, command, configur, hostile
-3. src/git/harden.rs (excerpt, ~608 tokens) - matches stop, git, runn, command
-4. src/main.rs (excerpt, ~854 tokens) - matches stop, git, runn, command
-5. src/lsp/client.rs (excerpt, ~356 tokens) - matches stop, runn, command, configur
-... followed by the code of each
+1. src/session.rs (excerpt, ~1172 tokens) - matches session, message, push, size
+2. src/mcp/handlers/sessions.rs (excerpt, ~575 tokens) - matches session, message, push, size
+3. src/session/tests.rs (excerpt, ~372 tokens) - matches session, message, size, limit
+4. src/mcp/handlers/lifecycle.rs (excerpt, ~280 tokens) - matches session, message, push, size
+... 3 more, then the code of each
 ```
+
+**Measured, not promised.** We replayed 600 real commits from flask, gin, zod, ripgrep, express and gson: give RepoQuiver the commit message, and check whether the files that commit changed are in the answer. Within 4,000 tokens it listed **78%** of them (a plain word-count search: 11%). Run it on your own repositories with [`scripts/eval-retrieval.py`](scripts/eval-retrieval.py).
 
 ### 💥 See the blast radius first
 
@@ -180,6 +187,20 @@ Usages (1):
 Matched by name only, not reported by the language server (1):
   - main.go:12 [call]: local.Close()
 ```
+
+### 🛂 Guard every edit
+
+With Claude Code, `repoquiver init` installs a hook that runs after each edit. When the edit breaks something, the agent is told at once:
+
+```text
+RepoQuiver, after your edit of src/charge.ts:
+- `refund` removed; still referenced in src/checkout.ts:1, src/checkout.ts:2
+- signature changed: export function charge(id: string, cents: number, currency: string): string (used in src/checkout.ts:1, src/checkout.ts:2)
+- src/charge.ts:1 HardcodedSecret: const API_KEY = '[REDACTED]';
+Tests to run: tests/checkout.test.ts
+```
+
+When there is nothing to act on, it says nothing and costs no context. It compares with the last commit, so it needs git.
 
 ### 🔥 Find the code that will bite you
 
@@ -297,7 +318,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 
 | Tool | Set up by `repoquiver init` |
 |---|---|
-| **Claude Code** | ✅ server entry, post-edit hook, `CLAUDE.md` rules |
+| **Claude Code** | ✅ server entry, [edit guard](#-guard-every-edit), `CLAUDE.md` rules |
 | **Cursor** | ✅ |
 | **Windsurf** | ✅ |
 | **VS Code / GitHub Copilot** | ✅ |
@@ -307,7 +328,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 `init` adds only its own entries and leaves the rest of your files alone.
 
 > [!TIP]
-> Every tool offered to an agent takes part of its context. All 40 cost about 5,200 tokens per session. `--tools core` offers the ten a normal workflow needs, for about 1,900.
+> Every tool offered to an agent takes part of its context. All 40 cost about 5,400 tokens per session. `--tools core` offers the ten a normal workflow needs, for about 2,000.
 
 ## 💬 What you can ask
 
@@ -380,18 +401,21 @@ More in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## ⚡ Performance
 
-Measured with 2.2.0 on **9,000 files** (150 MB of Go, JavaScript, Python, Ruby and Rust) on a shared 8-CPU Linux machine:
+Measured with 2.3.0 on **10,000 files** (200 MB of Rust, C, JavaScript, TypeScript, Python and Go) on a shared 8-CPU Linux machine:
 
-| Operation | 2.2.0 | 2.1.0 |
-|---|---|---|
-| First answer, project never indexed | **6.4 s** | 8.4 s |
-| Restart, index already on disk | **0.6 s** | 0.8 s |
-| Edit visible to a query | **0.7 s** | 2.7 s |
-| CPU to take in one edited file | **0.44 s** | 7.3 s |
-| Peak memory after queries | **600 MB** | 1,030 MB |
-| Index on disk | 48 MB | 48 MB |
+| Operation | Time or size |
+|---|---|
+| First answer, project never indexed | **5 s** |
+| Restart, index already on disk | **0.6 s** |
+| Edit visible to a query | **0.25 s** |
+| `find_symbol` | 40 ms |
+| `find_references` | 20 to 60 ms |
+| `search_codebase` | 85 ms |
+| `get_task_context` | 125 ms |
+| Peak memory | about 600 MB |
+| Index on disk | 46 MB |
 
-Typical query times on the same project: `find_symbol` 45 ms, `find_references` 20 to 70 ms, `search_codebase` 110 ms, `get_task_context` 190 ms. Some reference and context queries are 5 to 30 ms slower than in 2.1.0, the price of more accurate answers. Results vary with your languages and hardware.
+Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
 
 ## 🔒 Privacy and security
 
@@ -410,7 +434,8 @@ The threat model is in [SECURITY.md](SECURITY.md).
 
 We would rather you hear these from us.
 
-- **Without `--lsp`**, references are matched by name. RepoQuiver drops uses that visibly belong to another type and marks the ones it cannot tell.
+- **Without `--lsp`**, references come from the source text. Imports and syntax rule out many same-named matches, but a method called on a value of unknown type is still listed.
+- **Finding files for a task** works best in a repository with git history. Without it, ranking relies on words and imports.
 - **Dependency links are read from the source text.** A Go method call does not by itself link to the file declaring the method, and names created by macros or code generators are not seen.
 - **Removed functions and broken imports** in `review_changes` are found by name, so check them before acting.
 - **Vue and Svelte:** script blocks are indexed; uses that appear only in a template are not.

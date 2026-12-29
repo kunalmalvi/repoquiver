@@ -571,6 +571,11 @@ fn uninstall(args: &[String]) -> i32 {
 
 const SYNC_FLAGS: &[Spec] = &[
     text("files", "", "comma-separated modified file paths"),
+    flag(
+        "hook",
+        false,
+        "run as a Claude Code PostToolUse hook: read its JSON on stdin and reply with what the agent should know",
+    ),
     text("project", ".", "target repository directory"),
     text(
         "summary",
@@ -628,21 +633,53 @@ fn sync(args: &[String]) -> i32 {
         Ok((runtime, _)) => runtime,
         Err(code) => return code,
     };
+    let hook = flags.flag("hook");
+    let edited = hook.then(|| edited_file(io::stdin().lock())).flatten();
     let mut arguments = Args::new();
     for name in ["files", "summary"] {
         arguments.insert(name.to_string(), flags.text(name).into());
+    }
+    if let Some(file) = &edited {
+        arguments.insert("files".to_string(), json!([file]));
     }
     for name in ["record_memory", "run_checks"] {
         arguments.insert(name.to_string(), true.into());
     }
     let result = runtime.call_tool("sync_after_edit", &arguments);
+    let note = match &edited {
+        Some(file) if !result.is_error => runtime.edit_notes(file),
+        _ => String::new(),
+    };
     close(&runtime);
     if result.is_error {
         err(format_args!("sync failed: {}", result.text.trim()));
         return 1;
     }
-    out(result.text);
+    if !hook {
+        out(result.text);
+    } else if !note.is_empty() {
+        out(hook_reply(&note));
+    }
     0
+}
+
+/// The most read of what a hook is given, which holds the text written.
+const MAX_HOOK_INPUT: u64 = 16 << 20;
+
+/// The file a PostToolUse hook says was edited.
+fn edited_file(input: impl io::Read) -> Option<String> {
+    use io::Read;
+    let mut data = Vec::new();
+    input.take(MAX_HOOK_INPUT).read_to_end(&mut data).ok()?;
+    let event: Value = serde_json::from_slice(&data).ok()?;
+    let path = event.get("tool_input")?.get("file_path")?.as_str()?;
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The reply that puts `note` in front of the agent.
+fn hook_reply(note: &str) -> String {
+    json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}})
+        .to_string()
 }
 
 const DOCTOR_FLAGS: &[Spec] = &[
