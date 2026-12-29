@@ -8,12 +8,13 @@ use std::fmt::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::declaration::declaration;
 use super::navigation::label;
 use super::{describe_removed, git_unavailable, truncate};
 use crate::git::{FileDiffHunks, GitAnalyzer};
 use crate::indexer::{
-    parse_version, symbols_touching_lines, BrokenImport, ImpactOptions, Indexer, ReferenceOptions,
-    ReferenceResult, RemovedSymbol,
+    language_family, parse_version, symbols_touching_lines, BrokenImport, ImpactOptions, Indexer,
+    ReferenceOptions, ReferenceResult, RemovedSymbol,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
@@ -228,13 +229,16 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
         let users = symbol.uses.iter().map(|(user, _)| user);
         tests.extend(users.filter(|user| is_test_path(user)).cloned());
     }
-    // Callers matter when the declaration changed, not on every edit of a body.
+    // Callers matter when the declaration changed, not on every edit of a body,
+    // of a value, or of the layout.
+    let language = detect_language(path);
     let redeclared = change.touched().into_iter().filter(|symbol| {
         symbol.exported
             && change.before.as_ref().is_some_and(|before| {
                 let name = symbol.qualified_name();
+                let now = declaration(symbol, language);
                 let mut old = before.symbols.iter().filter(|s| s.qualified_name() == name);
-                old.clone().next().is_some() && old.all(|s| s.signature != symbol.signature)
+                old.clone().next().is_some() && old.all(|s| declaration(s, language) != now)
             })
     });
     for symbol in redeclared.take(EDIT_ITEMS) {
@@ -245,11 +249,18 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
             limit: 30,
             ..ReferenceOptions::default()
         });
+        // Matched by name, so a file of another language can turn up. Schemas
+        // are the exception: the code generated from them is used elsewhere.
+        let schema = matches!(language, "proto" | "graphql" | "sql");
         let users: Vec<_> = found
             .references
             .iter()
             .chain(&found.test_refs)
             .filter(|r| r.file_path != path)
+            .filter(|r| {
+                schema
+                    || language_family(detect_language(&r.file_path)) == language_family(language)
+            })
             .collect();
         if users.is_empty() {
             continue;

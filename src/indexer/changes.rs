@@ -532,7 +532,7 @@ fn is_public(file: &FileSnapshot, symbol: &Symbol) -> bool {
 }
 
 /// Languages whose files can use each other's definitions.
-fn family(language: &str) -> &str {
+pub(crate) fn family(language: &str) -> &str {
     match language {
         "c" | "cpp" => "c",
         "java" | "kt" => "jvm",

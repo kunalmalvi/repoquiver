@@ -147,11 +147,19 @@ fn safe_change(file_path: &str, symbol: &str) -> String {
 fn post_edit(files: &str, summary: &str) -> String {
     let mut body =
         String::from("Finalize your code changes with RepoQuiver post-edit synchronization:\n");
+    // An argument that was not given is not to be passed on as "": the call
+    // would then record no word of what changed.
+    let files = match files {
+        "" => String::new(),
+        given => format!("files={}, ", quote(given)),
+    };
+    let summary = match summary {
+        "" => quote("<one line on what you changed>"),
+        given => quote(given),
+    };
     let _ = writeln!(
         body,
-        "1. Call `sync_after_edit(files={}, summary={}, record_memory=true, run_checks=true)`.",
-        quote(files),
-        quote(summary)
+        "1. Call `sync_after_edit({files}summary={summary}, record_memory=true, run_checks=true)`."
     );
     body.push_str("2. Inspect any reported heuristic security/quality alerts or circular local imports and address genuine issues.\n");
     body.push_str(

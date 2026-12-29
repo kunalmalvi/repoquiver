@@ -128,6 +128,6 @@ repoquiver --version | --list-tools | help
 
 An argument that is not a flag is refused. A boolean flag takes its value with `=`.
 
-While a server holds the index, `sync` does not index the project again: it checks the touched files against the index the server last saved.
+While a server holds the index, `sync` does not index the project again: it starts from the index the server last saved, parses the files that have changed since, and leaves saving to the server. When the server has saved nothing yet, the touched files are not checked.
 
 With `--hook`, `sync` runs as a Claude Code `PostToolUse` hook. It reads the edited file's name from the JSON on stdin and prints nothing unless the uncommitted change to that file removed something still in use, changed a public signature that has callers, or added a risky line. Then it prints the note in `hookSpecificOutput.additionalContext`, which Claude Code gives to the model. It needs git.

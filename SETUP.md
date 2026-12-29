@@ -46,6 +46,8 @@ Use absolute paths. If `repoquiver` is not on the `PATH` your AI tool sees, give
 
 ### Claude Code
 
+The first time it opens the project, Claude Code asks whether to use the `repoquiver` server it found in `.mcp.json`. The preselected answer is not to; choose **Use this MCP server**. The server's prompts are slash commands such as `/mcp__repoquiver__autonomous-start "add a retry"`; quote an argument of more than one word.
+
 `.mcp.json` in the project:
 
 ```json

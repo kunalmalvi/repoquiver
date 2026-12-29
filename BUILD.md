@@ -17,6 +17,8 @@ cargo clippy --all-targets -- -D warnings
 
 `make check` runs the last three. `cargo install --path . --locked` installs the binary.
 
+`python3 scripts/smoke-test.py target/release/repoquiver` drives the binary over MCP. `python3 scripts/test-claude-code.py target/release/repoquiver` drives it inside [Claude Code](https://code.claude.com) against a mock of the model's API, so it needs no API key; without `claude` installed it does nothing.
+
 The tests in `tests/install_script.rs` run `install.sh` (macOS, Linux) and `install.ps1` (where `pwsh` is installed) against a stand-in toolchain; they install nothing.
 
 ### Language server tests
