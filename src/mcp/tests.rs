@@ -210,6 +210,27 @@ fn project_activity_lists_sessions_with_custom_labels() {
 }
 
 #[test]
+fn a_cancelled_call_stops_searching_and_leaves_nothing_behind() {
+    let project = Project::sample();
+    let calls = [
+        ("search_codebase", json!({"query": "Save"})),
+        ("search_codebase", json!({"query": "Sav.", "regex": true})),
+        ("find_references", json!({"symbol": "Save"})),
+    ];
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    crate::cancel::serving(cancelled, || {
+        for (tool, arguments) in calls.clone() {
+            let text = project.ok(tool, arguments);
+            assert!(!text.contains("main.go"), "{tool} ran on: {text}");
+        }
+    });
+    for (tool, arguments) in calls {
+        let text = project.ok(tool, arguments);
+        assert!(text.contains("store/store.go"), "{tool}: {text}");
+    }
+}
+
+#[test]
 fn task_context_and_related_files() {
     let project = Project::sample();
     let text = project.ok(

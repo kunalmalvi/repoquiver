@@ -1,5 +1,6 @@
 //! RepoQuiver: a local-first codebase intelligence MCP server.
 
+mod cancel;
 pub mod config;
 pub mod contextpack;
 pub mod datadir;

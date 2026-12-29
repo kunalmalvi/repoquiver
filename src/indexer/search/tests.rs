@@ -440,7 +440,7 @@ fn a_query_of_thousands_of_words_matches_by_its_first_ones() {
     let files: Vec<&PreparedFile> = cache.files.iter().map(Arc::as_ref).collect();
     let query: String = (0..20_000).map(|i| format!("err{i} ")).collect();
     let kept = limit_query(&query);
-    let found = ranked(&files, &kept, &[], 10, 3, || None);
+    let found = ranked(&files, &kept, &[], 10, 3, &Cancel::default(), || None);
     assert_eq!(found.len(), 10);
     assert!(found[0].terms.len() <= MAX_DISTINCT_QUERY_WORDS);
     let (terms, tokens) = build_terms(&kept, &[]);

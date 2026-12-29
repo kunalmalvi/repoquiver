@@ -18,6 +18,7 @@ use super::{in_scope, is_generated, normalize_language_filter, parallel_map, Ind
 use rayon::prelude::*;
 
 use self::history::History;
+use crate::cancel::Cancel;
 use crate::git;
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::is_test_path;
@@ -297,8 +298,9 @@ impl Indexer {
         let cache = self.search_data();
         let files = candidates(&cache, &scope, options);
         let query = options.query.trim();
+        let cancel = Cancel::current();
         if options.regex {
-            return regex_matches(&files, query, limit, max_lines).unwrap_or_default();
+            return regex_matches(&files, query, limit, max_lines, &cancel).unwrap_or_default();
         }
         if query.len() <= MAX_GLOB_BYTES && is_glob(query) {
             // Code such as map[string] or items[0] looks like a glob but matches
@@ -315,6 +317,7 @@ impl Indexer {
             &options.extra_terms,
             limit,
             max_lines,
+            &cancel,
             || self.history(),
         )
     }
@@ -337,7 +340,8 @@ impl Indexer {
         }
         let cache = self.search_data();
         let files = candidates(&cache, &scope, options);
-        regex_matches(&files, options.query.trim(), limit, max_lines)
+        let query = options.query.trim();
+        regex_matches(&files, query, limit, max_lines, &Cancel::current())
     }
 
     /// The project's recent commits, read again when HEAD moves.
@@ -394,6 +398,7 @@ fn ranked<'a>(
     extra_terms: &[WeightedTerm],
     limit: usize,
     max_lines: usize,
+    cancel: &Cancel,
     history: impl FnOnce() -> Option<Arc<History>>,
 ) -> Vec<SearchResult> {
     let (terms, tokens) = build_terms(query, extra_terms);
@@ -405,6 +410,12 @@ fn ranked<'a>(
     let matches: Vec<FileMatch> = files
         .par_iter()
         .map_init(String::new, |text, file| {
+            if cancel.requested() {
+                return FileMatch {
+                    terms: Vec::new(),
+                    quotes_phrase: false,
+                };
+            }
             file.lower_into(text);
             FileMatch {
                 terms: terms
@@ -569,12 +580,18 @@ fn regex_matches(
     pattern: &str,
     limit: usize,
     max_lines: usize,
+    cancel: &Cancel,
 ) -> Result<Vec<SearchResult>> {
     if pattern.is_empty() {
         return Ok(Vec::new());
     }
     let regex = re2::compile_for_lines(pattern)?;
-    let found = parallel_map(files, |f| regex_file(&regex, &f.file, max_lines));
+    let found = parallel_map(files, |f| {
+        if cancel.requested() {
+            return None;
+        }
+        regex_file(&regex, &f.file, max_lines)
+    });
     let mut results: Vec<SearchResult> = found.into_iter().flatten().collect();
     results.sort_by(by_score_then_path);
     results.truncate(limit);

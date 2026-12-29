@@ -12,6 +12,7 @@ RepoQuiver speaks MCP (JSON-RPC 2.0) over stdio. It offers 40 tools, 5 resources
 - Lists (`files`, `focus_files`, `exclude`) may be comma-separated text or an array of strings.
 - An argument that a tool does not take, or cannot read, is named in a note at the end of the reply.
 - Errors come back as tool results with `isError: true`.
+- A call cancelled with `notifications/cancelled` gets no reply. Searches, reference lookups and reviews then stop early. A call that changes something runs to its end, and later calls wait for it.
 
 In the tables, **bold** parameters are required.
 
