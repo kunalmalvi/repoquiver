@@ -1,15 +1,13 @@
 version: 2
 updates:
-  # One pull request a month for each, rather than one for every package.
-  # A cargo update also needs THIRD_PARTY_NOTICES.md regenerated:
-  # python3 scripts/third-party-notices.py
+  # Security updates only. A routine Cargo update would need
+  # THIRD_PARTY_NOTICES.md regenerated (scripts/third-party-notices.py), which
+  # Dependabot cannot do, so it would always fail CI. CI runs `cargo audit`.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "monthly"
-    groups:
-      cargo:
-        patterns: ["*"]
+    open-pull-requests-limit: 0
 
   - package-ecosystem: "github-actions"
     directory: "/"
