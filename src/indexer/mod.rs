@@ -666,16 +666,15 @@ impl Indexer {
             section("Exports", &self.exports_of(&file));
         }
         if wants("dependencies") {
-            section("Depends on (local files)", &file.resolved_imports);
-            let dependents: Vec<String> = self
-                .get_related(&file.path, 1, "dependents")
-                .into_iter()
-                .map(|r| r.file_path)
-                .collect();
-            section("Used by", &dependents);
+            let depends = util::group_paths(file.resolved_imports.iter().map(String::as_str));
+            section("Depends on (local files)", &depends);
+            let dependents = self.get_related(&file.path, 1, "dependents");
+            let used_by = util::group_paths(dependents.iter().map(|r| r.file_path.as_str()));
+            section("Used by", &used_by);
         }
         if context_type == "all" && !file.symbols.is_empty() {
             out.push_str("\nSymbols:\n");
+            let mut previous_doc = "";
             for symbol in &file.symbols {
                 let location = &symbol.location;
                 let lines = if location.end_line > location.line {
@@ -686,13 +685,17 @@ impl Indexer {
                 if symbol.signature.is_empty() {
                     let label = symbol.qualified_name();
                     out.push_str(&format!("  - {} {label} ({lines})\n", symbol.kind));
+                } else if states_kind(&symbol.signature, &symbol.kind) {
+                    out.push_str(&format!("  - {} ({lines})\n", symbol.signature));
                 } else {
                     let signature = &symbol.signature;
                     out.push_str(&format!("  - [{}] {signature} ({lines})\n", symbol.kind));
                 }
-                if !symbol.doc.is_empty() {
+                // One comment often heads a group of definitions.
+                if !symbol.doc.is_empty() && symbol.doc != previous_doc {
                     out.push_str(&format!("      {}\n", symbol.doc));
                 }
+                previous_doc = &symbol.doc;
             }
         }
         out
@@ -759,6 +762,26 @@ impl Indexer {
         stats.largest = all;
         stats
     }
+}
+
+/// Whether a signature has the keyword that says what kind of symbol it is, as
+/// "def", "class" or "const" do.
+fn states_kind(signature: &str, kind: &str) -> bool {
+    let keywords: &[&str] = match kind {
+        "function" | "method" => &["def", "fn", "func", "function"],
+        "constant" => &["const"],
+        "class" => &["class"],
+        "struct" => &["struct"],
+        "interface" => &["interface"],
+        "enum" => &["enum"],
+        "trait" => &["trait"],
+        "type" => &["type"],
+        _ => &[],
+    };
+    signature
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .take(6)
+        .any(|word| keywords.contains(&word))
 }
 
 /// Appends the files reached from `start`, one distance at a time and in path

@@ -163,6 +163,36 @@ pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The fewest paths of one directory that [`group_paths`] writes together.
+const PATHS_TO_GROUP: usize = 3;
+
+/// Paths for a list in a reply, with those of one directory written together,
+/// as `dir/{a.go, b.go, c.go}`, so that the directory is not repeated. They
+/// keep the order in which each directory first appears.
+pub(crate) fn group_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut directories: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for path in paths {
+        let split = path.rfind('/').map_or(0, |slash| slash + 1);
+        let (directory, name) = path.split_at(split);
+        let index = *at.entry(directory).or_insert_with(|| {
+            directories.push((directory, Vec::new()));
+            directories.len() - 1
+        });
+        directories[index].1.push(name);
+    }
+    let mut lines = Vec::new();
+    for (directory, names) in directories {
+        let plain = |name: &&str| !name.contains([',', '{', '}']);
+        if !directory.is_empty() && names.len() >= PATHS_TO_GROUP && names.iter().all(plain) {
+            lines.push(format!("{directory}{{{}}}", names.join(", ")));
+        } else {
+            lines.extend(names.iter().map(|name| format!("{directory}{name}")));
+        }
+    }
+    lines
+}
+
 /// The final extension of a path including its dot, or "". Unlike
 /// `Path::extension`, ".env" has the extension ".env".
 pub fn ext(path: &str) -> &str {

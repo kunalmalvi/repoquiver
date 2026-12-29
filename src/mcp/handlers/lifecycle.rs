@@ -17,6 +17,10 @@ use crate::mcp::{Runtime, ToolResult};
 use crate::model::FileSnapshot;
 use crate::parser::{detect_language as source_language, is_test_path};
 use crate::session::SessionFull;
+use crate::util::group_paths;
+
+/// The touched files a sync names.
+const TOUCHED_LISTED: usize = 20;
 
 /// What a sync found in the touched files.
 #[derive(Default)]
@@ -280,11 +284,16 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
              itself); it has saved nothing yet, so imports, dependents and tests were not checked\n",
         );
     }
+    let shown = &touched[..touched.len().min(TOUCHED_LISTED)];
+    let more = match touched.len() - shown.len() {
+        0 => String::new(),
+        more => format!(", +{more} more"),
+    };
     let _ = writeln!(
         out,
-        "Touched files ({}): {}",
+        "Touched files ({}): {}{more}",
         touched.len(),
-        touched.join(", ")
+        shown.join(", ")
     );
     let _ = write!(
         out,
@@ -320,19 +329,25 @@ pub(crate) fn sync_after_edit(runtime: &Runtime, args: &Args) -> ToolResult {
     }
     if !checks.tests.is_empty() {
         out.push_str("\n## Recommended Tests to Run\n");
-        for test in checks.tests.iter().take(10) {
+        let shown: Vec<&str> = checks.tests.iter().take(10).map(String::as_str).collect();
+        for test in group_paths(shown) {
             let _ = writeln!(out, "- {test}");
         }
     }
     if record_memory {
+        // A summary made up from the touched files would only repeat them.
+        let noted = match args::string(args, "summary", "") {
+            "" => String::new(),
+            given => format!(": {given}"),
+        };
         match runtime.sessions.persist_reason() {
             None => {
-                let _ = writeln!(out, "\nAutonomous memory updated: {summary}");
+                let _ = writeln!(out, "\nAutonomous memory updated{noted}");
             }
             Some(reason) => {
                 let _ = writeln!(
                     out,
-                    "\nSession memory is NOT saved to disk ({reason}): {summary}"
+                    "\nSession memory is NOT saved to disk ({reason}){noted}"
                 );
             }
         }
@@ -389,9 +404,16 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
     });
     if map.total_files > 0 {
         out.push_str("\n## Top Architectural Modules\n");
-        out.push_str(&map.rendered);
+        // The map's own title repeats this heading and the file count above.
+        let titled = map.rendered.starts_with("# Repository Map");
+        let body = map
+            .rendered
+            .split_once("\n\n")
+            .filter(|_| titled)
+            .map_or(&*map.rendered, |(_, body)| body);
+        out.push_str(body);
     }
-    out.push_str("\n## Recommended Post-Edit Step\nCall sync_after_edit(files, summary) after editing files to incrementally refresh the graph, run heuristic checks, list affected tests, and record session memory.\n");
+    out.push_str("\nAfter editing files, call sync_after_edit(files, summary).\n");
     Ok(out)
 }
 

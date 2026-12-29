@@ -156,6 +156,13 @@ fn blame_says_why_there_is_nothing_to_show() {
     ] {
         project.fails("get_git_blame", json!({ "file_path": path }), why);
     }
+    // Tracked, and deleted without a commit.
+    fs::remove_file(project.root.path().join("src/pkg/app.py")).expect("remove");
+    project.fails(
+        "get_git_blame",
+        json!({"file_path": "src/pkg/app.py"}),
+        "No such file: src/pkg/app.py",
+    );
 }
 
 #[test]
@@ -176,4 +183,34 @@ fn a_symbol_without_usages_says_so() {
         json!({"symbol": "run"}),
         "No usages found beyond the definition.",
     );
+}
+
+/// The compact forms still say everything.
+#[test]
+fn lists_name_each_directory_and_commit_once() {
+    let project = Project::new();
+    for name in ["a", "b", "c", "d"] {
+        write(
+            project.root.path(),
+            &format!("src/pkg/{name}.py"),
+            "from src.pkg import app\n\napp.run()\napp.run()\n",
+        );
+    }
+    project.ok(
+        "get_related_files",
+        json!({"file_path": "src/pkg/app.py"}),
+        "src/pkg/{a.py, b.py, c.py, d.py}",
+    );
+    project.ok(
+        "find_references",
+        json!({"symbol": "run"}),
+        "  - src/pkg/a.py\n      3 [call]: app.run()\n      4 [call]: app.run()\n",
+    );
+    project.ok("get_project_graph", json!({}), "src/pkg/app.py 1/0/4\n");
+    project.ok(
+        "get_git_blame",
+        json!({"file_path": "src/pkg/app.py"}),
+        "1| def run():\n",
+    );
+    project.ok("get_commits", json!({}), " t: fix(app): return\n");
 }

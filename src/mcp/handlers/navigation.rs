@@ -6,15 +6,15 @@ use std::fmt::Write;
 use super::{limited_query, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
 use crate::contextpack;
 use crate::indexer::{
-    format_duration, language_name, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions,
-    RepoMapOptions, SearchOptions, SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE,
+    format_duration, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions,
+    SearchOptions, SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE,
     MAX_SYMBOL_QUERY_BYTES,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{cap_output, Runtime, ToolResult};
 use crate::model::Symbol;
 use crate::parser::detect_language as source_language;
-use crate::util::{quote, take_bytes};
+use crate::util::{group_paths, quote, take_bytes};
 
 /// The partly parsed files that `index_project` names.
 const MAX_PARTLY_PARSED_SHOWN: usize = 10;
@@ -210,7 +210,24 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     Ok(ToolResult::text(out))
 }
 
-/// `  - file:line [kind in caller -> target, as alias, matched by name only]: text`
+/// Lists hits, naming a file once when several are in a row there:
+/// `  - file:line [..]: text`, or `  - file` followed by `      line [..]: text`.
+fn write_hits(out: &mut String, hits: &[ReferenceHit], write: fn(&mut String, &ReferenceHit)) {
+    for in_file in hits.chunk_by(|a, b| a.file_path == b.file_path) {
+        if let [hit] = in_file {
+            let _ = write!(out, "  - {}:", hit.file_path);
+            write(out, hit);
+            continue;
+        }
+        let _ = writeln!(out, "  - {}", in_file[0].file_path);
+        for hit in in_file {
+            out.push_str("      ");
+            write(out, hit);
+        }
+    }
+}
+
+/// `line [kind in caller -> target, as alias, matched by name only]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -225,11 +242,12 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     if hit.by_name {
         caller.push_str(", matched by name only");
     }
-    let _ = writeln!(
-        out,
-        "  - {}:{} [{}{caller}]: {}",
-        hit.file_path, hit.line, hit.kind, hit.text
-    );
+    let _ = writeln!(out, "{} [{}{caller}]: {}", hit.line, hit.kind, hit.text);
+}
+
+/// `line [kind]: text`
+fn write_unconfirmed(out: &mut String, hit: &ReferenceHit) {
+    let _ = writeln!(out, "{} [{}]: {}", hit.line, hit.kind, hit.text);
 }
 
 pub(crate) fn find_references(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -287,9 +305,9 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         } else {
             writeln!(out, "\nDefinitions ({listed}):")
         };
-        for d in &result.definitions {
-            let _ = writeln!(out, "  - {}:{}: {}", d.file_path, d.line, d.text);
-        }
+        write_hits(&mut out, &result.definitions, |out, d| {
+            let _ = writeln!(out, "{}: {}", d.line, d.text);
+        });
     }
     for (title, hits) in [
         ("Usages", &result.references),
@@ -297,9 +315,7 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     ] {
         if !hits.is_empty() {
             let _ = writeln!(out, "\n{title} ({}):", hits.len());
-            for hit in hits {
-                write_usage(&mut out, hit);
-            }
+            write_hits(&mut out, hits, write_usage);
         }
     }
     let unconfirmed = result.unconfirmed_total;
@@ -311,16 +327,11 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             out,
             "\nMatched by name only, not reported by the language server ({unconfirmed}):"
         );
-        for (shown, hit) in result.unconfirmed.iter().enumerate() {
-            if shown >= MAX_UNCONFIRMED_SHOWN {
-                let _ = writeln!(out, "  ... +{} more", unconfirmed - shown);
-                break;
-            }
-            let _ = writeln!(
-                out,
-                "  - {}:{} [{}]: {}",
-                hit.file_path, hit.line, hit.kind, hit.text
-            );
+        let shown = result.unconfirmed.len().min(MAX_UNCONFIRMED_SHOWN);
+        write_hits(&mut out, &result.unconfirmed[..shown], write_unconfirmed);
+        // Of very many, not all are kept: the count says how many there were.
+        if unconfirmed > shown && result.unconfirmed.len() > shown {
+            let _ = writeln!(out, "  ... +{} more", unconfirmed - shown);
         }
     }
     if result.truncated {
@@ -414,20 +425,19 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     if !report.direct_dependents.is_empty() {
         out.push_str("\nDirect dependents (distance 1):\n");
-        for dependent in &report.direct_dependents {
+        for dependent in group_paths(report.direct_dependents.iter().map(String::as_str)) {
             let _ = writeln!(out, "  - {dependent}");
         }
     }
     let transitive = &report.transitive_dependents;
     if !transitive.is_empty() {
         let _ = writeln!(out, "\nTransitive dependents (distance 2..{depth}):");
-        for dependent in transitive.iter().take(25) {
-            let _ = writeln!(
-                out,
-                "  - {} (distance {})",
-                dependent.file_path, dependent.distance
-            );
-        }
+        let shown: Vec<(usize, &str)> = transitive
+            .iter()
+            .take(25)
+            .map(|d| (d.distance, d.file_path.as_str()))
+            .collect();
+        write_by_distance(&mut out, &shown, 2);
         if transitive.len() > 25 {
             let _ = writeln!(out, "  ... +{} more", transitive.len() - 25);
         }
@@ -441,16 +451,15 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             refs.references.len(),
             refs.test_refs.len()
         );
-        for hit in refs.references.iter().take(25) {
-            write_usage(&mut out, hit);
-        }
+        let shown = refs.references.len().min(25);
+        write_hits(&mut out, &refs.references[..shown], write_usage);
         if refs.references.len() > 25 {
             let _ = writeln!(out, "  ... +{} more references", refs.references.len() - 25);
         }
     }
     if !report.affected_tests.is_empty() {
         out.push_str("\nAffected tests to run:\n");
-        for test in &report.affected_tests {
+        for test in group_paths(report.affected_tests.iter().map(String::as_str)) {
             let _ = writeln!(out, "  - {test}");
         }
     }
@@ -631,15 +640,30 @@ fn related(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         ("dependency", "\nDepends on:\n"),
         ("dependent", "\nUsed by:\n"),
     ] {
-        let mut of_kind = related.iter().filter(|r| r.kind == kind).peekable();
-        if of_kind.peek().is_some() {
+        let of_kind: Vec<(usize, &str)> = related
+            .iter()
+            .filter(|r| r.kind == kind)
+            .map(|r| (r.distance, r.file_path.as_str()))
+            .collect();
+        if !of_kind.is_empty() {
             out.push_str(title);
-        }
-        for item in of_kind {
-            let _ = writeln!(out, "  - {} (distance {})", item.file_path, item.distance);
+            write_by_distance(&mut out, &of_kind, 1);
         }
     }
     Ok(ToolResult::text(out))
+}
+
+/// Lists files that are in order of distance, saying where one further than
+/// `nearest` begins.
+fn write_by_distance(out: &mut String, files: &[(usize, &str)], nearest: usize) {
+    for group in files.chunk_by(|a, b| a.0 == b.0) {
+        if group[0].0 > nearest {
+            let _ = writeln!(out, "  distance {}:", group[0].0);
+        }
+        for path in group_paths(group.iter().map(|(_, path)| *path)) {
+            let _ = writeln!(out, "  - {path}");
+        }
+    }
 }
 
 pub(crate) fn get_project_graph(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -666,7 +690,8 @@ fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResul
         *dependents.entry(dependency).or_default() += 1;
     }
     let (mut shown, mut total) = (0, 0);
-    let mut directories: BTreeMap<String, usize> = BTreeMap::new();
+    // The files left out, by directory.
+    let mut unlisted: BTreeMap<String, usize> = BTreeMap::new();
     let mut listed = String::new();
     for file in &files {
         let inside = prefix.is_empty()
@@ -678,16 +703,15 @@ fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResul
             continue;
         }
         total += 1;
-        *directories.entry(crate::util::dir(&file.path)).or_default() += 1;
         if shown >= limit {
+            *unlisted.entry(crate::util::dir(&file.path)).or_default() += 1;
             continue;
         }
         shown += 1;
         let _ = writeln!(
             listed,
-            "- {} [{}] {} symbols, imports {} local, used by {}",
+            "{} {}/{}/{}",
             file.path,
-            language_name(&file.language),
             file.symbols.len(),
             file.resolved_imports.len(),
             dependents.get(file.path.as_str()).copied().unwrap_or(0)
@@ -700,12 +724,14 @@ fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResul
     if shown < total {
         let _ = write!(out, " (showing {shown}; raise limit or set scope)");
     }
-    out.push_str("\n\nDirectories:\n");
-    for (directory, count) in &directories {
-        let _ = writeln!(out, "  {directory}/ ({count} files)");
-    }
-    out.push_str("\nFiles:\n");
+    out.push_str("\n\nFiles (path symbols/local imports/used by):\n");
     out.push_str(&listed);
+    if !unlisted.is_empty() {
+        out.push_str("\nNot listed, by directory:\n");
+        for (directory, count) in &unlisted {
+            let _ = writeln!(out, "  {directory}/ {count}");
+        }
+    }
     Ok(ToolResult::text(out))
 }
 

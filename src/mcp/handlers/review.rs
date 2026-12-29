@@ -19,6 +19,8 @@ use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::{detect_language, is_test_path};
+use crate::util::group_paths;
+use rayon::prelude::*;
 
 /// How long language servers have, all together, to report callers.
 const REFERENCE_DEADLINE: Duration = Duration::from_secs(30);
@@ -30,6 +32,13 @@ const MAX_CALLER_LOOKUPS: usize = 300;
 /// The lookups given to language servers at once: all of their matches are
 /// held until the servers answer.
 const LOOKUPS_AT_ONCE: usize = 32;
+/// The length past which the symbols of further files are left out, so that
+/// what follows them, which matters most, is not cut off.
+const DETAILS_UP_TO: usize = 60_000;
+/// The longest signature shown.
+const SIGNATURE_SHOWN: usize = 160;
+/// The recommended tests listed.
+const TESTS_LISTED: usize = 50;
 
 /// One file of the diff as the index sees it.
 struct Changed<'a> {
@@ -154,8 +163,12 @@ fn callers(
             .flat_map(|some| index.find_references_batch(some))
             .collect()
     } else {
-        // One at a time, so that only one symbol's matches are held at once.
-        requests.iter().map(|r| index.find_references(r)).collect()
+        // Each reads every file that names the symbol, so they run side by
+        // side; only the listed matches of each are kept.
+        requests
+            .par_iter()
+            .map(|r| index.find_references(r))
+            .collect()
     };
     (found, wanted)
 }
@@ -251,6 +264,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let mut findings = Vec::new();
     let mut breakage = Vec::new();
     out.push_str("\n## Modified Files & Symbols\n");
+    let mut shortened = false;
     for change in &changed {
         let hunk = change.hunk;
         let _ = writeln!(
@@ -263,11 +277,21 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             .filter(|b| b.target == hunk.old_path)
             .cloned()
             .collect();
+        let detailed = out.len() < DETAILS_UP_TO;
+        if !detailed && !shortened {
+            shortened = true;
+            out.push_str(
+                "  (symbols of this and later files are left out; review a narrower range, or use get_diff with file_path)\n",
+            );
+        }
+        let listed_up_to = out.len();
         let touched = change.touched();
         if !touched.is_empty() {
             out.push_str("  Modified symbols:\n");
             for symbol in touched.iter().take(SYMBOLS_PER_FILE) {
-                let _ = writeln!(out, "    * {} (L{})", label(symbol), symbol.location.line);
+                let label = label(symbol);
+                let label = truncate(&label, SIGNATURE_SHOWN);
+                let _ = writeln!(out, "    * {label} (L{})", symbol.location.line);
                 if !symbol.exported {
                     continue;
                 }
@@ -350,6 +374,9 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 ));
             }
         }
+        if !detailed {
+            out.truncate(listed_up_to);
+        }
         let users = removed
             .iter()
             .flat_map(|r| r.uses.iter().map(|(path, _)| path))
@@ -414,7 +441,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             "\n## Downstream Dependents Not In This Diff ({})",
             dependents.len()
         );
-        for dependent in dependents.iter().take(25) {
+        for dependent in group_paths(dependents.iter().take(25).map(String::as_str)) {
             let _ = writeln!(out, "  - {dependent}");
         }
         if dependents.len() > 25 {
@@ -427,8 +454,12 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             "\n## Recommended Tests To Run ({})",
             affected_tests.len()
         );
-        for test in &affected_tests {
+        let shown = affected_tests.iter().take(TESTS_LISTED);
+        for test in group_paths(shown.map(String::as_str)) {
             let _ = writeln!(out, "  - {test}");
+        }
+        if affected_tests.len() > TESTS_LISTED {
+            let _ = writeln!(out, "  ... +{} more", affected_tests.len() - TESTS_LISTED);
         }
     }
     if include_analysis {
