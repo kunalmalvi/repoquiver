@@ -44,6 +44,9 @@ pub enum TypeExpr {
     Field(String, String),
     /// A pytest fixture of this name.
     Fixture(String),
+    /// Java's call without a receiver, in a class that extends another and is
+    /// nested in one: the class, else what the call means around it.
+    Implicit(String, u32),
     /// A word that names no definition: a module path's segment in an import,
     /// or a keyword such as TypeScript's `never`.
     NotAName,
@@ -85,6 +88,8 @@ pub struct MemberDecl {
     pub value: u32,
     /// Only assigned, as by `self.x = …`: an ancestor's declaration wins.
     pub assigned: bool,
+    /// Of the type itself, not of its values.
+    pub is_static: bool,
 }
 
 /// What type inference reads from one file; see `parser::facts`.
@@ -199,6 +204,7 @@ impl<'a> Writer<'a> {
             NotAName => 16,
             Declaration => 17,
             Construct(_) => 18,
+            Implicit(..) => 19,
         };
         self.body.push(tag);
         match expr {
@@ -213,7 +219,7 @@ impl<'a> Writer<'a> {
                 self.number(*base);
                 self.name(name);
             }
-            Container(kind, element) => {
+            Container(kind, element) | Implicit(kind, element) => {
                 self.name(kind);
                 self.number(*element);
             }
@@ -252,7 +258,8 @@ impl<'a> Writer<'a> {
             self.name(&member.owner);
             self.name(&member.name);
             self.number(member.line);
-            self.number(u64::from(member.value) << 1 | u64::from(member.assigned));
+            let flags = u64::from(member.assigned) | u64::from(member.is_static) << 1;
+            self.number(u64::from(member.value) << 2 | flags);
         }
         self.count(facts.names.len());
         for (name, expr) in &facts.names {
@@ -359,6 +366,7 @@ impl<'a> Reader<'a> {
             16 => NotAName,
             17 => Declaration,
             18 => Construct(self.number()?),
+            19 => Implicit(self.name()?, self.number()?),
             _ => return None,
         })
     }
@@ -402,8 +410,9 @@ impl<'a> Reader<'a> {
                 owner,
                 name,
                 line,
-                value: u32::try_from(value >> 1).ok()?,
+                value: u32::try_from(value >> 2).ok()?,
                 assigned: value & 1 != 0,
+                is_static: value & 2 != 0,
             })
         })?;
         Some(TypeFacts {
@@ -506,6 +515,7 @@ mod tests {
                 TypeExpr::SelfType("A".into()),
                 TypeExpr::Name("é".into()),
                 TypeExpr::New("A".into()),
+                TypeExpr::Implicit("B".into(), 1),
             ],
             uses: vec![(3, 1), (200, 4), (70_000, 2)],
             types: vec![TypeDecl {
@@ -523,6 +533,7 @@ mod tests {
                 line: 5,
                 value: 7,
                 assigned: true,
+                is_static: true,
             }],
             names: vec![("x".into(), 2)],
             stars: vec!["m".into()],

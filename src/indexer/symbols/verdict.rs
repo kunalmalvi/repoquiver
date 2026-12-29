@@ -133,10 +133,13 @@ impl Targets {
         let facts = evaluator.facts(file);
         match use_at(evaluator, file, offset) {
             Some(expr) => {
+                let expr = evaluator.receiver(file, expr, &self.name);
                 let declared = match facts.exprs.get(expr as usize) {
                     Some(TypeExpr::NotAName) => return Receiver::Other,
                     Some(TypeExpr::Declaration) if self.types.is_empty() => return Receiver::Other,
-                    Some(TypeExpr::SelfType(_) | TypeExpr::SelfClass(_)) => false,
+                    Some(
+                        TypeExpr::SelfType(_) | TypeExpr::SelfClass(_) | TypeExpr::Implicit(..),
+                    ) => false,
                     _ => true,
                 };
                 let value = evaluator.eval(file, expr);
@@ -157,6 +160,14 @@ impl Targets {
         alias: &str,
     ) -> Receiver {
         let origin = match use_at(evaluator, file, offset) {
+            Some(expr)
+                if matches!(
+                    evaluator.facts(file).exprs.get(expr as usize),
+                    Some(TypeExpr::NotAName | TypeExpr::Declaration)
+                ) =>
+            {
+                return Receiver::Other
+            }
             Some(expr) => match evaluator.eval(file, expr) {
                 Value::Module(files) => evaluator.module_origin(&files, alias, 0),
                 Value::Outside | Value::External(..) => Origin::Outside,

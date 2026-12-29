@@ -337,8 +337,9 @@ impl Indexer {
         let read: usize = searches.iter().map(|s| s.files_read).sum();
         let results = searches.into_iter().map(summarize).collect();
         if read > RELEASE_AFTER_FILES {
-            // The allocator keeps what each thread freed for that thread.
-            rayon::broadcast(|_| super::release_free_memory());
+            // The allocator keeps what each thread freed for that thread. Not
+            // waited for: a thread of the pool may wait on the caller.
+            rayon::spawn_broadcast(|_| super::release_free_memory());
             super::release_free_memory();
         }
         results

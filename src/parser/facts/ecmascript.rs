@@ -8,14 +8,7 @@ use crate::model::{TypeDecl, TypeExpr};
 pub(super) struct Ecmascript;
 
 /// Library types whose elements iterating them gives.
-const COLLECTIONS: [&str; 6] = [
-    "Array",
-    "Iterable",
-    "Map",
-    "ReadonlyArray",
-    "ReadonlySet",
-    "Set",
-];
+const COLLECTIONS: [&str; 5] = ["Array", "Iterable", "ReadonlyArray", "ReadonlySet", "Set"];
 
 impl<'t> Language<'t> for Ecmascript {
     fn enter(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> usize {
@@ -54,7 +47,7 @@ impl<'t> Language<'t> for Ecmascript {
                 if let (Some((_, owner)), Some(name)) =
                     (c.owner(scope), node.child_by_field_name("name"))
                 {
-                    let value = c.or_local(annotation(node), |c, t| self.written(c, t, scope));
+                    let value = c.or_local(annotation(node), |c, t| c.written(self, t, scope));
                     c.declare_member(&owner, c.text(name), node, value);
                 }
                 scope
@@ -225,13 +218,13 @@ impl<'t> Language<'t> for Ecmascript {
             "as_expression" | "satisfies_expression" => {
                 let kind = node.named_child(1);
                 match kind.filter(|_| node.kind() == "as_expression") {
-                    Some(kind) if c.text(kind) != "const" => self.written(c, kind, scope),
+                    Some(kind) if c.text(kind) != "const" => c.written(self, kind, scope),
                     _ => first(c),
                 }
             }
             "type_assertion" => c.or_local(
                 node.named_child(0).and_then(|a| a.named_child(0)),
-                |c, t| self.written(c, t, scope),
+                |c, t| c.written(self, t, scope),
             ),
             "await_expression" => {
                 let inner = first(c);
@@ -271,9 +264,9 @@ impl<'t> Language<'t> for Ecmascript {
         }
     }
 
-    fn written(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
+    fn annotation(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
         match node.kind() {
-            "type_annotation" => c.or_local(node.named_child(0), |c, t| self.written(c, t, scope)),
+            "type_annotation" => c.or_local(node.named_child(0), |c, t| c.written(self, t, scope)),
             "type_identifier" | "identifier" => {
                 let name = c.text(node);
                 if c.is_generic(scope, name) {
@@ -297,17 +290,17 @@ impl<'t> Language<'t> for Ecmascript {
                     .unwrap_or_default();
                 let simple = name.rsplit('.').next().unwrap_or(name);
                 if COLLECTIONS.contains(&simple) || simple == "Promise" {
-                    let at = usize::from(simple == "Map");
-                    let element = c.or_local(arguments.get(at), |c, &a| self.written(c, a, scope));
+                    let first = arguments.first();
+                    let element = c.or_local(first, |c, &a| c.written(self, a, scope));
                     return c.container(simple, element);
                 }
                 if matches!(simple, "Readonly" | "NonNullable" | "Partial" | "Required") {
-                    return c.or_local(arguments.first(), |c, &a| self.written(c, a, scope));
+                    return c.or_local(arguments.first(), |c, &a| c.written(self, a, scope));
                 }
-                self.written(c, base, scope)
+                c.written(self, base, scope)
             }
             "array_type" => {
-                let element = c.or_local(node.named_child(0), |c, t| self.written(c, t, scope));
+                let element = c.or_local(node.named_child(0), |c, t| c.written(self, t, scope));
                 c.container("Array", element)
             }
             "union_type" => {
@@ -321,7 +314,7 @@ impl<'t> Language<'t> for Ecmascript {
                     }
                 }
                 match parts[..] {
-                    [only] => self.written(c, only, scope),
+                    [only] => c.written(self, only, scope),
                     _ => c.local(),
                 }
             }
@@ -339,12 +332,12 @@ impl<'t> Language<'t> for Ecmascript {
             }
             "function_type" => {
                 let result = c.or_local(node.child_by_field_name("return_type"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.expr(TypeExpr::Function(result))
             }
             "parenthesized_type" | "readonly_type" => {
-                c.or_local(node.named_child(0), |c, t| self.written(c, t, scope))
+                c.or_local(node.named_child(0), |c, t| c.written(self, t, scope))
             }
             "type_query" => match node.named_child(0) {
                 Some(value) => self.value(c, value, scope, 0),
@@ -364,7 +357,7 @@ impl Ecmascript {
     /// no object.
     fn return_type<'t>(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
         match node.kind() {
-            "type_annotation" => self.written(c, node, scope),
+            "type_annotation" => c.written(self, node, scope),
             _ => c.local(),
         }
     }
@@ -387,7 +380,7 @@ impl Ecmascript {
                     }
                     "implements_clause" => {
                         for implemented in children(clause) {
-                            supers.push(self.written(c, implemented, inner));
+                            supers.push(c.written(self, implemented, inner));
                         }
                     }
                     // JavaScript's grammar has no clause around it.
@@ -416,7 +409,7 @@ impl Ecmascript {
             .map(children)
             .unwrap_or_default()
             .into_iter()
-            .map(|t| self.written(c, t, inner))
+            .map(|t| c.written(self, t, inner))
             .filter(|&id| id != super::LOCAL)
             .collect();
         c.declare_type(TypeDecl {
@@ -448,7 +441,7 @@ impl Ecmascript {
                 "intersection_type" => pending.extend(children(part)),
                 "object_type" => {}
                 "type_identifier" | "nested_type_identifier" | "generic_type" => {
-                    let written = self.written(c, part, inner);
+                    let written = c.written(self, part, inner);
                     open |= c.is_local(written);
                     supers.push(written);
                 }
@@ -478,8 +471,11 @@ impl Ecmascript {
         let text = c.text(name);
         match (annotation(node), node.child_by_field_name("value")) {
             (Some(kind), _) => {
-                let value = self.written(c, kind, scope);
-                c.declare_member(&owner, text, node, value);
+                let value = c.written(self, kind, scope);
+                let member = c.declare_member(&owner, text, node, value);
+                if is_static(node) {
+                    c.make_static(member);
+                }
             }
             (None, Some(value)) => {
                 c.assign_field(&owner, text, node, Bind::Value(value), scope);
@@ -506,7 +502,7 @@ impl Ecmascript {
         if !in_class {
             c.scopes[inner].this = "".into();
         }
-        if let (Some((class, owner)), Some(name), true) = (c.owner(scope), name, in_class) {
+        if let (Some((_, owner)), Some(name), true) = (c.owner(scope), name, in_class) {
             let text = c.text(name);
             let mut cursor = node.walk();
             let getter = node.children(&mut cursor).any(|n| n.kind() == "get");
@@ -514,14 +510,12 @@ impl Ecmascript {
                 let value = c.or_local(returns, |c, t| self.return_type(c, t, inner));
                 c.declare_member(&owner, text, node, value);
             } else if text != "constructor" {
-                let returns = match returns {
-                    Some(t) if t.kind() == "type_annotation" => Returns::Written(t),
-                    Some(_) => Returns::Ready(c.local()),
-                    None => Returns::Values(Vec::new()),
-                };
-                c.declare_method(&owner, text, node, inner, returns);
+                let returns = returns_of_body(c, node, returns);
+                let member = c.declare_method(&owner, text, node, inner, returns);
+                if is_static(node) {
+                    c.make_static(member);
+                }
             }
-            let _ = class;
         }
         if let Some(parameters) = node.child_by_field_name("parameters") {
             self.parameters(c, parameters, inner);
@@ -534,11 +528,8 @@ impl Ecmascript {
         c.scopes[inner].this = "".into();
         type_parameters(c, node, inner);
         let name = c.field_text(node, "name");
-        let returns = match node.child_by_field_name("return_type") {
-            Some(t) if t.kind() == "type_annotation" => Returns::Written(t),
-            Some(_) => Returns::Ready(c.local()),
-            None => Returns::Values(Vec::new()),
-        };
+        let written = node.child_by_field_name("return_type");
+        let returns = returns_of_body(c, node, written);
         let function = c.function_scope(scope);
         if function == 0 {
             c.declare_function(name, inner, returns);
@@ -604,7 +595,7 @@ impl Ecmascript {
                 if property {
                     // A constructor's parameter property.
                     if let Some((_, owner)) = c.owner(scope) {
-                        let value = c.or_local(kind, |c, t| self.written(c, t, scope));
+                        let value = c.or_local(kind, |c, t| c.written(self, t, scope));
                         c.declare_member(&owner, c.text(pattern), pattern, value);
                     }
                 }
@@ -851,12 +842,34 @@ impl Ecmascript {
     }
 }
 
+/// What a function with a body returns: what it declares, else what its
+/// `return`s give. An `async` one gives a promise, which is not the value.
+fn returns_of_body<'t>(
+    c: &mut Collector<'_, 't>,
+    function: Node<'t>,
+    written: Option<Node<'t>>,
+) -> Returns<'t> {
+    let mut cursor = function.walk();
+    let asynchronous = function.children(&mut cursor).any(|n| n.kind() == "async");
+    match written {
+        Some(t) if t.kind() == "type_annotation" => Returns::Written(t),
+        None if !asynchronous => Returns::Values(Vec::new()),
+        _ => Returns::Ready(c.local()),
+    }
+}
+
 /// A method assigned as a function value.
 fn returns_of<'t>(c: &mut Collector<'_, 't>, value: Node<'t>) -> Returns<'t> {
     match value.child_by_field_name("return_type") {
         Some(t) if t.kind() == "type_annotation" => Returns::Written(t),
         _ => Returns::Ready(c.local()),
     }
+}
+
+fn is_static(node: Node) -> bool {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).any(|n| n.kind() == "static");
+    found
 }
 
 /// The type annotation of a declaration.

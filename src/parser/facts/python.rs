@@ -24,24 +24,33 @@ const BUILTINS: [&str; 14] = [
     "str",
     "tuple",
 ];
-/// Annotations naming a collection, and the argument iterating it gives.
-const COLLECTIONS: [(&str, usize); 16] = [
-    ("Collection", 0),
-    ("Dict", 1),
-    ("FrozenSet", 0),
-    ("Generator", 0),
-    ("Iterable", 0),
-    ("Iterator", 0),
-    ("List", 0),
-    ("Mapping", 1),
-    ("MutableMapping", 1),
-    ("Sequence", 0),
-    ("Set", 0),
-    ("deque", 0),
-    ("dict", 1),
-    ("frozenset", 0),
-    ("list", 0),
-    ("set", 0),
+/// Annotations naming a collection whose first argument iterating it gives.
+/// Iterating a mapping gives keys, so mappings are not among them.
+const COLLECTIONS: [&str; 12] = [
+    "Collection",
+    "FrozenSet",
+    "Generator",
+    "Iterable",
+    "Iterator",
+    "List",
+    "Sequence",
+    "Set",
+    "deque",
+    "frozenset",
+    "list",
+    "set",
+];
+/// Decorators that leave what calling the function returns as it was.
+const TRANSPARENT: [&str; 9] = [
+    "abstractmethod",
+    "cache",
+    "cached_property",
+    "classmethod",
+    "fixture",
+    "lru_cache",
+    "override",
+    "property",
+    "staticmethod",
 ];
 
 impl<'t> Language<'t> for Python {
@@ -155,6 +164,7 @@ impl<'t> Language<'t> for Python {
                     let text = c.text(name);
                     let value = c.expr(TypeExpr::Name(text.to_string()));
                     c.alias(function, text, 0, Bind::Ready(value));
+                    c.global(function, text);
                 }
                 scope
             }
@@ -241,6 +251,15 @@ impl<'t> Language<'t> for Python {
                 }
                 found.unwrap_or_else(|| c.local())
             }
+            // A slice of a list is a list.
+            "subscript"
+                if node
+                    .child_by_field_name("subscript")
+                    .is_some_and(|s| s.kind() == "slice") =>
+            {
+                let base = node.child_by_field_name("value");
+                c.or_local(base, |c, n| self.value(c, n, scope, next))
+            }
             "subscript" => {
                 let base = c.or_local(node.child_by_field_name("value"), |c, n| {
                     self.value(c, n, scope, next)
@@ -272,9 +291,9 @@ impl<'t> Language<'t> for Python {
         }
     }
 
-    fn written(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
+    fn annotation(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
         match node.kind() {
-            "type" => c.or_local(node.named_child(0), |c, n| self.written(c, n, scope)),
+            "type" => c.or_local(node.named_child(0), |c, n| c.written(self, n, scope)),
             "identifier" => {
                 let name = c.text(node);
                 self.annotated_name(c, name, scope)
@@ -294,7 +313,7 @@ impl<'t> Language<'t> for Python {
                     .filter(|p| p.kind() != "none")
                     .collect();
                 match parts[..] {
-                    [only] => self.written(c, only, scope),
+                    [only] => c.written(self, only, scope),
                     _ => c.local(),
                 }
             }
@@ -368,14 +387,13 @@ impl Python {
                 }
             }
             "type" | "Type" => c.local(),
-            _ => match COLLECTIONS.iter().find(|(n, _)| *n == head_name) {
-                Some(&(_, at)) => {
-                    let element = arguments.get(at).copied().unwrap_or_default();
-                    let element = self.annotation_text(c, element, scope, depth + 1);
-                    c.container(head_name, element)
-                }
-                None => self.annotated_name(c, head, scope),
-            },
+            _ if COLLECTIONS.contains(&head_name) => {
+                let element = arguments.first().copied().unwrap_or_default();
+                let element = self.annotation_text(c, element, scope, depth + 1);
+                c.container(head_name, element)
+            }
+            "Dict" | "dict" => c.builtin("dict"),
+            _ => self.annotated_name(c, head, scope),
         }
     }
 
@@ -444,10 +462,16 @@ impl Python {
             })
         };
         let fixture = decorated("fixture");
+        // Other decorators may give back anything.
+        let wrapped = decorators.iter().any(|d| {
+            let head = d.split('(').next().unwrap_or(d);
+            !TRANSPARENT.contains(&head.rsplit('.').next().unwrap_or(head))
+        });
         let written = node.child_by_field_name("return_type");
         let returns = match written {
-            Some(t) => Returns::Written(t),
-            None => Returns::Values(Vec::new()),
+            Some(t) if !wrapped => Returns::Written(t),
+            None if !wrapped => Returns::Values(Vec::new()),
+            _ => Returns::Ready(c.local()),
         };
         let class = match &c.scopes[scope].kind {
             ScopeKind::Class(owner) => Some(owner.clone()),
@@ -457,7 +481,7 @@ impl Python {
             if decorated("property") || decorated("cached_property") {
                 match written {
                     Some(t) => {
-                        let value = self.written(c, t, scope);
+                        let value = c.written(self, t, scope);
                         c.declare_member(owner, name, node, value);
                     }
                     None => {
@@ -579,13 +603,19 @@ impl Python {
         match left.kind() {
             "identifier" => {
                 let name = c.text(left);
+                if c.is_global(scope, name) {
+                    // The value may name the function's own locals, so only
+                    // that the module's name can change is recorded.
+                    c.bind(0, name, left.start_byte(), Bind::Unknown);
+                    return;
+                }
                 if class.is_none() {
                     c.local_name(left, scope);
                 }
                 if let Some(owner) = &class {
                     match kind {
                         Some(kind) => {
-                            let value = self.written(c, kind, scope);
+                            let value = c.written(self, kind, scope);
                             c.declare_member(owner, name, node, value);
                         }
                         None => c.assign_field(owner, name, node, bind, scope),
@@ -606,7 +636,7 @@ impl Python {
                     let name = c.text(attribute);
                     match kind {
                         Some(kind) => {
-                            let value = self.written(c, kind, scope);
+                            let value = c.written(self, kind, scope);
                             c.declare_member(&owner, name, node, value);
                         }
                         None => c.assign_field(&owner, name, node, bind, scope),

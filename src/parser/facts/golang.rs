@@ -192,16 +192,23 @@ impl<'t> Language<'t> for Go {
             "call_expression" => self.call(c, node, scope, depth),
             "composite_literal" => {
                 let kind = c.or_local(node.child_by_field_name("type"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 constructed(c, kind)
             }
-            "unary_expression" => child(c, "operand"),
+            "unary_expression" => {
+                let operand = child(c, "operand");
+                if c.field_text(node, "operator") == "<-" {
+                    c.item(operand)
+                } else {
+                    operand
+                }
+            }
             "parenthesized_expression" => {
                 c.or_local(node.named_child(0), |c, n| self.value(c, n, scope, next))
             }
             "type_assertion_expression" => c.or_local(node.child_by_field_name("type"), |c, t| {
-                self.written(c, t, scope)
+                c.written(self, t, scope)
             }),
             "index_expression" => {
                 let operand = child(c, "operand");
@@ -222,7 +229,7 @@ impl<'t> Language<'t> for Go {
         }
     }
 
-    fn written(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
+    fn annotation(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
         match node.kind() {
             "type_identifier" | "identifier" => {
                 let name = c.text(node);
@@ -240,7 +247,7 @@ impl<'t> Language<'t> for Go {
                 c.named(&format!("{package}.{name}"))
             }
             "pointer_type" => {
-                let inner = c.or_local(node.named_child(0), |c, t| self.written(c, t, scope));
+                let inner = c.or_local(node.named_child(0), |c, t| c.written(self, t, scope));
                 // `*pkg.T` is never an interface, unlike a bare `pkg.T`.
                 match c.facts.exprs.get(inner as usize) {
                     Some(TypeExpr::Named(name)) if name.contains('.') => {
@@ -251,26 +258,26 @@ impl<'t> Language<'t> for Go {
                 }
             }
             "parenthesized_type" => {
-                c.or_local(node.named_child(0), |c, t| self.written(c, t, scope))
+                c.or_local(node.named_child(0), |c, t| c.written(self, t, scope))
             }
             "generic_type" => c.or_local(node.child_by_field_name("type"), |c, t| {
-                self.written(c, t, scope)
+                c.written(self, t, scope)
             }),
             "slice_type" | "array_type" | "implicit_length_array_type" => {
                 let element = c.or_local(node.child_by_field_name("element"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.container("slice", element)
             }
             "map_type" => {
                 let element = c.or_local(node.child_by_field_name("value"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.container("map", element)
             }
             "channel_type" => {
                 let element = c.or_local(node.child_by_field_name("value"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.container("chan", element)
             }
@@ -295,11 +302,11 @@ impl Go {
         if function.kind() == "identifier" {
             match c.text(function) {
                 "new" => {
-                    let kind = c.or_local(first, |c, t| self.written(c, t, scope));
+                    let kind = c.or_local(first, |c, t| c.written(self, t, scope));
                     return constructed(c, kind);
                 }
                 "make" => {
-                    return c.or_local(first, |c, t| self.written(c, t, scope));
+                    return c.or_local(first, |c, t| c.written(self, t, scope));
                 }
                 "append" => {
                     return c.or_local(first, |c, a| self.value(c, a, scope, depth + 1));
@@ -344,7 +351,7 @@ impl Go {
                 for name in names {
                     let bind = match kind {
                         Some(kind) if variadic => {
-                            let element = self.written(c, kind, inner);
+                            let element = c.written(self, kind, inner);
                             Bind::Ready(c.container("slice", element))
                         }
                         Some(kind) => Bind::Type(kind),
@@ -395,7 +402,7 @@ impl Go {
                     let Some(of) = field.child_by_field_name("type") else {
                         continue;
                     };
-                    let value = self.written(c, of, inner);
+                    let value = c.written(self, of, inner);
                     let mut cursor = field.walk();
                     let names: Vec<Node> =
                         field.children_by_field_name("name", &mut cursor).collect();
@@ -426,7 +433,7 @@ impl Go {
                         }
                         "type_elem" => {
                             let embedded = c
-                                .or_local(element.named_child(0), |c, t| self.written(c, t, inner));
+                                .or_local(element.named_child(0), |c, t| c.written(self, t, inner));
                             // A union constraint is not embedding.
                             if element.named_child_count() == 1 {
                                 declared.supers.push(embedded);
@@ -437,13 +444,13 @@ impl Go {
                 }
             }
             "slice_type" | "array_type" | "map_type" | "channel_type" => {
-                let value = self.written(c, kind, inner);
+                let value = c.written(self, kind, inner);
                 if let Some(TypeExpr::Container(_, element)) = c.facts.exprs.get(value as usize) {
                     declared.element = Some(*element);
                 }
             }
             "type_identifier" | "qualified_type" if node.kind() == "type_alias" => {
-                declared.supers.push(self.written(c, kind, inner));
+                declared.supers.push(c.written(self, kind, inner));
             }
             _ => {}
         }
@@ -472,7 +479,7 @@ fn first_result<'t>(go: &Go, c: &mut Collector<'_, 't>, result: Node<'t>, scope:
     } else {
         Some(result)
     };
-    c.or_local(first, |c, t| go.written(c, t, scope))
+    c.or_local(first, |c, t| c.written(go, t, scope))
 }
 
 /// The value given to the name at `at` of `names` names.

@@ -48,7 +48,7 @@ impl<'t> Language<'t> for Java {
                 let creation = node.parent().unwrap_or(node);
                 let supers = creation
                     .child_by_field_name("type")
-                    .map(|t| self.written(c, t, scope))
+                    .map(|t| c.written(self, t, scope))
                     .filter(|&id| id != super::LOCAL)
                     .into_iter()
                     .collect();
@@ -287,7 +287,7 @@ impl<'t> Language<'t> for Java {
                 let Some(kind) = node.child_by_field_name("type") else {
                     return c.local();
                 };
-                let written = self.written(c, kind, scope);
+                let written = c.written(self, kind, scope);
                 match c.facts.exprs.get(written as usize) {
                     Some(TypeExpr::Named(name)) => {
                         let name = name.clone();
@@ -301,7 +301,7 @@ impl<'t> Language<'t> for Java {
                 c.or_local(node.named_child(0), |c, n| self.value(c, n, scope, next))
             }
             "cast_expression" => c.or_local(node.child_by_field_name("type"), |c, t| {
-                self.written(c, t, scope)
+                c.written(self, t, scope)
             }),
             "assignment_expression" => c.or_local(node.child_by_field_name("right"), |c, n| {
                 self.value(c, n, scope, next)
@@ -329,7 +329,7 @@ impl<'t> Language<'t> for Java {
             }
             "array_creation_expression" => {
                 let element = c.or_local(node.child_by_field_name("type"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.container("Array", element)
             }
@@ -341,7 +341,7 @@ impl<'t> Language<'t> for Java {
         }
     }
 
-    fn written(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
+    fn annotation(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
         match node.kind() {
             "type_identifier" | "identifier" => {
                 let name = c.text(node);
@@ -374,15 +374,15 @@ impl<'t> Language<'t> for Java {
                 if COLLECTIONS.contains(&simple) {
                     let arguments = child_of(node, &["type_arguments"]);
                     let element = c.or_local(arguments.and_then(|a| a.named_child(0)), |c, a| {
-                        self.written(c, a, scope)
+                        c.written(self, a, scope)
                     });
                     return c.container(simple, element);
                 }
-                self.written(c, base, scope)
+                c.written(self, base, scope)
             }
             "array_type" => {
                 let element = c.or_local(node.child_by_field_name("element"), |c, e| {
-                    self.written(c, e, scope)
+                    c.written(self, e, scope)
                 });
                 c.container("Array", element)
             }
@@ -391,7 +391,7 @@ impl<'t> Language<'t> for Java {
             }
             "annotated_type" => c.or_local(
                 node.named_child(node.named_child_count().saturating_sub(1)),
-                |c, t| self.written(c, t, scope),
+                |c, t| c.written(self, t, scope),
             ),
             _ => c.local(),
         }
@@ -406,12 +406,7 @@ impl<'t> Language<'t> for Java {
                 let found = c.scopes[class].names[name].clone();
                 return c.agreed(self, &found, class, 0);
             }
-            let extends = c
-                .facts
-                .types
-                .iter()
-                .any(|t| *t.name == *owner && !t.supers.is_empty());
-            if extends && inherits.is_none() {
+            if c.extending.contains(&*owner) && inherits.is_none() {
                 inherits = Some(owner);
             }
             if class == 0 {
@@ -450,7 +445,7 @@ impl Java {
         }
         let supers = supers
             .into_iter()
-            .map(|s| self.written(c, s, inner))
+            .map(|s| c.written(self, s, inner))
             .filter(|&id| id != super::LOCAL)
             .collect();
         c.declare_type(TypeDecl {
@@ -470,7 +465,7 @@ impl Java {
                     ) else {
                         continue;
                     };
-                    let value = self.written(c, kind, inner);
+                    let value = c.written(self, kind, inner);
                     let field = c.text(field);
                     c.declare_member(name, field, component, value);
                     c.bind(inner, field, 0, Bind::Ready(value));
@@ -494,7 +489,7 @@ impl Java {
             let Some(name) = declarator.child_by_field_name("name") else {
                 continue;
             };
-            let mut value = self.written(c, kind, scope);
+            let mut value = c.written(self, kind, scope);
             if declarator.child_by_field_name("dimensions").is_some() {
                 value = c.container("Array", value);
             }
@@ -556,7 +551,7 @@ fn parameter<'t>(java: &Java, c: &mut Collector<'_, 't>, node: Node<'t>, scope: 
     };
     let bind = match kind {
         Some(kind) if node.child_by_field_name("dimensions").is_none() => {
-            let value = java.written(c, kind, scope);
+            let value = c.written(java, kind, scope);
             Bind::Ready(value)
         }
         _ => Bind::Unknown,
@@ -590,6 +585,12 @@ fn import<'t>(c: &mut Collector<'_, 't>, node: Node<'t>) {
     }
     if child_of(node, &["asterisk"]).is_some() {
         c.facts.stars.push(path.to_string());
+        let mut cursor = node.walk();
+        if node.children(&mut cursor).any(|n| n.kind() == "static") {
+            // May bring in any method.
+            c.facts.names.push(("static.*".to_string(), super::LOCAL));
+            c.local();
+        }
         return;
     }
     let (from, name) = path.rsplit_once('.').unwrap_or(("", path));

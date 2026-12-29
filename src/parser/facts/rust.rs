@@ -12,16 +12,15 @@ pub(super) struct Rust;
 const WRAPPERS: [&str; 10] = [
     "Arc", "Box", "Cell", "Cow", "Mutex", "Rc", "RefCell", "RwLock", "Option", "Result",
 ];
-/// Collections and the generic argument that iterating them gives.
-const COLLECTIONS: [(&str, usize); 8] = [
-    ("BTreeMap", 1),
-    ("BTreeSet", 0),
-    ("BinaryHeap", 0),
-    ("HashMap", 1),
-    ("HashSet", 0),
-    ("LinkedList", 0),
-    ("Vec", 0),
-    ("VecDeque", 0),
+/// Collections whose first argument is what iterating them gives. A map
+/// yields pairs.
+const COLLECTIONS: [&str; 6] = [
+    "BTreeSet",
+    "BinaryHeap",
+    "HashSet",
+    "LinkedList",
+    "Vec",
+    "VecDeque",
 ];
 
 impl<'t> Language<'t> for Rust {
@@ -64,7 +63,7 @@ impl<'t> Language<'t> for Rust {
                 let inner = c.scope(scope, ScopeKind::Block, node);
                 type_parameters(c, node, inner);
                 if let Some(kind) = node.child_by_field_name("type") {
-                    let value = self.written(c, kind, inner);
+                    let value = c.written(self, kind, inner);
                     if !c.is_local(value) {
                         c.declare_type(TypeDecl {
                             name: name.to_string(),
@@ -95,7 +94,7 @@ impl<'t> Language<'t> for Rust {
                         .unwrap_or(Bind::Unknown);
                     // A variable holds from the end of its statement: in
                     // `let x = x.step();` the value's `x` is the one before.
-                    self.pattern(c, pattern, bind, value, scope, node.end_byte());
+                    Rust::pattern(c, pattern, bind, value, scope, node.end_byte());
                 }
                 scope
             }
@@ -103,7 +102,7 @@ impl<'t> Language<'t> for Rust {
                 if let Some(pattern) = node.child_by_field_name("pattern") {
                     let value = node.child_by_field_name("value");
                     let bind = value.map_or(Bind::Unknown, Bind::Value);
-                    self.pattern(c, pattern, bind, value, scope, node.end_byte());
+                    Rust::pattern(c, pattern, bind, value, scope, node.end_byte());
                 }
                 scope
             }
@@ -113,7 +112,7 @@ impl<'t> Language<'t> for Rust {
                     let bind = node
                         .child_by_field_name("value")
                         .map_or(Bind::Unknown, Bind::Item);
-                    self.pattern(c, pattern, bind, None, inner, pattern.start_byte());
+                    Rust::pattern(c, pattern, bind, None, inner, pattern.start_byte());
                 }
                 inner
             }
@@ -126,7 +125,7 @@ impl<'t> Language<'t> for Rust {
                 let pattern = node.child_by_field_name("pattern");
                 if let Some(pattern) = pattern.and_then(|p| p.named_child(0)) {
                     let bind = matched.map_or(Bind::Unknown, Bind::Value);
-                    self.pattern(c, pattern, bind, matched, inner, pattern.start_byte());
+                    Rust::pattern(c, pattern, bind, matched, inner, pattern.start_byte());
                 }
                 inner
             }
@@ -144,7 +143,7 @@ impl<'t> Language<'t> for Rust {
                             _ => (Some(parameter), Bind::Unknown),
                         };
                         if let Some(pattern) = pattern {
-                            self.pattern(c, pattern, bind, None, inner, pattern.start_byte());
+                            Rust::pattern(c, pattern, bind, None, inner, pattern.start_byte());
                         }
                     }
                 }
@@ -263,7 +262,7 @@ impl<'t> Language<'t> for Rust {
                 let Some(name) = node.child_by_field_name("name") else {
                     return c.local();
                 };
-                let kind = self.written(c, name, scope);
+                let kind = c.written(self, name, scope);
                 match c.facts.exprs.get(kind as usize) {
                     Some(TypeExpr::Named(name)) => {
                         let name = name.clone();
@@ -281,11 +280,18 @@ impl<'t> Language<'t> for Rust {
             }
             "await_expression" => child(c),
             "type_cast_expression" => c.or_local(node.child_by_field_name("type"), |c, t| {
-                self.written(c, t, scope)
+                c.written(self, t, scope)
             }),
             "index_expression" => {
-                let base = c.or_local(node.named_child(0), |c, n| self.value(c, n, scope, next));
-                c.item(base)
+                let base = node.named_child(0);
+                let base = c.or_local(base, |c, n| self.value(c, n, scope, next));
+                // A range gives a slice of the collection.
+                let range = node.named_child(1);
+                if range.is_some_and(|i| i.kind() == "range_expression") {
+                    base
+                } else {
+                    c.item(base)
+                }
             }
             "macro_invocation" => match c.field_text(node, "macro") {
                 "vec" => {
@@ -307,7 +313,7 @@ impl<'t> Language<'t> for Rust {
         }
     }
 
-    fn written(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
+    fn annotation(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32 {
         match node.kind() {
             "type_identifier" | "identifier" => {
                 let name = c.text(node);
@@ -328,24 +334,24 @@ impl<'t> Language<'t> for Rust {
             }
             "reference_type" | "pointer_type" => c
                 .or_local(node.child_by_field_name("type"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 }),
             "generic_type" => self.generic(c, node, scope),
             "primitive_type" => c.builtin(c.text(node)),
             "array_type" => {
                 let element = c.or_local(node.child_by_field_name("element"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.container("slice", element)
             }
             "dynamic_type" | "abstract_type" => c
                 .or_local(node.child_by_field_name("trait"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 }),
-            "bounded_type" => c.or_local(node.named_child(0), |c, t| self.written(c, t, scope)),
+            "bounded_type" => c.or_local(node.named_child(0), |c, t| c.written(self, t, scope)),
             "function_type" => {
                 let result = c.or_local(node.child_by_field_name("return_type"), |c, t| {
-                    self.written(c, t, scope)
+                    c.written(self, t, scope)
                 });
                 c.expr(TypeExpr::Function(result))
             }
@@ -381,46 +387,38 @@ impl Rust {
             .into_iter()
             .filter(|a| a.kind() != "lifetime")
             .collect();
-        let position = if WRAPPERS.contains(&simple) {
-            Some(0)
+        if WRAPPERS.contains(&simple) || COLLECTIONS.contains(&simple) {
+            let element = c.or_local(arguments.first().copied(), |c, a| c.written(self, a, scope));
+            c.container(simple, element)
         } else {
-            COLLECTIONS
-                .iter()
-                .find(|(n, _)| *n == simple)
-                .map(|&(_, at)| at)
-        };
-        match position {
-            Some(position) => {
-                let element =
-                    c.or_local(arguments.get(position), |c, &a| self.written(c, a, scope));
-                c.container(simple, element)
-            }
-            None => self.written(c, base, scope),
+            c.written(self, base, scope)
         }
     }
 
     /// Binds the names of a pattern.
     fn pattern<'t>(
-        &self,
         c: &mut Collector<'_, 't>,
-        pattern: Node<'t>,
+        mut pattern: Node<'t>,
         bind: Bind<'t>,
         value: Option<Node<'t>>,
         scope: usize,
         at: usize,
     ) {
+        while matches!(
+            pattern.kind(),
+            "mut_pattern" | "ref_pattern" | "reference_pattern"
+        ) {
+            let last = pattern.named_child_count().saturating_sub(1);
+            match pattern.named_child(last) {
+                Some(inner) => pattern = inner,
+                None => return,
+            }
+        }
         match pattern.kind() {
             "identifier" => {
                 if binds(c.text(pattern)) {
                     c.local_name(pattern, scope);
                     c.bind(scope, c.text(pattern), at, bind);
-                }
-            }
-            "mut_pattern" | "ref_pattern" | "reference_pattern" => {
-                if let Some(inner) =
-                    pattern.named_child(pattern.named_child_count().saturating_sub(1))
-                {
-                    self.pattern(c, inner, bind, value, scope, at);
                 }
             }
             // `Some(x)` and `Ok(x)` hold what the value wraps.
@@ -435,10 +433,10 @@ impl Rust {
                         ("Some" | "Ok", Some(value)) => Bind::Item(value),
                         _ => Bind::Unknown,
                     };
-                    self.pattern(c, only, bind, None, scope, at);
+                    Rust::pattern(c, only, bind, None, scope, at);
                 } else {
                     for part in parts {
-                        self.pattern(c, part, Bind::Unknown, None, scope, at);
+                        Rust::pattern(c, part, Bind::Unknown, None, scope, at);
                     }
                 }
             }
@@ -495,7 +493,7 @@ impl Rust {
                         field.child_by_field_name("name"),
                         field.child_by_field_name("type"),
                     ) {
-                        let value = self.written(c, kind, inner);
+                        let value = c.written(self, kind, inner);
                         c.declare_member(name, c.text(field_name), field, value);
                     }
                 }
@@ -504,7 +502,7 @@ impl Rust {
                 let mut cursor = body.walk();
                 let types: Vec<Node> = body.children_by_field_name("type", &mut cursor).collect();
                 for (at, kind) in types.into_iter().enumerate() {
-                    let value = self.written(c, kind, inner);
+                    let value = c.written(self, kind, inner);
                     c.declare_member(name, &at.to_string(), kind, value);
                 }
             }
@@ -540,7 +538,7 @@ impl Rust {
             .unwrap_or_default()
             .into_iter()
             .filter(|b| b.kind() != "lifetime")
-            .map(|b| self.written(c, b, inner))
+            .map(|b| c.written(self, b, inner))
             .filter(|&id| id != super::LOCAL)
             .collect();
         c.declare_type(TypeDecl {
@@ -581,7 +579,7 @@ impl Rust {
         type_parameters(c, node, inner);
         let implemented = node.child_by_field_name("trait");
         if let Some(implemented) = implemented {
-            let written = self.written(c, implemented, inner);
+            let written = c.written(self, implemented, inner);
             let trait_name = c.text(implemented).rsplit("::").next().unwrap_or_default();
             c.declare_type(TypeDecl {
                 name: name.to_string(),
@@ -626,7 +624,7 @@ impl Rust {
                 let bind = parameter
                     .child_by_field_name("type")
                     .map_or(Bind::Unknown, Bind::Type);
-                self.pattern(c, pattern, bind, None, inner, pattern.start_byte());
+                Rust::pattern(c, pattern, bind, None, inner, pattern.start_byte());
             }
         }
         inner

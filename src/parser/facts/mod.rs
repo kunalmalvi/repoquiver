@@ -25,6 +25,8 @@ use crate::model::{MemberDecl, TypeDecl, TypeExpr, TypeFacts};
 pub(super) const LOCAL: u32 = 0;
 /// The expressions of one file, a generated one at worst.
 const MAX_EXPRS: usize = 50_000;
+/// The bindings of one name that are compared.
+const MAX_BINDINGS: usize = 8;
 /// How far an expression is followed through bindings and chains.
 const MAX_DEPTH: u8 = 24;
 
@@ -35,8 +37,8 @@ pub(super) trait Language<'t> {
     fn enter(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> usize;
     /// What a value is.
     fn value(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize, depth: u8) -> u32;
-    /// What a written type says.
-    fn written(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32;
+    /// What a written type says, asked through [`Collector::written`].
+    fn annotation(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> u32;
     /// Whether a name means the nearest declaration above it, rather than
     /// anything assigned to it anywhere in its scope.
     fn ordered(&self) -> bool {
@@ -91,6 +93,8 @@ pub(super) struct Scope<'a, 't> {
     names: HashMap<&'a str, Vec<Binding<'t>>>,
     /// Type parameters declared here.
     generics: Vec<&'a str>,
+    /// Names declared `global` here.
+    globals: Vec<&'a str>,
 }
 
 impl Scope<'_, '_> {
@@ -149,6 +153,10 @@ pub(super) struct Collector<'a, 't> {
     /// The members declared, by owner and name, and how many there were when
     /// they were collected.
     declared: (usize, HashSet<(String, String)>),
+    /// The types that extend or implement something.
+    pub extending: HashSet<String>,
+    /// How many written types enclose the one being read.
+    nesting: u8,
     /// The bindings being written, to stop cycles.
     writing: HashSet<(usize, usize)>,
     written: HashMap<(usize, usize), u32>,
@@ -188,12 +196,15 @@ fn collect<'a, 't, L: Language<'t>>(
             this: "".into(),
             names: HashMap::new(),
             generics: Vec::new(),
+            globals: Vec::new(),
         }],
         interned: HashMap::new(),
         accesses: Vec::new(),
         pending: Vec::new(),
         assigned: Vec::new(),
         declared: (0, HashSet::new()),
+        extending: HashSet::new(),
+        nesting: 0,
         writing: HashSet::new(),
         written: HashMap::new(),
         returned: HashMap::new(),
@@ -321,8 +332,21 @@ impl<'a, 't> Collector<'a, 't> {
             this,
             names: HashMap::new(),
             generics: Vec::new(),
+            globals: Vec::new(),
         });
         self.scopes.len() - 1
+    }
+
+    /// Records Python's `global name` in a function.
+    pub fn global(&mut self, scope: usize, name: &'a str) {
+        self.scopes[scope].globals.push(name);
+    }
+
+    pub fn is_global(&self, scope: usize, name: &str) -> bool {
+        scope != 0
+            && self.scopes[self.function_scope(scope)]
+                .globals
+                .contains(&name)
     }
 
     pub fn generic(&mut self, scope: usize, name: &'a str) {
@@ -384,6 +408,9 @@ impl<'a, 't> Collector<'a, 't> {
     }
 
     pub fn declare_type(&mut self, declared: TypeDecl) {
+        if !declared.supers.is_empty() {
+            self.extending.insert(declared.name.clone());
+        }
         self.facts.types.push(declared);
     }
 
@@ -394,8 +421,16 @@ impl<'a, 't> Collector<'a, 't> {
             line: line(node),
             value,
             assigned: false,
+            is_static: false,
         });
         self.facts.members.len() - 1
+    }
+
+    /// Marks a member as the type's own, not its values'.
+    pub fn make_static(&mut self, member: usize) {
+        if let Some(found) = self.facts.members.get_mut(member) {
+            found.is_static = true;
+        }
     }
 
     /// Declares a method whose result is written once every binding is known.
@@ -406,7 +441,7 @@ impl<'a, 't> Collector<'a, 't> {
         node: Node,
         scope: usize,
         returns: Returns<'t>,
-    ) {
+    ) -> usize {
         let value = self.local();
         let at = self.declare_member(owner, name, node, value);
         self.pending.push(Pending {
@@ -414,6 +449,7 @@ impl<'a, 't> Collector<'a, 't> {
             scope,
             returns,
         });
+        at
     }
 
     /// Records a module-level function and what it returns.
@@ -477,6 +513,18 @@ impl<'a, 't> Collector<'a, 't> {
             .push((value, scope));
     }
 
+    /// What a written type says. A generated file can nest types deeper than
+    /// the stack holds.
+    pub fn written<L: Language<'t>>(&mut self, language: &L, node: Node<'t>, scope: usize) -> u32 {
+        if self.nesting >= MAX_DEPTH {
+            return LOCAL;
+        }
+        self.nesting += 1;
+        let found = language.annotation(self, node, scope);
+        self.nesting -= 1;
+        found
+    }
+
     /// What `name` means at byte `at` in a scope.
     pub fn name<L: Language<'t>>(
         &mut self,
@@ -499,7 +547,9 @@ impl<'a, 't> Collector<'a, 't> {
                     let before = found.iter().rev().find(|b| b.at <= at).copied();
                     before.into_iter().collect()
                 } else {
-                    found.clone()
+                    // A name assigned very often is not told apart anyway, and
+                    // copying all its bindings for each use would be quadratic.
+                    found.iter().take(MAX_BINDINGS + 1).copied().collect()
                 };
                 if !chosen.is_empty() {
                     return self.agreed(language, &chosen, current, depth);
@@ -525,8 +575,11 @@ impl<'a, 't> Collector<'a, 't> {
         if let Some(binding) = typed {
             return self.write(language, binding.bind, scope, binding.at, depth);
         }
+        if bindings.len() > MAX_BINDINGS {
+            return self.local();
+        }
         let mut found = None;
-        for binding in bindings.iter().take(8) {
+        for binding in bindings {
             // `x = None` before `x = Foo()` says nothing of the type.
             if let Bind::Value(node) = binding.bind {
                 if matches!(node.kind(), "none" | "null" | "nil" | "undefined") {
@@ -564,7 +617,7 @@ impl<'a, 't> Collector<'a, 't> {
             return self.local();
         }
         let id = match bind {
-            Bind::Type(node) => language.written(self, node, scope),
+            Bind::Type(node) => self.written(language, node, scope),
             Bind::Value(node) => language.value(self, node, scope, depth + 1),
             Bind::Item(node) => {
                 let collection = language.value(self, node, scope, depth + 1);
@@ -590,7 +643,7 @@ impl<'a, 't> Collector<'a, 't> {
         scope: usize,
     ) -> u32 {
         match returns {
-            Returns::Written(node) => language.written(self, *node, scope),
+            Returns::Written(node) => self.written(language, *node, scope),
             Returns::Ready(id) => *id,
             Returns::Values(values) => {
                 let mut found = None;
@@ -643,7 +696,7 @@ impl<'a, 't> Collector<'a, 't> {
         for (offset, receiver, scope) in std::mem::take(&mut self.accesses) {
             let id = match receiver {
                 Receiver::Node(node) => language.value(self, node, scope, 0),
-                Receiver::Written(node) => language.written(self, node, scope),
+                Receiver::Written(node) => self.written(language, node, scope),
                 Receiver::Ready(id) => id,
             };
             if !self.is_local(id) {
@@ -656,9 +709,11 @@ impl<'a, 't> Collector<'a, 't> {
         self.finish_locals();
     }
 
+    /// What a Java call without a receiver is called on: the innermost class
+    /// that declares the method, or, where one only inherits it, that class and
+    /// else whatever the call means around it.
     fn implicit_receiver(&mut self, name: &str, scope: usize) -> Option<u32> {
         let (mut class, _) = self.owner(scope)?;
-        let mut inherited = None;
         // A generated class can declare and call very many methods.
         if self.declared.0 != self.facts.members.len() {
             let members = self.facts.members.iter();
@@ -667,19 +722,18 @@ impl<'a, 't> Collector<'a, 't> {
                 members.map(|m| (m.owner.clone(), m.name.clone())).collect(),
             );
         }
+        // Classes that inherit, from the innermost out.
+        let mut inheriting = Vec::new();
+        let mut found = None;
         loop {
             if let ScopeKind::Class(owner) = self.scopes[class].kind.clone() {
                 let key = (owner.to_string(), name.to_string());
                 if self.declared.1.contains(&key) {
-                    return Some(self.expr(TypeExpr::SelfType(owner.to_string())));
+                    found = Some(self.expr(TypeExpr::SelfType(owner.to_string())));
+                    break;
                 }
-                let extends = self
-                    .facts
-                    .types
-                    .iter()
-                    .any(|t| *t.name == *owner && !t.supers.is_empty());
-                if extends && inherited.is_none() {
-                    inherited = Some(owner);
+                if self.extending.contains(&*owner) {
+                    inheriting.push(owner.to_string());
                 }
             }
             match self.owner(self.scopes[class].parent) {
@@ -687,7 +741,21 @@ impl<'a, 't> Collector<'a, 't> {
                 _ => break,
             }
         }
-        inherited.map(|owner| self.expr(TypeExpr::SelfType(owner.to_string())))
+        if found.is_none() {
+            let imported = self
+                .facts
+                .names
+                .iter()
+                .any(|(n, _)| n == name || n == "static.*");
+            if imported {
+                return None;
+            }
+            let outermost = inheriting.pop()?;
+            found = Some(self.expr(TypeExpr::SelfType(outermost)));
+        }
+        inheriting.into_iter().rev().fold(found, |outer, owner| {
+            outer.map(|outer| self.expr(TypeExpr::Implicit(owner, outer)))
+        })
     }
 
     /// Gives each assigned field the type its assignments agree on, where the
@@ -747,6 +815,7 @@ impl<'a, 't> Collector<'a, 't> {
                 line,
                 value,
                 assigned: true,
+                is_static: false,
             });
         }
     }
@@ -815,4 +884,44 @@ pub(super) fn child_of<'t>(node: Node<'t>, kinds: &[&str]) -> Option<Node<'t>> {
         .named_children(&mut cursor)
         .find(|c| kinds.contains(&c.kind()));
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parser::parse_source;
+
+    /// Types nest without brackets, so no nesting limit of the parser's stops
+    /// them, and reading them must not overflow the stack.
+    #[test]
+    fn deeply_nested_types_are_read() {
+        let deep = [
+            (
+                "a.ts",
+                format!("let x: A{} = y; x.f();", "[]".repeat(50_000)),
+            ),
+            (
+                "a.go",
+                format!(
+                    "package p\nvar x {}T\nfunc f() {{ x.F() }}",
+                    "*".repeat(50_000)
+                ),
+            ),
+            (
+                "a.rs",
+                format!("fn f(x: {}T) {{ x.f() }}", "&".repeat(50_000)),
+            ),
+            (
+                "a.java",
+                format!(
+                    "class A {{ int{} x; void f() {{ x.f(); }} }}",
+                    "[]".repeat(50_000)
+                ),
+            ),
+            ("a.py", format!("x: {}T = y\nx.f()", "T | ".repeat(20_000))),
+        ];
+        for (path, code) in deep {
+            let parsed = parse_source(path, code.as_bytes()).unwrap();
+            let _ = parsed.facts;
+        }
+    }
 }

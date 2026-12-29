@@ -4,11 +4,12 @@
 //! whose type cannot be established stays [`Value::Unknown`], and its uses are
 //! listed as matched by name only.
 
+#[cfg(test)]
+mod tests;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
-
-use rayon::prelude::*;
 
 use super::modules::{self, CrateRoot, Target};
 use super::receiver::Receiver;
@@ -255,15 +256,13 @@ pub(crate) struct TypeIndex {
 }
 
 impl TypeIndex {
+    /// Sequential: it is built under a lock, where work handed to the thread
+    /// pool could come back for that lock.
     pub(super) fn build(files: &[Arc<FileSnapshot>]) -> TypeIndex {
-        let clauses: Vec<Box<str>> = files.par_iter().map(|f| package_clause(f)).collect();
-        let blanket: Vec<bool> = files.par_iter().map(|f| has_blanket_impl(f)).collect();
-        let mut index = TypeIndex {
-            clauses,
-            ..TypeIndex::default()
-        };
+        let mut index = TypeIndex::default();
         for (at, file) in files.iter().enumerate() {
-            index.add(at, file, blanket[at]);
+            index.clauses.push(package_clause(file));
+            index.add(at, file, has_blanket_impl(file));
         }
         index
     }
@@ -466,6 +465,8 @@ pub(super) struct Members {
     declared: HashMap<String, (usize, u32)>,
     /// Fields only assigned, which an ancestor may declare.
     assigned: HashMap<String, (usize, u32)>,
+    /// Those of the type itself, not of its values.
+    statics: HashSet<String>,
 }
 
 /// A type and all its ancestors.
@@ -601,9 +602,14 @@ impl<'a> Evaluator<'a> {
             TypeExpr::Name(name) => self.name(file, name, depth),
             TypeExpr::Import(spec, name) => self.import(file, spec, name, depth),
             TypeExpr::Member(base, name) => {
-                let base = self.eval_at(file, *base, depth);
+                let base = self.receiver(file, *base, name);
+                let base = self.eval_at(file, base, depth);
                 self.member(&base, name, depth)
             }
+            // Without the method's name, only the innermost class is known.
+            TypeExpr::Implicit(class, _) => self
+                .own(file, class)
+                .map_or(Value::Unknown, |t| Value::Instance(t, false)),
             TypeExpr::Call(function) => {
                 let function = self.eval_at(file, *function, depth);
                 self.call(&function, depth)
@@ -651,6 +657,26 @@ impl<'a> Evaluator<'a> {
             }
             TypeExpr::Fixture(name) => self.fixture(file, name, depth),
         }
+    }
+
+    /// The expression a call of `name` on expression `id` is made on: for a
+    /// Java call without a receiver, the class that has the method.
+    pub(super) fn receiver(&self, file: usize, mut id: u32, name: &str) -> u32 {
+        for _ in 0..MAX_DEPTH {
+            let Some(TypeExpr::Implicit(class, outer)) = self.facts(file).exprs.get(id as usize)
+            else {
+                break;
+            };
+            let Some(class) = self.own(file, class) else {
+                break;
+            };
+            let found = self.lookup(&class, name);
+            if !found.declarers.is_empty() || found.external || found.unknown {
+                break;
+            }
+            id = *outer;
+        }
+        id
     }
 
     /// The type a class scope of `file` names: one it declares, or for an
@@ -1153,7 +1179,9 @@ impl<'a> Evaluator<'a> {
             }
             Value::Yields(value) => (**value).clone(),
             // A builtin type converts to itself.
-            Value::External(name, false) => Value::External(name.clone(), true),
+            Value::External(name, false) if makes_itself(name) => {
+                Value::External(name.clone(), true)
+            }
             _ => Value::Unknown,
         }
     }
@@ -1353,6 +1381,9 @@ impl<'a> Evaluator<'a> {
             }
             let members = &self.facts(file).members;
             for member in members.iter().filter(|m| *m.owner == *class.name) {
+                if member.is_static {
+                    found.statics.insert(member.name.clone());
+                }
                 let into = if member.assigned {
                     &mut found.assigned
                 } else {
@@ -1458,7 +1489,12 @@ impl<'a> Evaluator<'a> {
         let lineage = self.lineage(class);
         let mut names = HashSet::new();
         for at in &lineage.types {
-            names.extend(self.own_members(at).declared.keys().cloned());
+            let members = self.own_members(at);
+            let of_values = members
+                .declared
+                .keys()
+                .filter(|n| !members.statics.contains(*n));
+            names.extend(of_values.cloned());
         }
         let found = Arc::new(Shape {
             names,
@@ -1659,6 +1695,43 @@ impl<'a> Evaluator<'a> {
         }
         Origin::Unknown
     }
+}
+
+/// Whether calling a builtin of this name gives a value of a library type,
+/// never one passed to it as `getattr`, `type`, or `max` can.
+fn makes_itself(name: &str) -> bool {
+    matches!(
+        name,
+        "Array"
+            | "ArrayBuffer"
+            | "Boolean"
+            | "Date"
+            | "Error"
+            | "Number"
+            | "RegExp"
+            | "String"
+            | "bool"
+            | "byte"
+            | "bytearray"
+            | "bytes"
+            | "complex"
+            | "dict"
+            | "float"
+            | "float64"
+            | "frozenset"
+            | "int"
+            | "int64"
+            | "len"
+            | "list"
+            | "object"
+            | "open"
+            | "rune"
+            | "set"
+            | "str"
+            | "string"
+            | "tuple"
+            | "uint"
+    )
 }
 
 /// Wrappers whose value's methods are called through them.
