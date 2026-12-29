@@ -23,6 +23,7 @@ use super::{
 };
 use rayon::prelude::*;
 
+use crate::cancel::Cancel;
 use crate::git::LineRange;
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::{blank_spans, is_test_path};
@@ -311,6 +312,15 @@ impl Indexer {
     /// definitions, so pass `file_path` and a qualified name. A server still
     /// busy with another thread's query at the deadline is noted, not waited for.
     pub fn find_references_batch(&self, requests: &[ReferenceOptions]) -> Vec<ReferenceResult> {
+        self.references(requests, &Cancel::current())
+    }
+
+    /// [`Indexer::find_references_batch`] for the call that `cancel` is of.
+    pub(crate) fn references(
+        &self,
+        requests: &[ReferenceOptions],
+        cancel: &Cancel,
+    ) -> Vec<ReferenceResult> {
         let snapshot = self.snapshot();
         let files = &snapshot.files;
         let provider = self
@@ -320,10 +330,10 @@ impl Indexer {
             .clone();
         let mut searches: Vec<NameSearch> = requests
             .iter()
-            .map(|options| self.name_search(files, options, provider.is_some()))
+            .map(|options| self.name_search(files, options, provider.is_some(), cancel))
             .collect();
         if let Some(provider) = provider {
-            self.refine(provider, files, &mut searches);
+            self.refine(provider, files, &mut searches, cancel);
         }
         searches.into_iter().map(summarize).collect()
     }
@@ -337,6 +347,7 @@ impl Indexer {
         files: &[Arc<FileSnapshot>],
         options: &ReferenceOptions,
         servers: bool,
+        cancel: &Cancel,
     ) -> NameSearch {
         let symbol = options.symbol.trim();
         let mut search = NameSearch {
@@ -402,7 +413,7 @@ impl Indexer {
         let positions: Vec<usize> = (0..files.len()).collect();
         let mut order: Vec<(u8, usize)> = parallel_map(&positions, |&at| {
             let file = &files[at];
-            if !searched(&file.path) {
+            if cancel.requested() || !searched(&file.path) {
                 return None;
             }
             let is_test = is_test_path(&file.path);
@@ -471,6 +482,9 @@ impl Indexer {
         };
         let mut buckets = BTreeMap::new();
         for batch in order.chunks(REFERENCE_BATCH) {
+            if cancel.requested() {
+                break;
+            }
             let found = parallel_map(batch, |&(priority, at)| scan(priority, at, room));
             for (&(_, at), mut hits) in batch.iter().zip(found) {
                 room.take(&mut hits);

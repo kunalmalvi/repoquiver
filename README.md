@@ -436,7 +436,7 @@ We would rather you hear these from us.
 
 - **Without `--lsp`**, references come from the source text. Imports and syntax rule out many same-named matches, but a method called on a value of unknown type is still listed.
 - **Finding files for a task** works best in a repository with git history. Without it, ranking relies on words and imports.
-- **Dependency links are read from the source text.** A Go method call does not by itself link to the file declaring the method, and names created by macros or code generators are not seen.
+- **Dependency links are read from the source text.** A Go import links to the files of the package that declare a name the file selects, or that have an `init`. Without types, a method or field name links to every such file, and within a package only when one file declares it. Names created by macros or code generators are not seen.
 - **Removed functions and broken imports** in `review_changes` are found by name, so check them before acting.
 - **Vue and Svelte:** script blocks are indexed; uses that appear only in a template are not.
 - **A secret written into source code** is redacted in findings and signatures. Search results and packed context show the file as it is.
@@ -455,7 +455,7 @@ Flags override environment variables, which override the YAML file given by `--c
 |---|---|---|---|---|
 | `--project` | `PROJECT_PATH` | `project_path` | `.` | Repository to index |
 | `--watch` | `WATCH` | `watch` | `true` | Watch files and re-index changes |
-| `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once |
+| `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once and rely on `--watch` ([limits](API.md#conventions)) |
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
 | `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 40 |
 | `--verbose` | `VERBOSE` | `verbose` | `false` | Debug logging to stderr |

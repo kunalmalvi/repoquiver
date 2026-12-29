@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::declaration::declaration;
 use super::navigation::label;
 use super::{describe_removed, git_unavailable, truncate};
+use crate::cancel::Cancel;
 use crate::git::{FileDiffHunks, GitAnalyzer};
 use crate::indexer::{
     language_family, parse_version, symbols_touching_lines, BrokenImport, ImpactOptions, Indexer,
@@ -173,6 +174,7 @@ fn callers(
         .collect();
     let wanted = requests.len();
     requests.truncate(MAX_CALLER_LOOKUPS);
+    let cancel = Cancel::current();
     let found = if type_aware {
         requests
             .chunks(LOOKUPS_AT_ONCE)
@@ -183,7 +185,7 @@ fn callers(
         // side; only the listed matches of each are kept.
         requests
             .par_iter()
-            .map(|r| index.find_references(r))
+            .flat_map_iter(|r| index.references(std::slice::from_ref(r), &cancel))
             .collect()
     };
     (found, wanted)
@@ -451,13 +453,22 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         })
         .collect();
     // Each looks through the whole index, so they run side by side.
+    let cancel = Cancel::current();
     let removed_by_change: Vec<Vec<RemovedSymbol>> = changed
         .par_iter()
         .zip(&lost_by_change)
-        .map(|(change, lost)| change.removed(index, lost))
+        .map(|(change, lost)| {
+            if cancel.requested() {
+                return Vec::new();
+            }
+            change.removed(index, lost)
+        })
         .collect();
     for ((change, lost), mut removed) in changed.iter().zip(&lost_by_change).zip(removed_by_change)
     {
+        if cancel.requested() {
+            break;
+        }
         let hunk = change.hunk;
         let _ = writeln!(
             out,

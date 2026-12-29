@@ -1,7 +1,9 @@
 //! Full scans and incremental updates of the index.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -14,7 +16,9 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
 use super::discover::{detect_language, discover_files, excluded, linked_parent, Discovered};
+use super::search::history::git_dir;
 use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILE_SIZE};
+use crate::config::DEFAULT_REFRESH_INTERVAL;
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, Symbol};
 use crate::smartsearch::redact_secrets;
@@ -24,6 +28,13 @@ use crate::{log_debug, log_info, log_warn, parser};
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
 const PARSER_VERSION: u32 = 6;
+
+/// Tells one listing of a project from another.
+fn listing_hash(found: &Discovered) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (&found.files, &found.settings, found.over_cap).hash(&mut hasher);
+    hasher.finish()
+}
 
 /// What happened to one file.
 enum Outcome {
@@ -69,15 +80,82 @@ impl Indexer {
     }
 
     fn is_fresh(&self, max_age: Option<Duration>) -> bool {
-        let state = lock(&self.scan_state);
-        if !state.scanned || state.invalidations < self.invalidations.load(Ordering::SeqCst) {
+        // With rescans off a watcher is relied on. Where it does not see all of
+        // the project they stay on.
+        let max_age = match max_age {
+            None if self.partly_watched.load(Ordering::SeqCst) => Some(DEFAULT_REFRESH_INTERVAL),
+            other => other,
+        };
+        {
+            let state = lock(&self.scan_state);
+            if !state.scanned || state.invalidations < self.invalidations.load(Ordering::SeqCst) {
+                return false;
+            }
+            match (max_age, state.last) {
+                (None, _) => {}
+                (Some(age), Some((started, _))) => {
+                    return !age.is_zero() && started.elapsed() < age
+                }
+                (Some(_), None) => return false,
+            }
+        }
+        // A watcher reports neither a change to a settings file that imports
+        // resolve through in a hidden or dependency directory, nor one to what
+        // git lists. Without a watcher nothing is looked for.
+        lock(&self.catch_up).is_none() || !(self.links_outdated(None) || self.git_listing_changed())
+    }
+
+    /// Git's own files that decide what it lists, stamped.
+    fn git_inputs(&self) -> util::Reads {
+        let Some(dir) = git_dir(&self.root) else {
+            return Vec::new();
+        };
+        // A linked worktree shares the excludes of the main one.
+        let common = fs::read_to_string(dir.join("commondir"))
+            .map_or_else(|_| dir.clone(), |common| dir.join(common.trim()));
+        let mut inputs = vec![dir.join("index"), common.join("info").join("exclude")];
+        // Above a project that is a directory of its repository.
+        if !self.root.join(".git").exists() {
+            for above in self.root.ancestors().skip(1) {
+                inputs.push(above.join(".gitignore"));
+                if above.join(".git").exists() {
+                    break;
+                }
+            }
+        }
+        inputs
+            .into_iter()
+            .map(|path| {
+                let stamp = Stamp::of(&path);
+                (path, stamp)
+            })
+            .collect()
+    }
+
+    /// Whether git lists other files than at the last full scan, as after
+    /// `git add -f` or `git rm --cached`, which change no file of the project.
+    fn git_listing_changed(&self) -> bool {
+        let recorded = lock(&self.scan_state).git.clone();
+        let now = self.git_inputs();
+        let same = recorded.len() == now.len()
+            && recorded
+                .iter()
+                .zip(&now)
+                .all(|((path, stamp), (at, _))| path == at && !Stamp::differs(*stamp, path));
+        if same {
             return false;
         }
-        match (max_age, state.last) {
-            (None, _) => true,
-            (Some(age), Some((started, _))) => !age.is_zero() && started.elapsed() < age,
-            (Some(_), None) => false,
+        // Git rewrites its index for much else: only other files matter.
+        let pinned = lock(&self.pinned).clone();
+        let Ok(found) = discover_files(&self.root, &self.root, &pinned, self.max_files) else {
+            return true;
+        };
+        let mut state = lock(&self.scan_state);
+        if listing_hash(&found) != state.listing {
+            return true;
         }
+        state.git = now;
+        false
     }
 
     fn scan_locked(&self, target: &str) -> Result<IndexResult> {
@@ -95,12 +173,16 @@ impl Indexer {
             }
             pinned.clone()
         };
+        // Stamped before listing, so that a change during it is seen later.
+        let git = prefix.is_empty().then(|| self.git_inputs());
+        let found = discover_files(&self.root, &dir, &pinned, self.max_files)
+            .map_err(|e| anyhow!("failed to list project files: {e}"))?;
+        let listing = listing_hash(&found);
         let Discovered {
             files,
             over_cap,
             settings,
-        } = discover_files(&self.root, &dir, &pinned, self.max_files)
-            .map_err(|e| anyhow!("failed to list project files: {e}"))?;
+        } = found;
 
         let mut graph = self.store.current().graph.clone();
         let dirs = Mutex::new(HashMap::new());
@@ -188,8 +270,10 @@ impl Indexer {
         } else if rechecked {
             self.store.replace_unsaved(graph);
         }
-        if prefix.is_empty() {
+        if let Some(git) = git {
             let mut state = lock(&self.scan_state);
+            state.git = git;
+            state.listing = listing;
             state.scanned = true;
             state.invalidations = invalidations;
             state.last = Some((started, started_at));

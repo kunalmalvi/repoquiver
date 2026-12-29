@@ -82,7 +82,7 @@ fn complexity_report(file: &FileSnapshot) -> String {
     }
     functions.sort_by_key(|f| (Reverse(f.complexity), f.start_line));
     let mut out = String::from(
-        "Cyclomatic complexity per function (estimate from branch keywords and boolean operators; ternaries not counted):\n",
+        "Cyclomatic complexity per function (estimate from branch keywords, boolean operators and ternaries):\n",
     );
     for function in functions.iter().take(SHOWN) {
         let name = file

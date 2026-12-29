@@ -195,10 +195,13 @@ pub(crate) fn get_project_activity(runtime: &Runtime, args: &Args) -> ToolResult
     if !project.last_work.is_empty() {
         let _ = writeln!(out, "Last work: {}", project.last_work);
     }
+    // Every session stored here is this project's, whatever label it was
+    // created with. A directory inside it has only the ones that name it.
+    let root = std::path::Path::new(&project.path) == runtime.config.project_path;
     let sessions = runtime.sessions.list_sessions();
     let mut matching = sessions
         .iter()
-        .filter(|s| s.project_id == project.path || s.project_id == project.name)
+        .filter(|s| root || s.project_id == project.path || s.project_id == project.name)
         .take(10)
         .peekable();
     if matching.peek().is_some() {

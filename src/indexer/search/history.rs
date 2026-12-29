@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use super::{identifier_parts, is_letter_or_digit, is_stop_word, stem};
@@ -152,7 +152,22 @@ fn each_word(text: &str, mut add: impl FnMut(String)) {
 /// A number that changes whenever HEAD moves, from the size and time of its
 /// log, without running git. 0 when there is no log to look at.
 pub(in crate::indexer) fn head_stamp(root: &Path) -> u64 {
-    let git_dir = root.ancestors().find_map(|dir| {
+    let Some(meta) = git_dir(root).and_then(|dir| fs::metadata(dir.join("logs").join("HEAD")).ok())
+    else {
+        return 0;
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos() as u64);
+    // The log only grows, except when it is expired.
+    modified.rotate_left(20) ^ meta.len()
+}
+
+/// The git directory of the work tree `root` is in.
+pub(in crate::indexer) fn git_dir(root: &Path) -> Option<PathBuf> {
+    root.ancestors().find_map(|dir| {
         let dot_git = dir.join(".git");
         let meta = fs::metadata(&dot_git).ok()?;
         if meta.is_dir() {
@@ -164,16 +179,5 @@ pub(in crate::indexer) fn head_stamp(root: &Path) -> u64 {
         }
         let content = fs::read_to_string(&dot_git).ok()?;
         Some(dir.join(content.strip_prefix("gitdir:")?.trim()))
-    });
-    let Some(meta) = git_dir.and_then(|dir| fs::metadata(dir.join("logs").join("HEAD")).ok())
-    else {
-        return 0;
-    };
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos() as u64);
-    // The log only grows, except when it is expired.
-    modified.rotate_left(20) ^ meta.len()
+    })
 }

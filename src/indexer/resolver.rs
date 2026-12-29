@@ -169,8 +169,8 @@ pub(super) fn resolve_all(
     let mut weak = Links::new();
     let mut star_sources = BTreeMap::new();
     for file in files {
-        // Ruby and Kotlin imports are handled with their declarations below.
-        if matches!(file.language.as_str(), "rb" | "kt") {
+        // Ruby, Kotlin and Go imports are handled with their declarations below.
+        if matches!(file.language.as_str(), "rb" | "kt" | "go") {
             continue;
         }
         let from = file.path.as_str();
@@ -236,7 +236,7 @@ pub(super) fn resolve_all(
             Facts::Jvm(facts) => jvm.push((*file, facts)),
             Facts::Swift(facts) => swift.push((path, facts)),
             Facts::Ruby(facts) => ruby.push((*file, facts)),
-            Facts::Go(facts) => go.push((path, facts)),
+            Facts::Go(facts) => go.push((*file, facts)),
             Facts::C(facts) => c.push((*file, facts)),
         }
     }
@@ -245,6 +245,11 @@ pub(super) fn resolve_all(
     jvm::link_all(&jvm, &mut paths, &mut links, &mut weak);
     swift::link_all(&swift, &mut links);
     ruby::link_all(&ruby, &paths.files, &mut links);
+    golang::link_imports(&go, &mut paths, &mut links);
+    let go: Vec<_> = go
+        .iter()
+        .map(|&(file, facts)| (&*file.path, facts))
+        .collect();
     golang::link_all(&go, &mut weak);
     cimpl::link_all(&c, &links, &mut weak);
 
