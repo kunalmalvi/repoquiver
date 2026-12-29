@@ -40,6 +40,7 @@ use crate::storage::{self, Storage};
 use crate::util;
 use crate::{log_info, log_warn};
 
+pub(crate) use changes::family as language_family;
 pub use changes::{parse_version, BrokenImport, RemovedSymbol};
 pub use discover::is_secret_file;
 pub(crate) use discover::never_read;

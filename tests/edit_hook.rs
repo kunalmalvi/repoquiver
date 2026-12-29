@@ -114,3 +114,60 @@ fn the_agent_is_told_what_an_edit_breaks_and_otherwise_nothing() {
         assert_eq!(hook(root, home.path(), &input), "", "{input}");
     }
 }
+
+/// What changes nothing for the users of a declaration is not reported, and a
+/// file of another language that names it is not one of its users.
+#[test]
+fn edits_that_break_nothing_add_nothing() {
+    let (project, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = project.path().canonicalize().unwrap();
+    let root = Path::new(root.to_str().unwrap().trim_start_matches(r"\\?\"));
+    let put = |rel: &str, text: &str| fs::write(root.join(rel), text).unwrap();
+    put(
+        "limits.ts",
+        "export const limit: number = 1;\nexport let sizes = [1];\nexport function join(a: string, b: string): string {\n  return a + b;\n}\n",
+    );
+    put(
+        "use.ts",
+        "import { limit, sizes, join } from './limits';\njoin(String(limit), String(sizes));\n",
+    );
+    put(
+        "shop.py",
+        "def price(a): return a + 1\nRATE = 1\n\n\ndef total(a):\n    return a\n",
+    );
+    put(
+        "till.py",
+        "from shop import price, total, RATE\ntotal(price(RATE))\n",
+    );
+    put("other.rb", "puts price(1), total(2), join(limit, 3)\n");
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "add shop"]);
+    let note = |rel: &str| hook(root, home.path(), &edited(&root.join(rel)));
+
+    // Values, and a layout with a trailing comma.
+    put(
+        "limits.ts",
+        "export const limit: number = 2;\nexport let sizes = [2, 3];\nexport function join(\n  a: string,\n  b: string,\n): string {\n  return b + a;\n}\n",
+    );
+    assert_eq!(note("limits.ts"), "");
+    // A body on the line of its function, and a value.
+    put(
+        "shop.py",
+        "def price(a): return a + 2\nRATE = 2\n\n\ndef total(a):\n    return a\n",
+    );
+    assert_eq!(note("shop.py"), "");
+
+    // A parameter is another matter, and only the Python file uses it.
+    put(
+        "shop.py",
+        "def price(a, b): return a + b\nRATE = 2\n\n\ndef total(a):\n    return a\n",
+    );
+    let told = note("shop.py");
+    assert!(
+        told.contains("signature changed: def price(a, b)"),
+        "{told}"
+    );
+    assert!(told.contains("till.py:"), "{told}");
+    assert!(!told.contains("other.rb"), "{told}");
+}
