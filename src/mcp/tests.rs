@@ -1096,3 +1096,25 @@ fn replies_say_when_the_index_does_not_hold_every_file() {
     let found = project.ok("get_file_context", json!({"file_path": "store/store.go"}));
     assert!(found.contains(note), "{found}");
 }
+
+/// Claude Code runs a prompt as a slash command, mostly with no arguments.
+#[test]
+fn a_prompt_passes_on_only_the_arguments_it_was_given() {
+    let post_edit = |files: &'static str, summary: &'static str| {
+        let argument = move |name: &str| match name {
+            "files" => files,
+            _ => summary,
+        };
+        super::prompts::render("post-edit-sync", argument)
+            .unwrap()
+            .1
+    };
+    contains_all(
+        &post_edit("", ""),
+        &["`sync_after_edit(summary=\"<one line on what you changed>\", record_memory=true, run_checks=true)`"],
+    );
+    contains_all(
+        &post_edit("a.go", "done"),
+        &["`sync_after_edit(files=\"a.go\", summary=\"done\", record_memory=true, run_checks=true)`"],
+    );
+}
