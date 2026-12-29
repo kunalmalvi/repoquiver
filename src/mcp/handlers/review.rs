@@ -304,9 +304,15 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
     for line in lines {
         let _ = writeln!(note, "- {line}");
     }
+    // A package marker among the tests holds none.
+    tests.retain(|test| !test.ends_with("__init__.py"));
     if !tests.is_empty() {
         let shown: Vec<&str> = tests.iter().take(EDIT_ITEMS).map(String::as_str).collect();
-        let _ = writeln!(note, "Tests to run: {}", shown.join(", "));
+        let more = match tests.len() - shown.len() {
+            0 => String::new(),
+            more => format!(" +{more} more"),
+        };
+        let _ = writeln!(note, "Tests to run: {}{more}", shown.join(", "));
     }
     note
 }
