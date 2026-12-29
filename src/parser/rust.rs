@@ -8,8 +8,8 @@ use tree_sitter::{Node, Point, Range};
 
 use super::rust_lines;
 use super::tree::{
-    bounded_name, child_of_kind, field, named, parse, preorder, start_line, symbol, traverse,
-    Builder, Source, MAX_NAME_BYTES,
+    bounded_name, child_of_kind, field, named, parse, preorder, start_line, symbol, Builder,
+    Source, MAX_NAME_BYTES,
 };
 use super::Lang;
 
@@ -38,29 +38,26 @@ struct Scope<'t> {
 
 pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder) {
     walk(source, root, Scope::default(), out);
-    qualified_paths(source, root, out);
 }
 
 /// Paths written in full, as in `crate::flags::parse()` or `globset::Glob`,
 /// which use a module without a `use` statement.
-fn qualified_paths(source: &Source, root: Node, out: &mut Builder) {
-    traverse(root, |node| match node.kind() {
-        "use_declaration" => false,
-        "scoped_identifier" | "scoped_type_identifier" => {
-            let path = source.of(node);
-            if path.len() <= MAX_NAME_BYTES && names_a_module(path) {
-                let mut nesting = 0;
-                let mut at = node.parent();
-                while let Some(parent) = at {
-                    nesting += usize::from(parent.kind() == "mod_item");
-                    at = parent.parent();
-                }
-                out.add_sub_import(&outside_inline_mods(path, nesting));
-            }
-            false
+pub(super) fn qualified_paths(source: &Source, paths: &[Node], out: &mut Builder) {
+    for &node in paths {
+        let path = source.of(node);
+        if path.len() > MAX_NAME_BYTES || !names_a_module(path) {
+            continue;
         }
-        _ => true,
-    });
+        // Finding a parent walks down from the root, so only for the paths that
+        // need to know how deep in `mod` blocks they are.
+        let mut nesting = 0;
+        let mut at = path.starts_with("super::").then_some(node);
+        while let Some(current) = at {
+            nesting += usize::from(current.kind() == "mod_item");
+            at = current.parent();
+        }
+        out.add_sub_import(&outside_inline_mods(path, nesting));
+    }
 }
 
 /// Whether a path starts where a module of the project may: not in the standard

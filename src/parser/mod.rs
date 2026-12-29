@@ -249,7 +249,9 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     } else {
         extract(&source, root, &mut out);
     }
-    let mut spans = tree::non_code_spans(&source, root);
+    let mut paths = Vec::new();
+    let mut spans = tree::non_code_spans(&source, root, &mut paths);
+    rust::qualified_paths(&source, &paths, &mut out);
     tree::add_spans(&mut spans, &hidden);
     if root.has_error() {
         out.result.parse_error = PARSE_ERROR.to_string();

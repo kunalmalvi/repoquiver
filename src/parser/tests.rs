@@ -2093,7 +2093,7 @@ fn python_comment_runs_read_as_before_when_blanked() {
         let tree = super::tree::parse(super::Lang::Python, text, &[], deadline).unwrap();
         let mut plain = super::tree::Builder::new("a.py", "python");
         super::extract(&source, tree.root_node(), &mut plain);
-        let spans = super::tree::non_code_spans(&source, tree.root_node());
+        let spans = super::tree::non_code_spans(&source, tree.root_node(), &mut Vec::new());
 
         let result = parse("a.py", text);
         assert_eq!(result.symbols, plain.result.symbols, "{text}");

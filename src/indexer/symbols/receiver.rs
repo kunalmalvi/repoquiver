@@ -5,8 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::imports::Imports;
-use super::visibility::chain_root;
+use super::visibility::{chain_root, FileContext};
 use super::{find_identifier, line_span};
 use crate::model::{FileSnapshot, Symbol};
 
@@ -70,12 +69,6 @@ const JAVA_FINAL: [&str; 10] = [
     "String",
     "StringBuilder",
 ];
-
-/// What surrounds an occurrence: its file's imports and the project's types.
-pub(super) struct Context<'c> {
-    pub imports: &'c Imports,
-    pub types: &'c Hierarchy<'c>,
-}
 
 /// What each Java type of the project extends and implements.
 #[derive(Default)]
@@ -147,8 +140,6 @@ impl<'a> Hierarchy<'a> {
                     || self.lineage(&s.name).0.contains(parent)
                     || self.lineage(parent).0.contains(s.name.as_str())
             })
-            // An anonymous subclass has no symbol.
-            || file.content.contains(&format!("new {parent}"))
     }
 }
 
@@ -243,7 +234,7 @@ impl<'a> Member<'a> {
     pub(super) fn classify(
         &self,
         file: &FileSnapshot,
-        context: &Context,
+        context: &FileContext,
         lines: &[&str],
         index: usize,
         column: usize,
@@ -298,9 +289,10 @@ impl<'a> Member<'a> {
 
     /// The verdict on a receiver of type `found`; `exact` when it cannot be a
     /// subtype or implementation of it.
-    fn judge(&self, language: &str, context: &Context, found: &str, exact: bool) -> Receiver {
+    fn judge(&self, language: &str, context: &FileContext, found: &str, exact: bool) -> Receiver {
         // Java's types say which they can stand for.
-        let unrelated = || language == "java" && !context.types.may_be(self.parent, found);
+        let unrelated =
+            || language == "java" && !context.visibility.types.may_be(self.parent, found);
         if found == self.parent {
             Receiver::Target
         } else if exact && self.owners.get(found) == Some(&true) || unrelated() {
@@ -311,7 +303,7 @@ impl<'a> Member<'a> {
     }
 
     /// `(&T{}).name`, `new T().name`, `T().name`, or `T::new().name`.
-    fn after_parentheses(&self, language: &str, context: &Context, receiver: &str) -> Receiver {
+    fn after_parentheses(&self, language: &str, context: &FileContext, receiver: &str) -> Receiver {
         let Some(open) = opening(receiver, b'(', b')') else {
             return Receiver::Unknown;
         };
@@ -338,7 +330,7 @@ impl<'a> Member<'a> {
     fn after_name(
         &self,
         file: &FileSnapshot,
-        context: &Context,
+        context: &FileContext,
         lines: &[&str],
         index: usize,
         column: usize,
@@ -382,12 +374,18 @@ impl<'a> Member<'a> {
 
     /// Whether the receiver is something outside the project: another package,
     /// an external module, or a platform class.
-    fn is_elsewhere(&self, language: &str, context: &Context, receiver: &str, word: &str) -> bool {
+    fn is_elsewhere(
+        &self,
+        language: &str,
+        context: &FileContext,
+        receiver: &str,
+        word: &str,
+    ) -> bool {
         let root = chain_root(receiver);
         if root.is_empty() || root == self.parent || self.knows(root) {
             return false;
         }
-        let imports = context.imports;
+        let imports = context.imports();
         match language {
             // A package's functions are not methods.
             "go" => {
@@ -401,7 +399,7 @@ impl<'a> Member<'a> {
             "java" => {
                 root == word
                     && word.starts_with(char::is_uppercase)
-                    && !context.types.declares(word)
+                    && !context.visibility.types.declares(word)
                     && (imports.external(word) || JAVA_LANG.contains(&word))
             }
             _ => false,
@@ -416,7 +414,7 @@ impl<'a> Member<'a> {
     fn binding<'l>(
         &self,
         file: &FileSnapshot,
-        context: &Context,
+        context: &FileContext,
         lines: &[&'l str],
         index: usize,
         column: usize,
@@ -471,7 +469,15 @@ impl<'a> Member<'a> {
                 return found;
             }
         }
-        for at in field_lines(file, index + 1) {
+        let class = file
+            .symbols
+            .iter()
+            .filter(|s| is_type(s))
+            .map(line_span)
+            .filter(|(start, end)| (*start..=*end).contains(&(index + 1)))
+            .min_by_key(|(start, end)| end - start);
+        let fields = class.map(|(start, end)| context.field_lines(start, end));
+        for &at in fields.iter().flat_map(|found| found.iter()) {
             if !lines.get(at).is_none_or(|line| read(&mut found, line)) {
                 return None;
             }
@@ -483,7 +489,7 @@ impl<'a> Member<'a> {
     fn bound_by<'l>(
         &self,
         language: &str,
-        context: &Context,
+        context: &FileContext,
         before: &'l str,
         after: &'l str,
     ) -> Binding<'l> {
@@ -583,13 +589,13 @@ impl<'a> Member<'a> {
     fn typed<'l>(
         &self,
         language: &str,
-        context: &Context,
+        context: &FileContext,
         name: &'l str,
         exact: bool,
     ) -> Binding<'l> {
         let java = language == "java"
-            && (context.types.declares(name)
-                || context.imports.external(name)
+            && (context.visibility.types.declares(name)
+                || context.imports().external(name)
                 || JAVA_LANG.contains(&name));
         if self.knows(name) || java {
             Binding::Typed(name, exact)
@@ -711,39 +717,6 @@ fn leading_path(text: &str) -> &str {
 
 fn last_segment(path: &str) -> &str {
     path.rsplit(['.', ':']).next().unwrap_or(path)
-}
-
-/// The lines, from 0, of the class around a line that no method covers.
-fn field_lines(file: &FileSnapshot, line: usize) -> Vec<usize> {
-    let Some((start, end)) = file
-        .symbols
-        .iter()
-        .filter(|s| is_type(s))
-        .map(line_span)
-        .filter(|(start, end)| (*start..=*end).contains(&line))
-        .min_by_key(|(start, end)| end - start)
-    else {
-        return Vec::new();
-    };
-    let mut methods: Vec<(usize, usize)> = file
-        .symbols
-        .iter()
-        .filter(|s| is_function(s))
-        .map(line_span)
-        .filter(|&(from, to)| from >= start && to <= end)
-        .collect();
-    methods.sort_unstable();
-    let mut methods = methods.into_iter().peekable();
-    let mut skip_to = 0;
-    (start..=end.min(start + 10_000))
-        .filter(|&at| {
-            while let Some((_, to)) = methods.next_if(|&(from, _)| from <= at) {
-                skip_to = skip_to.max(to);
-            }
-            at > skip_to
-        })
-        .map(|at| at - 1)
-        .collect()
 }
 
 fn is_type(symbol: &Symbol) -> bool {

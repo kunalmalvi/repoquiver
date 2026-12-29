@@ -3,12 +3,14 @@
 //! through an import, a method is never named on its own, and a local, a key, or
 //! another package's selector is something else. Anything in doubt stays.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use super::enclosing_symbol;
 use super::imports::{self, Imports};
 use super::receiver::Hierarchy;
+use super::{enclosing_symbol, line_span, CodeText};
 use crate::model::{FileSnapshot, Symbol};
 use crate::util::{base, dir};
 
@@ -19,6 +21,80 @@ pub(super) fn family(language: &str) -> &str {
         "kt" => "java",
         "cpp" => "c",
         other => other,
+    }
+}
+
+/// The most lines outside methods searched for a Java field's declaration.
+const MAX_FIELD_LINES: usize = 400;
+
+/// What the rules read from one file, each the first time it is asked for.
+pub(super) struct FileContext<'a> {
+    pub file: &'a FileSnapshot,
+    pub visibility: &'a Visibility<'a>,
+    text: &'a CodeText<'a>,
+    imports: OnceCell<Imports>,
+    /// Whether the file makes an anonymous subclass of the type searched for.
+    subclasses: OnceCell<bool>,
+    /// The field lines of the classes asked about, by their first line.
+    fields: RefCell<HashMap<usize, Rc<Vec<usize>>>>,
+}
+
+impl<'a> FileContext<'a> {
+    pub(super) fn new(
+        file: &'a FileSnapshot,
+        text: &'a CodeText<'a>,
+        visibility: &'a Visibility<'a>,
+    ) -> Self {
+        FileContext {
+            file,
+            visibility,
+            text,
+            imports: OnceCell::new(),
+            subclasses: OnceCell::new(),
+            fields: RefCell::default(),
+        }
+    }
+
+    pub(super) fn imports(&self) -> &Imports {
+        self.imports.get_or_init(|| {
+            let types = |name: &str| self.visibility.types.declares(name);
+            Imports::parse(self.file, self.text, &self.visibility.modules, &types)
+        })
+    }
+
+    /// Whether a call of `parent`'s method by name alone can be at a line.
+    fn inherits(&self, line: usize, parent: &str) -> bool {
+        self.visibility.types.inside(self.file, line, parent)
+            // An anonymous subclass has no symbol.
+            || *self
+                .subclasses
+                .get_or_init(|| self.file.content.contains(&format!("new {parent}")))
+    }
+
+    /// The lines, from 0, from `start` to `end` (from 1) that no method covers.
+    pub(super) fn field_lines(&self, start: usize, end: usize) -> Rc<Vec<usize>> {
+        let mut known = self.fields.borrow_mut();
+        let found = known.entry(start).or_insert_with(|| {
+            let mut methods: Vec<(usize, usize)> = self
+                .file
+                .symbols
+                .iter()
+                .filter(|s| matches!(s.kind.as_str(), "method" | "function"))
+                .map(line_span)
+                .filter(|&(from, to)| from >= start && to <= end)
+                .collect();
+            methods.sort_unstable();
+            let mut methods = methods.into_iter().peekable();
+            let mut covered_to = 0;
+            let outside = (start..=end).filter(|&at| {
+                while let Some((_, to)) = methods.next_if(|&(from, _)| from <= at) {
+                    covered_to = covered_to.max(to);
+                }
+                at > covered_to
+            });
+            Rc::new(outside.take(MAX_FIELD_LINES).map(|at| at - 1).collect())
+        });
+        found.clone()
     }
 }
 
@@ -100,8 +176,12 @@ impl<'a> Visibility<'a> {
         {
             return visibility;
         }
-        visibility.modules = module_names(files);
-        visibility.types = Hierarchy::collect(files);
+        if language == "py" {
+            visibility.modules = module_names(files);
+        }
+        if language == "java" {
+            visibility.types = Hierarchy::collect(files);
+        }
         let method = |s: &Symbol| matches!(s.kind.as_str(), "method" | "async_method");
         if language == "rs" && found.iter().all(|(_, s)| s.kind == "macro") {
             // Exported, or seen by the modules the file declares after it.
@@ -183,15 +263,15 @@ impl<'a> Visibility<'a> {
     }
 
     /// Whether the occurrence at byte `at` of `lines[index]` can refer to what
-    /// is searched for. `imports` are the file's.
+    /// is searched for.
     pub(super) fn allows(
         &self,
-        file: &FileSnapshot,
-        imports: &Imports,
+        context: &FileContext,
         lines: &[&str],
         index: usize,
         at: usize,
     ) -> bool {
+        let file = context.file;
         if !self.applies(file) {
             return true;
         }
@@ -227,10 +307,10 @@ impl<'a> Visibility<'a> {
                 let qualified = ["::", "->"].iter().any(|s| before.ends_with(s))
                     // `value.<T>name()`
                     || *family == "java" && type_arguments(before);
-                qualified || self.bare_method(family, parent, file, imports, index, before, after)
+                qualified || self.bare_method(family, parent, context, index, before, after)
             }
             Target::Module(module) => {
-                self.module_use(module, file, imports, lines, index, at, before, after)
+                self.module_use(module, context, lines, index, at, before, after)
             }
         }
     }
@@ -241,18 +321,17 @@ impl<'a> Visibility<'a> {
         &self,
         family: &str,
         parent: &str,
-        file: &FileSnapshot,
-        imports: &Imports,
+        context: &FileContext,
         index: usize,
         before: &str,
         after: &str,
     ) -> bool {
-        let enclosing = enclosing_symbol(file, index + 1);
         match family {
             // Only the body of the class itself sees its members by name.
             "py" => {
-                enclosing.is_some_and(|s| s.kind == "class" && s.name == parent)
-                    && !keyword_argument(before, after)
+                !keyword_argument(before, after)
+                    && enclosing_symbol(context.file, index + 1)
+                        .is_some_and(|s| s.kind == "class" && s.name == parent)
             }
             // Destructuring and import clauses name methods without a dot.
             "js" => {
@@ -264,7 +343,7 @@ impl<'a> Visibility<'a> {
                     || before.ends_with(['{', ',', '*'])
                     || matches!(trailing_word(before), "async" | "get" | "set"))
                     && method_body(after);
-                destructured || shorthand || imports.names.contains_key(self.name)
+                destructured || shorthand || context.imports().names.contains_key(self.name)
             }
             "java" => {
                 // `@Since(value = 1)` names an annotation's element.
@@ -275,8 +354,8 @@ impl<'a> Visibility<'a> {
                 // where the method is inherited or statically imported.
                 after.starts_with('(')
                     && !declares(before)
-                    && (imports.names.contains_key(self.name)
-                        || self.types.inside(file, index + 1, parent))
+                    && (context.imports().names.contains_key(self.name)
+                        || context.inherits(index + 1, parent))
             }
             _ => false,
         }
@@ -287,14 +366,14 @@ impl<'a> Visibility<'a> {
     fn module_use(
         &self,
         module: &Module,
-        file: &FileSnapshot,
-        imports: &Imports,
+        context: &FileContext,
         lines: &[&str],
         index: usize,
         at: usize,
         before: &str,
         after: &str,
     ) -> bool {
+        let file = context.file;
         let path = file.path.as_str();
         let own = module.definers.contains(path);
         // A file that imports no definer, however indirectly, means something
@@ -305,7 +384,7 @@ impl<'a> Visibility<'a> {
                 "js" | "py" => {
                     let receiver = before.strip_suffix('.');
                     let root = receiver.map_or(self.name, |r| chain_root(r.trim_end_matches('?')));
-                    imports.relative.contains(root)
+                    context.imports().relative.contains(root)
                 }
                 _ => false,
             };
@@ -345,12 +424,12 @@ impl<'a> Visibility<'a> {
                         let receiver = receiver.trim_end_matches(['?', '!']);
                         let root = chain_root(receiver);
                         matches!(root, "exports" | "module" | "window" | "globalThis" | "self")
-                            || imports.binds(root)
-                            || imports.dynamic
+                            || context.imports().binds(root)
+                            || context.imports().dynamic
                             // `require("./x").name`
                             || receiver.ends_with(')') && receiver.contains("require(")
                     }
-                    None => own || imports.binds(self.name),
+                    None => own || context.imports().binds(self.name),
                 }
             }
             "py" => {
@@ -358,8 +437,8 @@ impl<'a> Visibility<'a> {
                     return false;
                 }
                 match attribute {
-                    Some(receiver) => imports.binds(chain_root(receiver)),
-                    None => own || imports.binds(self.name) || imports.star,
+                    Some(receiver) => context.imports().binds(chain_root(receiver)),
+                    None => own || context.imports().binds(self.name) || context.imports().star,
                 }
             }
             "go" => {
@@ -367,6 +446,7 @@ impl<'a> Visibility<'a> {
                     return false;
                 }
                 let at = dir(path);
+                let imports = context.imports();
                 let package = imports.package.as_str();
                 let inside = module
                     .packages
@@ -407,6 +487,7 @@ impl<'a> Visibility<'a> {
                     return false;
                 }
                 // `let` and `use` lines included, another file has to `use` it.
+                let imports = context.imports();
                 own || imports.binds(self.name) || imports.star || {
                     let line = lines[index].trim_start();
                     line.starts_with("use ") || line.starts_with("pub use ")

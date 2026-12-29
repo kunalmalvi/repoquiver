@@ -8,16 +8,14 @@ mod tests;
 mod visibility;
 
 use std::borrow::Cow;
-use std::cell::LazyCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use self::alias::{aliases_of, Alias};
-use self::imports::Imports;
-use self::receiver::{Context, Member, Receiver};
-use self::visibility::Visibility;
+use self::receiver::{Member, Receiver};
+use self::visibility::{FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
@@ -1010,11 +1008,7 @@ fn scan_lines(
     let text = CodeText::new(file);
     let code_lines: Vec<&str> = text.code().split('\n').collect();
     let lines = text.raw().split('\n').zip(&code_lines);
-    // Read only for a file with an occurrence to judge.
-    let imports = LazyCell::new(|| {
-        let types = |name: &str| visibility.types.declares(name);
-        Imports::parse(file, &text, &visibility.modules, &types)
-    });
+    let context = FileContext::new(file, &text, visibility);
     for (index, (raw, &code)) in lines.enumerate() {
         let line = index + 1;
         let mut hit = ReferenceHit {
@@ -1056,17 +1050,11 @@ fn scan_lines(
             if Some(at) == own {
                 continue;
             }
-            if visibility.applies(file)
-                && !visibility.allows(file, &imports, &code_lines, index, at)
-            {
+            if !visibility.allows(&context, &code_lines, index, at) {
                 ruled_out = true;
                 continue;
             }
             let found = member.map_or(Receiver::Target, |member| {
-                let context = Context {
-                    imports: &imports,
-                    types: &visibility.types,
-                };
                 member.classify(file, &context, &code_lines, index, at)
             });
             // The line is listed for its most telling occurrence.

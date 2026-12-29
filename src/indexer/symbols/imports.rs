@@ -274,7 +274,10 @@ impl Imports {
     ) -> Option<&'a str> {
         let resolved = file.resolved_imports.iter().any(|d| dir(d) == at);
         let (alias, _) = self.go.iter().find(|(_, path)| {
-            let below = at != "." && (path == at || path.ends_with(&format!("/{at}")));
+            let below = at != "."
+                && path
+                    .strip_suffix(at)
+                    .is_some_and(|above| above.is_empty() || above.ends_with('/'));
             let named = package_of_path(path);
             // A module in a subdirectory, or the root's, is not spelled by its
             // directory.
