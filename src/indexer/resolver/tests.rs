@@ -655,6 +655,60 @@ fn requiring_a_directory_above_reaches_the_root_index() {
 }
 
 #[test]
+fn go_imports_link_the_files_whose_declarations_are_used() {
+    let files: &[(&str, &str)] = &[
+        ("go.mod", "module ex.com/m\n"),
+        ("shop/cart.go", "package shop\n\ntype Cart struct {\n\tItems []Item\n}\n\nfunc New() *Cart { return nil }\n"),
+        ("shop/item.go", "package shop\n\ntype Item struct{ Price int }\n"),
+        // Methods of types declared elsewhere.
+        ("shop/total.go", "package shop\n\nfunc (c *Cart) Total() int { return 0 }\n"),
+        // Code that runs on import.
+        ("shop/register.go", "package shop\n\nfunc init() {}\n"),
+        ("shop/unused.go", "package shop\n\nfunc Unused() {}\n\ntype other struct{ Price int }\n"),
+        (
+            "call.go",
+            "package main\n\nimport \"ex.com/m/shop\"\n\nfunc f() int { return shop.New().Total() }\n",
+        ),
+        (
+            "alias.go",
+            "package main\n\nimport (\n\t// A comment.\n\tstore \"ex.com/m/shop\"\n\t\"strings\"\n)\n\nvar v store.Item\nvar w = strings.Unused()\n",
+        ),
+        // Where the uses cannot be told, the whole package.
+        ("blank.go", "package main\n\nimport _ \"ex.com/m/shop\"\n"),
+        ("dot.go", "package main\n\nimport . \"ex.com/m/shop\"\n\nvar x Item\n"),
+        (
+            "gone.go",
+            "package main\n\nimport \"ex.com/m/shop\"\n\nvar y = shop.Removed()\n",
+        ),
+        // Windows line endings.
+        (
+            "crlf.go",
+            "package main\r\n\r\n// shop.Unused\r\nimport \"ex.com/m/shop\"\r\n\r\nvar z shop.Cart\r\n",
+        ),
+        // Within a package, a method only one file declares is that file's.
+        (
+            "shop/print.go",
+            "package shop\n\nfunc print(c *Cart) { _ = c.Total(); _ = c.Price }\n",
+        ),
+    ];
+    let whole =
+        "shop/cart.go shop/item.go shop/print.go shop/register.go shop/total.go shop/unused.go";
+    expect_indexed(
+        files,
+        &[
+            ("call.go", "shop/cart.go shop/register.go shop/total.go"),
+            ("alias.go", "shop/item.go shop/register.go"),
+            ("blank.go", whole),
+            ("dot.go", whole),
+            // The init file is used whatever the name was.
+            ("gone.go", "shop/register.go"),
+            ("crlf.go", "shop/cart.go shop/register.go"),
+            ("shop/print.go", "shop/cart.go shop/total.go"),
+        ],
+    );
+}
+
+#[test]
 fn go_modules_in_a_monorepo() {
     expect_indexed(
         &[
