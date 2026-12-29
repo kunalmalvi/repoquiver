@@ -227,10 +227,12 @@ impl<'a> Visibility<'a> {
             .map(|f| f.path.as_str())
             .collect();
         let reaching = importers(files, &definers);
-        // Frameworks such as Nuxt import a module's exports by themselves, so
-        // where nothing imports them that way says nothing.
+        // Frameworks such as Nuxt import a module's `export`s by themselves, so
+        // where nothing imports them that way says nothing. CommonJS they leave
+        // alone.
+        let es_export = |f: &FileSnapshot| f.content.lines().any(|l| l.starts_with("export "));
         if language == "js"
-            && found.iter().any(|(_, s)| s.exported)
+            && found.iter().any(|(f, s)| s.exported && es_export(f))
             && (reaching.is_empty() || imports_by_itself(files))
         {
             return visibility;
