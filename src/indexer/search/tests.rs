@@ -566,3 +566,53 @@ fn regex_anchors_match_at_each_line() {
         assert_eq!(found.len(), 1, "{pattern}: {found:?}");
     }
 }
+
+#[test]
+fn a_name_is_the_same_however_its_words_are_joined() {
+    let (_root, index) = project(&[
+        ("src/typed_path.rs", "pub struct Route {\n    at: u8,\n}\n"),
+        (
+            "src/notes.rs",
+            "// The path of a typed value, typed by hand along the path.\npub fn path() {}\n",
+        ),
+        ("src/user.rs", "pub fn load() -> TypedPath {}\n"),
+    ]);
+    for query in ["typed-path", "TypedPath", "typedPath", "typed_path"] {
+        let results = search(&index, query);
+        assert_eq!(results[0].file_path, "src/typed_path.rs", "{query}");
+        // Another spelling in the content counts too.
+        assert_eq!(results[1].file_path, "src/user.rs", "{query}");
+    }
+}
+
+#[test]
+fn minified_and_served_scripts_rank_below_source() {
+    let packed = format!("function sendReport(a){{return a}};{}", "x=1;".repeat(900));
+    let served = "function sendReport(a) {\n  return sendReport.send(a)\n}\n";
+    let (_root, index) = project(&[
+        ("lib/bundle.js", &packed),
+        ("lib/vendor.min.js", served),
+        ("website/static/report.js", served),
+        ("lib/report.js", "function sendReport(a) {\n  return a\n}\n"),
+        // A site's own source is not one of its assets.
+        ("website/site.config.mjs", "export const locale = 'en'\n"),
+        ("docs/site.config.mjs", "export const locale = 'en'\n"),
+    ]);
+    let results = search(&index, "locale");
+    assert_eq!(results[0].score, results[1].score, "{:?}", paths(&results));
+    let results = search(&index, "sendReport");
+    assert_eq!(
+        results[0].file_path,
+        "lib/report.js",
+        "{:?}",
+        paths(&results)
+    );
+    // Asked for, the assets of a site keep their score.
+    let results = search(&index, "sendReport in the website assets");
+    assert_eq!(
+        results[0].file_path,
+        "website/static/report.js",
+        "{:?}",
+        paths(&results)
+    );
+}

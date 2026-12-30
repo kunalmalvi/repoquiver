@@ -51,6 +51,12 @@ const BM25_B: f64 = 0.75;
 /// What an occurrence in the middle of a word is worth, like "log" in
 /// "catalog", next to one that starts a word.
 const MID_WORD_WEIGHT: f64 = 0.3;
+/// A script longer than [`MINIFIED_MIN_BYTES`] whose lines average more than
+/// this is taken for minified.
+const MINIFIED_LINE_BYTES: usize = 200;
+const MINIFIED_MIN_BYTES: usize = 2000;
+/// What a site's served scripts are worth next to source.
+const ASSET_WEIGHT: f64 = 0.5;
 
 /// An extra search term, such as a concept keyword, with its importance (query
 /// words weigh 1).
@@ -162,8 +168,13 @@ struct PreparedFile {
     /// Where those are, in the order of `file.symbols`.
     symbols: Vec<PreparedSymbol>,
     squashed_name: String,
+    /// The path without extension, squashed, and where its file name starts.
+    squashed_stem: (String, usize),
     is_test: bool,
+    /// Generated or minified: not where a change is made.
     is_generated: bool,
+    /// A script that a site serves, rather than source.
+    is_asset: bool,
 }
 
 struct PreparedSymbol {
@@ -210,8 +221,10 @@ impl PreparedFile {
             names,
             symbols,
             squashed_name: squash(util::base(&file.path)),
+            squashed_stem: squashed_stem(&file.path),
             is_test: is_test_path(&file.path),
-            is_generated: is_generated(&file.content),
+            is_generated: is_generated(&file.content) || is_minified(&file.path, &file.content),
+            is_asset: is_asset(&file.path),
         }
     }
 
@@ -247,6 +260,18 @@ struct Term {
     primary: bool,
     /// Code with symbols in it, matched as written rather than as a word.
     literal: bool,
+    /// For a name of several words, however they are joined: its words.
+    compound: Option<Compound>,
+}
+
+/// A name such as "typed-path", "typed_path" or "TypedPath".
+struct Compound {
+    /// "typedpath"
+    squashed: String,
+    /// "typed", which every spelling starts with.
+    first: String,
+    /// The joined forms, lower-cased, to count in the content.
+    spellings: [String; 3],
 }
 
 /// How one term matched one file.
@@ -453,7 +478,8 @@ fn ranked<'a>(
     }
     let lower_query = query.to_lowercase();
     let wants_tests = lower_query.contains("test");
-    let wants_generated = lower_query.contains("generated");
+    let wants_generated = lower_query.contains("generated") || lower_query.contains("minified");
+    let wants_assets = lower_query.contains("asset") || lower_query.contains("website");
 
     let rank = |prepared: &'a PreparedFile,
                 found: &FileMatch|
@@ -504,6 +530,9 @@ fn ranked<'a>(
         }
         if !wants_generated && prepared.is_generated {
             score *= 0.15;
+        }
+        if !wants_assets && prepared.is_asset {
+            score *= ASSET_WEIGHT;
         }
         let mut result = SearchResult {
             file_path: file.path.clone(),
@@ -874,6 +903,7 @@ fn add_term(terms: &mut Vec<Term>, text: &str, weight: f64, primary: bool) {
             weight: weight.max(0.0),
             primary,
             literal: false,
+            compound: None,
         }),
     }
 }
@@ -1002,8 +1032,13 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
             lower = stem(&lower);
         }
         add_term(&mut terms, &lower, 1.0, true);
-        tokens.push(lower);
         let parts = identifier_parts(word);
+        if let Some(compound) = compound(word, &parts) {
+            if let Some(term) = terms.iter_mut().find(|t| t.text == lower) {
+                term.compound = Some(compound);
+            }
+        }
+        tokens.push(lower);
         if parts.len() > 1 {
             for part in &parts {
                 if terms.len() >= MAX_QUERY_TERMS {
@@ -1024,6 +1059,7 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
             weight: 1.0,
             primary: wordless,
             literal: true,
+            compound: None,
         });
     }
     for term in extra_terms {
@@ -1031,6 +1067,47 @@ fn build_terms(query: &str, extra_terms: &[WeightedTerm]) -> (Vec<Term>, Vec<Str
         add_term(&mut terms, &term.text, weight, false);
     }
     (terms, tokens)
+}
+
+/// The spellings of a word made of several, unless it is a path or a member
+/// access, whose pieces are names of their own.
+fn compound(word: &str, parts: &[String]) -> Option<Compound> {
+    if parts.len() < 2 || word.contains(['.', '/']) {
+        return None;
+    }
+    Some(Compound {
+        squashed: parts.concat(),
+        first: parts[0].clone(),
+        spellings: [parts.join("_"), parts.join("-"), parts.concat()],
+    })
+}
+
+/// A path without its extension, squashed, and where the file's name starts.
+fn squashed_stem(path: &str) -> (String, usize) {
+    let stem = path.strip_suffix(util::ext(path)).unwrap_or(path);
+    let (directories, name) = stem.rsplit_once('/').unwrap_or(("", stem));
+    let mut squashed = squash(directories);
+    let at = squashed.len();
+    squashed.push_str(&squash(name));
+    (squashed, at)
+}
+
+/// Whether a script has been packed onto a few long lines, as a build does.
+fn is_minified(path: &str, content: &str) -> bool {
+    if !matches!(util::ext(path), ".js" | ".mjs" | ".cjs") {
+        return false;
+    }
+    let long_lines = || content.len() / (content.matches('\n').count() + 1) > MINIFIED_LINE_BYTES;
+    util::base(path).contains(".min.") || (content.len() > MINIFIED_MIN_BYTES && long_lines())
+}
+
+/// Whether a script is in a directory of files that a site serves as they are.
+fn is_asset(path: &str) -> bool {
+    matches!(util::ext(path), ".js" | ".mjs" | ".cjs")
+        && path
+            .rsplit('/')
+            .skip(1)
+            .any(|directory| matches!(directory, "public" | "static" | "_static" | "assets"))
 }
 
 /// Keeps ".", "-", and "/" inside words (file.go, kebab-case, a/b) but drops
@@ -1179,6 +1256,7 @@ fn score_term(prepared: &PreparedFile, text: &str, term: &Term) -> TermHit {
     if term.literal {
         return score_literal(prepared, text, &term.text);
     }
+    let compound = term.compound.as_ref();
     let term = term.text.as_str();
     let mut hit = TermHit::default();
     let name = util::base(&prepared.lower_path);
@@ -1192,11 +1270,14 @@ fn score_term(prepared: &PreparedFile, text: &str, term: &Term) -> TermHit {
     } else {
         0.0
     };
+    if let Some(compound) = compound {
+        hit.path_score = hit.path_score.max(compound_path_score(prepared, compound));
+    }
     // An ASCII name spells out its parts and their stems, except that the stem
     // of "entries" is "entry". Only names that pass that test are split.
     let plural = term.strip_suffix('y').map(|root| format!("{root}ies"));
-    for (symbol, lower, _) in prepared.symbols() {
-        let score = if lower == term {
+    for (symbol, lower, squashed) in prepared.symbols() {
+        let score = if lower == term || compound.is_some_and(|c| squashed == c.squashed) {
             3.0
         } else {
             let contains = lower.contains(term);
@@ -1222,10 +1303,31 @@ fn score_term(prepared: &PreparedFile, text: &str, term: &Term) -> TermHit {
         }
     }
     hit.symbol_score *= symbol_density(prepared.symbols.len());
-    if term.len() >= 2 {
+    if let Some(compound) = compound.filter(|c| text.contains(&c.first)) {
+        // The word as written is one of these spellings.
+        let spellings = compound.spellings.iter();
+        let found: f64 = spellings
+            .map(|spelling| count_in_content(prepared, text, spelling))
+            .sum();
+        hit.content_count = found.min(50.0);
+    } else if term.len() >= 2 {
         hit.content_count = count_in_content(prepared, text, term);
     }
     hit
+}
+
+fn compound_path_score(prepared: &PreparedFile, compound: &Compound) -> f64 {
+    let (path, at) = &prepared.squashed_stem;
+    let name = &path[*at..];
+    if name == compound.squashed {
+        4.0
+    } else if name.contains(&compound.squashed) {
+        2.5
+    } else if path.contains(&compound.squashed) {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// As [`score_term`], for code that has no parts or stem to match.
@@ -1379,6 +1481,8 @@ fn best_lines(
         for term in terms {
             let found = if term.literal {
                 literal_positions(&lower, &term.text).next().is_some()
+            } else if let Some(compound) = &term.compound {
+                compound.spellings.iter().any(|s| lower.contains(s))
             } else {
                 lower.contains(&term.text)
             };
