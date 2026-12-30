@@ -954,3 +954,76 @@ fn methods_destructured_over_lines_are_uses() {
     )]);
     assert_eq!(used_from(&index, "Cache.load", "a.ts"), "a.ts:5?");
 }
+
+#[test]
+fn functions_declared_inside_another_are_found_where_their_name_holds() {
+    let (_root, index) = project(&[
+        (
+            "a.ts",
+            "export function outer() {\n\
+             \x20 const arrow = (x: number) => x;\n\
+             \x20 function declared() { return arrow(1); }\n\
+             \x20 const named = function () { return declared(); };\n\
+             \x20 return [named(), later()];\n\
+             \x20 function later() { return 2; }\n\
+             }\n\
+             export function other() { return arrow(2) + declared(); }\n",
+        ),
+        ("b.ts", "arrow(3);\n"),
+        (
+            "c.py",
+            "def outer():\n\
+             \x20   def rec(n):\n\
+             \x20       return rec(n - 1) if n else 0\n\
+             \x20   return rec(3)\n\
+             \n\
+             def shadow():\n\
+             \x20   rec = 1\n\
+             \x20   return rec\n\
+             \n\
+             def free():\n\
+             \x20   return rec(1)\n",
+        ),
+        (
+            "d.rs",
+            "pub fn outer() -> u32 {\n    let a = inner();\n    fn inner() -> u32 { 1 }\n    a + inner()\n}\n\
+             pub fn other() -> u32 { inner() }\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "arrow", "a.ts"), "a.ts:3");
+    assert_eq!(used_from(&index, "declared", "a.ts"), "a.ts:4");
+    assert_eq!(used_from(&index, "named", "a.ts"), "a.ts:5");
+    assert_eq!(used_from(&index, "later", "a.ts"), "a.ts:5");
+    assert_eq!(used_from(&index, "rec", "c.py"), "c.py:3 c.py:4");
+    assert_eq!(used_from(&index, "inner", "d.rs"), "d.rs:2 d.rs:4");
+}
+
+#[test]
+fn a_nested_and_a_module_function_of_one_name_keep_their_own_callers() {
+    let (_root, index) = project(&[
+        ("lib.py", "def parse(text):\n    return text\n"),
+        (
+            "use.py",
+            "from lib import parse\n\
+             \n\
+             def outer():\n\
+             \x20   def parse(t):\n\
+             \x20       return t\n\
+             \x20   return parse(1)\n\
+             \n\
+             def plain():\n\
+             \x20   return parse(2)\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "parse", "lib.py"), "use.py:1 use.py:9");
+    assert_eq!(used_from(&index, "parse", "use.py"), "use.py:6");
+}
+
+#[test]
+fn a_parameter_named_like_its_function_leaves_the_function_to_the_module() {
+    let (_root, index) = project(&[(
+        "a.js",
+        "export function wrap(wrap) { return wrap; }\nexport const two = () => wrap(2);\n",
+    )]);
+    assert_eq!(used_from(&index, "wrap", "a.js"), "a.js:2");
+}

@@ -609,7 +609,9 @@ impl Rust {
             }
             // A function inside another is not the module's.
             ScopeKind::Function | ScopeKind::Block if scope != 0 => {
-                c.bind(scope, name, node.start_byte(), Bind::Unknown);
+                // An item is in scope in the whole block, above it too.
+                let block = c.scopes[scope].start;
+                c.bind(scope, name, block, Bind::Unknown);
             }
             _ => c.declare_function(name, inner, result),
         }

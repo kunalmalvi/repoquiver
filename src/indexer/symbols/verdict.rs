@@ -3,12 +3,13 @@
 //! is something else, listed as confirmed when it provably is the right thing,
 //! and otherwise as matched by name only.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use super::receiver::Receiver;
 use super::types::{is_wrapper, wrapper_method, Evaluator, Family, Origin, Shape, TypeId, Value};
-use crate::model::TypeExpr;
+use super::{declared_column, CodeText};
+use crate::model::{Symbol, TypeExpr};
 
 /// Platform classes that nothing extends.
 const JAVA_FINAL: [&str; 10] = [
@@ -32,6 +33,11 @@ pub(super) struct Targets {
     pub types: Vec<TypeId>,
     /// The files defining one outside any type.
     pub modules: HashSet<usize>,
+    /// For each file with a definition declared inside a function, the scopes
+    /// in which its name means it.
+    locals: HashMap<usize, Vec<(u32, u32)>>,
+    /// Whether every definition is one of those.
+    only_locals: bool,
     /// The languages defining one.
     families: Vec<Family>,
     /// The ancestors of `types`.
@@ -48,18 +54,28 @@ pub(super) struct Targets {
 }
 
 impl Targets {
-    /// `definitions` are the files and parent names of the definitions.
-    pub(super) fn new(
+    /// `definitions` are the definitions and the files they are in.
+    pub(super) fn new<'a>(
         evaluator: &Evaluator,
         name: &str,
-        definitions: impl Iterator<Item = (usize, String)>,
+        definitions: impl Iterator<Item = (usize, &'a Symbol)>,
     ) -> Targets {
         let mut targets = Targets {
             name: name.to_string(),
+            only_locals: true,
             ..Targets::default()
         };
         let mut seen = HashSet::new();
-        for (file, parent) in definitions {
+        for (file, symbol) in definitions {
+            let parent = &symbol.parent;
+            let scope = parent
+                .is_empty()
+                .then(|| local_scope(evaluator, file, symbol))
+                .flatten();
+            match scope {
+                Some(scope) => targets.locals.entry(file).or_default().push(scope),
+                None => targets.only_locals = false,
+            }
             let family = Family::of(&evaluator.files[file].language);
             if let Some(family) = family.filter(|f| !targets.families.contains(f)) {
                 targets.families.push(family);
@@ -68,7 +84,7 @@ impl Targets {
                 targets.modules.insert(file);
                 continue;
             }
-            let owner = evaluator.own(file, &parent).unwrap_or_else(|| TypeId {
+            let owner = evaluator.own(file, parent).unwrap_or_else(|| TypeId {
                 file,
                 name: parent.as_str().into(),
             });
@@ -195,6 +211,18 @@ impl Targets {
         if self.modules.is_empty() {
             return Receiver::Unknown;
         }
+        if !self.locals.is_empty() {
+            // A function declared inside another is meant wherever the nearest
+            // local of its name is that declaration, and nowhere outside it.
+            let held = holding(evaluator, file, offset, &self.name);
+            let scopes = self.locals.get(&file);
+            if held.is_some_and(|held| scopes.is_some_and(|s| s.contains(&held))) {
+                return Receiver::Target;
+            }
+            if self.only_locals && self.types.is_empty() {
+                return Receiver::Other;
+            }
+        }
         if shadowed(evaluator, file, offset, &self.name) {
             return if self.types.is_empty() {
                 Receiver::Other
@@ -215,6 +243,8 @@ impl Targets {
         match value {
             Value::Instance(id, exact) => self.of_type(evaluator, id, *exact, declared),
             Value::Class(id) => self.of_type(evaluator, id, true, false),
+            // No module passes on a function declared inside another.
+            Value::Module(_) if self.only_locals => Receiver::Other,
             Value::Module(files) => {
                 let member = evaluator.module_member(files, &self.name, 0);
                 if let Value::Method(id, _) = &member {
@@ -426,12 +456,50 @@ fn use_at(evaluator: &Evaluator, file: usize, offset: usize) -> Option<u32> {
 
 /// Whether a local called `name` holds at `offset`.
 fn shadowed(evaluator: &Evaluator, file: usize, offset: usize, name: &str) -> bool {
+    scopes_of(evaluator, file, name)
+        .any(|(start, end)| (start as usize..end as usize).contains(&offset))
+}
+
+/// The scope of the nearest local called `name` around `offset`.
+fn holding(evaluator: &Evaluator, file: usize, offset: usize, name: &str) -> Option<(u32, u32)> {
+    scopes_of(evaluator, file, name)
+        .filter(|&(start, end)| (start as usize..end as usize).contains(&offset))
+        .min_by_key(|&(start, end)| end - start)
+}
+
+/// Where the locals called `name` hold in `file`.
+fn scopes_of<'e>(
+    evaluator: &'e Evaluator,
+    file: usize,
+    name: &'e str,
+) -> impl Iterator<Item = (u32, u32)> + 'e {
     let facts = evaluator.facts(file);
-    facts.locals.iter().any(|&(local, start, end)| {
+    facts.locals.iter().filter_map(move |&(local, start, end)| {
         let named = matches!(
             facts.exprs.get(local as usize),
             Some(TypeExpr::Name(n)) if n == name
         );
-        named && (start as usize..end as usize).contains(&offset)
+        named.then_some((start, end))
     })
+}
+
+/// The scope a definition declared inside a function is a local of; `None`
+/// for any other definition.
+fn local_scope(evaluator: &Evaluator, file: usize, symbol: &Symbol) -> Option<(u32, u32)> {
+    let text = CodeText::new(&evaluator.files[file]);
+    let mut lines = text.code().split_inclusive('\n');
+    let above = symbol.location.line.checked_sub(1)?;
+    let before: usize = lines.by_ref().take(above).map(str::len).sum();
+    let line = lines.next()?;
+    let at = before + declared_column(line, &symbol.name)?;
+    // A function's parameter can share its name: that scope starts on the
+    // declaration itself, with no line or block between.
+    let encloses = |start: u32| {
+        text.code()
+            .get(start as usize..at)
+            .is_some_and(|between| between.contains(['\n', '{']))
+    };
+    scopes_of(evaluator, file, &symbol.name)
+        .filter(|&(start, end)| (start as usize..end as usize).contains(&at) && encloses(start))
+        .min_by_key(|&(start, end)| end - start)
 }

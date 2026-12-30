@@ -1084,11 +1084,7 @@ fn targets(
         found.retain(|&(at, _)| files[at].path == def_file);
     }
     let evaluator = Evaluator::new(files, types, shared);
-    Targets::new(
-        &evaluator,
-        name,
-        found.into_iter().map(|(at, s)| (at, s.parent.clone())),
-    )
+    Targets::new(&evaluator, name, found.into_iter())
 }
 
 /// Sorts the occurrences of the name in a file into definitions, usages, and
