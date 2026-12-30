@@ -120,6 +120,22 @@ impl<'t> Language<'t> for Java {
                     let bind = declared(c, kind, declarator);
                     c.local_name(name, scope);
                     c.bind(scope, c.text(name), name.start_byte(), bind);
+                    if let Some(value) = constructs(c, kind, declarator) {
+                        let name_text = c.text(name);
+                        c.constructions
+                            .push((scope, name_text, name.start_byte(), value));
+                    }
+                }
+                scope
+            }
+            "assignment_expression" => {
+                if let Some(left) = node
+                    .child_by_field_name("left")
+                    .filter(|l| l.kind() == "identifier")
+                {
+                    let function = c.function_scope(scope);
+                    let name = c.text(left);
+                    c.reassigned.insert((function, name));
                 }
                 scope
             }
@@ -499,6 +515,21 @@ impl Java {
             c.bind(class, name, 0, Bind::Ready(value));
         }
     }
+}
+
+/// The `new T(…)` of a variable declared as `T`, without a class body.
+fn constructs<'t>(
+    c: &Collector<'_, 't>,
+    kind: Option<Node<'t>>,
+    declarator: Node<'t>,
+) -> Option<Node<'t>> {
+    let value = declarator.child_by_field_name("value")?;
+    let made = value.child_by_field_name("type")?;
+    let same = value.kind() == "object_creation_expression"
+        && child_of(value, &["class_body"]).is_none()
+        && declarator.child_by_field_name("dimensions").is_none()
+        && c.text(made) == c.text(kind?);
+    same.then_some(value)
 }
 
 /// The binding of a variable declared with `kind`, or `var`.

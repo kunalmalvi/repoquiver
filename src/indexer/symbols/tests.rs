@@ -1273,3 +1273,31 @@ fn pythons_standard_library_is_not_the_packages_modules() {
     );
     assert_eq!(used_from(&index, "Cache.close", "app/json/provider.py"), "");
 }
+
+#[test]
+fn a_java_local_never_assigned_again_is_exactly_what_was_constructed() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "class A {\n\
+         \x20 static class Writer {\n    void value(int v) {}\n  }\n\
+         \x20 static class Tree extends Writer {\n    void value(int v) {}\n  }\n\
+         \x20 void use(Writer given) {\n\
+         \x20   Writer made = new Writer();\n\
+         \x20   made.value(1);\n\
+         \x20   given.value(2);\n\
+         \x20   Writer later = new Writer();\n\
+         \x20   later = given;\n\
+         \x20   later.value(3);\n\
+         \x20 }\n\
+         }\n",
+    )]);
+    // Line 10 writes to a `Writer`, never a `Tree`.
+    assert_eq!(
+        used_from(&index, "Tree.value", "A.java"),
+        "A.java:11? A.java:14?"
+    );
+    assert_eq!(
+        used_from(&index, "Writer.value", "A.java"),
+        "A.java:10 A.java:11 A.java:14"
+    );
+}

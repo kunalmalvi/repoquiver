@@ -164,6 +164,11 @@ pub(super) struct Collector<'a, 't> {
     pub returned: HashMap<usize, Vec<(Node<'t>, usize)>>,
     /// Java's methods by class scope, for calls without a receiver.
     pub implicit: Vec<(usize, &'a str, usize)>,
+    /// Java's locals declared with the class they are constructed as: their
+    /// scope, name, where they are declared, and the construction.
+    pub constructions: Vec<(usize, &'a str, usize, Node<'t>)>,
+    /// The names assigned to again, by function scope.
+    pub reassigned: HashSet<(usize, &'a str)>,
 }
 
 /// Extracts the facts of a file in a language with type inference.
@@ -209,6 +214,8 @@ fn collect<'a, 't, L: Language<'t>>(
         written: HashMap::new(),
         returned: HashMap::new(),
         implicit: Vec::new(),
+        constructions: Vec::new(),
+        reassigned: HashSet::new(),
     };
     // The scope of each ancestor's children.
     let mut stack = vec![0];
@@ -662,7 +669,25 @@ impl<'a, 't> Collector<'a, 't> {
         }
     }
 
+    /// A local never assigned again holds exactly what it was constructed as,
+    /// not just something of its declared type.
+    fn finish_constructions(&mut self) {
+        for (scope, name, at, value) in std::mem::take(&mut self.constructions) {
+            if self
+                .reassigned
+                .contains(&(self.function_scope(scope), name))
+            {
+                continue;
+            }
+            let bindings = self.scopes[scope].names.get_mut(name);
+            for binding in bindings.into_iter().flatten().filter(|b| b.at == at) {
+                binding.bind = Bind::Value(value);
+            }
+        }
+    }
+
     fn finish<L: Language<'t>>(&mut self, language: &L) {
+        self.finish_constructions();
         // Calls in a class body without a receiver: `name()` is `this.name()`
         // when the class or one around it declares the method.
         for (offset, name, scope) in std::mem::take(&mut self.implicit) {

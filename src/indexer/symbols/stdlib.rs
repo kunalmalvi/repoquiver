@@ -377,6 +377,9 @@ pub(super) fn jdk_supertypes(name: &str) -> Option<&'static [&'static str]> {
         | "Cloneable" | "RandomAccess" | "CharSequence" | "Appendable" | "Flushable"
         | "Runnable" | "Callable" | "Comparator" => &[],
         "Closeable" => &["AutoCloseable"],
+        // `java.lang.reflect`.
+        "Type" => &[],
+        "GenericArrayType" | "ParameterizedType" | "WildcardType" | "TypeVariable" => &["Type"],
         "Collection" => &["Iterable"],
         "List" | "Set" | "Queue" => &["Collection"],
         "Deque" => &["Queue"],
