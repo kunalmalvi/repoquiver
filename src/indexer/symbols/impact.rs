@@ -1,0 +1,1447 @@
+//! The blast radius of a change: what calls into it, hop by hop, and which
+//! tests reach it.
+//!
+//! Each symbol's uses come from the reference search. The function holding a
+//! use is a caller, whose own uses are looked up in turn, to a bounded depth.
+//! A method is also reached through the interface or base method it
+//! implements. A use whose receiver cannot be typed is followed only in
+//! JavaScript, TypeScript, Python and languages without type inference, and
+//! there only where imports or naming point at the definition.
+//!
+//! What imports the changed file without a call found is reported apart.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
+
+use super::types::{Evaluator, Family, Shared, TypeIndex};
+use super::{
+    decorated_start, enclosing_symbol, line_span, split_qualified, summarize, Bounds, CodeText,
+    ReferenceHit, ReferenceOptions, ReferenceResult,
+};
+use crate::cancel::Cancel;
+use crate::indexer::{dependents_unknown, language_family, Indexer, RelatedResult, Snapshot};
+use crate::model::{FileSnapshot, Symbol};
+use crate::parser::is_test_path;
+use crate::util;
+
+const DEFAULT_DEPTH: usize = 2;
+const MAX_DEPTH: usize = 6;
+/// The symbols of a file followed when none is named.
+const MAX_TARGETS: usize = 50;
+/// The uses of one symbol that are read; half as many in tests, plus ten.
+const MAX_USES: usize = 3000;
+/// Past this many files naming a caller, only those that can see its
+/// definition through imports are read.
+const WIDE_NAME: usize = 1000;
+/// The import hops by which a file can see a definition.
+const REACH_HOPS: usize = 6;
+/// The interfaces and base methods searched for one method.
+const MAX_STAND_INS: usize = 4;
+/// The most implementations for which a call through an interface or base
+/// method still counts as a caller of one of them.
+const NARROW_DISPATCH: usize = 3;
+/// The calls through widely implemented methods kept.
+const MAX_DISPATCHED: usize = 50;
+/// The implementations named.
+const MAX_IMPLEMENTATIONS: usize = 20;
+/// The unfollowed uses kept.
+const MAX_UNVERIFIED: usize = 50;
+
+/// The work one walk may do.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Callers whose own callers are looked up: at each hop, and in all.
+    per_hop: usize,
+    total: usize,
+    /// The time for hops past the first.
+    time: Duration,
+}
+
+const ANALYSIS: Limits = Limits {
+    per_hop: 40,
+    total: 100,
+    time: Duration::from_secs(5),
+};
+/// For the test lists of a review or an edit, which must not slow it much.
+const SIDE_NOTE: Limits = Limits {
+    per_hop: 20,
+    total: 30,
+    time: Duration::from_millis(1500),
+};
+
+/// What [`Indexer::analyze_impact`] analyzes.
+#[derive(Clone, Debug, Default)]
+pub struct ImpactOptions {
+    pub file_path: String,
+    /// The symbol to follow; without one, the file's public and top-level
+    /// symbols are followed together.
+    pub symbol: String,
+    /// Caller hops to follow; 0 means 2, at most 6. Importers are listed to
+    /// the same depth.
+    pub depth: usize,
+    /// As [`ReferenceOptions::deadline`].
+    pub deadline: Option<Instant>,
+}
+
+/// A use of the change, or of a function that uses it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallSite {
+    pub file_path: String,
+    pub line: usize,
+    /// The function or other symbol holding the line, "" at the top level.
+    pub caller: String,
+    /// What it uses there.
+    pub calls: String,
+    /// 1 for a use of the change itself.
+    pub hop: usize,
+    /// `calls` is an interface or base method of what changed.
+    pub through: bool,
+    /// How many implement `calls`, where that is too many for the use to count
+    /// as a call of the change; 0 otherwise.
+    pub one_of: usize,
+    /// The receiver could not be typed: the name matches, and imports or
+    /// naming point at the definition.
+    pub by_name: bool,
+    pub is_test: bool,
+}
+
+/// The blast radius of changing a file or symbol.
+#[derive(Clone, Debug, Default)]
+pub struct ImpactReport {
+    pub target_file: String,
+    pub target_symbol: String,
+    /// "low", "medium", "high", "critical", or "unknown", from the callers.
+    pub risk_level: &'static str,
+    /// The hops followed.
+    pub depth: usize,
+    /// The symbols whose callers were looked up first.
+    pub targets: Vec<String>,
+    /// By hop, then file and line.
+    pub callers: Vec<CallSite>,
+    /// Calls through a widely implemented interface or base method, which may
+    /// or may not run the change; `dispatched_total` counts them all.
+    pub dispatched: Vec<CallSite>,
+    pub dispatched_total: usize,
+    /// Subclass or implementing methods of the symbol asked for.
+    pub implementations: Vec<String>,
+    /// Test files among `callers`.
+    pub affected_tests: Vec<String>,
+    /// Uses of the targets by name alone, on receivers that could not be
+    /// typed, which were not followed; `unverified_total` counts them all.
+    pub unverified: Vec<ReferenceHit>,
+    pub unverified_total: usize,
+    /// Test files that import the file or are named after it, with no call
+    /// found.
+    pub uncalled_tests: Vec<String>,
+    /// Non-test files importing the file, with or without a call.
+    pub direct_dependents: Vec<String>,
+    /// Those importing it through others.
+    pub transitive_dependents: Vec<RelatedResult>,
+    /// What a bound left out.
+    pub cut_off: Vec<String>,
+    /// Why finding no callers does not show that there are none.
+    pub unknown_reason: String,
+    /// The uses of the symbol asked for.
+    pub symbol_references: Option<ReferenceResult>,
+    /// The symbol asked for is neither defined nor used in the index.
+    pub symbol_missing: bool,
+    /// Indexed names close to a symbol without a definition, each as
+    /// `name (file:line)`.
+    pub similar_symbols: Vec<String>,
+    pub exported_symbols: Vec<Symbol>,
+}
+
+/// The tests a change calls for.
+#[derive(Default)]
+pub(crate) struct TestsToRun {
+    /// Test files that call into the change.
+    pub reached: BTreeSet<String>,
+    /// For changed files whose calls reach no test: the tests that import
+    /// them or are named after them.
+    pub by_import: BTreeSet<String>,
+}
+
+/// One symbol whose uses are looked up.
+#[derive(Clone, Debug)]
+struct Target {
+    /// As searched: `Type.name` for a method.
+    symbol: String,
+    name: String,
+    parent: String,
+    /// The defining file.
+    file: usize,
+    /// A directory or file outside which nothing can use it, or "".
+    scope: String,
+    /// Stands in for a method that implements or overrides it.
+    through: bool,
+    /// As [`CallSite::one_of`].
+    one_of: usize,
+    /// Only uses that construct the class count.
+    construction: bool,
+    /// Uses it by name alone are not followed: nothing defines it.
+    undefined: bool,
+}
+
+#[derive(Default)]
+struct Walked {
+    sites: Vec<CallSite>,
+    dispatched: Vec<CallSite>,
+    dispatched_total: usize,
+    unverified: Vec<ReferenceHit>,
+    unverified_total: usize,
+    /// Unfollowed uses outside tests.
+    unverified_code: usize,
+    cut: Vec<String>,
+    /// The result for the first target.
+    first: Option<ReferenceResult>,
+}
+
+/// What one walk has worked out about the index.
+struct Walker<'a> {
+    index: &'a Indexer,
+    snapshot: &'a Snapshot,
+    files: &'a [Arc<FileSnapshot>],
+    types: Arc<TypeIndex>,
+    shared: Shared,
+    importers: OnceLock<Vec<Vec<usize>>>,
+    reach: Mutex<HashMap<usize, Arc<HashSet<usize>>>>,
+    /// The files and parents defining a name as a function or value.
+    definitions: Mutex<HashMap<String, usize>>,
+    cancel: Cancel,
+}
+
+impl Indexer {
+    /// The blast radius of modifying a file or symbol: the functions that call
+    /// into it by hop, the tests among them, and what imports the file without
+    /// a call found. `None` when the file is not indexed.
+    pub fn analyze_impact(&self, options: &ImpactOptions) -> Option<ImpactReport> {
+        let file = self.get_file_info(&options.file_path)?;
+        let depth = match options.depth {
+            0 => DEFAULT_DEPTH,
+            depth => depth.min(MAX_DEPTH),
+        };
+        let snapshot = self.snapshot();
+        let walker = Walker::new(self, &snapshot);
+        let at = walker.types.position(&file.path)?;
+        let mut report = ImpactReport {
+            target_file: file.path.clone(),
+            target_symbol: options.symbol.trim().to_string(),
+            depth,
+            exported_symbols: file
+                .symbols
+                .iter()
+                .filter(|s| s.exported)
+                .cloned()
+                .collect(),
+            ..ImpactReport::default()
+        };
+
+        let targets = if report.target_symbol.is_empty() {
+            let (targets, left) = walker.file_targets(at, MAX_TARGETS);
+            if left > 0 {
+                report.cut_off.push(format!(
+                    "only {} of the file's {} symbols were followed; pass symbol for the others",
+                    targets.len(),
+                    targets.len() + left
+                ));
+            }
+            targets
+        } else {
+            match walker.unindexed(at, &report.target_symbol) {
+                true => Vec::new(),
+                false => vec![walker.named_target(at, &report.target_symbol)],
+            }
+        };
+        report.targets = targets.iter().map(|t| t.symbol.clone()).collect();
+        // Language servers are asked about a named symbol only: a file's
+        // symbols would each wait for them.
+        let servers = (!report.target_symbol.is_empty()).then_some(options.deadline);
+        let walked = walker.walk(targets.clone(), depth, ANALYSIS, servers);
+
+        if let Some(references) = walked.first.filter(|_| !report.target_symbol.is_empty()) {
+            if references.definitions.is_empty() {
+                report.symbol_missing =
+                    references.total_hits == 0 && references.unconfirmed_total == 0;
+                report.similar_symbols = self.similar_symbols(&report.target_symbol);
+            } else if let Some(target) = targets.first() {
+                report.implementations = walker.implementations(target);
+            }
+            report.symbol_references = Some(references);
+        }
+        report.callers = walked.sites;
+        report.dispatched = walked.dispatched;
+        report.dispatched_total = walked.dispatched_total;
+        report.unverified = walked.unverified;
+        report.unverified_total = walked.unverified_total;
+        report.cut_off.extend(walked.cut);
+        report.affected_tests = report
+            .callers
+            .iter()
+            .filter(|site| site.is_test)
+            .map(|site| site.file_path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let dependents = self.get_related(&file.path, depth, "dependents");
+        let has_dependents = !dependents.is_empty();
+        let mut tests = BTreeSet::new();
+        for dependent in dependents {
+            if is_test_path(&dependent.file_path) {
+                tests.insert(dependent.file_path);
+            } else if dependent.distance == 1 {
+                report.direct_dependents.push(dependent.file_path);
+            } else {
+                report.transitive_dependents.push(dependent);
+            }
+        }
+        report.direct_dependents.sort();
+        tests.extend(walker.tests_by_name(&file));
+        for test in &report.affected_tests {
+            tests.remove(test);
+        }
+        report.uncalled_tests = tests.into_iter().collect();
+
+        if report.callers.is_empty() {
+            report.unknown_reason = walker.unknown_reason(&report, &targets, has_dependents);
+        }
+        if !report.target_symbol.is_empty() && targets.is_empty() {
+            report.unknown_reason = "it is declared in an anonymous class or object literal, \
+                                     which is not indexed, so calls of it cannot be told from \
+                                     others of the name"
+                .to_string();
+        }
+        report.risk_level = risk(&report, walked.unverified_code);
+        Some(report)
+    }
+
+    /// The tests that call into the changed symbols of each file, or into any
+    /// of a file's public and top-level symbols where none are named; for
+    /// review and edit notes, within tighter bounds than
+    /// [`Indexer::analyze_impact`].
+    pub(crate) fn tests_to_run(&self, changes: &[(String, Vec<String>)]) -> TestsToRun {
+        let mut found = TestsToRun::default();
+        let snapshot = self.snapshot();
+        let walker = Walker::new(self, &snapshot);
+        let mut targets: Vec<Target> = Vec::new();
+        let mut changed = Vec::new();
+        for (path, symbols) in changes {
+            let Some(at) = walker.types.position(path) else {
+                continue;
+            };
+            changed.push(at);
+            let room = MAX_TARGETS.saturating_sub(targets.len());
+            if symbols.is_empty() {
+                targets.extend(walker.file_targets(at, room).0);
+            } else {
+                let named = symbols.iter().take(room);
+                targets.extend(named.map(|symbol| walker.named_target(at, symbol)));
+            }
+        }
+        let walked = walker.walk(targets.clone(), DEFAULT_DEPTH, SIDE_NOTE, None);
+        // Which changed file each test was reached from is not kept; a file
+        // falls back to imports when no test at all was reached through calls
+        // of a symbol it defines.
+        let calls: HashSet<&str> = walked
+            .sites
+            .iter()
+            .filter(|s| s.is_test)
+            .map(|s| s.calls.as_str())
+            .collect();
+        found.reached = walked
+            .sites
+            .iter()
+            .filter(|s| s.is_test)
+            .map(|s| s.file_path.clone())
+            .collect();
+        let covered: HashSet<usize> = if walked.sites.iter().any(|s| s.is_test && s.hop > 1) {
+            changed.iter().copied().collect()
+        } else {
+            targets
+                .iter()
+                .filter(|t| calls.contains(t.symbol.as_str()))
+                .map(|t| t.file)
+                .collect()
+        };
+        for at in changed.into_iter().filter(|at| !covered.contains(at)) {
+            let file = &walker.files[at];
+            let importers = self.get_related(&file.path, DEFAULT_DEPTH, "dependents");
+            let importers = importers.into_iter().map(|d| d.file_path);
+            found.by_import.extend(
+                importers
+                    .chain(walker.tests_by_name(file))
+                    .filter(|path| is_test_path(path) && !found.reached.contains(path)),
+            );
+        }
+        found
+    }
+}
+
+/// The level of risk a report's callers show.
+fn risk(report: &ImpactReport, unverified_code: usize) -> &'static str {
+    let code = report.callers.iter().filter(|s| !s.is_test);
+    let functions: HashSet<(&str, &str)> = code
+        .clone()
+        .map(|s| (s.file_path.as_str(), s.caller.as_str()))
+        .collect();
+    let direct: HashSet<&str> = code
+        .filter(|s| s.hop == 1 && s.file_path != report.target_file)
+        .map(|s| s.file_path.as_str())
+        .collect();
+    let (functions, direct) = (functions.len(), direct.len());
+    let undefined = report
+        .symbol_references
+        .as_ref()
+        .is_some_and(|r| r.definitions.is_empty());
+    if report.symbol_missing || undefined {
+        "unknown"
+    } else if functions >= 25 || direct >= 10 {
+        "critical"
+    } else if functions >= 10 || direct >= 5 {
+        "high"
+    } else if functions >= 3 || direct >= 2 {
+        "medium"
+    } else if functions == 0
+        && (!report.unknown_reason.is_empty()
+            || unverified_code > 0
+            || report.dispatched.iter().any(|s| !s.is_test)
+            || !report.cut_off.is_empty())
+    {
+        // Some caller may be among what could not be followed.
+        "unknown"
+    } else {
+        "low"
+    }
+}
+
+impl<'a> Walker<'a> {
+    fn new(index: &'a Indexer, snapshot: &'a Snapshot) -> Self {
+        let files = &snapshot.files;
+        let types = index
+            .type_index
+            .get_or_build(snapshot.generation, || TypeIndex::build(files));
+        Walker {
+            index,
+            snapshot,
+            files,
+            shared: Shared::new(files.len()),
+            types,
+            importers: OnceLock::new(),
+            reach: Mutex::default(),
+            definitions: Mutex::default(),
+            cancel: Cancel::current(),
+        }
+    }
+
+    /// The target for a symbol asked for by name in the file at `at`.
+    fn named_target(&self, at: usize, symbol: &str) -> Target {
+        let file = &self.files[at];
+        let (parent, name) = split_qualified(symbol);
+        let defined: Vec<&Symbol> = file
+            .symbols
+            .iter()
+            .filter(|s| s.name == name && (parent.is_empty() || s.parent == parent))
+            .collect();
+        if let Some(&first) = defined.first() {
+            // A bare name that the file defines in one type only means that
+            // method.
+            if defined.iter().all(|s| s.parent == first.parent) {
+                return self.target(at, first);
+            }
+        }
+        // Defined elsewhere, or nowhere, or in several types of this file.
+        let elsewhere = || {
+            self.files.iter().any(|f| {
+                f.symbols
+                    .iter()
+                    .any(|s| s.name == name && (parent.is_empty() || s.parent == parent))
+            })
+        };
+        Target {
+            symbol: symbol.to_string(),
+            name: name.to_string(),
+            parent: parent.to_string(),
+            file: at,
+            scope: String::new(),
+            through: false,
+            one_of: 0,
+            construction: false,
+            undefined: defined.is_empty() && !elsewhere(),
+        }
+    }
+
+    /// Whether the file declares `symbol` only where nothing indexes it, in an
+    /// anonymous class or an object literal.
+    fn unindexed(&self, at: usize, symbol: &str) -> bool {
+        let file = &self.files[at];
+        let (_, name) = split_qualified(symbol);
+        !name.is_empty()
+            && !file.symbols.iter().any(|s| s.name == name)
+            && file.content.split('\n').any(|line| {
+                super::find_identifier(line, name)
+                    .is_some_and(|column| declares_unindexed(&file.language, line, column))
+            })
+    }
+
+    /// The target for one defined symbol.
+    fn target(&self, at: usize, symbol: &Symbol) -> Target {
+        let file = &self.files[at];
+        let mut target = Target {
+            symbol: symbol.qualified_name(),
+            name: symbol.name.clone(),
+            parent: symbol.parent.clone(),
+            file: at,
+            scope: String::new(),
+            through: false,
+            one_of: 0,
+            construction: false,
+            undefined: false,
+        };
+        if is_constructor(file, symbol) {
+            target.symbol.clone_from(&symbol.parent);
+            target.name.clone_from(&symbol.parent);
+            target.parent.clear();
+            target.construction = true;
+            return target;
+        }
+        // Where nothing outside can name it, nothing outside is read.
+        let nested = is_function(&symbol.kind) && is_nested(file, symbol);
+        let first_line = || {
+            let line = symbol.location.line.saturating_sub(1);
+            file.content.split('\n').nth(line).unwrap_or_default()
+        };
+        let lower = symbol
+            .name
+            .starts_with(|c: char| c.is_lowercase() || c == '_');
+        if nested || file.language == "java" && first_line().trim_start().starts_with("private ") {
+            target.scope.clone_from(&file.path);
+        } else if file.language == "go" && lower {
+            let directory = util::dir(&file.path);
+            if directory != "." {
+                target.scope = directory;
+            }
+        }
+        target
+    }
+
+    /// The public and top-level symbols of a file, the most called kinds
+    /// first, at most `room`, and how many did not fit.
+    fn file_targets(&self, at: usize, room: usize) -> (Vec<Target>, usize) {
+        let file = &self.files[at];
+        let mut found: Vec<(u8, usize, &Symbol)> = file
+            .symbols
+            .iter()
+            .filter(|s| !is_nested(file, s) && !is_implicit(file, s))
+            .filter_map(|s| {
+                let function = is_function(&s.kind);
+                let value = matches!(s.kind.as_str(), "constant" | "variable");
+                let rank = match (function, value, s.exported) {
+                    (true, _, true) => 0,
+                    (false, false, true) => 1,
+                    (true, _, false) => 2,
+                    (false, false, false) if s.parent.is_empty() => 3,
+                    (false, true, true) => 4,
+                    _ => return None,
+                };
+                Some((rank, s.location.line, s))
+            })
+            .collect();
+        found.sort_by_key(|&(rank, line, _)| (rank, line));
+        let mut seen = HashSet::new();
+        found.retain(|(_, _, s)| seen.insert(s.qualified_name()));
+        let left = found.len().saturating_sub(room);
+        let targets = found.into_iter().take(room);
+        (targets.map(|(_, _, s)| self.target(at, s)).collect(), left)
+    }
+
+    /// The uses of `targets`, and of the functions making them, to `depth`.
+    /// Language servers are asked about the first targets when `servers` holds
+    /// their deadline.
+    fn walk(
+        &self,
+        targets: Vec<Target>,
+        depth: usize,
+        limits: Limits,
+        servers: Option<Option<Instant>>,
+    ) -> Walked {
+        let started = Instant::now();
+        let mut walked = Walked::default();
+        // The symbols looked up, and where the change itself is.
+        let mut queried: HashSet<(usize, String)> =
+            targets.iter().map(|t| (t.file, t.symbol.clone())).collect();
+        let changed = queried.clone();
+        let mut reached: HashSet<(usize, String)> = HashSet::new();
+        let mut lines: HashSet<(usize, usize)> = HashSet::new();
+        let mut level = targets;
+        let mut followed = 0;
+        for hop in 1..=depth {
+            if level.is_empty() || self.cancel.requested() {
+                break;
+            }
+            let stand_ins: Vec<Target> = level
+                .iter()
+                .flat_map(|t| self.stand_ins(t))
+                .filter(|t| queried.insert((t.file, t.symbol.clone())))
+                .collect();
+            level.extend(stand_ins);
+            let results = self.search(&level, hop, servers, started + limits.time);
+            let skipped = results.iter().filter(|r| r.is_none()).count();
+            if skipped > 0 {
+                walked.cut.push(format!(
+                    "time ran out: the callers of {skipped} functions at hop {} were not looked up",
+                    hop - 1
+                ));
+            }
+            let mut next: Vec<(bool, bool, usize, usize, Target)> = Vec::new();
+            for (position, (target, found)) in level.iter().zip(results).enumerate() {
+                let Some((mut result, narrowed)) = found else {
+                    continue;
+                };
+                if result.truncated {
+                    walked.cut.push(format!(
+                        "{} has more than {MAX_USES} uses; some callers are missing",
+                        target.symbol
+                    ));
+                }
+                if narrowed {
+                    walked.cut.push(format!(
+                        "{} is a common name: only files that can import it were searched for its callers",
+                        target.symbol
+                    ));
+                }
+                if position == 0 && hop == 1 {
+                    walked.first = Some(result.clone());
+                }
+                // What a server did not report is matched by name only.
+                for mut hit in std::mem::take(&mut result.unconfirmed) {
+                    hit.by_name = true;
+                    result.references.push(hit);
+                }
+                for hit in result.references.iter().chain(&result.test_refs) {
+                    let Some(at) = self.types.position(&hit.file_path) else {
+                        continue;
+                    };
+                    let file = &self.files[at];
+                    if hit.kind == "import"
+                        || lines.contains(&(at, hit.line))
+                        || !self.can_use(at, target.file)
+                    {
+                        continue;
+                    }
+                    let raw = line_of(file, hit.line);
+                    let column = hit.column.saturating_sub(1);
+                    let name = if hit.alias.is_empty() {
+                        &target.name
+                    } else {
+                        &hit.alias
+                    };
+                    if names_package(raw)
+                        || declares_unindexed(&file.language, raw, column)
+                        || hit.kind == "reference" && in_import_list(file, hit.line)
+                        || target.construction && !constructs(raw, column, hit.kind)
+                    {
+                        continue;
+                    }
+                    if hit.by_name && !target.undefined && !self.follows(target, at, hit, name) {
+                        if hop == 1 && !target.through {
+                            walked.unverified_total += 1;
+                            walked.unverified_code += usize::from(!hit.is_test);
+                            if walked.unverified.len() < MAX_UNVERIFIED {
+                                walked.unverified.push(hit.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    let holder = function_at(file, hit.line);
+                    let caller = holder
+                        .or_else(|| enclosing_symbol(file, hit.line))
+                        .map(Symbol::qualified_name)
+                        .unwrap_or_default();
+                    // The change calling itself is not a caller of it.
+                    if !caller.is_empty() && changed.contains(&(at, caller.clone())) {
+                        continue;
+                    }
+                    lines.insert((at, hit.line));
+                    let first = target.one_of > 0 || reached.insert((at, caller.clone()));
+                    let site = CallSite {
+                        file_path: file.path.clone(),
+                        line: hit.line,
+                        caller: caller.clone(),
+                        calls: target.symbol.clone(),
+                        hop,
+                        through: target.through,
+                        one_of: target.one_of,
+                        by_name: hit.by_name,
+                        is_test: hit.is_test,
+                    };
+                    // Which of many implementations runs is anyone's guess.
+                    if target.one_of > 0 {
+                        walked.dispatched_total += 1;
+                        if walked.dispatched.len() < MAX_DISPATCHED {
+                            walked.dispatched.push(site);
+                        }
+                        lines.remove(&(at, hit.line));
+                        continue;
+                    }
+                    // A function already listed at an earlier hop stays there.
+                    if !first
+                        && walked
+                            .sites
+                            .iter()
+                            .any(|s| s.hop < hop && s.file_path == file.path && s.caller == caller)
+                    {
+                        continue;
+                    }
+                    walked.sites.push(site);
+                    // A type that only names another in passing does not call it.
+                    let passing = hit.kind == "reference" && self.is_type(target);
+                    let Some(holder) = holder.filter(|_| hop < depth && !target.undefined) else {
+                        continue;
+                    };
+                    if passing || is_implicit(file, holder) || is_test_entry(file, holder) {
+                        continue;
+                    }
+                    let following = self.target(at, holder);
+                    if queried.insert((at, following.symbol.clone())) {
+                        next.push((hit.is_test, hit.by_name, at, hit.line, following));
+                    }
+                }
+            }
+            next.sort_by_key(|&(is_test, by_name, at, line, _)| (is_test, by_name, at, line));
+            let room = limits.per_hop.min(limits.total - followed);
+            if next.len() > room {
+                walked.cut.push(format!(
+                    "the callers of only {room} of {} functions at hop {hop} were looked up",
+                    next.len()
+                ));
+                next.truncate(room);
+            }
+            followed += next.len();
+            level = next.into_iter().map(|n| n.4).collect();
+        }
+        walked
+            .sites
+            .sort_by(|a, b| (a.hop, &a.file_path, a.line).cmp(&(b.hop, &b.file_path, b.line)));
+        walked.cut.dedup();
+        walked
+    }
+
+    /// The uses of each target, and whether only part of the project was read
+    /// for it; `None` where time ran out first.
+    fn search(
+        &self,
+        targets: &[Target],
+        hop: usize,
+        servers: Option<Option<Instant>>,
+        until: Instant,
+    ) -> Vec<Option<(ReferenceResult, bool)>> {
+        let provider = servers.filter(|_| hop == 1).and_then(|deadline| {
+            let provider = self.index.precise.read();
+            let provider = provider.unwrap_or_else(PoisonError::into_inner).clone();
+            provider.map(|p| (p, deadline))
+        });
+        let searches: Vec<_> = targets
+            .par_iter()
+            .map(|target| {
+                if hop > 1 && Instant::now() > until {
+                    return None;
+                }
+                let options = ReferenceOptions {
+                    symbol: target.symbol.clone(),
+                    file_path: self.files[target.file].path.clone(),
+                    scope: target.scope.clone(),
+                    include_tests: true,
+                    limit: MAX_USES,
+                    deadline: provider.as_ref().and_then(|p| p.1),
+                    names_only: provider.is_none(),
+                };
+                // The first hop is the question asked: all of it is read.
+                let among = (hop > 1).then(|| self.reach(target.file));
+                let bounds = Bounds {
+                    limit: MAX_USES,
+                    among: among.as_deref().map(|files| (files, WIDE_NAME)),
+                };
+                Some(self.index.name_search(
+                    self.snapshot,
+                    &options,
+                    provider.is_some(),
+                    &self.cancel,
+                    &bounds,
+                ))
+            })
+            .collect();
+        let skipped: Vec<bool> = searches.iter().map(Option::is_none).collect();
+        let mut searches: Vec<_> = searches.into_iter().flatten().collect();
+        if let Some((provider, _)) = provider {
+            self.index
+                .refine(provider, self.files, &mut searches, &self.cancel);
+        }
+        let mut results = searches.into_iter().map(|search| {
+            let narrowed = search.narrowed;
+            (summarize(search), narrowed)
+        });
+        skipped
+            .into_iter()
+            .map(|skipped| if skipped { None } else { results.next() })
+            .collect()
+    }
+
+    /// Whether code of the file at `from` can use what `definition` declares:
+    /// a name shared with another language means something else there, unless
+    /// code is generated from it, as from a schema.
+    fn can_use(&self, from: usize, definition: usize) -> bool {
+        let defines = self.files[definition].language.as_str();
+        matches!(defines, "proto" | "graphql" | "sql")
+            || language_family(&self.files[from].language) == language_family(defines)
+    }
+
+    /// Whether a use by name alone, on a receiver that could not be typed, is
+    /// likely enough a use of `target` to follow.
+    fn follows(&self, target: &Target, at: usize, hit: &ReferenceHit, name: &str) -> bool {
+        let file = &self.files[at];
+        let raw = line_of(file, hit.line);
+        let column = hit.column.saturating_sub(1).min(raw.len());
+        let before = raw.get(..column).unwrap_or_default().trim_end();
+        let member = before.ends_with('.') && !before.ends_with("..");
+        let call = hit.kind == "call";
+        let method = !target.parent.is_empty();
+        match Family::of(&file.language) {
+            // Their types are read well: a name that stays untyped is nearly
+            // always another type's, such as the standard library's.
+            Some(Family::Go | Family::Java | Family::Rust) => false,
+            Some(family @ (Family::Script | Family::Python)) if method => {
+                member
+                    && call
+                    && (resembles(receiver(before), &target.parent)
+                        || self.reaches(at, target.file)
+                            && (family == Family::Script || self.defined(name) == 1))
+            }
+            Some(Family::Script | Family::Python) => {
+                self.defined(name) == 1
+                    && (self.reaches(at, target.file)
+                        || call && !member && imports_name(&file.content, name))
+            }
+            None => {
+                call && (self.defined(name) == 1 || method && file.content.contains(&target.parent))
+            }
+        }
+    }
+
+    /// How many places define `name` as a function or value, overloads in one
+    /// type counted once.
+    fn defined(&self, name: &str) -> usize {
+        let known = self.definitions.lock();
+        if let Some(&count) = known.unwrap_or_else(PoisonError::into_inner).get(name) {
+            return count;
+        }
+        let count = self
+            .files
+            .par_iter()
+            .map(|file| {
+                let parents: HashSet<&str> = file
+                    .symbols
+                    .iter()
+                    .filter(|s| {
+                        s.name == name
+                            && (is_function(&s.kind)
+                                || matches!(s.kind.as_str(), "constant" | "variable"))
+                    })
+                    .map(|s| s.parent.as_str())
+                    .collect();
+                parents.len()
+            })
+            .sum();
+        self.definitions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_string(), count);
+        count
+    }
+
+    fn reaches(&self, from: usize, definition: usize) -> bool {
+        self.reach(definition).contains(&from)
+    }
+
+    /// The files that can see a definition: its own, those importing it
+    /// directly or through others, and, where a package shares its names,
+    /// their neighbours.
+    fn reach(&self, definition: usize) -> Arc<HashSet<usize>> {
+        let known = self.reach.lock();
+        if let Some(found) = known
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&definition)
+        {
+            return found.clone();
+        }
+        let importers = self.importers.get_or_init(|| {
+            let mut importers = vec![Vec::new(); self.files.len()];
+            for (at, file) in self.files.iter().enumerate() {
+                for dependency in &file.resolved_imports {
+                    if let Some(target) = self.types.position(dependency) {
+                        importers[target].push(at);
+                    }
+                }
+            }
+            importers
+        });
+        let mut found = HashSet::new();
+        let mut level = vec![definition];
+        for _ in 0..=REACH_HOPS {
+            let mut next = Vec::new();
+            for at in level {
+                if !found.insert(at) {
+                    continue;
+                }
+                next.extend(importers[at].iter().copied());
+                let family = Family::of(&self.files[at].language);
+                if let Some(family @ (Family::Go | Family::Java | Family::Rust)) = family {
+                    let directory = self.types.directory(at);
+                    found.extend(self.types.in_directory(family, directory));
+                }
+            }
+            level = next;
+        }
+        let found = Arc::new(found);
+        self.reach
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(definition, found.clone());
+        found
+    }
+
+    fn evaluator(&self) -> Evaluator<'_> {
+        Evaluator::new(self.files, &self.types, &self.shared)
+    }
+
+    /// Whether the target is a type rather than something called.
+    fn is_type(&self, target: &Target) -> bool {
+        let mut defined = self.files[target.file]
+            .symbols
+            .iter()
+            .filter(|s| s.name == target.name && s.parent == target.parent)
+            .peekable();
+        !target.construction
+            && defined.peek().is_some()
+            && defined.all(|s| {
+                matches!(
+                    s.kind.as_str(),
+                    "class" | "struct" | "interface" | "type" | "enum" | "trait" | "record"
+                )
+            })
+    }
+
+    /// The interface and base methods a call may go through to reach a method.
+    fn stand_ins(&self, target: &Target) -> Vec<Target> {
+        if target.parent.is_empty() || target.through || target.undefined {
+            return Vec::new();
+        }
+        let file = &self.files[target.file];
+        let Some(family) = Family::of(&file.language) else {
+            return Vec::new();
+        };
+        let mut owners: Vec<(usize, String)> = Vec::new();
+        if family == Family::Go {
+            owners = self.go_interfaces(target);
+        } else {
+            let evaluator = self.evaluator();
+            if let Some(class) = evaluator.own(target.file, &target.parent) {
+                let lineage = evaluator.lineage(&class);
+                for base in lineage.types.iter().filter(|base| **base != class) {
+                    let found = evaluator.lookup(base, &target.name);
+                    if let Some(declared) = found.declarers.iter().find(|d| d.0 == *base) {
+                        owners.push((declared.1, base.name.to_string()));
+                    }
+                }
+            }
+        }
+        owners.sort();
+        owners.dedup();
+        owners
+            .into_iter()
+            .take(MAX_STAND_INS)
+            .map(|(at, owner)| Target {
+                symbol: format!("{owner}.{}", target.name),
+                name: target.name.clone(),
+                parent: owner,
+                file: at,
+                scope: String::new(),
+                through: true,
+                one_of: 0,
+                construction: false,
+                undefined: false,
+            })
+            .map(|mut stand_in| {
+                let implementations = self.implementations(&stand_in).len();
+                if implementations > NARROW_DISPATCH {
+                    stand_in.one_of = implementations;
+                }
+                stand_in
+            })
+            .collect()
+    }
+
+    /// The Go interfaces with the method whose methods the receiver's type all
+    /// has, by name.
+    fn go_interfaces(&self, target: &Target) -> Vec<(usize, String)> {
+        let directory = self.types.directory(target.file);
+        let has: HashSet<&str> = self
+            .types
+            .in_directory(Family::Go, directory)
+            .iter()
+            .flat_map(|&at| &self.files[at].symbols)
+            .filter(|s| s.parent == target.parent)
+            .map(|s| s.name.as_str())
+            .collect();
+        let mut found: Vec<(usize, String)> = self
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(_, f)| f.language == "go" && f.content.contains("interface"))
+            .flat_map_iter(|(at, file)| {
+                file.symbols
+                    .iter()
+                    .filter(|s| s.kind == "interface" && s.name != target.parent)
+                    .filter(|interface| {
+                        let mut methods = methods_of(file, &interface.name).peekable();
+                        let mut named = false;
+                        methods.peek().is_some()
+                            && methods.all(|m| {
+                                named |= m == target.name;
+                                has.contains(m)
+                            })
+                            && named
+                    })
+                    .map(move |interface| (at, interface.name.clone()))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The methods that implement or override the method asked for.
+    fn implementations(&self, target: &Target) -> Vec<String> {
+        if target.parent.is_empty() {
+            return Vec::new();
+        }
+        let file = &self.files[target.file];
+        let Some(family) = Family::of(&file.language) else {
+            return Vec::new();
+        };
+        let mut found: Vec<(usize, String)> = Vec::new();
+        if family == Family::Go {
+            let wanted: Vec<&str> = methods_of(file, &target.parent).collect();
+            let interface = file
+                .symbols
+                .iter()
+                .any(|s| s.kind == "interface" && s.name == target.parent);
+            if !interface || wanted.is_empty() {
+                return Vec::new();
+            }
+            // The methods of each type, by directory.
+            let mut types: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+            for (at, file) in self.files.iter().enumerate() {
+                if file.language != "go" {
+                    continue;
+                }
+                for symbol in file.symbols.iter().filter(|s| !s.parent.is_empty()) {
+                    let key = (self.types.directory(at), symbol.parent.as_str());
+                    types.entry(key).or_default().insert(&symbol.name);
+                }
+            }
+            for ((directory, owner), has) in types {
+                if owner == target.parent || !wanted.iter().all(|m| has.contains(m)) {
+                    continue;
+                }
+                for &at in self.types.in_directory(family, directory) {
+                    let methods = self.files[at].symbols.iter();
+                    for method in methods.filter(|s| s.parent == owner && s.name == target.name) {
+                        let line = method.location.line;
+                        found.push((at, format!("{owner}.{} ({line})", target.name)));
+                    }
+                }
+            }
+        } else {
+            let evaluator = self.evaluator();
+            let Some(class) = evaluator.own(target.file, &target.parent) else {
+                return Vec::new();
+            };
+            for below in evaluator.descendants(std::slice::from_ref(&class)) {
+                let methods = self.files[below.file].symbols.iter();
+                for method in methods.filter(|s| *s.parent == *below.name && s.name == target.name)
+                {
+                    let line = method.location.line;
+                    found.push((
+                        below.file,
+                        format!("{}.{} ({line})", below.name, target.name),
+                    ));
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+            .into_iter()
+            .take(MAX_IMPLEMENTATIONS)
+            .map(|(at, label)| match label.split_once(" (") {
+                Some((method, line)) => {
+                    format!("{method} ({}:{line}", self.files[at].path)
+                }
+                None => label,
+            })
+            .collect()
+    }
+
+    /// Tests that may exercise a file without importing it: named after it,
+    /// or, in Go, anywhere in its package.
+    fn tests_by_name(&self, file: &FileSnapshot) -> impl Iterator<Item = String> + 'a {
+        let directory = util::dir(&file.path);
+        let name = util::base(&file.path);
+        let stem = name.strip_suffix(util::ext(name)).unwrap_or(name);
+        let stem = stem.to_lowercase();
+        let go = file.language == "go";
+        self.files
+            .iter()
+            .filter(move |candidate| {
+                if !is_test_path(&candidate.path) {
+                    return false;
+                }
+                let named_after = util::base(&candidate.path).to_lowercase().contains(&stem);
+                if util::dir(&candidate.path) == directory {
+                    go || named_after
+                } else {
+                    named_after && stem.len() >= 4
+                }
+            })
+            .map(|candidate| candidate.path.clone())
+    }
+
+    /// Why no caller was found does not mean there is none, or "".
+    fn unknown_reason(
+        &self,
+        report: &ImpactReport,
+        targets: &[Target],
+        has_dependents: bool,
+    ) -> String {
+        let Some(at) = self.types.position(&report.target_file) else {
+            return String::new();
+        };
+        let file = &self.files[at];
+        if dependents_unknown(file, has_dependents) {
+            return "callers cannot be told for this kind of file".to_string();
+        }
+        if report.unverified.iter().any(|h| !h.is_test) {
+            return "uses by name alone could not be typed".to_string();
+        }
+        if file.degraded {
+            return "the file was only partly parsed".to_string();
+        }
+        if targets.is_empty() {
+            return if has_dependents {
+                "the file declares no function or public symbol to follow".to_string()
+            } else {
+                String::new()
+            };
+        }
+        if report.target_symbol.is_empty() {
+            return String::new();
+        }
+        let defined: Vec<&Symbol> = file
+            .symbols
+            .iter()
+            .filter(|s| {
+                let (parent, name) = split_qualified(&report.target_symbol);
+                s.name == name && (parent.is_empty() || s.parent == parent)
+            })
+            .collect();
+        if defined.iter().any(|s| is_implicit(file, s)) {
+            return "the runtime or framework calls it".to_string();
+        }
+        let text = CodeText::new(file);
+        let code: Vec<&str> = text.code().split('\n').collect();
+        if defined
+            .iter()
+            .any(|s| is_function(&s.kind) && decorated_start(file, &code, s) < s.location.line)
+        {
+            return "it is decorated or annotated: a framework may call it".to_string();
+        }
+        if let Some(target) = targets.first().filter(|t| !t.parent.is_empty()) {
+            let evaluator = self.evaluator();
+            let external = evaluator
+                .own(target.file, &target.parent)
+                .is_some_and(|class| evaluator.supertypes(&class).external);
+            if external {
+                return "its type extends or implements one outside the project, which may call it"
+                    .to_string();
+            }
+        }
+        String::new()
+    }
+}
+
+fn line_of(file: &FileSnapshot, line: usize) -> &str {
+    let found = file.content.split('\n').nth(line.saturating_sub(1));
+    found.unwrap_or_default().trim_end_matches('\r')
+}
+
+fn is_function(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function" | "async_function" | "method" | "async_method"
+    )
+}
+
+/// A function, or a variable or constant holding one.
+fn is_callable(file: &FileSnapshot, symbol: &Symbol) -> bool {
+    is_function(&symbol.kind)
+        || matches!(symbol.kind.as_str(), "constant" | "variable") && {
+            let line = line_of(file, symbol.location.line);
+            ["=>", "function", "lambda ", "func("]
+                .iter()
+                .any(|mark| line.contains(mark))
+        }
+}
+
+/// The innermost function containing a line.
+fn function_at(file: &FileSnapshot, line: usize) -> Option<&Symbol> {
+    file.symbols
+        .iter()
+        .filter(|s| {
+            let (start, end) = line_span(s);
+            (start..=end).contains(&line) && is_callable(file, s)
+        })
+        .min_by_key(|s| {
+            let (start, end) = line_span(s);
+            end - start
+        })
+}
+
+/// Whether a symbol is declared inside a function.
+fn is_nested(file: &FileSnapshot, symbol: &Symbol) -> bool {
+    let (start, end) = line_span(symbol);
+    file.symbols.iter().any(|outer| {
+        let (from, to) = line_span(outer);
+        is_function(&outer.kind) && from < start && end <= to
+    })
+}
+
+fn is_constructor(file: &FileSnapshot, symbol: &Symbol) -> bool {
+    !symbol.parent.is_empty()
+        && is_function(&symbol.kind)
+        && match file.language.as_str() {
+            "js" | "ts" => symbol.name == "constructor",
+            "py" => symbol.name == "__init__",
+            "java" | "cs" | "cpp" => symbol.name == symbol.parent,
+            _ => false,
+        }
+}
+
+/// Whether a function is called without being named: an entry point, or a
+/// hook of the language.
+fn is_implicit(file: &FileSnapshot, symbol: &Symbol) -> bool {
+    let name = symbol.name.as_str();
+    is_function(&symbol.kind)
+        && match file.language.as_str() {
+            "go" => symbol.parent.is_empty() && matches!(name, "main" | "init"),
+            "py" => name.starts_with("__") && name.ends_with("__") && name != "__init__",
+            "java" | "cs" => matches!(name, "main" | "Main"),
+            "rs" | "c" | "cpp" => symbol.parent.is_empty() && name == "main",
+            _ => false,
+        }
+}
+
+/// Whether a function is a test that only a test runner calls.
+fn is_test_entry(file: &FileSnapshot, symbol: &Symbol) -> bool {
+    if !is_test_path(&file.path) {
+        return false;
+    }
+    let name = symbol.name.as_str();
+    match file.language.as_str() {
+        "go" => ["Test", "Benchmark", "Fuzz", "Example"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix)),
+        "py" => name.starts_with("test_"),
+        "java" | "kt" | "cs" => {
+            let above = file
+                .content
+                .split('\n')
+                .take(symbol.location.line)
+                .collect::<Vec<_>>();
+            above.iter().rev().take(4).any(|line| line.contains("Test"))
+                && above.iter().rev().take(4).any(|line| line.contains('@'))
+        }
+        _ => false,
+    }
+}
+
+/// The names of the methods an interface or type declares in its file.
+fn methods_of<'a>(file: &'a FileSnapshot, owner: &'a str) -> impl Iterator<Item = &'a str> {
+    file.symbols
+        .iter()
+        .filter(move |s| s.parent == owner)
+        .map(|s| s.name.as_str())
+}
+
+/// Whether the line names the file's package or namespace.
+fn names_package(raw: &str) -> bool {
+    let line = raw.trim_start();
+    line.starts_with("package ") || line.starts_with("namespace ")
+}
+
+/// Whether the line declares a method of an anonymous class or an object
+/// literal, which has no symbol, rather than calls it.
+fn declares_unindexed(language: &str, raw: &str, column: usize) -> bool {
+    let java = language == "java";
+    if !java && !matches!(language, "js" | "ts") {
+        return false;
+    }
+    let (Some(before), Some(from)) = (raw.get(..column), raw.get(column..)) else {
+        return false;
+    };
+    let Some(open) = from.find('(') else {
+        return false;
+    };
+    if !raw.trim_end().ends_with('{') || from[..open].contains([' ', '.', ')']) {
+        return false;
+    }
+    // The parameter list closes on this line, and a body follows it.
+    let mut depth = 0;
+    let close = from[open..].char_indices().find(|&(_, c)| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth == 0
+    });
+    let Some((close, _)) = close else {
+        return false;
+    };
+    let rest = from[open + close + 1..].trim();
+    let mut before = before.trim();
+    // Annotations, with their arguments.
+    while before.starts_with('@') {
+        let end = match before.find([' ', '(']) {
+            Some(at) if before[at..].starts_with('(') => before.find(')').map(|at| at + 1),
+            found => found,
+        };
+        before = end.map_or("", |at| before[at..].trim_start());
+    }
+    if java {
+        let word = before.rsplit([' ', '\t']).next().unwrap_or_default();
+        !before.is_empty()
+            && !before.ends_with('.')
+            && !before.contains(['=', '('])
+            && !["new", "return", "throw", "else", "case", "yield"].contains(&word)
+            && (rest == "{" || rest.starts_with("throws "))
+    } else {
+        (rest == "{" || rest.starts_with(':'))
+            && before.split_whitespace().all(|word| {
+                matches!(
+                    word,
+                    "async"
+                        | "static"
+                        | "public"
+                        | "private"
+                        | "protected"
+                        | "override"
+                        | "get"
+                        | "set"
+                        | "*"
+                )
+            })
+    }
+}
+
+/// Whether a line is one name of an import or export list spread over lines.
+fn in_import_list(file: &FileSnapshot, line: usize) -> bool {
+    if !matches!(file.language.as_str(), "js" | "ts" | "py") {
+        return false;
+    }
+    let lines: Vec<&str> = file.content.split('\n').take(line).collect();
+    let Some((last, above)) = lines.split_last() else {
+        return false;
+    };
+    let listed = |text: &str| {
+        let text = text.trim().trim_end_matches(',');
+        text.split_whitespace().all(|word| {
+            word == "as"
+                || word == "type"
+                || word
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_$".contains(c))
+        }) && text.split_whitespace().count() <= 4
+    };
+    if !listed(last) {
+        return false;
+    }
+    let opener = above.iter().rev().take(60).find(|text| !listed(text));
+    opener.is_some_and(|text| {
+        let text = text.trim();
+        (text.starts_with("import ") || text.starts_with("export ") || text.starts_with("from "))
+            && text.ends_with(['{', '('])
+    })
+}
+
+/// Whether the use at `column` makes an instance of the class named there.
+fn constructs(raw: &str, column: usize, kind: &str) -> bool {
+    let before = raw.get(..column).unwrap_or_default().trim_end();
+    before.ends_with("new") || kind == "call"
+}
+
+/// The name a member is read from, "" where it is an expression.
+fn receiver(before: &str) -> &str {
+    let owner = before.trim_end_matches(['.', '?', '!']);
+    let start = owner
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .map_or(0, |at| {
+            at + owner[at..].chars().next().map_or(1, char::len_utf8)
+        });
+    &owner[start..]
+}
+
+/// The lower-case words of a camel-case or snake-case name of three letters or
+/// more.
+fn words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut found = Vec::new();
+    let mut word = String::new();
+    for (at, &c) in chars.iter().enumerate() {
+        let boundary = !c.is_alphanumeric()
+            || c.is_uppercase()
+                && (at > 0 && chars[at - 1].is_lowercase()
+                    || chars.get(at + 1).is_some_and(|n| n.is_lowercase()));
+        if boundary && !word.is_empty() {
+            found.push(std::mem::take(&mut word));
+        }
+        if c.is_alphanumeric() {
+            word.extend(c.to_lowercase());
+        }
+    }
+    found.push(word);
+    found.retain(|word| word.len() >= 3);
+    found
+}
+
+/// Whether a variable's name suggests it holds a value of the type, as
+/// `wsClient` does of `WsClient`.
+fn resembles(variable: &str, class: &str) -> bool {
+    if variable.is_empty() {
+        return false;
+    }
+    let wanted = words(class);
+    variable.eq_ignore_ascii_case(class) || words(variable).iter().any(|w| wanted.contains(w))
+}
+
+/// Whether an import statement of the file names `name`.
+fn imports_name(content: &str, name: &str) -> bool {
+    let mut listing = false;
+    content.lines().any(|line| {
+        let line = line.trim();
+        let opens = line.starts_with("import ")
+            || line.starts_with("from ") && line.contains(" import ")
+            || line.contains("require(");
+        let named = (listing || opens) && super::find_identifier(line, name).is_some();
+        listing = (listing || opens)
+            && (line.ends_with('{') || line.ends_with('(') || listing && line.ends_with(','));
+        named
+    })
+}

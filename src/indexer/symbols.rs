@@ -1,6 +1,7 @@
 //! Symbol definitions, references to them, and the blast radius of a change.
 
 mod alias;
+mod impact;
 mod imports;
 mod modules;
 mod receiver;
@@ -17,16 +18,14 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use self::alias::{aliases_of, Alias};
+pub use self::impact::{CallSite, ImpactOptions, ImpactReport};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
 use self::verdict::Targets;
 use self::visibility::{FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
-use super::{
-    dependents_unknown, in_scope, normalize_language_filter, parallel_map, Indexer, RelatedResult,
-    Snapshot,
-};
+use super::{in_scope, normalize_language_filter, parallel_map, Indexer, Snapshot};
 use rayon::prelude::*;
 
 use crate::cancel::Cancel;
@@ -45,8 +44,6 @@ const DEFAULT_SYMBOL_LIMIT: usize = 20;
 const MAX_SYMBOL_LIMIT: usize = 100;
 const DEFAULT_REFERENCE_LIMIT: usize = 60;
 const MAX_REFERENCE_LIMIT: usize = 300;
-const DEFAULT_IMPACT_DEPTH: usize = 3;
-const MAX_IMPACT_DEPTH: usize = 6;
 /// How far above a symbol its decorators are looked for.
 const MAX_DECORATOR_LINES: usize = 40;
 /// The occurrences on one line whose receivers are looked at.
@@ -154,37 +151,6 @@ pub struct ReferenceResult {
     /// limit; `unconfirmed_total` counts them all.
     pub unconfirmed: Vec<ReferenceHit>,
     pub unconfirmed_total: usize,
-}
-
-/// What [`Indexer::analyze_impact`] analyzes.
-#[derive(Clone, Debug, Default)]
-pub struct ImpactOptions {
-    pub file_path: String,
-    /// Narrows the caller analysis to one symbol.
-    pub symbol: String,
-    /// Transitive dependent hops; 0 means 3, at most 6.
-    pub depth: usize,
-    /// As [`ReferenceOptions::deadline`].
-    pub deadline: Option<Instant>,
-}
-
-/// The blast radius of changing a file or symbol.
-#[derive(Clone, Debug, Default)]
-pub struct ImpactReport {
-    pub target_file: String,
-    pub target_symbol: String,
-    /// "low", "medium", "high", "critical", or "unknown".
-    pub risk_level: &'static str,
-    pub direct_dependents: Vec<String>,
-    pub transitive_dependents: Vec<RelatedResult>,
-    pub affected_tests: Vec<String>,
-    pub symbol_references: Option<ReferenceResult>,
-    /// The symbol asked for is neither defined nor used in the index.
-    pub symbol_missing: bool,
-    /// Indexed names close to a symbol without a definition, each as
-    /// `name (file:line)`.
-    pub similar_symbols: Vec<String>,
-    pub exported_symbols: Vec<Symbol>,
 }
 
 impl Indexer {
@@ -339,7 +305,10 @@ impl Indexer {
             .clone();
         let mut searches: Vec<NameSearch> = requests
             .iter()
-            .map(|options| self.name_search(&snapshot, options, provider.is_some(), cancel))
+            .map(|options| {
+                let bounds = Bounds::LISTED;
+                self.name_search(&snapshot, options, provider.is_some(), cancel, &bounds)
+            })
             .collect();
         if let Some(provider) = provider {
             self.refine(provider, files, &mut searches, cancel);
@@ -365,6 +334,7 @@ impl Indexer {
         options: &ReferenceOptions,
         servers: bool,
         cancel: &Cancel,
+        bounds: &Bounds,
     ) -> NameSearch {
         let files = &snapshot.files;
         let symbol = options.symbol.trim();
@@ -373,7 +343,7 @@ impl Indexer {
             include_tests: options.include_tests,
             limit: match options.limit {
                 0 => DEFAULT_REFERENCE_LIMIT,
-                limit => limit.min(MAX_REFERENCE_LIMIT),
+                limit => limit.min(bounds.limit),
             },
             deadline: options.deadline,
             names_only: options.names_only,
@@ -467,6 +437,12 @@ impl Indexer {
         .flatten()
         .collect();
         order.sort_unstable_by_key(|&(priority, at)| (Reverse(priority), at));
+        if let Some((among, wide)) = bounds.among {
+            if order.len() > wide {
+                search.narrowed = true;
+                order.retain(|&(_, at)| among.contains(&at));
+            }
+        }
 
         let keep_all = servers && !options.names_only && precise::may_be_asked(files, &search);
         let mut room = if keep_all {
@@ -533,110 +509,6 @@ impl Indexer {
         search.buckets = buckets;
         search.files_read = order.len();
         search
-    }
-
-    /// The blast radius of modifying a file or symbol: direct and transitive
-    /// dependents, affected test files, and the symbol's callers. `None` when
-    /// the file is not indexed.
-    pub fn analyze_impact(&self, options: &ImpactOptions) -> Option<ImpactReport> {
-        let file = self.get_file_info(&options.file_path)?;
-        let depth = match options.depth {
-            0 => DEFAULT_IMPACT_DEPTH,
-            depth => depth.min(MAX_IMPACT_DEPTH),
-        };
-        let mut report = ImpactReport {
-            target_file: file.path.clone(),
-            target_symbol: options.symbol.trim().to_string(),
-            exported_symbols: file
-                .symbols
-                .iter()
-                .filter(|s| s.exported)
-                .cloned()
-                .collect(),
-            ..ImpactReport::default()
-        };
-
-        let dependents = self.get_related(&file.path, depth, "dependents");
-        let has_dependents = !dependents.is_empty();
-        let mut tests = BTreeSet::new();
-        for dependent in dependents {
-            if is_test_path(&dependent.file_path) {
-                tests.insert(dependent.file_path);
-            } else if dependent.distance == 1 {
-                report.direct_dependents.push(dependent.file_path);
-            } else {
-                report.transitive_dependents.push(dependent);
-            }
-        }
-        report.direct_dependents.sort();
-
-        // Tests that need no import, such as Go's in the same package.
-        let directory = util::dir(&file.path);
-        let name = util::base(&file.path);
-        let stem = name.strip_suffix(util::ext(name)).unwrap_or(name);
-        let lower_stem = stem.to_lowercase();
-        for candidate in &self.snapshot().files {
-            if !is_test_path(&candidate.path) {
-                continue;
-            }
-            let named_after = util::base(&candidate.path)
-                .to_lowercase()
-                .contains(&lower_stem);
-            let related = if util::dir(&candidate.path) == directory {
-                file.language == "go" || named_after
-            } else {
-                named_after && stem.len() >= 4
-            };
-            if related {
-                tests.insert(candidate.path.clone());
-            }
-        }
-
-        if !report.target_symbol.is_empty() {
-            let references = self.find_references(&ReferenceOptions {
-                symbol: report.target_symbol.clone(),
-                file_path: file.path.clone(),
-                include_tests: true,
-                limit: MAX_REFERENCE_LIMIT,
-                deadline: options.deadline,
-                ..ReferenceOptions::default()
-            });
-            // Unconfirmed matches still count: missing a test is worse than
-            // running one too many.
-            let unconfirmed = references.unconfirmed.iter().filter(|h| h.is_test);
-            for hit in references.test_refs.iter().chain(unconfirmed) {
-                tests.insert(hit.file_path.clone());
-            }
-            if references.definitions.is_empty() {
-                report.symbol_missing =
-                    references.total_hits == 0 && references.unconfirmed_total == 0;
-                report.similar_symbols = self.similar_symbols(&report.target_symbol);
-            }
-            report.symbol_references = Some(references);
-        }
-        report.affected_tests = tests.into_iter().collect();
-
-        let direct = report.direct_dependents.len();
-        let mut blast = direct * 2 + report.transitive_dependents.len();
-        if let Some(references) = &report.symbol_references {
-            blast += references.references.len() + references.unconfirmed_total;
-        }
-        report.risk_level = if report.symbol_missing {
-            // Nothing was analyzed, so "low" would read as safe to change.
-            "unknown"
-        } else if blast >= 25 || direct >= 10 {
-            "critical"
-        } else if blast >= 10 || direct >= 5 {
-            "high"
-        } else if blast >= 3 || direct >= 2 {
-            "medium"
-        } else if dependents_unknown(&file, has_dependents) {
-            // No dependents could be looked for, so "low" would be a guess.
-            "unknown"
-        } else {
-            "low"
-        };
-        Some(report)
     }
 
     /// Up to three indexed symbols close in name to a query that matched no
@@ -990,6 +862,22 @@ impl<'a> CodeText<'a> {
     pub(super) fn code(&self) -> &str {
         self.blanked.as_deref().unwrap_or(&self.raw)
     }
+}
+
+/// How far a search goes.
+struct Bounds<'a> {
+    /// The most non-test usages it can be asked to list.
+    limit: usize,
+    /// Where more files than the number name the symbol, the only ones read.
+    among: Option<(&'a HashSet<usize>, usize)>,
+}
+
+impl Bounds<'_> {
+    /// Those of [`Indexer::find_references`].
+    const LISTED: Bounds<'static> = Bounds {
+        limit: MAX_REFERENCE_LIMIT,
+        among: None,
+    };
 }
 
 /// How many more hits of each sort a search can list. Hits matched by name

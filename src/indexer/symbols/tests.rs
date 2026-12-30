@@ -181,7 +181,8 @@ fn impact_of_a_symbol() {
         .unwrap();
     assert_eq!(report.direct_dependents, ["main.go"]);
     assert_eq!(report.affected_tests, ["lib/util_test.go"]);
-    assert_eq!(report.risk_level, "medium");
+    // One function outside tests calls it.
+    assert_eq!(report.risk_level, "low");
     assert_eq!(report.exported_symbols.len(), 1);
     assert_eq!(report.symbol_references.unwrap().references.len(), 1);
     let missing = ImpactOptions {
@@ -440,7 +441,7 @@ fn impact_of_a_missing_symbol_is_unknown_and_suggests_names() {
     }
     let found = impact("charge");
     assert!(!found.symbol_missing && found.similar_symbols.is_empty());
-    assert_eq!(found.risk_level, "medium");
+    assert_eq!(found.risk_level, "low");
     // Used but defined elsewhere, as library functions are.
     let external = impact("requests.get");
     assert!(!external.symbol_missing);
