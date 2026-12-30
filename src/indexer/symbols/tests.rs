@@ -1301,3 +1301,30 @@ fn a_java_local_never_assigned_again_is_exactly_what_was_constructed() {
         "A.java:10 A.java:11 A.java:14"
     );
 }
+
+#[test]
+fn a_workspace_package_imported_by_name_carries_its_types() {
+    let (_root, index) = project(&[
+        (
+            "package.json",
+            "{\"private\": true, \"workspaces\": [\"packages/*\"]}",
+        ),
+        (
+            "packages/server/package.json",
+            "{\"name\": \"@acme/server\"}",
+        ),
+        (
+            "packages/server/src/index.ts",
+            "export class Builder {\n  create() {}\n}\nexport const init = new Builder();\n",
+        ),
+        ("packages/app/package.json", "{\"name\": \"@acme/app\"}"),
+        (
+            "packages/app/src/main.ts",
+            "import { init } from '@acme/server';\ninit.create();\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "Builder.create", "packages/server/src/index.ts"),
+        "packages/app/src/main.ts:2"
+    );
+}

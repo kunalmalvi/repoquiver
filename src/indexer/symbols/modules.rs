@@ -122,6 +122,9 @@ fn script(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
     if let [_] = found[..] {
         return Target::Files(found);
     }
+    if let Some(found) = packaged(index, file, spec) {
+        return Target::Files(vec![found]);
+    }
     // An alias such as `@/x` or `~/x` is the project's own, and so may be a
     // module of the project's name.
     let scoped = name.starts_with('@') || name.starts_with(['~', '#', '$']);
@@ -137,6 +140,34 @@ fn script(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
         Target::Unknown
     } else {
         Target::External
+    }
+}
+
+/// The entry of the workspace package a scoped `spec` names, among those the
+/// indexer resolved the file's imports to: `@scope/name` is usually kept in a
+/// directory `name`.
+fn packaged(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Option<usize> {
+    let (scope, name) = spec.strip_prefix('@')?.split_once('/')?;
+    if scope.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    // A relative import of the same name would be taken for it.
+    let relative = file.imports.iter().any(|other| {
+        other.starts_with('.') && other.trim_end_matches('/').rsplit('/').next() == Some(name)
+    });
+    if relative {
+        return None;
+    }
+    let mut found = file.resolved_imports.iter().filter(|path| {
+        let path = without_extension(path);
+        let entry = path.strip_suffix("/index").unwrap_or_default();
+        let package = entry.strip_suffix("/src").unwrap_or(entry);
+        package == name || package.ends_with(&format!("/{name}"))
+    });
+    let first = found.next()?;
+    match found.next() {
+        Some(_) => None,
+        None => index.position(first),
     }
 }
 
