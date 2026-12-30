@@ -122,7 +122,11 @@ fn risk_line(report: &ImpactReport) -> String {
         .filter(|s| s.hop == 1 && s.file_path != report.target_file)
         .map(|s| s.file_path.as_str())
         .collect();
-    if !functions.is_empty() {
+    let undefined = report
+        .symbol_references
+        .as_ref()
+        .is_some_and(|r| r.definitions.is_empty());
+    if !functions.is_empty() && report.risk_level != "unknown" {
         let count = functions.len();
         let (functions, call) = if count == 1 {
             ("function", "calls")
@@ -135,10 +139,6 @@ fn risk_line(report: &ImpactReport) -> String {
             report.depth
         );
     }
-    let undefined = report
-        .symbol_references
-        .as_ref()
-        .is_some_and(|r| r.definitions.is_empty());
     if report.risk_level == "unknown" {
         let why = if report.symbol_missing {
             "the symbol was not found"
@@ -151,6 +151,11 @@ fn risk_line(report: &ImpactReport) -> String {
         } else {
             "the search was cut off or could not type some uses"
         };
+        if !functions.is_empty() {
+            return format!(
+                "{level}: {why}; the calls below are matched by name and may be of something else"
+            );
+        }
         let found = if report.callers.is_empty() {
             "no call found"
         } else {

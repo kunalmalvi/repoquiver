@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use regex::Regex;
 
 use super::types::{Evaluator, Family, Shared, TypeIndex};
 use super::{
@@ -33,9 +34,10 @@ const MAX_DEPTH: usize = 6;
 const MAX_TARGETS: usize = 50;
 /// The uses of one symbol that are read; half as many in tests, plus ten.
 const MAX_USES: usize = 3000;
-/// Past this many files naming a caller, only those that can see its
-/// definition through imports are read.
-const WIDE_NAME: usize = 1000;
+/// Past this many files naming a symbol, only those that can see its
+/// definition through imports are read: for callers, and for the symbols of a
+/// whole file. A symbol asked for by name is searched everywhere.
+const WIDE_NAME: usize = 500;
 /// The import hops by which a file can see a definition.
 const REACH_HOPS: usize = 6;
 /// The interfaces and base methods searched for one method.
@@ -189,7 +191,7 @@ struct Target {
     /// For a Java method with overloads: the parameter counts of those meant,
     /// and whether each takes more. Empty where any call may be of them.
     arities: Vec<(usize, bool)>,
-    /// Uses it by name alone are not followed: nothing defines it.
+    /// Nothing defines it, so the callers of its callers are not looked up.
     undefined: bool,
 }
 
@@ -267,7 +269,8 @@ impl Indexer {
         // Language servers are asked about a named symbol only: a file's
         // symbols would each wait for them.
         let servers = (!report.target_symbol.is_empty()).then_some(options.deadline);
-        let walked = walker.walk(targets.clone(), depth, ANALYSIS, servers);
+        let whole_file = report.target_symbol.is_empty();
+        let walked = walker.walk(targets.clone(), depth, ANALYSIS, servers, whole_file);
 
         if let Some(references) = walked.first.filter(|_| !report.target_symbol.is_empty()) {
             if references.definitions.is_empty() {
@@ -349,7 +352,7 @@ impl Indexer {
                 targets.extend(named.map(|symbol| walker.named_target(at, symbol)));
             }
         }
-        let walked = walker.walk(targets.clone(), DEFAULT_DEPTH, SIDE_NOTE, None);
+        let walked = walker.walk(targets.clone(), DEFAULT_DEPTH, SIDE_NOTE, None, true);
         // Which changed file each test was reached from is not kept; a file
         // falls back to imports when no test at all was reached through calls
         // of a symbol it defines.
@@ -627,13 +630,14 @@ impl<'a> Walker<'a> {
 
     /// The uses of `targets`, and of the functions making them, to `depth`.
     /// Language servers are asked about the first targets when `servers` holds
-    /// their deadline.
+    /// their deadline. `many` first targets are bounded as callers are.
     fn walk(
         &self,
         targets: Vec<Target>,
         depth: usize,
         limits: Limits,
         servers: Option<Option<Instant>>,
+        many: bool,
     ) -> Walked {
         let started = Instant::now();
         let mut walked = Walked::default();
@@ -657,12 +661,21 @@ impl<'a> Walker<'a> {
                 .filter(|t| queried.insert((t.file, t.symbol.clone())))
                 .collect();
             level.extend(stand_ins);
-            let results = self.search(&level, hop, servers, started + limits.time);
+            let bounded = hop > 1 || many;
+            let names: Vec<&str> = level.iter().map(|t| t.name.as_str()).collect();
+            let naming = self.naming(&names);
+            let results = self.search(
+                &level,
+                naming.as_deref(),
+                hop,
+                servers,
+                bounded,
+                started + limits.time,
+            );
             let skipped = results.iter().filter(|r| r.is_none()).count();
             if skipped > 0 {
                 walked.cut.push(format!(
-                    "time ran out: the callers of {skipped} functions at hop {} were not looked up",
-                    hop - 1
+                    "time ran out: the uses of {skipped} symbols at hop {hop} were not looked up"
                 ));
             }
             let mut next: Vec<(bool, bool, usize, usize, Target)> = Vec::new();
@@ -716,7 +729,7 @@ impl<'a> Walker<'a> {
                     {
                         continue;
                     }
-                    if hit.by_name && !target.undefined && !self.follows(target, at, hit, name) {
+                    if hit.by_name && !self.follows(target, at, hit, name) {
                         if hop == 1 && !target.through {
                             walked.unverified_total += 1;
                             walked.unverified_code += usize::from(!hit.is_test);
@@ -837,13 +850,72 @@ impl<'a> Walker<'a> {
         walked
     }
 
+    /// For each name, the files holding it as a word, ascending: one reading of
+    /// the project for all the searches of a hop. `None` where the names make
+    /// too large a pattern, and each search reads for itself.
+    fn naming(&self, names: &[&str]) -> Option<Vec<Vec<usize>>> {
+        // Bounded at both ends, no name can hide another, such as `get` does
+        // `getAll`. Where an end is not of word bytes, as in `$ref`, it stays
+        // open.
+        let bound = |byte: Option<u8>| match byte {
+            Some(b) if b.is_ascii_alphanumeric() || b == b'_' => "(?-u:\\b)",
+            _ => "",
+        };
+        let pattern: Vec<String> = names
+            .iter()
+            .map(|name| {
+                let (start, end) = (name.bytes().next(), name.bytes().next_back());
+                format!("{}{}{}", bound(start), regex::escape(name), bound(end))
+            })
+            .collect();
+        let pattern = Regex::new(&pattern.join("|")).ok()?;
+        let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, name) in names.iter().enumerate() {
+            wanted.entry(name).or_default().push(at);
+        }
+        let held: Vec<Vec<usize>> = self
+            .files
+            .par_iter()
+            .map(|file| {
+                let mut held: Vec<usize> = Vec::new();
+                if self.cancel.requested() {
+                    return held;
+                }
+                let mut left = wanted.len();
+                for found in pattern.find_iter(&file.content) {
+                    let Some(at) = wanted.get(found.as_str()) else {
+                        continue;
+                    };
+                    if !held.contains(&at[0]) {
+                        held.extend(at);
+                        left -= 1;
+                        if left == 0 {
+                            break;
+                        }
+                    }
+                }
+                held
+            })
+            .collect();
+        let mut naming = vec![Vec::new(); names.len()];
+        for (file, held) in held.iter().enumerate() {
+            for &name in held {
+                naming[name].push(file);
+            }
+        }
+        Some(naming)
+    }
+
     /// The uses of each target, and whether only part of the project was read
-    /// for it; `None` where time ran out first.
+    /// for it. A `bounded` search reads only importers for a widely used name,
+    /// and gives `None` where time ran out first.
     fn search(
         &self,
         targets: &[Target],
+        naming: Option<&[Vec<usize>]>,
         hop: usize,
         servers: Option<Option<Instant>>,
+        bounded: bool,
         until: Instant,
     ) -> Vec<Option<(ReferenceResult, bool)>> {
         let provider = servers.filter(|_| hop == 1).and_then(|deadline| {
@@ -853,8 +925,9 @@ impl<'a> Walker<'a> {
         });
         let searches: Vec<_> = targets
             .par_iter()
-            .map(|target| {
-                if hop > 1 && Instant::now() > until {
+            .enumerate()
+            .map(|(position, target)| {
+                if bounded && Instant::now() > until {
                     return None;
                 }
                 let options = ReferenceOptions {
@@ -866,11 +939,11 @@ impl<'a> Walker<'a> {
                     deadline: provider.as_ref().and_then(|p| p.1),
                     names_only: provider.is_none(),
                 };
-                // The first hop is the question asked: all of it is read.
-                let among = (hop > 1).then(|| self.reach(target.file));
+                let among = bounded.then(|| self.reach(target.file));
                 let bounds = Bounds {
                     limit: MAX_USES,
                     among: among.as_deref().map(|files| (files, WIDE_NAME)),
+                    naming: naming.map(|naming| naming[position].as_slice()),
                 };
                 Some(self.index.name_search(
                     self.snapshot,

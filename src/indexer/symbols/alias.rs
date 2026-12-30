@@ -136,19 +136,25 @@ fn may_rename(file: &FileSnapshot, name: &str) -> bool {
 
 /// The aliases of `name` in use, by the position of the file using them.
 /// `definers` are the files that define the symbol: an alias counts when its
-/// imports lead to one of them.
+/// imports lead to one of them. `naming` are the only files that hold the name,
+/// ascending, where that is known.
 pub(super) fn aliases_of(
     files: &[Arc<FileSnapshot>],
     name: &str,
     definers: &HashSet<&str>,
+    naming: Option<&[usize]>,
 ) -> BTreeMap<usize, BTreeSet<Alias>> {
     let mut uses: BTreeMap<usize, BTreeSet<Alias>> = BTreeMap::new();
     if definers.is_empty() {
         return uses;
     }
     // The files that rename `name`, and to what.
-    let renames: Vec<Vec<(String, bool)>> = parallel_map(files, |file| {
-        if !may_rename(file, name) {
+    let positions: Vec<usize> = (0..files.len()).collect();
+    let renames: Vec<Vec<(String, bool)>> = parallel_map(&positions, |&at| {
+        let file = &files[at];
+        if naming.is_some_and(|naming| naming.binary_search(&at).is_err())
+            || !may_rename(file, name)
+        {
             return Vec::new();
         }
         let text = CodeText::new(file);

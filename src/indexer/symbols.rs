@@ -398,12 +398,21 @@ impl Indexer {
         let targets = targets(files, &types, &shared, name, &search.def_file, &defines);
         // Only what is imported by name can be renamed, not a type's members.
         let aliases = if parent.is_empty() || module {
-            aliases_of(files, name, &definers)
+            aliases_of(files, name, &definers, bounds.naming)
         } else {
             BTreeMap::new()
         };
         // The files to read, with the priority of each, in the order listed.
-        let positions: Vec<usize> = (0..files.len()).collect();
+        let positions: Vec<usize> = match bounds.naming {
+            // Those naming it, and those using an alias of it.
+            Some(naming) => {
+                let others = aliases
+                    .keys()
+                    .filter(|at| naming.binary_search(at).is_err());
+                naming.iter().chain(others).copied().collect()
+            }
+            None => (0..files.len()).collect(),
+        };
         let mut order: Vec<(u8, usize)> = parallel_map(&positions, |&at| {
             let file = &files[at];
             if cancel.requested() || !searched(&file.path) {
@@ -870,6 +879,8 @@ struct Bounds<'a> {
     limit: usize,
     /// Where more files than the number name the symbol, the only ones read.
     among: Option<(&'a HashSet<usize>, usize)>,
+    /// The files holding the name as a word, ascending, where already known.
+    naming: Option<&'a [usize]>,
 }
 
 impl Bounds<'_> {
@@ -877,6 +888,7 @@ impl Bounds<'_> {
     const LISTED: Bounds<'static> = Bounds {
         limit: MAX_REFERENCE_LIMIT,
         among: None,
+        naming: None,
     };
 }
 
