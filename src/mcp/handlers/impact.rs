@@ -17,7 +17,7 @@ const LATER_HOP_FILES: usize = 25;
 /// The callers listed of one file.
 const CALLERS_PER_FILE: usize = 8;
 /// The test files listed to run.
-const TESTS_LISTED: usize = 100;
+const TESTS_LISTED: usize = 200;
 /// Importers without a call found: direct, through others, and tests.
 const DIRECT_LISTED: usize = 30;
 const INDIRECT_LISTED: usize = 10;
@@ -226,7 +226,9 @@ fn write_callers(out: &mut String, report: &ImpactReport) {
         // By file and caller: the first line, and what is used there.
         let mut files: BTreeMap<&str, Vec<(&CallSite, Vec<String>)>> = BTreeMap::new();
         for site in code.iter().filter(|s| s.hop == hop) {
-            let called = if site.through {
+            let called = if site.declares {
+                format!("declares {}, whose own calls were not found", site.calls)
+            } else if site.through {
                 format!("via {}", site.calls)
             } else if hop == 1 && single {
                 String::new()

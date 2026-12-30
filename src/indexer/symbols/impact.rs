@@ -47,6 +47,8 @@ const NARROW_DISPATCH: usize = 3;
 const MAX_DISPATCHED: usize = 50;
 /// The implementations named.
 const MAX_IMPLEMENTATIONS: usize = 20;
+/// The lines a declaration or call is read over for its parameter list.
+const MAX_CALL_LINES: usize = 20;
 /// The unfollowed uses kept.
 const MAX_UNVERIFIED: usize = 50;
 
@@ -102,6 +104,9 @@ pub struct CallSite {
     /// How many implement `calls`, where that is too many for the use to count
     /// as a call of the change; 0 otherwise.
     pub one_of: usize,
+    /// No use of `calls` was found, but `caller` declares it, so that it is
+    /// only reached through `caller`.
+    pub declares: bool,
     /// The receiver could not be typed: the name matches, and imports or
     /// naming point at the definition.
     pub by_name: bool,
@@ -181,6 +186,9 @@ struct Target {
     one_of: usize,
     /// Only uses that construct the class count.
     construction: bool,
+    /// For a Java method with overloads: the parameter counts of those meant,
+    /// and whether each takes more. Empty where any call may be of them.
+    arities: Vec<(usize, bool)>,
     /// Uses it by name alone are not followed: nothing defines it.
     undefined: bool,
 }
@@ -406,6 +414,7 @@ fn risk(report: &ImpactReport, unverified_code: usize) -> &'static str {
         "medium"
     } else if functions == 0
         && (!report.unknown_reason.is_empty()
+            || report.callers.is_empty() && report.unverified_total > 0
             || unverified_code > 0
             || report.dispatched.iter().any(|s| !s.is_test)
             || !report.cut_off.is_empty())
@@ -469,6 +478,7 @@ impl<'a> Walker<'a> {
             through: false,
             one_of: 0,
             construction: false,
+            arities: Vec::new(),
             undefined: defined.is_empty() && !elsewhere(),
         }
     }
@@ -498,6 +508,7 @@ impl<'a> Walker<'a> {
             through: false,
             one_of: 0,
             construction: false,
+            arities: Vec::new(),
             undefined: false,
         };
         if is_constructor(file, symbol) {
@@ -508,7 +519,6 @@ impl<'a> Walker<'a> {
             return target;
         }
         // Where nothing outside can name it, nothing outside is read.
-        let nested = is_function(&symbol.kind) && is_nested(file, symbol);
         let first_line = || {
             let line = symbol.location.line.saturating_sub(1);
             file.content.split('\n').nth(line).unwrap_or_default()
@@ -516,12 +526,70 @@ impl<'a> Walker<'a> {
         let lower = symbol
             .name
             .starts_with(|c: char| c.is_lowercase() || c == '_');
-        if nested || file.language == "java" && first_line().trim_start().starts_with("private ") {
+        if file.language == "java" && first_line().trim_start().starts_with("private ") {
             target.scope.clone_from(&file.path);
         } else if file.language == "go" && lower {
             let directory = util::dir(&file.path);
             if directory != "." {
                 target.scope = directory;
+            }
+        }
+        target
+    }
+
+    /// The function declaring a nested target, with the site saying so.
+    fn declarer(&self, target: &Target, hop: usize) -> Option<(CallSite, (usize, &'a Symbol))> {
+        let file = &self.files[target.file];
+        let symbol = file
+            .symbols
+            .iter()
+            .find(|s| s.name == target.name && s.parent == target.parent)?;
+        if !is_function(&symbol.kind) {
+            return None;
+        }
+        let (start, end) = line_span(symbol);
+        let outer = file
+            .symbols
+            .iter()
+            .filter(|s| {
+                let (from, to) = line_span(s);
+                is_function(&s.kind) && from < start && end <= to
+            })
+            .min_by_key(|s| {
+                let (from, to) = line_span(s);
+                to - from
+            })?;
+        let site = CallSite {
+            file_path: file.path.clone(),
+            line: symbol.location.line,
+            caller: outer.qualified_name(),
+            calls: target.symbol.clone(),
+            hop,
+            declares: true,
+            is_test: is_test_path(&file.path),
+            ..CallSite::default()
+        };
+        Some((site, (target.file, outer)))
+    }
+
+    /// The target for a function found calling into the change.
+    fn caller_target(&self, at: usize, symbol: &Symbol) -> Target {
+        let file = &self.files[at];
+        let mut target = self.target(at, symbol);
+        // A function inside another is mostly used only there; a name defined
+        // nowhere else may also be handed out and used elsewhere.
+        if is_function(&symbol.kind) && is_nested(file, symbol) && self.defined(&symbol.name) > 1 {
+            target.scope.clone_from(&file.path);
+        }
+        // A call passes as many arguments as the overload it means takes.
+        if file.language == "java" && !target.construction {
+            let overloads = file
+                .symbols
+                .iter()
+                .filter(|s| s.name == symbol.name && s.parent == symbol.parent)
+                .count();
+            if overloads > 1 {
+                target.arities.extend(parameters(file, symbol));
             }
         }
         target
@@ -569,6 +637,8 @@ impl<'a> Walker<'a> {
     ) -> Walked {
         let started = Instant::now();
         let mut walked = Walked::default();
+        // The code of the files whose argument lists were counted.
+        let mut code: HashMap<usize, Vec<String>> = HashMap::new();
         // The symbols looked up, and where the change itself is.
         let mut queried: HashSet<(usize, String)> =
             targets.iter().map(|t| (t.file, t.symbol.clone())).collect();
@@ -642,6 +712,7 @@ impl<'a> Walker<'a> {
                         || declares_unindexed(&file.language, raw, column)
                         || hit.kind == "reference" && in_import_list(file, hit.line)
                         || target.construction && !constructs(raw, column, hit.kind)
+                        || hit.kind == "call" && !self.arity_fits(&mut code, target, at, hit)
                     {
                         continue;
                     }
@@ -674,6 +745,7 @@ impl<'a> Walker<'a> {
                         hop,
                         through: target.through,
                         one_of: target.one_of,
+                        declares: false,
                         by_name: hit.by_name,
                         is_test: hit.is_test,
                     };
@@ -704,10 +776,46 @@ impl<'a> Walker<'a> {
                     if passing || is_implicit(file, holder) || is_test_entry(file, holder) {
                         continue;
                     }
-                    let following = self.target(at, holder);
-                    if queried.insert((at, following.symbol.clone())) {
+                    let following = self.caller_target(at, holder);
+                    // Overloads reached at one hop are searched together.
+                    let pending = next
+                        .iter_mut()
+                        .find(|n| n.4.file == at && n.4.symbol == following.symbol);
+                    if let Some(pending) = pending {
+                        if following.arities.is_empty() {
+                            pending.4.arities.clear();
+                        } else if !pending.4.arities.is_empty() {
+                            pending.4.arities.extend(following.arities);
+                        }
+                    } else if queried.insert((at, following.symbol.clone())) {
                         next.push((hit.is_test, hit.by_name, at, hit.line, following));
                     }
+                }
+            }
+            // A function inside another with no use found is still reached
+            // through the one declaring it.
+            for target in &level {
+                if target.through || walked.sites.iter().any(|s| s.calls == target.symbol) {
+                    continue;
+                }
+                let Some((site, outer)) = self.declarer(target, hop) else {
+                    continue;
+                };
+                let at = outer.0;
+                if changed.contains(&(at, site.caller.clone()))
+                    || !reached.insert((at, site.caller.clone()))
+                {
+                    continue;
+                }
+                let is_test = site.is_test;
+                let line = site.line;
+                walked.sites.push(site);
+                let following = self.caller_target(at, outer.1);
+                if hop < depth
+                    && !is_test_entry(&self.files[at], outer.1)
+                    && queried.insert((at, following.symbol.clone()))
+                {
+                    next.push((is_test, false, at, line, following));
                 }
             }
             next.sort_by_key(|&(is_test, by_name, at, line, _)| (is_test, by_name, at, line));
@@ -798,6 +906,33 @@ impl<'a> Walker<'a> {
             || language_family(&self.files[from].language) == language_family(defines)
     }
 
+    /// Whether a call passes as many arguments as an overload `target` means
+    /// takes; true where that cannot be told.
+    fn arity_fits(
+        &self,
+        code: &mut HashMap<usize, Vec<String>>,
+        target: &Target,
+        at: usize,
+        hit: &ReferenceHit,
+    ) -> bool {
+        if target.arities.is_empty() {
+            return true;
+        }
+        let lines = code.entry(at).or_insert_with(|| {
+            let text = CodeText::new(&self.files[at]);
+            text.code().split('\n').map(str::to_string).collect()
+        });
+        let start = hit.line.saturating_sub(1);
+        let following = lines.iter().skip(start).take(MAX_CALL_LINES);
+        let passed = arguments(following.map(String::as_str), hit.column.saturating_sub(1));
+        passed.is_none_or(|passed| {
+            target
+                .arities
+                .iter()
+                .any(|&(takes, more)| passed == takes || more && passed + 1 >= takes)
+        })
+    }
+
     /// Whether a use by name alone, on a receiver that could not be typed, is
     /// likely enough a use of `target` to follow.
     fn follows(&self, target: &Target, at: usize, hit: &ReferenceHit, name: &str) -> bool {
@@ -806,7 +941,9 @@ impl<'a> Walker<'a> {
         let column = hit.column.saturating_sub(1).min(raw.len());
         let before = raw.get(..column).unwrap_or_default().trim_end();
         let member = before.ends_with('.') && !before.ends_with("..");
-        let call = hit.kind == "call";
+        let after = raw.get(column + name.len()..).unwrap_or_default();
+        // A generic call split over lines is read as a reference.
+        let call = hit.kind == "call" || after.starts_with('<');
         let method = !target.parent.is_empty();
         match Family::of(&file.language) {
             // Their types are read well: a name that stays untyped is nearly
@@ -820,9 +957,11 @@ impl<'a> Walker<'a> {
                             && (family == Family::Script || self.defined(name) == 1))
             }
             Some(Family::Script | Family::Python) => {
-                self.defined(name) == 1
-                    && (self.reaches(at, target.file)
-                        || call && !member && imports_name(&file.content, name))
+                self.defined(name) == 1 && self.reaches(at, target.file)
+                    || call
+                        && !member
+                        && self.exported(name) == 1
+                        && imports_name(&file.content, name)
             }
             None => {
                 call && (self.defined(name) == 1 || method && file.content.contains(&target.parent))
@@ -859,6 +998,23 @@ impl<'a> Walker<'a> {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(name.to_string(), count);
         count
+    }
+
+    /// How many files export a function or value called `name`: what an
+    /// import of it can mean.
+    fn exported(&self, name: &str) -> usize {
+        self.files
+            .par_iter()
+            .filter(|file| {
+                file.symbols.iter().any(|s| {
+                    s.name == name
+                        && s.exported
+                        && s.parent.is_empty()
+                        && (is_function(&s.kind)
+                            || matches!(s.kind.as_str(), "constant" | "variable"))
+                })
+            })
+            .count()
     }
 
     fn reaches(&self, from: usize, definition: usize) -> bool {
@@ -971,6 +1127,7 @@ impl<'a> Walker<'a> {
                 through: true,
                 one_of: 0,
                 construction: false,
+                arities: Vec::new(),
                 undefined: false,
             })
             .map(|mut stand_in| {
@@ -1132,7 +1289,7 @@ impl<'a> Walker<'a> {
         if dependents_unknown(file, has_dependents) {
             return "callers cannot be told for this kind of file".to_string();
         }
-        if report.unverified.iter().any(|h| !h.is_test) {
+        if report.unverified_total > 0 {
             return "uses by name alone could not be typed".to_string();
         }
         if file.degraded {
@@ -1282,6 +1439,78 @@ fn methods_of<'a>(file: &'a FileSnapshot, owner: &'a str) -> impl Iterator<Item 
         .iter()
         .filter(move |s| s.parent == owner)
         .map(|s| s.name.as_str())
+}
+
+/// How many parameters a method declares, and whether the last takes any
+/// number of arguments.
+fn parameters(file: &FileSnapshot, symbol: &Symbol) -> Option<(usize, bool)> {
+    let text = CodeText::new(file);
+    let start = symbol.location.line.saturating_sub(1);
+    let declaration = text.code().split('\n').skip(start).take(MAX_CALL_LINES);
+    let declaration: Vec<&str> = declaration.collect();
+    let column = super::find_identifier(declaration.first()?, &symbol.name)?;
+    let list = enclosed(declaration.into_iter(), column)?;
+    Some((items(&list, true), list.contains("...")))
+}
+
+/// How many arguments the call at byte `column` of the first of `lines`
+/// passes; `None` where that cannot be told.
+fn arguments<'a>(lines: impl Iterator<Item = &'a str>, column: usize) -> Option<usize> {
+    let list = enclosed(lines, column)?;
+    // Without the types, `<` may open a type argument or compare.
+    (!list.contains('<')).then(|| items(&list, false))
+}
+
+/// What the first parentheses after byte `column` of the first line enclose.
+fn enclosed<'a>(lines: impl Iterator<Item = &'a str>, column: usize) -> Option<String> {
+    let mut depth = 0usize;
+    let mut list = String::new();
+    for (number, line) in lines.enumerate() {
+        let line = if number == 0 {
+            line.get(column..)?
+        } else {
+            line
+        };
+        for c in line.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return None,
+                ')' => depth -= 1,
+                // Something else than a call, such as a method reference.
+                ';' if depth == 0 => return None,
+                _ => {}
+            }
+            if depth == 0 && c == ')' {
+                return Some(list);
+            }
+            if depth > 1 || depth == 1 && c != '(' {
+                list.push(c);
+            }
+        }
+        list.push(' ');
+    }
+    None
+}
+
+/// The items of a comma-separated list, those inside brackets counted as one
+/// with what holds them; `generics` when `<` and `>` are brackets too.
+fn items(list: &str, generics: bool) -> usize {
+    if list.trim().is_empty() {
+        return 0;
+    }
+    let mut depth = 0isize;
+    let mut count = 1;
+    for c in list.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '<' if generics => depth += 1,
+            '>' if generics => depth -= 1,
+            ',' if depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Whether the line names the file's package or namespace.
