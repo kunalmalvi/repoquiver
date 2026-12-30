@@ -206,10 +206,10 @@ fn dependent_reason_says_it_imports_the_hit() {
         ),
     ]);
     let out = render(&build(&index, &task("checkRequest", 0)).unwrap());
-    assert!(
-        !out.contains("used by guard.ts") && out.contains("imports guard.ts"),
-        "{out}"
-    );
+    let line = out.lines().find(|l| l.starts_with("2. server.ts")).unwrap();
+    // The other file is referred to by its number, and only once.
+    assert!(line.ends_with("[imports: #1]"), "{out}");
+    assert!(!line.contains("guard.ts"), "{out}");
 }
 
 #[test]
@@ -276,4 +276,122 @@ fn a_shared_dependency_does_not_push_out_matching_files() {
     // With room for it, the dependency is still listed.
     let context = build(&index, &task("refund", 4000)).unwrap();
     assert_eq!(paths(&context), ["a.ts", "b.ts", "c.ts", "util.ts"]);
+}
+
+#[test]
+fn further_files_are_named_one_a_line() {
+    let files: Vec<(String, String)> = (0..20)
+        .map(|i| {
+            let content = format!("def refund_{i}():\n    return {i}\n");
+            (format!("pkg/part{i:02}.py"), content)
+        })
+        .collect();
+    let (_root, index) = indexed(&files);
+    let request = Request {
+        max_files: 2,
+        ..task("refund", 4000)
+    };
+    let context = build(&index, &request).unwrap();
+    assert_eq!(context.entries.len(), 2);
+    // More than the three candidates per file that are ranked for packing.
+    assert_eq!(context.omitted.len(), 18);
+    let out = render(&context);
+    let named = out.lines().filter(|l| l.starts_with("- pkg/part")).count();
+    assert_eq!(named, 18, "{out}");
+    assert!(out.contains("- pkg/part02.py (refund_2 L1)\n"), "{out}");
+    assert!(context.used <= context.budget);
+
+    // A small budget names fewer of them.
+    let request = Request {
+        max_files: 2,
+        ..task("refund", 1000)
+    };
+    let context = build(&index, &request).unwrap();
+    let out = render(&context);
+    let named = out.lines().filter(|l| l.starts_with("- pkg/part")).count();
+    assert!(named > 0 && named < 10, "{out}");
+    assert!(context.used <= context.budget);
+}
+
+#[test]
+fn tests_of_the_shown_source_are_named_with_their_setup() {
+    let (_root, index) = indexed(&[
+        (
+            "src/shop/ledger.py",
+            "def post_refund(amount):\n    return amount\n",
+        ),
+        (
+            "tests/test_ledger.py",
+            "def test_balance(book):\n    assert book\n",
+        ),
+        ("tests/conftest.py", "def book():\n    return {}\n"),
+        ("tests/test_other.py", "def test_nothing():\n    pass\n"),
+    ]);
+    // Neither test file says any word of the task.
+    let context = build(&index, &task("post_refund", 4000)).unwrap();
+    assert_eq!(paths(&context), ["src/shop/ledger.py"]);
+    let out = render(&context);
+    assert!(out.contains("- tests/test_ledger.py (tests #1)\n"), "{out}");
+    assert!(
+        out.contains("- tests/conftest.py (shared test setup)\n"),
+        "{out}"
+    );
+    assert!(!out.contains("test_other.py"), "{out}");
+
+    let request = Request {
+        exclude_tests: true,
+        ..task("post_refund", 4000)
+    };
+    let out = render(&build(&index, &request).unwrap());
+    assert!(!out.contains("tests/"), "{out}");
+}
+
+#[test]
+fn a_class_the_task_names_is_declared_with_its_method() {
+    let mut content = String::from("class Invoice:\n    \"\"\"A bill.\n\n");
+    for i in 0..20 {
+        content.push_str(&format!("    Paragraph {i} of its documentation.\n"));
+    }
+    content.push_str("    \"\"\"\n\n    number: str\n    # In cents.\n    total: int\n\n");
+    for i in 0..90 {
+        content.push_str(&format!("    def pad_{i}(self):\n        return {i}\n\n"));
+    }
+    content.push_str("    def settle(self):\n        return self.total\n");
+    let (_root, index) = indexed(&[("billing.py", content.as_str())]);
+
+    let context = build(&index, &task("Invoice.settle fails", 600)).unwrap();
+    let body = &context.entries[0].body;
+    assert!(body.contains("def settle(self):"), "{body}");
+    assert!(body.contains("class Invoice:"), "{body}");
+    assert!(body.contains("    number: str\n"), "{body}");
+    assert!(body.contains("    total: int\n"), "{body}");
+    assert!(!body.contains("Paragraph 7"), "{body}");
+
+    // Not for a task that does not name the class.
+    let context = build(&index, &task("settle fails", 600)).unwrap();
+    let body = &context.entries[0].body;
+    assert!(body.contains("def settle(self):"), "{body}");
+    assert!(!body.contains("number: str"), "{body}");
+}
+
+#[test]
+fn tokens_left_over_go_to_more_code() {
+    let files: Vec<(String, String)> = (0..12)
+        .map(|i| {
+            let body: String = (0..200)
+                .map(|j| format!("func refund{i}x{j}() {{ println({j}) }}\n"))
+                .collect();
+            (format!("refund{i:02}.go"), format!("package x\n\n{body}"))
+        })
+        .collect();
+    let (_root, index) = indexed(&files);
+    for budget in [2000, 4000, 8000] {
+        let context = build(&index, &task("refund", budget)).unwrap();
+        assert!(context.used <= budget, "{budget}: {}", context.used);
+        assert!(
+            context.used >= budget * 9 / 10,
+            "{budget}: {}",
+            context.used
+        );
+    }
 }

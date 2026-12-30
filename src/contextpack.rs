@@ -1,6 +1,7 @@
 //! Assembles the most relevant code for a task into one token-budgeted block of
 //! text that an AI assistant can read in a single call.
 
+mod pairing;
 #[cfg(test)]
 mod tests;
 
@@ -26,8 +27,14 @@ pub const DEFAULT_MAX_FILES: usize = 12;
 const STATUS_RESERVE: usize = 40;
 // Caps on per-file and summary lists, which would otherwise dwarf the code.
 const MAX_REASONS: usize = 3;
-const MAX_IMPORTS: usize = 5;
-const MAX_OMITTED: usize = 10;
+const MAX_IMPORTS: usize = 10;
+/// The files named beside those included, one a line.
+const MAX_NAMED: usize = 30;
+/// The first of them that say which definition matched.
+const NAMED_HINTS: usize = 8;
+/// The first source files of the pack whose tests are looked for.
+const PAIRED_SOURCES: usize = 5;
+const TESTS_PER_SOURCE: usize = 2;
 const MAX_TASK_CHARS: usize = 200;
 const EXCERPT_RADIUS: usize = 12;
 const MAX_OUTLINE_SYMBOLS: usize = 60;
@@ -38,8 +45,6 @@ const MAX_SYMBOL_SNAP: usize = 80;
 /// and no fewer than [`MIN_SHARED_FILES`].
 const FILE_SHARE: usize = 500;
 const MIN_SHARED_FILES: usize = 3;
-/// The best files that may grow into what the shares left unused.
-const TOPPED_UP_FILES: usize = 3;
 /// No share is smaller than this, and the files after those sharing the budget
 /// get this much while any is left.
 const MIN_SHARE: usize = 250;
@@ -54,6 +59,12 @@ const MAX_EXCERPT_SEEDS: usize = 64;
 const MAX_EXCERPT_TERMS: usize = 48;
 /// With fewer tokens left than this, no further window is looked for.
 const MIN_WINDOW: usize = 24;
+/// With fewer tokens left than this, a file that is shown does not grow.
+const MIN_GROWTH: usize = 60;
+/// What a file added from left-over tokens may take.
+const ADDED_SHARE: usize = 200;
+/// The lines that declare a class, shown with a method of one the task names.
+const MAX_DECLARATION_LINES: usize = 16;
 /// How excerpt windows are chosen. A line that defines a symbol counts for
 /// more; so does a window whose matches are close together; a word already
 /// shown counts for less.
@@ -120,9 +131,32 @@ pub struct TaskContext {
     /// Tokens of the rendered text.
     pub used: usize,
     pub entries: Vec<Entry>,
-    /// Relevant files that did not fit.
-    pub omitted: Vec<String>,
+    /// Relevant files that did not fit, the most relevant first.
+    pub omitted: Vec<Omitted>,
+    /// Tests of the included source files, and the setup those tests share,
+    /// that are not included either.
+    pub tests: Vec<Omitted>,
     pub candidates: usize,
+}
+
+/// A file that is only named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Omitted {
+    pub path: String,
+    pub note: Note,
+}
+
+/// What is said about a file that is only named.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Note {
+    #[default]
+    None,
+    /// The definition that matched, and its line.
+    Symbol(String, usize),
+    /// It tests this file.
+    Tests(String),
+    /// Fixtures or helpers that the tests near it share.
+    Setup,
 }
 
 struct Candidate {
@@ -154,7 +188,8 @@ pub fn build(index: &Indexer, request: &Request) -> Result<TaskContext> {
         ..TaskContext::default()
     };
 
-    let candidates = rank(index, request, max_files.saturating_mul(3))?;
+    let limit = max_files.saturating_mul(3);
+    let candidates = rank(index, request, limit, max_files + MAX_NAMED)?;
     context.candidates = candidates.len();
 
     // The budget covers the whole rendered text, not just the code.
@@ -192,31 +227,23 @@ pub fn build(index: &Indexer, request: &Request) -> Result<TaskContext> {
         let entry = (context.entries.len() < max_files)
             .then(|| pack(item, available, whole, cap))
             .flatten();
+        // A bare outline does not go ahead of a better file that is only named.
+        let entry = entry.filter(|e| e.mode != Mode::Outline || context.omitted.is_empty());
         match entry {
             Some(entry) => {
                 remaining = remaining.saturating_sub(entry.tokens + overhead);
                 context.entries.push(entry);
                 packed.push(item);
             }
-            None => context.omitted.push(item.file.path.clone()),
-        }
-    }
-    // What the shares left over goes to the best files that are not yet whole.
-    for (entry, item) in context.entries.iter_mut().zip(packed).take(TOPPED_UP_FILES) {
-        // Repacking is not free, and a few tokens would change little.
-        if entry.mode == Mode::Full || remaining < MIN_EXCERPT {
-            continue;
-        }
-        let room = entry.tokens + remaining;
-        let cap = excerpt_cap.max(entry.tokens);
-        if let Some(larger) = pack(item, room, room, cap) {
-            if larger.tokens > entry.tokens && larger.mode != Mode::Outline {
-                remaining = room - larger.tokens;
-                *entry = larger;
-            }
+            None => context.omitted.push(named(item)),
         }
     }
 
+    if !request.exclude_tests {
+        name_tests(index, &mut context);
+    }
+    link_entries(index, &mut context.entries);
+    fill(&mut context, &candidates, packed, max_files, excerpt_cap);
     link_entries(index, &mut context.entries);
     // The estimates above are upper bounds; this guarantees the limit.
     loop {
@@ -228,10 +255,122 @@ pub fn build(index: &Indexer, request: &Request) -> Result<TaskContext> {
         let Some(last) = context.entries.pop() else {
             break;
         };
-        context.omitted.insert(0, last.path);
+        let omitted = Omitted {
+            path: last.path,
+            note: Note::None,
+        };
+        context.omitted.insert(0, omitted);
         link_entries(index, &mut context.entries);
     }
     Ok(context)
+}
+
+/// Spends the tokens that packing by upper bounds left over: first on more
+/// files, then on more of those shown, best first. Both the token estimate and
+/// a quarter of the characters stay within the budget. `packed` holds the
+/// candidate behind each entry.
+fn fill<'a>(
+    context: &mut TaskContext,
+    candidates: &'a [Candidate],
+    mut packed: Vec<&'a Candidate>,
+    max_files: usize,
+    excerpt_cap: usize,
+) {
+    context.used = context.budget;
+    let text = render(context);
+    let size = estimate_tokens(&text).max(text.len() / 4);
+    let mut spare = context.budget.saturating_sub(size);
+
+    for item in candidates {
+        if context.entries.len() >= max_files || spare < ADDED_SHARE {
+            break;
+        }
+        if context.entries.iter().any(|e| e.path == item.file.path) {
+            continue;
+        }
+        let overhead = entry_overhead(item);
+        let room = spare.saturating_sub(overhead);
+        let entry = pack(item, room, ADDED_SHARE, ADDED_SHARE);
+        let Some(entry) = entry.filter(|e| e.mode != Mode::Outline) else {
+            continue;
+        };
+        spare = spare.saturating_sub(entry.tokens + overhead);
+        context.omitted.retain(|o| o.path != entry.path);
+        context.tests.retain(|o| o.path != entry.path);
+        context.entries.push(entry);
+        packed.push(item);
+    }
+
+    for (entry, item) in context.entries.iter_mut().zip(packed) {
+        if entry.mode == Mode::Full || spare < MIN_GROWTH {
+            continue;
+        }
+        let room = entry.tokens + spare;
+        let cap = excerpt_cap.max(entry.tokens);
+        let Some(mut larger) = pack(item, room, room, cap) else {
+            continue;
+        };
+        if larger.mode == Mode::Outline || larger.tokens <= entry.tokens {
+            continue;
+        }
+        let longer = larger.body.len().saturating_sub(entry.body.len()) / 4;
+        let growth = longer.max(larger.tokens - entry.tokens);
+        if growth <= spare {
+            spare -= growth;
+            larger.depends_on = std::mem::take(&mut entry.depends_on);
+            *entry = larger;
+        }
+    }
+}
+
+fn named(item: &Candidate) -> Omitted {
+    let note = item
+        .hit
+        .as_ref()
+        .filter(|hit| !hit.symbol.is_empty())
+        .map_or(Note::None, |hit| Note::Symbol(hit.symbol.clone(), hit.line));
+    Omitted {
+        path: item.file.path.clone(),
+        note,
+    }
+}
+
+/// Names the tests of the leading source files, and the setup that those and
+/// the included tests share: a change to the source often changes them, and
+/// their words seldom say so.
+fn name_tests(index: &Indexer, context: &mut TaskContext) {
+    let snapshot = index.snapshot();
+    let tests = pairing::Tests::of(&snapshot.files);
+    let shown = || context.entries.iter().map(|e| e.path.as_str());
+    let mut listed: HashSet<&str> = shown().collect();
+    let mut found: Vec<Omitted> = Vec::new();
+    let mut in_play: Vec<&str> = shown().filter(|path| is_test_path(path)).collect();
+    let sources = shown().filter(|path| !is_test_path(path));
+    for source in sources.take(PAIRED_SOURCES) {
+        for test in tests.paired_with(source, TESTS_PER_SOURCE) {
+            in_play.push(test);
+            if listed.insert(test) {
+                found.push(Omitted {
+                    path: test.to_string(),
+                    note: Note::Tests(source.to_string()),
+                });
+            }
+        }
+    }
+    for test in in_play {
+        if let Some(setup) = tests.shared_setup(test) {
+            if listed.insert(setup) {
+                found.push(Omitted {
+                    path: setup.to_string(),
+                    note: Note::Setup,
+                });
+            }
+        }
+    }
+    context
+        .omitted
+        .retain(|o| !found.iter().any(|f| f.path == o.path));
+    context.tests = found;
 }
 
 /// Records the local imports between included entries.
@@ -266,7 +405,8 @@ fn entry_overhead(item: &Candidate) -> usize {
         depends_on: longest,
         ..Entry::default()
     };
-    estimate_tokens(&entry_line(99, &entry)) + estimate_tokens(&entry_section(&entry))
+    estimate_tokens(&entry_line(99, &entry, &Numbers::upper_bound(&entry)))
+        + estimate_tokens(&entry_section(&entry))
 }
 
 fn cap_reason(reason: &str) -> String {
@@ -330,7 +470,9 @@ impl Candidates<'_> {
     }
 }
 
-fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidate>> {
+/// The `limit` best files, then further hits up to `named` in all: more to
+/// name, without changing how the best ones rank.
+fn rank(index: &Indexer, request: &Request, limit: usize, named: usize) -> Result<Vec<Candidate>> {
     let mut scope = String::new();
     if !request.scope.trim().is_empty() {
         let resolved = index.resolve_path(&request.scope)?;
@@ -345,7 +487,7 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
         index.search(&SearchOptions {
             query: request.task.clone(),
             scope: request.scope.clone(),
-            limit,
+            limit: limit.max(named),
             extra_terms: request.extra_terms.clone(),
             rank_only: true,
             ..SearchOptions::default()
@@ -364,10 +506,13 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
         by_path: HashMap::new(),
     };
 
-    for hit in &hits {
+    let matching = |hit: &SearchResult| {
         let terms: Vec<&str> = hit.terms.iter().take(4).map(String::as_str).collect();
-        let reason = format!("matches {}", terms.join(", "));
-        candidates.add(&hit.file_path, hit.score, &reason, Some(hit), false);
+        format!("matches {}", terms.join(", "))
+    };
+    let (best, further) = hits.split_at(limit.min(hits.len()));
+    for hit in best {
+        candidates.add(&hit.file_path, hit.score, &matching(hit), Some(hit), false);
     }
 
     // One hop from the best hits pulls in local dependencies and callers that
@@ -414,13 +559,22 @@ fn rank(index: &Indexer, request: &Request, limit: usize) -> Result<Vec<Candidat
         }
     }
 
-    let mut found = candidates.found;
+    let mut found = std::mem::take(&mut candidates.found);
     found.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.file.path.cmp(&b.file.path))
     });
     found.truncate(limit);
+    let mut seen: HashSet<String> = found.iter().map(|c| c.file.path.clone()).collect();
+    candidates.by_path.clear();
+    for hit in further {
+        if seen.insert(hit.file_path.clone()) {
+            candidates.add(&hit.file_path, hit.score, &matching(hit), Some(hit), false);
+        }
+    }
+    found.extend(candidates.found);
+    found.truncate(named.max(limit));
     Ok(found)
 }
 
@@ -476,13 +630,19 @@ struct Window {
     /// The weight of its matching lines, for its size.
     density: f64,
     label: String,
+    /// The class or type it is in, by position among the file's symbols.
+    owner: Option<usize>,
 }
 
 impl Window {
     fn render(&self, lines: &[&str], start: usize, end: usize) -> String {
+        Window::block(lines, start, end, &self.label)
+    }
+
+    fn block(lines: &[&str], start: usize, end: usize, label: &str) -> String {
         let mut block = format!("// ... lines {}-{}", start + 1, end + 1);
-        if !self.label.is_empty() {
-            block.push_str(&format!(" ({})", self.label));
+        if !label.is_empty() {
+            block.push_str(&format!(" ({label})"));
         }
         block.push('\n');
         for line in &lines[start..=end] {
@@ -493,8 +653,84 @@ impl Window {
     }
 }
 
+/// The class or type that declares `symbol`, or `symbol` itself if it is one,
+/// by position among the file's symbols.
+fn owner_of(file: &FileSnapshot, symbol: &Symbol) -> Option<usize> {
+    let is_type = |kind: &str| {
+        matches!(
+            kind,
+            "class" | "struct" | "interface" | "type" | "enum" | "trait" | "record"
+        )
+    };
+    let name = if is_type(&symbol.kind) {
+        &symbol.name
+    } else if symbol.parent.is_empty() {
+        return None;
+    } else {
+        &symbol.parent
+    };
+    let symbols = &file.symbols;
+    symbols
+        .iter()
+        .position(|s| &s.name == name && is_type(&s.kind))
+}
+
+/// The lines, 0-based and inclusive, that declare a type and its fields: those
+/// of its definition that belong to no member, comments and docstrings aside.
+fn declaration_runs(file: &FileSnapshot, lines: &[&str], owner: &Symbol) -> Vec<(usize, usize)> {
+    let first = owner.location.line.saturating_sub(1);
+    let last = owner.location.end_line.saturating_sub(1).max(first);
+    let last = last.min(lines.len().saturating_sub(1));
+    let members: Vec<(usize, usize)> = file
+        .symbols
+        .iter()
+        .filter(|s| s.location.line > owner.location.line && s.location.end_line > s.location.line)
+        .map(|s| (s.location.line - 1, s.location.end_line - 1))
+        .collect();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut count = 0;
+    // The quotes that close the docstring being passed over.
+    let mut docstring = "";
+    let mut at = first;
+    while at <= last && count < MAX_DECLARATION_LINES {
+        if let Some(&(_, end)) = members.iter().find(|m| (m.0..=m.1).contains(&at)) {
+            at = end + 1;
+            continue;
+        }
+        let line = at;
+        at += 1;
+        let text = lines[line].trim();
+        if !docstring.is_empty() {
+            if text.contains(docstring) {
+                docstring = "";
+            }
+            continue;
+        }
+        if let Some(quotes) = ["\"\"\"", "'''"].into_iter().find(|q| text.starts_with(q)) {
+            if !text[quotes.len()..].contains(quotes) {
+                docstring = quotes;
+            }
+            continue;
+        }
+        let comment = ["//", "/*", "* ", "# ", "@"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix));
+        if comment || matches!(text, "" | "*" | "*/" | "#" | "{" | "}" | "};" | "end") {
+            continue;
+        }
+        count += 1;
+        match runs.last_mut() {
+            Some(run) if run.1 + 1 == line => run.1 = line,
+            _ => runs.push((line, line)),
+        }
+    }
+    runs
+}
+
 /// The query terms of a file and where they are.
 struct Matches {
+    /// The terms, lower-cased.
+    words: Vec<String>,
     /// The weight of each term.
     weights: Vec<f64>,
     /// The terms on each line, by bit.
@@ -523,6 +759,7 @@ impl Matches {
         Matches {
             lines: lines_with(&lower, &terms),
             weights: terms.iter().map(|term| term.1).collect(),
+            words: terms.iter().map(|term| term.0.to_string()).collect(),
             definitions: file.symbols.iter().map(|s| s.location.line).collect(),
         }
     }
@@ -535,6 +772,13 @@ impl Matches {
             mask &= mask - 1;
         }
         sum
+    }
+
+    /// Whether the task names `name`, alone or as part of "Name.member".
+    fn names(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let mut words = self.words.iter();
+        words.any(|word| word.split('.').any(|part| part == name))
     }
 
     fn line_weight(&self, at: usize) -> f64 {
@@ -563,7 +807,9 @@ impl Matches {
             let mut start = at.saturating_sub(EXCERPT_RADIUS);
             let mut end = (at + EXCERPT_RADIUS).min(last_line);
             let mut label = String::new();
+            let mut owner = None;
             if let Some(symbol) = enclosing_symbol(file, at + 1) {
+                owner = owner_of(file, symbol);
                 let first = symbol.location.line.saturating_sub(1).min(last_line);
                 let last = symbol.location.end_line.saturating_sub(1);
                 let last = last.clamp(first, last_line);
@@ -585,6 +831,7 @@ impl Matches {
                 terms,
                 density: total / ((end - start + 1) as f64 + DENSITY_SMOOTHING),
                 label,
+                owner,
             });
         }
         windows
@@ -642,6 +889,8 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
     let mut taken = vec![false; lines.len()];
     let mut shown = 0;
     let mut used = 0;
+    // The classes whose declarations are shown.
+    let mut declared = Vec::new();
     while !windows.is_empty() && used + MIN_WINDOW <= budget {
         let value = |w: &Window| {
             matches.weight(w.terms & !shown)
@@ -672,7 +921,27 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
                 .collect();
             estimate_tokens(&fresh)
         };
-        let fits = |start: usize, end: usize| used + cost(start, end) <= budget;
+        // A class that the task names is declared along with its first window.
+        let owner = w.owner.filter(|at| !declared.contains(at));
+        let mut head = Vec::new();
+        let mut head_tokens = 0;
+        let named = owner.map(|at| &file.symbols[at]);
+        if let Some(owner) = named.filter(|owner| matches.names(&owner.name)) {
+            let label = format!("{} {}", owner.kind, owner.qualified_name());
+            for (start, end) in declaration_runs(file, &lines, owner) {
+                if taken[start..=end].iter().all(|&t| t) {
+                    continue;
+                }
+                let tokens = estimate_tokens(&Window::block(&lines, start, end, &label));
+                let too_long = head_tokens + tokens > budget * 3 / 10;
+                if too_long || used + head_tokens + tokens > budget {
+                    break;
+                }
+                head_tokens += tokens;
+                head.push((start, end, label.clone()));
+            }
+        }
+        let fits = |start: usize, end: usize| used + head_tokens + cost(start, end) <= budget;
         let (mut start, mut end) = (w.start, w.end);
         if !fits(start, end) {
             (start, end) = (w.matched, w.matched);
@@ -694,10 +963,15 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
                 }
             }
         }
-        used += cost(start, end);
+        used += head_tokens + cost(start, end);
         taken[start..=end].fill(true);
         shown |= matches.lines[start..=end].iter().fold(0, |all, &l| all | l);
         chosen.push((start, end, w.label));
+        declared.extend(owner);
+        for (start, end, label) in head {
+            taken[start..=end].fill(true);
+            chosen.push((start, end, label));
+        }
     }
 
     chosen.sort_by_key(|&(start, end, _)| (start, end));
@@ -717,6 +991,7 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
                 terms: 0,
                 density: 0.0,
                 label,
+                owner: None,
             }),
         }
     }
@@ -806,13 +1081,11 @@ pub fn render(context: &TaskContext) -> String {
         out.push_str(&format!("; {omitted} more candidates omitted"));
     }
     out.push_str(".\n\n");
+    let numbers = Numbers::of(&context.entries);
     for (index, entry) in context.entries.iter().enumerate() {
-        out.push_str(&entry_line(index + 1, entry));
+        out.push_str(&entry_line(index + 1, entry, &numbers));
     }
-    out.push_str(&omitted_line(
-        &context.omitted,
-        omitted_token_cap(context.budget),
-    ));
+    out.push_str(&omitted_list(context, &numbers));
     for entry in &context.entries {
         out.push_str(&entry_section(entry));
     }
@@ -825,17 +1098,64 @@ fn render_title(task: &str) -> String {
     format!("# Context for: {head}{ellipsis}\n\n")
 }
 
-fn entry_line(number: usize, entry: &Entry) -> String {
+/// The place of each included file, by which the others refer to it.
+struct Numbers<'a>(HashMap<&'a str, usize>);
+
+impl<'a> Numbers<'a> {
+    fn of(entries: &'a [Entry]) -> Self {
+        let numbered = entries.iter().enumerate();
+        Numbers(numbered.map(|(at, e)| (e.path.as_str(), at + 1)).collect())
+    }
+
+    /// Every file an entry line can refer to, at the widest number.
+    fn upper_bound(entry: &'a Entry) -> Self {
+        let related = entry.reason.split("; ").filter_map(relation);
+        let imports = entry.depends_on.iter().map(String::as_str);
+        let paths = related.map(|(_, path)| path).chain(imports);
+        Numbers(paths.map(|path| (path, 99)).collect())
+    }
+
+    /// "#3" for an included file, else its path.
+    fn name(&self, path: &str) -> String {
+        match self.0.get(path) {
+            Some(number) => format!("#{number}"),
+            None => path.to_string(),
+        }
+    }
+}
+
+/// The two parts of a reason that relates the file to another one.
+fn relation(reason: &str) -> Option<(&str, &str)> {
+    ["imports", "dependency of"]
+        .into_iter()
+        .find_map(|verb| Some((verb, reason.strip_prefix(verb)?.strip_prefix(' ')?)))
+}
+
+fn entry_line(number: usize, entry: &Entry, numbers: &Numbers) -> String {
+    // What the list of imports already says is not said twice.
+    let reasons: Vec<String> = entry
+        .reason
+        .split("; ")
+        .filter_map(|reason| match relation(reason) {
+            Some(("imports", path)) if entry.depends_on.iter().any(|d| d == path) => None,
+            Some((verb, path)) => Some(format!("{verb} {}", numbers.name(path))),
+            None => Some(reason.to_string()),
+        })
+        .collect();
     let mut line = format!(
-        "{number}. {} ({}, ~{} tokens) - {}",
-        entry.path, entry.mode, entry.tokens, entry.reason
+        "{number}. {} ({}, ~{} tokens)",
+        entry.path, entry.mode, entry.tokens
     );
+    if !reasons.is_empty() {
+        line.push_str(&format!(" - {}", reasons.join("; ")));
+    }
     let imports = &entry.depends_on;
     if !imports.is_empty() {
-        let shown = imports.len().min(MAX_IMPORTS);
-        line.push_str(&format!(" [imports: {}", imports[..shown].join(", ")));
-        if imports.len() > shown {
-            line.push_str(&format!(", +{} more", imports.len() - shown));
+        let shown = imports.iter().take(MAX_IMPORTS);
+        let shown: Vec<String> = shown.map(|path| numbers.name(path)).collect();
+        line.push_str(&format!(" [imports: {}", shown.join(", ")));
+        if imports.len() > shown.len() {
+            line.push_str(&format!(", +{} more", imports.len() - shown.len()));
         }
         line.push(']');
     }
@@ -851,23 +1171,40 @@ fn entry_section(entry: &Entry) -> String {
 }
 
 fn omitted_token_cap(budget: usize) -> usize {
-    (budget / 20).max(40)
+    (budget / 16).max(40)
 }
 
-/// Names the first omitted candidates that fit in `max_tokens`.
-fn omitted_line(omitted: &[String], max_tokens: usize) -> String {
-    let mut line = String::new();
-    for count in 1..=omitted.len().min(MAX_OMITTED) {
-        let next = format!(
-            "\nAlso relevant (not included): {}\n",
-            omitted[..count].join(", ")
-        );
-        if estimate_tokens(&next) > max_tokens {
-            break;
-        }
-        line = next;
+/// Names the first omitted candidates, one a line, as far as their share of the
+/// budget goes, with room kept for the tests.
+fn omitted_list(context: &TaskContext, numbers: &Numbers) -> String {
+    let line = |file: &Omitted, hinted: bool| {
+        let note = match &file.note {
+            Note::Symbol(name, at) if hinted => format!(" ({name} L{at})"),
+            Note::None | Note::Symbol(..) => String::new(),
+            Note::Tests(source) => format!(" (tests {})", numbers.name(source)),
+            Note::Setup => " (shared test setup)".to_string(),
+        };
+        format!("- {}{note}\n", file.path)
+    };
+    let heading = "\nAlso relevant (not included):\n";
+    let cap = omitted_token_cap(context.budget);
+    let mut used = estimate_tokens(heading);
+    let mut fits = |line: &String| {
+        used += estimate_tokens(line);
+        used <= cap
+    };
+    let tests = context.tests.iter().map(|file| line(file, false));
+    let tests: Vec<String> = tests.take_while(&mut fits).collect();
+    let others = context.omitted.iter().enumerate();
+    let others: String = others
+        .map(|(at, file)| line(file, at < NAMED_HINTS))
+        .take(MAX_NAMED.saturating_sub(tests.len()))
+        .take_while(&mut fits)
+        .collect();
+    if tests.is_empty() && others.is_empty() {
+        return String::new();
     }
-    line
+    format!("{heading}{others}{}", tests.concat())
 }
 
 fn fence_language(path: &str) -> &'static str {
