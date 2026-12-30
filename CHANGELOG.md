@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-30
+
+### Changed
+- No project-size limits. Every source file is indexed, past the old 50,000 files and 1 MiB, and the stored index has no size cap. `analyze_code` and `detect_patterns` read files over 5 MiB, and a review reads every untracked file.
+- No ceilings on `limit`, `max_tokens`, `max_files` or `depth`, on the lines of a blame range, or on the number of commits listed. A call that passes `limit`, `max_files`, `max_tokens` or `end_line` is not cut at 100,000 characters.
+- `analyze_impact` follows every caller it can find in 5 seconds past the first hop, not the first 40 per hop, and every symbol of a file, not 50. `review_changes` checks the callers of every changed symbol, not 300, and lists every test to run.
+- Existing indexes are parsed again once.
+
+### Added
+- `analyze_impact` takes `limit`: how many of each kind to list. Over 200 it also waits until every caller is followed.
+
+### Fixed
+- Lookups in a file with tens of thousands of definitions took up to half a minute; they are now instant.
+- A Python file with a very large number of expressions lost type information past the 50,000th.
+
+
 ## [3.1.0] - 2026-12-30
 
 ### Changed

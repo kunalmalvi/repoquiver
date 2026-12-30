@@ -155,11 +155,9 @@ fn blame(runtime: &Runtime, args: &Args) -> Reply {
             "end_line ({end}) must be >= start_line ({start})"
         )));
     }
-    // Cap unbounded blame at 200 lines, and bounded blame at 401.
+    // Without a range, the start of the file; an asked range is given whole.
     if start == 0 && end == 0 {
         (start, end) = (1, 200);
-    } else if end - start > 400 {
-        end = start.saturating_add(400);
     }
     let file = runtime.config().project_path.join(&path);
     if file.is_dir() {
@@ -201,7 +199,7 @@ fn blame(runtime: &Runtime, args: &Args) -> Reply {
     );
     let mut previous = "";
     let mut described = HashSet::new();
-    for blamed in lines.iter().take(400) {
+    for blamed in &lines {
         if previous != blamed.hash {
             let date = blamed
                 .date
@@ -220,13 +218,6 @@ fn blame(runtime: &Runtime, args: &Args) -> Reply {
         }
         let _ = writeln!(out, "{}| {}", blamed.line, blamed.code);
         previous = &blamed.hash;
-    }
-    if lines.len() > 400 {
-        let _ = write!(
-            out,
-            "\n... +{} more lines (pass start_line/end_line to inspect further)\n",
-            lines.len() - 400
-        );
     }
     Ok(ToolResult::text(out))
 }

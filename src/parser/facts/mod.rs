@@ -171,7 +171,7 @@ pub(super) struct Collector<'a, 't> {
 
 /// Extracts the facts of a file in a language with type inference.
 pub(super) fn extract(source: &Source, root: Node) -> TypeFacts {
-    match source.lang {
+    let mut facts = match source.lang {
         Lang::Java => collect(source, root, &java::Java),
         Lang::Go => collect(source, root, &golang::Go),
         Lang::Rust => collect(source, root, &rust::Rust),
@@ -180,7 +180,9 @@ pub(super) fn extract(source: &Source, root: Node) -> TypeFacts {
         }
         Lang::Python => collect(source, root, &python::Python),
         _ => TypeFacts::default(),
-    }
+    };
+    facts.sort_by_name();
+    facts
 }
 
 fn collect<'a, 't, L: Language<'t>>(

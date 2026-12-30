@@ -114,7 +114,7 @@ pub struct TypeFacts {
 
 impl TypeFacts {
     /// Orders what is looked up by name, keeping those of one name in the order
-    /// written. A generated file may declare tens of thousands of types, too
+    /// written. The parsers do this, so stored facts are in this order. A generated file may declare tens of thousands of types, too
     /// many to look through each time.
     pub fn sort_by_name(&mut self) {
         self.types.sort_by(|a, b| a.name.cmp(&b.name));

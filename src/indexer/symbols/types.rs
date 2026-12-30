@@ -536,13 +536,6 @@ impl Shared {
     }
 }
 
-/// A file's facts, ordered for looking them up by name.
-fn unpacked(file: &FileSnapshot) -> Box<TypeFacts> {
-    let mut facts = Box::new(file.facts.unpack());
-    facts.sort_by_name();
-    facts
-}
-
 /// Evaluates expressions for one search; cheap to make for each file.
 pub(super) struct Evaluator<'a> {
     pub files: &'a [Arc<FileSnapshot>],
@@ -583,7 +576,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn scanning(mut self, file: usize) -> Self {
         let known = self.shared.facts[file].get();
         if known.is_none() {
-            self.scanned = Some((file, unpacked(&self.files[file])));
+            self.scanned = Some((file, Box::new(self.files[file].facts.unpack())));
         }
         self
     }
@@ -592,7 +585,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn facts(&self, file: usize) -> &TypeFacts {
         match &self.scanned {
             Some((at, facts)) if *at == file => facts,
-            _ => self.shared.facts[file].get_or_init(|| unpacked(&self.files[file])),
+            _ => self.shared.facts[file].get_or_init(|| Box::new(self.files[file].facts.unpack())),
         }
     }
 

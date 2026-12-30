@@ -32,4 +32,4 @@ SQL has its own reader, which looks for declarations only, because the SQL gramm
 - **Generated code.** Code created by macros, decorators, annotation processors or code generators is not seen unless it is in the repository.
 - **C and C++.** The preprocessor is not run. `.h` files that look like C++ are parsed as C++.
 - **Name-based links.** For C#, Ruby, PHP, Kotlin and Swift, imports name declarations rather than files, so links are inferred from names. A file that only extends or reopens types declared elsewhere may report its dependents as unknown.
-- **Skipped files.** Files over 1 MiB, binary files, minified files, credential files and anything ignored by `.gitignore` are not indexed. At most 50,000 files are indexed per project.
+- **Skipped files.** Binary files, minified files, credential files and anything ignored by `.gitignore` are not indexed. There is no limit on the size or number of files; memory grows with the source.

@@ -216,7 +216,7 @@ impl GitAnalyzer {
         Ok(info)
     }
 
-    /// The latest commits. A limit of 0 means 10; the most is 200.
+    /// The latest commits. A limit of 0 means 10.
     pub fn get_commits(&self, limit: usize) -> Result<Vec<Commit>> {
         let limit = normalize_limit(limit).to_string();
         let output = self.run_scoped(&["log", COMMIT_FORMAT, "-n", &limit])?;
@@ -1351,7 +1351,7 @@ fn visible_path(file_path: &str) -> Result<String> {
 fn normalize_limit(limit: usize) -> usize {
     match limit {
         0 => 10,
-        n => n.min(200),
+        n => n,
     }
 }
 

@@ -27,13 +27,13 @@ The client is trusted to read the project. The project may be hostile: a cloned 
 | Git argument injection | Git runs without a shell, arguments starting with `-` are rejected, with a timeout, bounded output and no terminal prompts |
 | Planted links in `.repoquiver/` or harness files | Writes refuse links that leave the project |
 | Damaging your configuration | `init` and `uninstall` change only their own entries, support `--dry-run`, and change nothing if a file cannot be parsed |
-| Exhausting memory or context | Limits on file size, file count, parse time and response size |
+| Exhausting memory or context | Time limits on parsing and git; responses are bounded unless a call asks for more; bounds on requests and on stored notes. Source files are not limited in size or number |
 | Project code run by language servers | Off unless you enable it; see [type-aware references](docs/type-aware-references.md#what-each-server-may-see-and-run) |
 | Tampered releases | `checksums.txt` and a build provenance attestation for every binary; `cargo audit` in CI |
 
 ## Repositories you did not write
 
-Opening a project must not run anything from it. Git is run with its command-running settings switched off, and filter programs configured by the repository are not used. Project files are read only if they are regular files inside the project, with a size limit. The stored index is accepted only if it was written by you, checked with a key kept outside the project.
+Opening a project must not run anything from it. Git is run with its command-running settings switched off, and filter programs configured by the repository are not used. Project files are read only if they are regular files inside the project. Source files are not limited in size or number, so a repository made to be huge can use a lot of memory. The stored index is accepted only if it was written by you, checked with a key kept outside the project.
 
 ## Limits
 

@@ -30,7 +30,7 @@ AI tool ── MCP over stdio ──> repoquiver ──> project files and git (
 
 ## Indexing
 
-1. **Discovery.** In a git work tree the file list comes from git, so `.gitignore` applies exactly. Elsewhere the tree is walked and `.gitignore` applied. Credential files, hidden directories, `node_modules` and `vendor` are excluded, as are files over 1 MiB, binary and minified files. At most 50,000 files.
+1. **Discovery.** In a git work tree the file list comes from git, so `.gitignore` applies exactly. Elsewhere the tree is walked and `.gitignore` applied. Credential files, hidden directories, `node_modules` and `vendor` are excluded, as are binary and minified files. There is no limit on the size or number of files.
 2. **Parsing.** Changed files are parsed in parallel into imports, exports and symbols ([language support](docs/language-support.md)).
 3. **Resolution.** Imports are mapped to project files, which gives the dependency graph. PageRank over it ranks files for the repository map.
 4. **Freshness.** A watcher re-indexes changed files after 300 ms of quiet. Queries also rescan when the index is older than the refresh interval. The watcher is an optimization: what it misses, the next scan finds.

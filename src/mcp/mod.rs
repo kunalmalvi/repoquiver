@@ -47,7 +47,7 @@ Token counts are estimates. Findings are heuristics, not a substitute for tests 
 /// the call says how much it wants.
 const MAX_OUTPUT_CHARS: usize = 100_000;
 /// The arguments that say so.
-const SIZE_ARGUMENTS: [&str; 3] = ["limit", "max_files", "max_tokens"];
+const SIZE_ARGUMENTS: [&str; 4] = ["limit", "max_files", "max_tokens", "end_line"];
 
 /// What a tool replies: text, possibly describing a failure.
 #[derive(Clone, Debug)]
