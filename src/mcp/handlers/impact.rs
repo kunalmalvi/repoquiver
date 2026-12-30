@@ -18,6 +18,8 @@ const FIRST_HOP_FILES: usize = 40;
 const LATER_HOP_FILES: usize = 25;
 /// The callers listed of one file.
 const CALLERS_PER_FILE: usize = 8;
+/// The implementing and overriding methods listed.
+const IMPLEMENTATIONS_LISTED: usize = 20;
 /// The test files listed to run.
 const TESTS_LISTED: usize = 200;
 /// Importers without a call found: direct, through others, and tests.
@@ -77,8 +79,12 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     write_tests(&mut out, &report, limit);
     if !report.implementations.is_empty() {
         out.push_str("\nImplemented or overridden by (change these with the signature):\n");
-        for method in &report.implementations {
+        let most = limit.unwrap_or(IMPLEMENTATIONS_LISTED);
+        for method in report.implementations.iter().take(most) {
             let _ = writeln!(out, "  - {method}");
+        }
+        if report.implementations.len() > most {
+            let _ = writeln!(out, "  ... +{} more", report.implementations.len() - most);
         }
     }
     write_dispatched(&mut out, &report, limit);
