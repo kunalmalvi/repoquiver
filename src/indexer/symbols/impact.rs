@@ -221,8 +221,11 @@ struct Walker<'a> {
     shared: Shared,
     importers: OnceLock<Vec<Vec<usize>>>,
     reach: Mutex<HashMap<usize, Arc<HashSet<usize>>>>,
-    /// The files and parents defining a name as a function or value.
-    definitions: Mutex<HashMap<String, usize>>,
+    /// For a name: how many places define it as a function or value, and how
+    /// many files export it.
+    definitions: Mutex<HashMap<String, (usize, usize)>>,
+    /// Go's interfaces: their file, name, and methods.
+    interfaces: OnceLock<Vec<(usize, &'a str, Vec<&'a str>)>>,
     cancel: Cancel,
 }
 
@@ -357,6 +360,11 @@ impl Indexer {
                 time: until.saturating_duration_since(Instant::now()),
                 ..SIDE_NOTE
             };
+            let targets = if limits.time.is_zero() {
+                Vec::new()
+            } else {
+                targets
+            };
             let walked = walker.walk(targets, DEFAULT_DEPTH, limits, None, true);
             let reached: Vec<String> = walked
                 .sites
@@ -433,6 +441,7 @@ impl<'a> Walker<'a> {
             importers: OnceLock::new(),
             reach: Mutex::default(),
             definitions: Mutex::default(),
+            interfaces: OnceLock::new(),
             cancel: Cancel::current(),
         }
     }
@@ -1034,49 +1043,41 @@ impl<'a> Walker<'a> {
     /// How many places define `name` as a function or value, overloads in one
     /// type counted once.
     fn defined(&self, name: &str) -> usize {
+        self.definitions_of(name).0
+    }
+
+    /// How many files export a function or value called `name` from their top
+    /// level: what an import of it can mean.
+    fn exported(&self, name: &str) -> usize {
+        self.definitions_of(name).1
+    }
+
+    fn definitions_of(&self, name: &str) -> (usize, usize) {
         let known = self.definitions.lock();
-        if let Some(&count) = known.unwrap_or_else(PoisonError::into_inner).get(name) {
-            return count;
+        if let Some(&counts) = known.unwrap_or_else(PoisonError::into_inner).get(name) {
+            return counts;
         }
-        let count = self
+        let counts = self
             .files
             .par_iter()
             .map(|file| {
-                let parents: HashSet<&str> = file
-                    .symbols
-                    .iter()
-                    .filter(|s| {
-                        s.name == name
-                            && (is_function(&s.kind)
-                                || matches!(s.kind.as_str(), "constant" | "variable"))
-                    })
-                    .map(|s| s.parent.as_str())
-                    .collect();
-                parents.len()
+                let mut parents = HashSet::new();
+                let mut exported = false;
+                for symbol in &file.symbols {
+                    let value = matches!(symbol.kind.as_str(), "constant" | "variable");
+                    if symbol.name == name && (is_function(&symbol.kind) || value) {
+                        parents.insert(symbol.parent.as_str());
+                        exported |= symbol.exported && symbol.parent.is_empty();
+                    }
+                }
+                (parents.len(), usize::from(exported))
             })
-            .sum();
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         self.definitions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_string(), count);
-        count
-    }
-
-    /// How many files export a function or value called `name`: what an
-    /// import of it can mean.
-    fn exported(&self, name: &str) -> usize {
-        self.files
-            .par_iter()
-            .filter(|file| {
-                file.symbols.iter().any(|s| {
-                    s.name == name
-                        && s.exported
-                        && s.parent.is_empty()
-                        && (is_function(&s.kind)
-                            || matches!(s.kind.as_str(), "constant" | "variable"))
-                })
-            })
-            .count()
+            .insert(name.to_string(), counts);
+        counts
     }
 
     fn reaches(&self, from: usize, definition: usize) -> bool {
@@ -1214,30 +1215,30 @@ impl<'a> Walker<'a> {
             .filter(|s| s.parent == target.parent)
             .map(|s| s.name.as_str())
             .collect();
-        let mut found: Vec<(usize, String)> = self
-            .files
-            .par_iter()
-            .enumerate()
-            .filter(|(_, f)| f.language == "go" && f.content.contains("interface"))
-            .flat_map_iter(|(at, file)| {
-                file.symbols
-                    .iter()
-                    .filter(|s| s.kind == "interface" && s.name != target.parent)
-                    .filter(|interface| {
-                        let mut methods = methods_of(file, &interface.name).peekable();
-                        let mut named = false;
-                        methods.peek().is_some()
-                            && methods.all(|m| {
-                                named |= m == target.name;
-                                has.contains(m)
-                            })
-                            && named
-                    })
-                    .map(move |interface| (at, interface.name.clone()))
+        let interfaces = self.interfaces.get_or_init(|| {
+            let files = self.files.iter().enumerate();
+            files
+                .filter(|(_, f)| f.language == "go" && f.content.contains("interface"))
+                .flat_map(|(at, file)| {
+                    file.symbols
+                        .iter()
+                        .filter(|s| s.kind == "interface")
+                        .map(move |interface| {
+                            let methods = methods_of(file, &interface.name).collect();
+                            (at, interface.name.as_str(), methods)
+                        })
+                })
+                .collect()
+        });
+        interfaces
+            .iter()
+            .filter(|(_, name, methods)| {
+                *name != target.parent
+                    && methods.contains(&target.name.as_str())
+                    && methods.iter().all(|method| has.contains(method))
             })
-            .collect();
-        found.sort();
-        found
+            .map(|&(at, name, _)| (at, name.to_string()))
+            .collect()
     }
 
     /// The methods that implement or override the method asked for.
