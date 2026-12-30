@@ -3,6 +3,7 @@
 pub(super) mod analysis;
 mod declaration;
 pub(super) mod git;
+pub(super) mod impact;
 pub(super) mod lifecycle;
 pub(super) mod navigation;
 mod notes;

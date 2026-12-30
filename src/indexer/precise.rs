@@ -70,6 +70,8 @@ pub(super) struct NameSearch {
     pub limit: usize,
     pub deadline: Option<Instant>,
     pub names_only: bool,
+    /// Not every file naming the symbol was read.
+    pub narrowed: bool,
     /// The files with hits (all those searched when a server is to be asked),
     /// by position in the index.
     pub buckets: BTreeMap<usize, FileHits>,

@@ -1151,3 +1151,67 @@ fn a_prompt_passes_on_only_the_arguments_it_was_given() {
         &["`sync_after_edit(files=\"a.go\", summary=\"done\", record_memory=true, run_checks=true)`"],
     );
 }
+
+#[test]
+fn impact_lists_callers_by_hop_then_tests_then_what_only_imports() {
+    let project = committed(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        ("store/store.go", "package store\n\nfunc Save() {}\n"),
+        (
+            "svc/svc.go",
+            "package svc\n\nimport \"example.com/app/store\"\n\nfunc Put() { store.Save() }\n",
+        ),
+        (
+            "api/api.go",
+            "package api\n\nimport \"example.com/app/svc\"\n\nfunc Handle() { svc.Put() }\n",
+        ),
+        (
+            "svc/svc_test.go",
+            "package svc\n\nimport \"testing\"\n\nfunc TestPut(t *testing.T) { Put() }\n",
+        ),
+        (
+            "api/api_test.go",
+            "package api\n\nimport \"testing\"\n\nfunc TestHandle(t *testing.T) { Handle() }\n",
+        ),
+        (
+            "store/other_test.go",
+            "package store\n\nimport \"testing\"\n\nfunc TestNothing(t *testing.T) {}\n",
+        ),
+        (
+            "idle/idle.go",
+            "package idle\n\nimport \"example.com/app/store\"\n\nvar _ = store.Save\n",
+        ),
+    ]);
+    let impact = project.ok(
+        "analyze_impact",
+        json!({"file_path": "store/store.go", "symbol": "Save", "depth": 3}),
+    );
+    let wanted = [
+        "Risk level: MEDIUM: 3 functions outside tests call into it (2 other files call it directly), within 3 hops",
+        "Calls into the change, hop 1 (2):\n  - idle/idle.go: top level:5\n  - svc/svc.go: Put:5\n",
+        "Hop 2, calls into hop 1 (1):\n  - api/api.go: Handle:5 → Put\n",
+        "Affected tests to run (2 files):\n  reach it through callers:\n  - api/api_test.go\n  - svc/svc_test.go\n",
+        "Importing store/store.go, no call found (not counted above):\n  - tests by import or name: store/other_test.go\n",
+    ];
+    contains_all(&impact, &wanted);
+    let mut at = 0;
+    for part in wanted {
+        let found = impact.find(part).unwrap();
+        assert!(found >= at, "{part} is out of order in:\n{impact}");
+        at = found;
+    }
+
+    // Reviewing a change to it recommends the test that reaches it.
+    write_file(
+        &project.root,
+        "store/store.go",
+        "package store\n\nfunc Save() {\n\tprintln()\n}\n",
+    );
+    let review = project.ok("review_changes", json!({}));
+    // Within two hops: the test of the caller, not the one a hop further.
+    contains_all(
+        &review,
+        &["Recommended Tests To Run (1)\n  - svc/svc_test.go"],
+    );
+    lacks(&review, &["other_test.go"]);
+}

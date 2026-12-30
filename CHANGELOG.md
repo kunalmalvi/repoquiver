@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - With `--lsp`, a use that the declared types show but the language server did not report stays in the list, marked `not reported by the language server`, instead of being demoted. Name-only matches are listed up to the limit, not 25.
 - A `limit` above 60 applies to test usages too; `limit=300` listed only 160 of them.
 
+### Changed
+- `analyze_impact` reports who calls into a change instead of who imports the file: callers hop by hop with their lines (2 hops by default, was 3), through interface and base methods, then the test files among them. Importers and tests with no call found are listed apart. The risk level comes from the callers and is `unknown` where they cannot be told.
+- `review_changes`, the edit guard and `sync_after_edit` recommend the tests that call into the change, and fall back to tests that import it or are named after it, labelled so.
+
 ### Fixed
 - `find_references` reported "No usages found" for functions declared inside another function (TypeScript, JavaScript, Python and Rust).
 - Calls continued on another line, before or after the dot, were left out.

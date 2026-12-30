@@ -2,7 +2,7 @@
 
 By default RepoQuiver reads the types a project declares. It leaves out a use whose receiver is provably something else, and marks `matched by name only` the ones it cannot tell, such as a method called on a library's result. With type-aware references on, it asks an installed language server which usages belong to the definition you mean.
 
-It applies to `find_references` and to `analyze_impact` with a `symbol`. `review_changes` always matches by name.
+It applies to `find_references` and to the direct callers in `analyze_impact` with a `symbol`. `review_changes` always matches by name.
 
 ## Turn it on
 

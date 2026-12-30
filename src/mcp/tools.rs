@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use super::args::{self, Args};
-use super::handlers::{analysis, git, lifecycle, navigation, projects, review, sessions};
+use super::handlers::{analysis, git, impact, lifecycle, navigation, projects, review, sessions};
 use super::json::Json;
 use super::{Runtime, ToolResult};
 
@@ -107,14 +107,14 @@ pub(super) const TOOLS: [Tool; 36] = [
     Tool {
         name: "analyze_impact",
         access: Access::Read,
-        description: "Blast-radius analysis before modifying a file or symbol: direct and transitive dependents, affected test files, files committed together with it, and a risk level counted from dependents and references. With symbol, also its callers.",
+        description: "What a change reaches, before you make it: the functions that call a symbol (or the file's public and top-level symbols), and their callers, hop by hop with lines; the test files among them; a risk level from those callers; then importers with no call found. Follows interface and base methods; says what was cut off.",
         params: &[
-            number("depth", "Maximum transitive dependent hops (default 3, max 6)"),
+            number("depth", "Caller hops to follow (default 2, max 6)"),
             text("file_path", "Target file to analyze"),
-            text("symbol", "Optional symbol inside the file whose callers to list (matched by name without --lsp)"),
+            text("symbol", "Optional symbol in the file, such as Save or Store.Save; without it, the file's symbols are followed together"),
         ],
         required: &["file_path"],
-        handler: navigation::analyze_impact,
+        handler: impact::analyze_impact,
     },
     Tool {
         name: "review_changes",

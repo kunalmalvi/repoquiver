@@ -133,11 +133,11 @@ fn safe_change(file_path: &str, symbol: &str) -> String {
         format!("Before modifying `{file_path}`, run RepoQuiver's safe-change workflow:\n");
     let file = quote(file_path);
     if symbol.is_empty() {
-        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file})` to inspect direct/transitive dependents, exported symbols, and affected test files.");
+        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file})` to inspect callers by hop, affected test files, and importers without a call.");
         let _ = writeln!(body, "2. Call `get_file_context(file_path={file})` to review imports, exports, and recent commits.");
     } else {
         let symbol = quote(symbol);
-        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file}, symbol={symbol})` to inspect direct/transitive dependents, callers, git co-change coupling, and affected test files.");
+        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file}, symbol={symbol})` to inspect callers by hop, affected test files, and git co-change coupling.");
         let _ = writeln!(body, "2. Call `find_references(symbol={symbol}, file_path={file})` to inspect all call sites before altering signatures.");
     }
     body.push_str("3. Implement the change cleanly, run the affected test suite, and finish by calling `sync_after_edit(files, summary)` and `review_changes()`.");

@@ -14,7 +14,7 @@ use super::{describe_removed, git_unavailable, truncate};
 use crate::cancel::Cancel;
 use crate::git::{FileDiffHunks, GitAnalyzer};
 use crate::indexer::{
-    language_family, parse_version, symbols_touching_lines, BrokenImport, ImpactOptions, Indexer,
+    innermost_names, language_family, parse_version, symbols_touching_lines, BrokenImport, Indexer,
     ReferenceOptions, ReferenceResult, RemovedSymbol,
 };
 use crate::mcp::args::{self, Args};
@@ -306,12 +306,12 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    if let Some(impact) = index.analyze_impact(&ImpactOptions {
-        file_path: path.to_string(),
-        depth: 2,
-        ..ImpactOptions::default()
-    }) {
-        tests.extend(impact.affected_tests);
+    let changed_symbols = innermost_names(&change.touched());
+    let to_run = index.tests_to_run(&[(path.to_string(), changed_symbols)]);
+    tests.extend(to_run.reached);
+    let by_import = tests.is_empty();
+    if by_import {
+        tests.extend(to_run.by_import);
     }
     let mut note = format!("RepoQuiver, after your edit of {path}:\n");
     for line in lines {
@@ -325,7 +325,12 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
             0 => String::new(),
             more => format!(" +{more} more"),
         };
-        let _ = writeln!(note, "Tests to run: {}{more}", shown.join(", "));
+        let how = if by_import {
+            " (by import or name; no call found)"
+        } else {
+            ""
+        };
+        let _ = writeln!(note, "Tests to run{how}: {}{more}", shown.join(", "));
     }
     note
 }
@@ -590,19 +595,13 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             continue;
         };
         // Blast radius of this changed file.
-        if let Some(impact) = index.analyze_impact(&ImpactOptions {
-            file_path: file.path.clone(),
-            depth: 2,
-            ..ImpactOptions::default()
-        }) {
-            dependents.extend(
-                impact
-                    .direct_dependents
-                    .into_iter()
-                    .filter(|d| !changed_paths.contains(d.as_str())),
-            );
-            affected_tests.extend(impact.affected_tests);
-        }
+        dependents.extend(
+            index
+                .get_related(&file.path, 1, "dependents")
+                .into_iter()
+                .map(|d| d.file_path)
+                .filter(|d| !is_test_path(d) && !changed_paths.contains(d.as_str())),
+        );
 
         if !include_analysis {
             continue;
@@ -645,18 +644,40 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             let _ = writeln!(out, "  ... +{} more", dependents.len() - 25);
         }
     }
-    if !affected_tests.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n## Recommended Tests To Run ({})",
-            affected_tests.len()
-        );
-        let shown = affected_tests.iter().take(TESTS_LISTED);
-        for test in group_paths(shown.map(String::as_str)) {
-            let _ = writeln!(out, "  - {test}");
+    let symbols: Vec<(String, Vec<String>)> = changed
+        .iter()
+        .filter_map(|change| {
+            let path = change.file.as_ref()?.path.clone();
+            Some((path, innermost_names(&change.touched())))
+        })
+        .collect();
+    let mut to_run = index.tests_to_run(&symbols);
+    affected_tests.append(&mut to_run.reached);
+    to_run
+        .by_import
+        .retain(|test| !affected_tests.contains(test));
+    let total = affected_tests.len() + to_run.by_import.len();
+    if total > 0 {
+        let _ = writeln!(out, "\n## Recommended Tests To Run ({total})");
+        let mut room = TESTS_LISTED;
+        for (title, tests) in [
+            ("", &affected_tests),
+            (
+                "  By import or name; no call into the change found:\n",
+                &to_run.by_import,
+            ),
+        ] {
+            let shown = tests.iter().take(room);
+            room -= shown.len();
+            if shown.len() > 0 {
+                out.push_str(title);
+            }
+            for test in group_paths(shown.map(String::as_str)) {
+                let _ = writeln!(out, "  - {test}");
+            }
         }
-        if affected_tests.len() > TESTS_LISTED {
-            let _ = writeln!(out, "  ... +{} more", affected_tests.len() - TESTS_LISTED);
+        if total > TESTS_LISTED {
+            let _ = writeln!(out, "  ... +{} more", total - TESTS_LISTED);
         }
     }
     if include_analysis {

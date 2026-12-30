@@ -53,7 +53,7 @@ An AI agent is only as good as what it can see. Left alone, it searches for word
 | What should I read for this task? | Guess file names, open them one by one | The relevant code, ranked and packed into your token budget |
 | Who calls this function? | Every line containing the word | Call sites with their enclosing functions, comments and strings skipped |
 | Which `Close` is this? | All of them | The right one, using your language server |
-| What breaks if I change this? | 🤷 | Dependents, affected tests, and files that usually change with it |
+| What breaks if I change this? | 🤷 | Callers by hop, the tests that reach it, and files that usually change with it |
 | Where does the trouble live? | Read the git log by hand | Hotspots ranked by churn, complexity and fan-in |
 | What did we decide yesterday? | Gone with the chat | Sessions that survive restarts |
 
@@ -69,7 +69,7 @@ An AI agent is only as good as what it can see. Left alone, it searches for word
     </td>
     <td width="50%" valign="top">
       <h3><a href="#-see-the-blast-radius-first">💥 Blast radius</a></h3>
-      Dependents, callers and tests, <i>before</i> the edit.
+      Callers and tests, <i>before</i> the edit.
     </td>
   </tr>
   <tr>
@@ -134,16 +134,21 @@ Here RepoQuiver reads its own source: 142 files, about **570,000 tokens**. One `
 
 ```text
 Impact analysis for src/payments/charge.ts :: charge
-Risk level: MEDIUM
-Direct dependents: 2 | Transitive dependents: 1 | Affected tests: 1
+Risk level: MEDIUM: 3 functions outside tests call into it (2 other files call it directly), within 2 hops
 
-Symbol callers & references for "charge" (4 non-test, 0 test):
-  - src/checkout.ts:4 [call in checkout]: return charge(customerId, total);
-  - src/subscriptions.ts:4 [call in renew]: return charge(customerId, 900);
-  ...
+Calls into the change, hop 1 (2):
+  - src/checkout.ts: checkout:4
+  - src/subscriptions.ts: renew:4
 
-Affected tests to run:
+Hop 2, calls into hop 1 (1):
+  - src/api.ts: handle:5 → checkout
+
+Affected tests to run (1 file):
+  reach it through callers:
   - tests/checkout.test.ts
+
+Importing src/payments/charge.ts, no call found (not counted above):
+  - src/payments/index.ts
 ```
 
 ### 🔍 Review a change in one call
