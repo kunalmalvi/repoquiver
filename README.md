@@ -112,21 +112,21 @@ An AI agent is only as good as what it can see. Left alone, it searches for word
 
 ### 🎯 The right code, in one call
 
-Here RepoQuiver reads its own source: 142 files, about **570,000 tokens**. One `get_task_context` call picked out what matters in about **3,600**.
+Here RepoQuiver reads its own source: about 200 files and **790,000 tokens**. One `get_task_context` call picked out what matters in under **4,000**.
 
 ```text
 # Context for: reject a session message that would push the session file over its size limit
 
-~3608 of 4000 tokens used: 0 full, 7 excerpts, 0 outlines; 29 more candidates omitted.
+~3974 of 4000 tokens used: 0 full, 8 excerpts, 0 outlines; 33 more candidates omitted.
 
-1. src/session.rs (excerpt, ~1172 tokens) - matches session, message, push, size
-2. src/mcp/handlers/sessions.rs (excerpt, ~575 tokens) - matches session, message, push, size
-3. src/session/tests.rs (excerpt, ~372 tokens) - matches session, message, size, limit
-4. src/mcp/handlers/lifecycle.rs (excerpt, ~280 tokens) - matches session, message, push, size
-... 3 more, then the code of each
+1. src/session.rs (excerpt, ~1188 tokens) - matches session, message, push, size; dependency of #3 [imports: #3]
+2. src/mcp/handlers/sessions.rs (excerpt, ~586 tokens) - matches session, message, push, size [imports: #7]
+3. src/session/tests.rs (excerpt, ~392 tokens) - matches session, message, size, limit; dependency of #1 [imports: #1]
+4. src/mcp/handlers/lifecycle.rs (excerpt, ~280 tokens) - matches session, message, push, size [imports: #5, #2, #7, #1]
+... 4 more, then other files worth a look, then the code
 ```
 
-**Measured, not promised.** We replayed 600 real commits from flask, gin, zod, ripgrep, express and gson: give RepoQuiver the commit message, and check whether the files that commit changed are in the answer. Within 4,000 tokens it listed **78%** of them (a plain word-count search: 11%). Run it on your own repositories with [`scripts/eval-retrieval.py`](scripts/eval-retrieval.py).
+**Measured, not promised.** We replayed 600 real commits from flask, gin, zod, ripgrep, express and gson: give RepoQuiver the commit message, and check whether the files that commit changed are in the answer. Within 4,000 tokens it showed **79%** of them (a plain word-count search: 11%). Run it on your own repositories with [`scripts/eval-retrieval.py`](scripts/eval-retrieval.py).
 
 ### 💥 See the blast radius first
 
@@ -323,7 +323,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 `init` adds only its own entries and leaves the rest of your files alone.
 
 > [!TIP]
-> Claude Code loads tool definitions only when it needs them. Other clients may load all of them into every session: all 36 cost about 4,900 tokens. `--tools core` offers the ten a normal workflow needs, for about 2,000.
+> Claude Code loads tool definitions only when it needs them. Other clients may load all of them into every session: all 36 cost about 4,300 tokens. `--tools core` offers the ten a normal workflow needs, for about 1,900.
 
 ## 💬 What you can ask
 
@@ -410,7 +410,7 @@ Measured with 3.0.0 on **10,000 files** (200 MB of Rust, C, JavaScript, TypeScri
 | Peak memory | about 700 MB |
 | Index on disk | 65 MB |
 
-Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
+3.1.0 indexes and searches at the same speed, memory and size as 3.0.0. Its `analyze_impact` walks callers and takes 0.15 to 0.4 s on 50,000 files. Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
 
 ## 🔒 Privacy and security
 
@@ -429,7 +429,8 @@ The threat model is in [SECURITY.md](SECURITY.md).
 
 We would rather you hear these from us.
 
-- **Without `--lsp`**, references come from the source text. On six open-source projects, the lines marked as proven were 99 to 100% correct. All listed lines, including those matched by name only, were 46 to 95% correct, lowest where types cannot be read from the code, as in Express.
+- **Without `--lsp`**, references come from the source text. We checked them on 12 open-source codebases against call graphs built with each language's own type checker. Lines not marked `matched by name only` were **98.7 to 100% correct** and covered 67 to 100% of real calls. With the name-only lines added, coverage rose to 68 to 100% and correctness fell to as low as 35%, on dynamically typed Python. Treat marked lines as leads.
+- **`analyze_impact`** found 93 to 98% of the files within two calls of a change. 19 to 26% of the files it listed were not among them, more in JavaScript, where many receivers cannot be typed.
 - **Finding files for a task** works best in a repository with git history. Without it, ranking relies on words and imports.
 - **Dependency links are read from the source text.** A Go import links to the files of the package that declare a name the file selects, or that have an `init`. Without types, a method or field name links to every such file, and within a package only when one file declares it. Names created by macros or code generators are not seen.
 - **Removed functions and broken imports** in `review_changes` are found by name, so check them before acting.

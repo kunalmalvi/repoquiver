@@ -6,15 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-### Better answers
-- `find_references` says when several definitions share a name, and marks each use `-> definition` where its receiver, import or scope shows whose it is.
-- Uses of standard-library values are left out: Go's `net/http`, `httptest`, `sync`, `atomic` and other types, Python's standard modules and classes, and JDK types no type of the project extends or implements. A Java local that is never assigned again counts as exactly what it was constructed as.
-- With `--lsp`, a use that the declared types show but the language server did not report stays in the list, marked `not reported by the language server`, instead of being demoted. Name-only matches are listed up to the limit, not 25.
-- A `limit` above 60 applies to test usages too; `limit=300` listed only 160 of them.
+## [3.1.0] - 2026-12-30
 
 ### Changed
 - `analyze_impact` reports who calls into a change instead of who imports the file: callers hop by hop with their lines (2 hops by default, was 3), through interface and base methods, then the test files among them. Importers and tests with no call found are listed apart. The risk level comes from the callers and is `unknown` where they cannot be told.
 - `review_changes`, the edit guard and `sync_after_edit` recommend the tests that call into the change, and fall back to tests that import it or are named after it, labelled so.
+- `get_task_context` also names further files that may matter, up to 30, including the tests and shared test setup of the source it shows, and uses more of its token budget.
+- Tool definitions are about 14% smaller.
+- Existing indexes are parsed again once.
+
+### Better answers
+- `find_references` says when several definitions share a name, and marks each use `-> definition` where its receiver, import or scope shows whose it is.
+- Uses of standard-library values are left out: Go's `net/http`, `httptest`, `sync`, `atomic` and other types, Python's standard modules and classes, JDK types no type of the project extends or implements, and Node's `process`. A Java local that is never assigned again counts as exactly what it was constructed as.
+- In CommonJS projects, `require()` of a module whose `module.exports` is a class now means that class, so `new Timer().off()` is told apart from other `off` methods.
+- A Python `[]` or `{}` is no longer taken for a project class that extends something else.
+- With `--lsp`, a use that the declared types show but the language server did not report stays in the list, marked `not reported by the language server`, instead of being demoted. Name-only matches are listed up to the limit, not 25.
+- Searches match `typed-path`, `typed_path` and `TypedPath` alike. Minified scripts and scripts in `public`, `static` and `assets` rank below source.
 
 ### Fixed
 - `find_references` reported "No usages found" for functions declared inside another function (TypeScript, JavaScript, Python and Rust).
@@ -23,13 +30,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A `file_path` that is not indexed, such as vendored code, was answered with the callers of same-named functions.
 - Java calls after a method that shares its name with a field, such as `builder.nulls().create()`, could not be typed.
 - Values imported from a `@scope/name` workspace package were matched by name only.
+- A Python value annotated `list` or `dict` was taken to be exactly that, so calls on a subclass of it were left out.
 - In JavaScript and TypeScript, a reserved word given as an export alias matched every keyword, a method name imported from a package counted as the method, one Nuxt application switched off the import rules for the whole repository, and method declarations in objects were labelled calls.
-- The Claude Code edit guard reported "signature changed" when only a constant's value, the body of a one-line function or the layout of a parameter list changed, and listed files of other languages as callers.
-- The edit guard read the index as the server last saved it, up to 10 seconds old, so quick successive edits drew warnings about callers just fixed and missed callers just written.
-- The `post-edit-sync` prompt, run without arguments, asked for a sync with an empty summary.
-
-### Changed
-- Existing indexes are parsed again once.
+- A `limit` above 60 applies to test usages too; `limit=300` listed only 160 of them.
 
 ## [3.0.0] - 2026-12-29
 

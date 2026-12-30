@@ -36,7 +36,7 @@ With [type-aware references](docs/type-aware-references.md) on, `find_references
 
 | Tool | Parameters (default, range) | Result |
 |---|---|---|
-| `get_task_context` | `task` and/or `file_path`, `scope`, `exclude_tests`, `max_tokens` (8000, 500–100000), `max_files` (12, 1–50) | Relevant code within a token budget: whole files, excerpts and outlines |
+| `get_task_context` | `task` and/or `file_path`, `scope`, `exclude_tests`, `max_tokens` (8000, 500–100000), `max_files` (12, 1–50) | Relevant code within a token budget: whole files, excerpts and outlines. Then up to 30 further files by name, among them the tests and shared test setup of the source shown |
 | `search_codebase` | **`query`**, `scope`, `language`, `exclude`, `regex`, `limit` (10, 1–100) | BM25-ranked matches in paths, symbols and contents; globs and RE2-style regular expressions |
 | `semantic_search` | **`query`**, `file_path`, `limit` (10, 1–50) | Matches for a topic expanded with related words. No embeddings |
 | `analyze_code` | **`file_path`**, `include_patterns`, `include_summary` | Summary, cyclomatic complexity per function (estimate), pattern findings, duplicates |
