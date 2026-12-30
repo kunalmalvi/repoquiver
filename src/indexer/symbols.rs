@@ -20,7 +20,7 @@ use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
 use self::verdict::Targets;
-use self::visibility::{FileContext, Visibility};
+use self::visibility::{code_before, FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
@@ -1169,7 +1169,7 @@ fn scan_lines(
             }
             let found = match types {
                 Some((evaluator, position, family)) => {
-                    let before = code[..at].trim_end();
+                    let before = code_before(&code_lines, index, at);
                     let access = before.ends_with('.') && !before.ends_with("..")
                         || family == Family::Rust && before.ends_with("::");
                     let found = targets.judge(evaluator, position, start + at, access);
@@ -1251,9 +1251,10 @@ fn scan_aliases(
         .chain(&hits.tests)
         .map(|hit| hit.line)
         .collect();
-    let lines = text.raw().split('\n').zip(text.code().split('\n'));
+    let code_lines: Vec<&str> = text.code().split('\n').collect();
+    let lines = text.raw().split('\n').zip(&code_lines);
     let mut offset = 0;
-    for (index, (raw, code)) in lines.enumerate() {
+    for (index, (raw, &code)) in lines.enumerate() {
         let line = index + 1;
         let start = offset;
         offset += code.len() + 1;
@@ -1272,7 +1273,7 @@ fn scan_aliases(
             }
             let column = at + alias.text.len() - alias.name.len();
             let found = judge.map_or(Receiver::Target, |(evaluator, position, targets)| {
-                let access = code[..column].trim_end().ends_with('.');
+                let access = code_before(&code_lines, index, column).ends_with('.');
                 targets.judge_alias(evaluator, position, start + column, access, &alias.name)
             });
             if found == Receiver::Other {

@@ -1027,3 +1027,29 @@ fn a_parameter_named_like_its_function_leaves_the_function_to_the_module() {
     )]);
     assert_eq!(used_from(&index, "wrap", "a.js"), "a.js:2");
 }
+
+#[test]
+fn calls_continued_on_another_line_are_uses() {
+    let (_root, index) = project(&[
+        ("go.mod", "module ex.com/q\n\ngo 1.22\n"),
+        (
+            "a.go",
+            "package q\n\ntype H struct{}\n\nfunc New() H { return H{} }\n\nfunc (h H) Route(a string) H { return h }\n\nfunc use() {\n\th := New().\n\t\tRoute(\"a\"). // trailing\n\n\t\tRoute(\"b\")\n\t_ = h\n}\n",
+        ),
+        ("lib.ts", "export function strict(x: object) { return x; }\n"),
+        (
+            "use.ts",
+            "import * as z from \"./lib\";\nexport const a = z\n  .strict({});\nexport const b = z.\n  strict({});\nexport const c = z\n  .make({\n    k: 1,\n  })\n  ?.strict({});\nconst d = [...\n  strict];\n",
+        ),
+        (
+            "B.java",
+            "class B {\n  B step() { return this; }\n  static void use() {\n    new B()\n        .step()\n        .step();\n    new B().\n        step();\n  }\n}\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "H.Route", "a.go"), "a.go:11 a.go:13");
+    assert_eq!(used_from(&index, "strict", "lib.ts"), "use.ts:3 use.ts:5");
+    assert_eq!(
+        used_from(&index, "B.step", "B.java"),
+        "B.java:5 B.java:6 B.java:8"
+    );
+}

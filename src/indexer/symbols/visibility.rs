@@ -3,6 +3,7 @@
 //! through an import, a method is never named on its own, and a local, a key, or
 //! another package's selector is something else. Anything in doubt stays.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -26,6 +27,57 @@ pub(super) fn family(language: &str) -> &str {
 
 /// The most lines outside methods searched for a Java field's declaration.
 const MAX_FIELD_LINES: usize = 400;
+
+/// The most lines a chain broken over several is followed back through.
+const MAX_CHAIN_LINES: usize = 200;
+
+/// The code before byte `at` of `lines[index]`, trimmed, with the lines it
+/// continues a chain from: a line that starts with `.` belongs to what is above
+/// it, and one that ends with `.` to what is below. `lines` have comments and
+/// literals blanked.
+pub(super) fn code_before<'a>(lines: &[&'a str], index: usize, at: usize) -> Cow<'a, str> {
+    let own = lines[index][..at].trim();
+    let mut parts = vec![own];
+    // Closing brackets in `parts` whose opening ones are further up.
+    let mut open = 0isize;
+    let mut chained = false;
+    let above = lines[..index].iter().rev().map(|line| line.trim());
+    for line in above.filter(|line| !line.is_empty()).take(MAX_CHAIN_LINES) {
+        let first = parts.last().copied().unwrap_or_default();
+        let joins = leads_with_dot(first) || ends_with_dot(line) || chained && open > 0;
+        if !joins {
+            break;
+        }
+        chained = true;
+        let count = |set: &str| line.chars().filter(|&c| set.contains(c)).count() as isize;
+        if parts.len() == 1 {
+            let closed = |set: &str| own.chars().filter(|&c| set.contains(c)).count() as isize;
+            open = (closed(")]}") - closed("([{")).max(0);
+        }
+        open = (open + count(")]}") - count("([{")).max(0);
+        parts.push(line);
+    }
+    if parts.len() == 1 {
+        return Cow::Borrowed(own);
+    }
+    parts.reverse();
+    Cow::Owned(parts.concat())
+}
+
+/// `.name` or `?.name` opening a line, but not a range, spread, or number.
+fn leads_with_dot(line: &str) -> bool {
+    let rest = line.strip_prefix('?').unwrap_or(line);
+    rest.strip_prefix('.')
+        .is_some_and(|r| !r.starts_with(|c: char| c == '.' || c.is_ascii_digit()))
+}
+
+/// `value.` closing a line, but not a range, ellipsis, or number such as `1.`.
+fn ends_with_dot(line: &str) -> bool {
+    line.strip_suffix('.').is_some_and(|rest| {
+        let word = trailing_word(rest);
+        !rest.ends_with('.') && (word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
 /// What the rules read from one file, each the first time it is asked for.
 pub(super) struct FileContext<'a> {
@@ -286,7 +338,8 @@ impl<'a> Visibility<'a> {
             return true;
         }
         let code = lines[index];
-        let before = code[..at].trim_end();
+        let before = code_before(lines, index, at);
+        let before = before.as_ref();
         let after = code[at + self.name.len()..].trim_start();
         // `name!` invokes a macro, which nothing else is.
         let invoked = after.starts_with('!') && !after.starts_with("!=");
@@ -317,7 +370,7 @@ impl<'a> Visibility<'a> {
                 let qualified = ["::", "->"].iter().any(|s| before.ends_with(s))
                     // `value.<T>name()`
                     || *family == "java" && type_arguments(before);
-                qualified || self.bare_method(family, parent, context, lines, index, at)
+                qualified || self.bare_method(family, parent, context, lines, index, at, before)
             }
             Target::Module(module) => {
                 self.module_use(module, context, lines, index, at, before, after)
@@ -335,8 +388,8 @@ impl<'a> Visibility<'a> {
         lines: &[&str],
         index: usize,
         at: usize,
+        before: &str,
     ) -> bool {
-        let before = lines[index][..at].trim_end();
         let after = lines[index][at + self.name.len()..].trim_start();
         match family {
             // Only the body of the class itself sees its members by name.
