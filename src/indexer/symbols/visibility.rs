@@ -638,6 +638,25 @@ fn module_names(files: &[Arc<FileSnapshot>]) -> HashSet<&str> {
     names
 }
 
+/// Whether the line declares a method called `name` at byte `column`, as
+/// `async name(a) {` in a class or object does: no call.
+pub(super) fn declares_method(code: &str, column: usize, name: &str) -> bool {
+    let modifiers = [
+        "async",
+        "static",
+        "get",
+        "set",
+        "public",
+        "private",
+        "protected",
+        "override",
+        "*",
+    ];
+    let mut before = code[..column].split_whitespace();
+    before.all(|word| modifiers.contains(&word))
+        && method_body(code[column + name.len()..].trim_start())
+}
+
 /// Whether `after` a name is a parameter list and the start of a body, as in
 /// `(a, b): void {`.
 fn method_body(after: &str) -> bool {

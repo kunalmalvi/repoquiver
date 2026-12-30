@@ -21,7 +21,7 @@ use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
 use self::verdict::{Group, Targets};
-use self::visibility::{code_before, importers, FileContext, Visibility};
+use self::visibility::{code_before, declares_method, importers, FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
@@ -1332,6 +1332,10 @@ fn scan_lines(
         *count += 1;
         hit.column = column + 1;
         hit.kind = classify_reference(code, column, name);
+        let script = matches!(file.language.as_str(), "js" | "ts");
+        if script && hit.kind == "call" && declares_method(code, column, name) {
+            hit.kind = "reference";
+        }
         if asked == Asked::Defined {
             let target = types.and_then(|(evaluator, position, _)| {
                 targets.attribute(evaluator, position, start + column)

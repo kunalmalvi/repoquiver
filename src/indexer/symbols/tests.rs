@@ -1328,3 +1328,14 @@ fn a_workspace_package_imported_by_name_carries_its_types() {
         "packages/app/src/main.ts:2"
     );
 }
+
+#[test]
+fn a_method_written_in_an_object_is_no_call() {
+    let (_root, index) = project(&[(
+        "a.ts",
+        "class Rule {\n  create() {}\n}\nexport const rule = {\n  create(context) {\n    return context;\n  },\n};\nnew Rule().create();\n",
+    )]);
+    let found = references(&index, "Rule.create");
+    let kinds: Vec<(usize, &str)> = found.references.iter().map(|h| (h.line, h.kind)).collect();
+    assert_eq!(kinds, [(9, "call"), (5, "reference")]);
+}
