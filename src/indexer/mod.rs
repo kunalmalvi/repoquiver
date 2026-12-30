@@ -54,16 +54,9 @@ pub use search::{
 pub use symbols::{
     enclosing_symbol, extract_symbol_body, innermost_names, symbols_touching_lines, CallSite,
     ImpactOptions, ImpactReport, ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch,
-    SymbolSearchOptions, MAX_SYMBOL_BODY_LINES, MAX_SYMBOL_QUERY_BYTES,
+    SymbolSearchOptions, MAX_SYMBOL_QUERY_BYTES,
 };
 
-/// The largest source file that is indexed. Larger files are almost always
-/// generated or vendored.
-pub const MAX_FILE_SIZE: u64 = 1 << 20;
-/// Caps the number of indexed files to bound memory use.
-pub const MAX_FILES: usize = 50_000;
-
-const MAX_RELATED_RESULTS: usize = 500;
 /// Bounds the names listed for a file that passes on other modules' exports.
 const MAX_PASSED_ON_EXPORTS: usize = 500;
 /// Bounds how often background changes are written to disk.
@@ -233,10 +226,6 @@ impl Store {
             if let Some(storage) = lock(&self.storage).as_ref() {
                 if let Err(error) = storage.save(&self.snapshot().files) {
                     *lock(&self.save_error) = Some(format!("{error:#}"));
-                    // It cannot be stored as it is: try again after a change.
-                    if error.is::<storage::TooLarge>() {
-                        self.dirty.store(false, Ordering::SeqCst);
-                    }
                     return Err(error);
                 }
                 *lock(&self.save_error) = None;
@@ -261,8 +250,6 @@ struct ScanState {
     scanned: bool,
     /// The start of the last full scan, for freshness and for display.
     last: Option<(Instant, DateTime<Local>)>,
-    /// How many files the last full scan found, when more than it indexes.
-    over_cap: Option<usize>,
     /// The invalidations the last full scan started after.
     invalidations: u64,
     /// Git's own files that decide what it lists, stamped before the last full
@@ -298,10 +285,6 @@ pub struct Indexer {
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
-    /// `MAX_FILES`, lowered by tests.
-    max_files: usize,
-    /// Directories scanned by name, the latest first.
-    pinned: Mutex<Vec<String>>,
     /// A watcher was wanted and does not see all of the project.
     partly_watched: AtomicBool,
     inputs: Mutex<LinkInputs>,
@@ -416,8 +399,6 @@ impl Indexer {
             held_elsewhere: false,
             retried: Mutex::default(),
             facts: Mutex::default(),
-            max_files: MAX_FILES,
-            pinned: Mutex::default(),
             partly_watched: AtomicBool::new(false),
             inputs: Mutex::default(),
             invalidations: AtomicU64::new(0),
@@ -533,26 +514,6 @@ impl Indexer {
             return Ok(());
         }
         self.store.persist()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_max_files(&mut self, max: usize) {
-        self.max_files = max;
-    }
-
-    /// What a reply should say when the project has more files than the index
-    /// holds, so that "not found" is not taken for "does not exist". Empty
-    /// otherwise.
-    pub fn truncation_note(&self) -> String {
-        let Some(found) = lock(&self.scan_state).over_cap else {
-            return String::new();
-        };
-        format!(
-            "Note: the index is incomplete: the project has {found} source files and only {} \
-             of them are indexed, so what is reported as missing may exist. \
-             index_project(path) adds a directory.",
-            self.max_files
-        )
     }
 
     /// The number of indexed files.
@@ -827,9 +788,6 @@ fn walk<'a>(
         found.dedup();
         visited.extend(found.iter().copied());
         for candidate in &found {
-            if results.len() >= MAX_RELATED_RESULTS {
-                return;
-            }
             results.push(RelatedResult {
                 file_path: (*candidate).to_string(),
                 kind,

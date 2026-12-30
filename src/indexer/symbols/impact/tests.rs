@@ -267,7 +267,7 @@ fn calls_of_other_overloads_are_left_out() {
 }
 
 #[test]
-fn a_hub_is_bounded_and_says_so() {
+fn every_caller_of_a_hub_is_followed() {
     let mut files = vec![("hub.py".to_string(), "def hub():\n    pass\n".to_string())];
     for n in 0..60 {
         files.push((
@@ -283,10 +283,7 @@ fn a_hub_is_bounded_and_says_so() {
     let report = impact(&index, "hub.py", "hub", 2);
     assert_eq!(report.callers.len(), 60);
     assert_eq!(report.risk_level, "critical");
-    assert_eq!(
-        report.cut_off,
-        ["the callers of only 40 of 60 functions at hop 1 were looked up"]
-    );
+    assert_eq!(report.cut_off, Vec::<String>::new());
 }
 
 #[test]

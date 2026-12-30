@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::visibility::{chain_root, code_before, FileContext};
 use super::{find_identifier, line_span};
-use crate::model::{FileSnapshot, Symbol};
+use crate::model::{Around, FileSnapshot, Symbol};
 
 /// How many lines above an occurrence are searched for its receiver's type.
 const MAX_LOOKBACK_LINES: usize = 300;
@@ -764,16 +764,6 @@ fn is_function(symbol: &Symbol) -> bool {
 
 /// The type whose member holds a 1-based line.
 fn enclosing_type(file: &FileSnapshot, line: usize) -> Option<&str> {
-    file.symbols
-        .iter()
-        .filter(|s| !s.parent.is_empty())
-        .filter(|s| {
-            let (start, end) = line_span(s);
-            (start..=end).contains(&line)
-        })
-        .min_by_key(|s| {
-            let (start, end) = line_span(s);
-            end - start
-        })
+    file.tightest(Around::Member, line, |s| !s.parent.is_empty())
         .map(|s| s.parent.as_str())
 }

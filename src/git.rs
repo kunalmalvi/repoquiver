@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Local, TimeZone};
 
-use crate::indexer::{is_binary, never_read, MAX_FILE_SIZE};
+use crate::indexer::{is_binary, never_read};
 use crate::util;
 
 mod harden;
@@ -25,8 +25,6 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 16 << 20;
 /// Keeps one command line under the Windows 32k limit.
 const MAX_PATH_ARG_BYTES: usize = 24 << 10;
-/// The most untracked files a review reads.
-const MAX_UNTRACKED_FILES: usize = 200;
 /// The files read by one `cat-file --batch`, and the most bytes kept of them.
 const BATCH_FILES: usize = 64;
 const MAX_BATCH_BYTES: usize = 80 << 20;
@@ -218,7 +216,7 @@ impl GitAnalyzer {
         Ok(info)
     }
 
-    /// The latest commits. A limit of 0 means 10; the most is 200.
+    /// The latest commits. A limit of 0 means 10.
     pub fn get_commits(&self, limit: usize) -> Result<Vec<Commit>> {
         let limit = normalize_limit(limit).to_string();
         let output = self.run_scoped(&["log", COMMIT_FORMAT, "-n", &limit])?;
@@ -538,7 +536,7 @@ impl GitAnalyzer {
     /// Commits and changed lines per file over the last `days` days (0 means
     /// 90), for the `limit` (0 means 20) busiest files.
     pub fn get_file_churn(&self, days: usize, limit: usize) -> Result<Vec<FileChurn>> {
-        let days = if days == 0 { 90 } else { days.min(3650) };
+        let days = if days == 0 { 90 } else { days.min(36_500) };
         let limit = if limit == 0 { 20 } else { limit };
         let since = format!("--since={days}.days.ago");
         let output = self.run_scoped(&[
@@ -685,7 +683,6 @@ impl GitAnalyzer {
             &self.repo_path,
             ["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
-        let (mut taken, mut omitted) = (0, 0_usize);
         // A name ending in "/" is a repository of its own.
         for name in listed
             .split(|&b| b == 0)
@@ -698,25 +695,14 @@ impl GitAnalyzer {
             {
                 continue;
             }
-            if taken == MAX_UNTRACKED_FILES {
-                omitted += 1;
-                continue;
-            }
-            let lines = match util::read_within(&self.repo_path, &full, MAX_FILE_SIZE) {
+            let lines = match util::read_within(&self.repo_path, &full, u64::MAX) {
                 Ok(data) if is_binary(&data) => continue,
                 Ok(data) => {
                     let unterminated = !data.is_empty() && !data.ends_with(b"\n");
                     data.iter().filter(|&&b| b == b'\n').count() + usize::from(unterminated)
                 }
-                Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-                    changes.notes.push(format!(
-                        "{path} is larger than {MAX_FILE_SIZE} bytes and was not read"
-                    ));
-                    0
-                }
                 Err(_) => continue,
             };
-            taken += 1;
             let ranges = match lines {
                 0 => Vec::new(),
                 end => vec![LineRange { start: 1, end }],
@@ -736,11 +722,6 @@ impl GitAnalyzer {
                 ranges,
                 ..FileDiffHunks::default()
             });
-        }
-        if omitted > 0 {
-            changes.notes.push(format!(
-                "{omitted} more untracked file(s) were not reviewed (limit {MAX_UNTRACKED_FILES})"
-            ));
         }
         Ok(())
     }
@@ -839,7 +820,7 @@ impl GitAnalyzer {
 
     /// Commits of the last `days` days (0 means 7).
     pub fn get_recent_changes(&self, days: usize) -> Result<Vec<Commit>> {
-        let days = if days == 0 { 7 } else { days.min(3650) };
+        let days = if days == 0 { 7 } else { days.min(36_500) };
         let since = format!("--since={days}.days.ago");
         let output = self.run_scoped(&["log", COMMIT_FORMAT, &since])?;
         Ok(parse_commits(&output, ""))
@@ -1370,7 +1351,7 @@ fn visible_path(file_path: &str) -> Result<String> {
 fn normalize_limit(limit: usize) -> usize {
     match limit {
         0 => 10,
-        n => n.min(200),
+        n => n,
     }
 }
 

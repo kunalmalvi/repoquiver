@@ -11,11 +11,15 @@ use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
 use crate::util::{group_paths, quote};
 
+// What is listed of each kind. A `limit` asks for up to that many instead.
+
 /// The files listed with calls at hop 1 and at each later hop.
 const FIRST_HOP_FILES: usize = 40;
 const LATER_HOP_FILES: usize = 25;
 /// The callers listed of one file.
 const CALLERS_PER_FILE: usize = 8;
+/// The implementing and overriding methods listed.
+const IMPLEMENTATIONS_LISTED: usize = 20;
 /// The test files listed to run.
 const TESTS_LISTED: usize = 200;
 /// Importers without a call found: direct, through others, and tests.
@@ -42,10 +46,15 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     runtime
         .resolve_path(file_path, false)
         .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
+    let limit = args
+        .contains_key("limit")
+        .then(|| args::bounded(args, "limit", args::ANY, 1, args::ANY));
     let Some(report) = index.analyze_impact(&ImpactOptions {
+        // A small limit only shortens the lists.
+        exhaustive: limit.is_some_and(|limit| limit > TESTS_LISTED),
         file_path: file_path.to_string(),
         symbol: args::string(args, "symbol", "").to_string(),
-        depth: args::bounded(args, "depth", 2, 1, 6),
+        depth: args::bounded(args, "depth", 2, 1, args::ANY),
         deadline: None,
     }) else {
         return Err(not_indexed(index, file_path));
@@ -66,17 +75,21 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             listed(&report.targets, TARGETS_SHOWN)
         );
     }
-    write_callers(&mut out, &report);
-    write_tests(&mut out, &report);
+    write_callers(&mut out, &report, limit);
+    write_tests(&mut out, &report, limit);
     if !report.implementations.is_empty() {
         out.push_str("\nImplemented or overridden by (change these with the signature):\n");
-        for method in &report.implementations {
+        let most = limit.unwrap_or(IMPLEMENTATIONS_LISTED);
+        for method in report.implementations.iter().take(most) {
             let _ = writeln!(out, "  - {method}");
         }
+        if report.implementations.len() > most {
+            let _ = writeln!(out, "  ... +{} more", report.implementations.len() - most);
+        }
     }
-    write_dispatched(&mut out, &report);
-    write_unverified(&mut out, &report);
-    write_uncalled(&mut out, &report);
+    write_dispatched(&mut out, &report, limit);
+    write_unverified(&mut out, &report, limit);
+    write_uncalled(&mut out, &report, limit);
     if !report.cut_off.is_empty() {
         out.push_str("\nCut off:\n");
         for cut in report.cut_off.iter().take(6) {
@@ -222,14 +235,15 @@ fn write_notes(out: &mut String, runtime: &Runtime, report: &ImpactReport) {
 }
 
 /// The calls outside tests, by hop and file.
-fn write_callers(out: &mut String, report: &ImpactReport) {
+fn write_callers(out: &mut String, report: &ImpactReport, limit: Option<usize>) {
     let code: Vec<&CallSite> = report.callers.iter().filter(|s| !s.is_test).collect();
     if code.is_empty() {
         return;
     }
     // Only one symbol followed: what a first-hop call uses goes without saying.
     let single = !report.target_symbol.is_empty() || report.targets.len() == 1;
-    for hop in 1..=report.depth {
+    let furthest = code.iter().map(|s| s.hop).max().unwrap_or(0);
+    for hop in 1..=furthest {
         // By file and caller: the first line, and what is used there.
         let mut files: BTreeMap<&str, Vec<(&CallSite, Vec<String>)>> = BTreeMap::new();
         for site in code.iter().filter(|s| s.hop == hop) {
@@ -267,15 +281,16 @@ fn write_callers(out: &mut String, report: &ImpactReport) {
             1 => writeln!(out, "\nCalls into the change, hop 1 ({count}):"),
             _ => writeln!(out, "\nHop {hop}, calls into hop {} ({count}):", hop - 1),
         };
-        let most = if hop == 1 {
+        let most = limit.unwrap_or(if hop == 1 {
             FIRST_HOP_FILES
         } else {
             LATER_HOP_FILES
-        };
+        });
+        let per_file = limit.unwrap_or(CALLERS_PER_FILE);
         for (file, callers) in files.iter().take(most) {
             let mut places: Vec<String> = callers
                 .iter()
-                .take(CALLERS_PER_FILE)
+                .take(per_file)
                 .map(|(site, called)| {
                     let caller = if site.caller.is_empty() {
                         "top level"
@@ -291,8 +306,8 @@ fn write_callers(out: &mut String, report: &ImpactReport) {
                     place
                 })
                 .collect();
-            if callers.len() > CALLERS_PER_FILE {
-                places.push(format!("+{} more", callers.len() - CALLERS_PER_FILE));
+            if callers.len() > per_file {
+                places.push(format!("+{} more", callers.len() - per_file));
             }
             let _ = writeln!(out, "  - {file}: {}", places.join(", "));
         }
@@ -305,7 +320,7 @@ fn write_callers(out: &mut String, report: &ImpactReport) {
     }
 }
 
-fn write_tests(out: &mut String, report: &ImpactReport) {
+fn write_tests(out: &mut String, report: &ImpactReport, limit: Option<usize>) {
     let tests = &report.affected_tests;
     if tests.is_empty() {
         return;
@@ -322,7 +337,8 @@ fn write_tests(out: &mut String, report: &ImpactReport) {
         .partition(|t| direct.contains(t));
     let files = if tests.len() == 1 { "file" } else { "files" };
     let _ = writeln!(out, "\nAffected tests to run ({} {files}):", tests.len());
-    let mut room = TESTS_LISTED;
+    let most = limit.unwrap_or(TESTS_LISTED);
+    let mut room = most;
     for (title, files) in [("call it", first), ("reach it through callers", through)] {
         let shown = &files[..files.len().min(room)];
         room -= shown.len();
@@ -334,12 +350,12 @@ fn write_tests(out: &mut String, report: &ImpactReport) {
             let _ = writeln!(out, "  - {test}");
         }
     }
-    if tests.len() > TESTS_LISTED {
-        let _ = writeln!(out, "  ... +{} more", tests.len() - TESTS_LISTED);
+    if tests.len() > most {
+        let _ = writeln!(out, "  ... +{} more", tests.len() - most);
     }
 }
 
-fn write_unverified(out: &mut String, report: &ImpactReport) {
+fn write_unverified(out: &mut String, report: &ImpactReport, limit: Option<usize>) {
     if report.unverified_total == 0 {
         return;
     }
@@ -348,7 +364,7 @@ fn write_unverified(out: &mut String, report: &ImpactReport) {
     shown.sort_by_key(|hit| hit.is_test);
     let places: Vec<String> = shown
         .iter()
-        .take(UNVERIFIED_SHOWN)
+        .take(limit.unwrap_or(UNVERIFIED_SHOWN))
         .map(|hit| format!("{}:{}", hit.file_path, hit.line))
         .collect();
     let more = match report.unverified_total - places.len() {
@@ -364,7 +380,7 @@ fn write_unverified(out: &mut String, report: &ImpactReport) {
 }
 
 /// Calls through interfaces that many types implement, code before tests.
-fn write_dispatched(out: &mut String, report: &ImpactReport) {
+fn write_dispatched(out: &mut String, report: &ImpactReport, limit: Option<usize>) {
     let mut methods: Vec<(&str, usize)> = Vec::new();
     for site in &report.dispatched {
         if !methods.iter().any(|(method, _)| *method == site.calls) {
@@ -377,7 +393,7 @@ fn write_dispatched(out: &mut String, report: &ImpactReport) {
         let places: Vec<String> = sites
             .iter()
             .filter(|s| s.calls == method)
-            .take(DISPATCHED_SHOWN)
+            .take(limit.unwrap_or(DISPATCHED_SHOWN))
             .map(|s| format!("{}:{}", s.file_path, s.line))
             .collect();
         let count = sites.iter().filter(|s| s.calls == method).count();
@@ -394,7 +410,7 @@ fn write_dispatched(out: &mut String, report: &ImpactReport) {
 }
 
 /// What imports the file, or may test it, without a call found.
-fn write_uncalled(out: &mut String, report: &ImpactReport) {
+fn write_uncalled(out: &mut String, report: &ImpactReport, limit: Option<usize>) {
     let called: HashSet<&str> = report
         .callers
         .iter()
@@ -421,11 +437,12 @@ fn write_uncalled(out: &mut String, report: &ImpactReport) {
         "\nImporting {}, no call found (not counted above):",
         report.target_file
     );
-    for (title, files, most) in [
+    for (title, files, listed) in [
         ("", direct, DIRECT_LISTED),
         ("through other files: ", indirect, INDIRECT_LISTED),
         ("tests by import or name: ", tests, UNCALLED_TESTS_LISTED),
     ] {
+        let most = limit.unwrap_or(listed);
         if files.is_empty() {
             continue;
         }

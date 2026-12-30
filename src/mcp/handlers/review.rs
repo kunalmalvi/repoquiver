@@ -28,9 +28,6 @@ use rayon::prelude::*;
 const REFERENCE_DEADLINE: Duration = Duration::from_secs(30);
 /// The changed symbols listed, and checked for callers, in each file.
 const SYMBOLS_PER_FILE: usize = 12;
-/// The changed symbols whose callers one review looks up. Each lookup reads
-/// every file that names the symbol.
-const MAX_CALLER_LOOKUPS: usize = 300;
 /// The lookups given to language servers at once: all of their matches are
 /// held until the servers answer.
 const LOOKUPS_AT_ONCE: usize = 32;
@@ -39,8 +36,6 @@ const LOOKUPS_AT_ONCE: usize = 32;
 const DETAILS_UP_TO: usize = 60_000;
 /// The longest signature shown.
 const SIGNATURE_SHOWN: usize = 160;
-/// The recommended tests listed.
-const TESTS_LISTED: usize = 50;
 
 /// One file of the diff as the index sees it.
 struct Changed<'a> {
@@ -144,16 +139,11 @@ fn old_versions(
     versions
 }
 
-/// Callers of the listed exported symbols, in listing order, up to
-/// [`MAX_CALLER_LOOKUPS`], and how many symbols there were. Language servers
+/// Callers of the listed exported symbols, in listing order. Language servers
 /// are asked in batches that share a deadline.
-fn callers(
-    index: &Indexer,
-    changed: &[Changed],
-    type_aware: bool,
-) -> (Vec<ReferenceResult>, usize) {
+fn callers(index: &Indexer, changed: &[Changed], type_aware: bool) -> Vec<ReferenceResult> {
     let deadline = Some(Instant::now() + REFERENCE_DEADLINE);
-    let mut requests: Vec<ReferenceOptions> = changed
+    let requests: Vec<ReferenceOptions> = changed
         .iter()
         .flat_map(|change| {
             let path = change.file.as_ref().map(|f| f.path.clone());
@@ -172,10 +162,8 @@ fn callers(
                 })
         })
         .collect();
-    let wanted = requests.len();
-    requests.truncate(MAX_CALLER_LOOKUPS);
     let cancel = Cancel::current();
-    let found = if type_aware {
+    if type_aware {
         requests
             .chunks(LOOKUPS_AT_ONCE)
             .flat_map(|some| index.find_references_batch(some))
@@ -187,8 +175,7 @@ fn callers(
             .par_iter()
             .flat_map_iter(|r| index.references(std::slice::from_ref(r), &cancel))
             .collect()
-    };
-    (found, wanted)
+    }
 }
 
 /// The items shown of each kind in the note on one edit.
@@ -387,7 +374,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         .collect();
     let broken = index.broken_imports(&gone);
     let changed_paths: HashSet<&str> = hunks.iter().map(|h| h.path.as_str()).collect();
-    let (references, exported) = callers(index, &changed, runtime.servers.is_some());
+    let references = callers(index, &changed, runtime.servers.is_some());
 
     let mut out = format!("# Change Review ({range})\n\n");
     if target.is_some() {
@@ -432,14 +419,6 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     {
         let _ = writeln!(out, "Note: {note}");
     }
-    if references.len() < exported {
-        let _ = writeln!(
-            out,
-            "Note: report truncated: callers were checked for only the first {} of {exported} changed exported symbols; use find_references for the others.",
-            references.len()
-        );
-    }
-
     let mut references = references.iter();
     let mut affected_tests: BTreeSet<String> = BTreeSet::new();
     let mut dependents: BTreeSet<String> = BTreeSet::new();
@@ -499,7 +478,6 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                     continue;
                 }
                 let Some(refs) = references.next() else {
-                    out.push_str("      callers not checked\n");
                     continue;
                 };
                 let external = refs
@@ -659,7 +637,6 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let total = affected_tests.len() + to_run.by_import.len();
     if total > 0 {
         let _ = writeln!(out, "\n## Recommended Tests To Run ({total})");
-        let mut room = TESTS_LISTED;
         for (title, tests) in [
             ("", &affected_tests),
             (
@@ -667,17 +644,12 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 &to_run.by_import,
             ),
         ] {
-            let shown = tests.iter().take(room);
-            room -= shown.len();
-            if shown.len() > 0 {
+            if !tests.is_empty() {
                 out.push_str(title);
             }
-            for test in group_paths(shown.map(String::as_str)) {
+            for test in group_paths(tests.iter().map(String::as_str)) {
                 let _ = writeln!(out, "  - {test}");
             }
-        }
-        if total > TESTS_LISTED {
-            let _ = writeln!(out, "  ... +{} more", total - TESTS_LISTED);
         }
     }
     if include_analysis {

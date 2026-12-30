@@ -75,7 +75,7 @@ fn describe_removed(removed: &RemovedSymbol) -> String {
         "`{name}` removed; still referenced in {}",
         places.join(", ")
     );
-    let more = uses.len().saturating_sub(USES_PER_SYMBOL) + removed.more_uses;
+    let more = uses.len().saturating_sub(USES_PER_SYMBOL);
     if more > 0 {
         text.push_str(&format!(" +{more} more"));
     }

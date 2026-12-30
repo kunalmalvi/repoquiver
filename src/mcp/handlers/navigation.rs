@@ -7,10 +7,10 @@ use super::{limited_query, notes, short_hash, truncate};
 use crate::contextpack;
 use crate::indexer::{
     format_duration, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions, SearchOptions,
-    SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE, MAX_SYMBOL_QUERY_BYTES,
+    SearchResult, SymbolSearchOptions, MAX_SYMBOL_QUERY_BYTES,
 };
 use crate::mcp::args::{self, Args};
-use crate::mcp::{cap_output, Runtime, ToolResult};
+use crate::mcp::{Runtime, ToolResult};
 use crate::model::Symbol;
 use crate::parser::detect_language as source_language;
 use crate::util::{group_paths, quote, take_bytes};
@@ -44,13 +44,9 @@ pub(super) fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
         Ok(_) if source_language(&relative).is_empty() => {
             message.push_str("\nIt exists, but only source files are indexed.");
         }
-        // The note about the file limit, added to every reply, says why.
-        Ok(_) if !index.truncation_note().is_empty() => {}
         Ok(_) => {
-            let _ = write!(
-                message,
-                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, minified, or over {} KiB.",
-                MAX_FILE_SIZE >> 10
+            message.push_str(
+                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, or minified.",
             );
         }
         Err(_) => {
@@ -106,8 +102,8 @@ pub(crate) fn get_repo_map(runtime: &Runtime, args: &Args) -> ToolResult {
 fn repo_map(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let index = searchable(runtime)?;
     let scope = scope(runtime, args)?;
-    let max_tokens = args::bounded(args, "max_tokens", 3000, 300, 30000);
-    let max_files = args::bounded(args, "max_files", 40, 1, 150);
+    let max_tokens = args::bounded(args, "max_tokens", 3000, 300, args::ANY);
+    let max_files = args::bounded(args, "max_files", 40, 1, args::ANY);
     let focus = args::list(args, "focus_files");
     let note = notes::unused_focus(index, &focus, scope);
     let focus_files = focus
@@ -170,7 +166,7 @@ fn symbols(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         language: args::string(args, "language", "").to_string(),
         exported_only: args::flag(args, "exported_only", false),
         include_body,
-        limit: args::bounded(args, "limit", 20, 1, 100),
+        limit: args::bounded(args, "limit", 20, 1, args::ANY),
     });
     if matches.is_empty() {
         return Ok(ToolResult::text(format!("{note}No symbol definitions found for {}. Try a shorter query, remove kind/language filters, or use search_codebase.", quote(query))));
@@ -273,7 +269,7 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         file_path: file_path.to_string(),
         scope: scope.to_string(),
         include_tests: args::flag(args, "include_tests", true),
-        limit: args::bounded(args, "limit", 60, 1, 300),
+        limit: args::bounded(args, "limit", 60, 1, args::ANY),
         ..ReferenceOptions::default()
     });
     let note = notes::reference_file(index, file_path, scope, symbol, &result);
@@ -396,7 +392,7 @@ fn search(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         language: args::string(args, "language", "").to_string(),
         exclude: args::list(args, "exclude").join(","),
         regex,
-        limit: args::bounded(args, "limit", 10, 1, 100),
+        limit: args::bounded(args, "limit", 10, 1, args::ANY),
         ..SearchOptions::default()
     };
     let results = if regex {
@@ -455,9 +451,15 @@ fn task_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
             "max_tokens",
             contextpack::DEFAULT_BUDGET,
             500,
-            contextpack::MAX_BUDGET,
+            args::ANY,
         ),
-        max_files: args::bounded(args, "max_files", contextpack::DEFAULT_MAX_FILES, 1, 50),
+        max_files: args::bounded(
+            args,
+            "max_files",
+            contextpack::DEFAULT_MAX_FILES,
+            1,
+            args::ANY,
+        ),
         ..contextpack::Request::default()
     };
     let mut context =
@@ -466,15 +468,7 @@ fn task_context(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult
         context.task = anchor.to_string();
     }
     let (_, _, note) = limited_query(task);
-    // The budget already bounds the size; only cap pathological cases.
-    Ok(ToolResult {
-        text: cap_output(
-            note + &contextpack::render(&context),
-            contextpack::MAX_BUDGET * 5,
-            "",
-        ),
-        is_error: false,
-    })
+    Ok(ToolResult::text(note + &contextpack::render(&context)))
 }
 
 pub(crate) fn get_related_files(runtime: &Runtime, args: &Args) -> ToolResult {
@@ -485,7 +479,7 @@ fn related(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     args::require(args, &["file_path"]).map_err(ToolResult::error)?;
     let index = runtime.fresh_index().map_err(ToolResult::error)?;
     let file_path = args::string(args, "file_path", "");
-    let depth = args::bounded(args, "depth", 2, 1, 8);
+    let depth = args::bounded(args, "depth", 2, 1, args::ANY);
     let direction = args::string(args, "direction", "both");
     if !["both", "dependencies", "dependents"].contains(&direction) {
         return Err(ToolResult::error(
@@ -541,7 +535,7 @@ pub(crate) fn get_project_graph(runtime: &Runtime, args: &Args) -> ToolResult {
 
 fn project_graph(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let index = searchable(runtime)?;
-    let limit = args::bounded(args, "limit", 100, 1, 2000);
+    let limit = args::bounded(args, "limit", 100, 1, args::ANY);
     let scope = args::string(args, "scope", "");
     let mut prefix = String::new();
     if !scope.is_empty() {
@@ -643,12 +637,7 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         result.added, result.updated, result.removed, result.unchanged
     );
     if result.skipped > 0 {
-        let _ = writeln!(
-            out,
-            "Skipped: {} (binary, minified, or larger than {} KiB)",
-            result.skipped,
-            MAX_FILE_SIZE >> 10
-        );
+        let _ = writeln!(out, "Skipped: {} (binary or minified)", result.skipped);
     }
     if result.failed > 0 {
         let _ = writeln!(
@@ -656,13 +645,6 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             "Unreadable: {} (run with VERBOSE=true for details)",
             result.failed
         );
-    }
-    if result.truncated && !target.is_empty() {
-        let _ = writeln!(out, "Warning: {target} alone has more than {MAX_FILES} source files; only the first {MAX_FILES} are indexed.");
-    }
-    let note = index.truncation_note();
-    if !note.is_empty() {
-        let _ = writeln!(out, "{note}");
     }
     let partly = index.partly_parsed();
     if !partly.is_empty() {

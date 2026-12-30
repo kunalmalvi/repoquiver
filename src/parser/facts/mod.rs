@@ -23,8 +23,6 @@ use crate::model::{MemberDecl, TypeDecl, TypeExpr, TypeFacts};
 
 /// The position of [`TypeExpr::Local`] in every file's expressions.
 pub(super) const LOCAL: u32 = 0;
-/// The expressions of one file, a generated one at worst.
-const MAX_EXPRS: usize = 50_000;
 /// The bindings of one name that are compared.
 const MAX_BINDINGS: usize = 8;
 /// How far an expression is followed through bindings and chains.
@@ -173,7 +171,7 @@ pub(super) struct Collector<'a, 't> {
 
 /// Extracts the facts of a file in a language with type inference.
 pub(super) fn extract(source: &Source, root: Node) -> TypeFacts {
-    match source.lang {
+    let mut facts = match source.lang {
         Lang::Java => collect(source, root, &java::Java),
         Lang::Go => collect(source, root, &golang::Go),
         Lang::Rust => collect(source, root, &rust::Rust),
@@ -182,7 +180,9 @@ pub(super) fn extract(source: &Source, root: Node) -> TypeFacts {
         }
         Lang::Python => collect(source, root, &python::Python),
         _ => TypeFacts::default(),
-    }
+    };
+    facts.sort_by_name();
+    facts
 }
 
 fn collect<'a, 't, L: Language<'t>>(
@@ -258,9 +258,6 @@ impl<'a, 't> Collector<'a, 't> {
     pub fn expr(&mut self, expr: TypeExpr) -> u32 {
         if let Some(&id) = self.interned.get(&expr) {
             return id;
-        }
-        if self.facts.exprs.len() >= MAX_EXPRS {
-            return LOCAL;
         }
         if self.facts.exprs.is_empty() && expr != TypeExpr::Local {
             self.expr(TypeExpr::Local);

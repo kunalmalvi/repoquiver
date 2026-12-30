@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 mod facts;
 pub use facts::{MemberDecl, PackedFacts, TypeDecl, TypeExpr, TypeFacts};
 
+mod lines;
+pub use lines::{Around, LineCache};
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Location {
     /// Set by the parsers. The index leaves it empty: a symbol is in the file
@@ -115,6 +118,9 @@ pub struct FileSnapshot {
     pub facts: PackedFacts,
     pub degraded: bool,
     pub parser_version: u32,
+    /// Worked out from `content` and `symbols` when first asked for.
+    #[serde(skip)]
+    pub cache: LineCache,
 }
 
 fn is_zero(value: &i64) -> bool {

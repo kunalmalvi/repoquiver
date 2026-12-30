@@ -250,19 +250,22 @@ fn scoped_index_leaves_other_directories_alone() {
 }
 
 #[test]
-fn skips_binary_minified_and_large_files() {
+fn skips_binary_and_minified_files_but_no_large_one() {
     let minified = "var a=1;".repeat(4000);
-    let huge = "// filler line\n".repeat(MAX_FILE_SIZE as usize / 10);
+    let huge = "// filler line\n".repeat(200_000);
+    // A video stream with a script's extension.
+    let video = "G@\x00".repeat(500_000);
     let root = project(&[
         ("ok.js", "export function ok() {}\n"),
         ("binary.js", "abc\x00def"),
         ("bundle.min.js", &minified),
         ("huge.js", &huge),
+        ("clip.ts", &video),
         ("node_modules/dep/index.js", "export const dep = 1;\n"),
     ]);
     let indexer = new_indexer(root.path());
     let result = indexer.index("").unwrap();
-    assert_eq!(paths(&indexer), ["ok.js"]);
+    assert_eq!(paths(&indexer), ["huge.js", "ok.js"]);
     assert_eq!(result.skipped, 3, "{result:?}");
 }
 
@@ -910,40 +913,6 @@ fn secrets_are_masked_wherever_signatures_are_shown() {
     // The file itself is indexed as written.
     let file = index.get_file_info("a.ts").unwrap();
     assert!(file.content.contains("hunter2hunter2"));
-}
-
-#[test]
-fn directories_indexed_by_name_are_kept_over_the_cap() {
-    let root = project(&[
-        ("a/one.py", "def one():\n    pass\n"),
-        ("a/two.py", "def two():\n    pass\n"),
-        ("b/three.py", "def three():\n    pass\n"),
-        ("z/last.py", "def the_entrypoint():\n    pass\n"),
-    ]);
-    let mut indexer = new_indexer(root.path());
-    indexer.max_files = 2;
-    assert!(indexer.index("").unwrap().truncated);
-    assert_eq!(paths(&indexer), ["a/one.py", "a/two.py"]);
-    let note = indexer.truncation_note();
-    assert!(note.contains("4 source files and only 2"), "{note}");
-
-    let rescan = |indexer: &Indexer| indexer.ensure_fresh(Some(Duration::ZERO)).unwrap();
-    assert!(!indexer.index("z").unwrap().truncated);
-    rescan(&indexer);
-    assert_eq!(paths(&indexer), ["a/one.py", "z/last.py"]);
-    // The directory named last comes first.
-    indexer.index("b").unwrap();
-    rescan(&indexer);
-    assert_eq!(paths(&indexer), ["b/three.py", "z/last.py"]);
-    indexer.index("z").unwrap();
-    assert!(!indexer.index("a").unwrap().truncated);
-    rescan(&indexer);
-    assert_eq!(paths(&indexer), ["a/one.py", "a/two.py"]);
-
-    indexer.max_files = 4;
-    rescan(&indexer);
-    assert_eq!(indexer.node_count(), 4);
-    assert_eq!(indexer.truncation_note(), "");
 }
 
 #[test]

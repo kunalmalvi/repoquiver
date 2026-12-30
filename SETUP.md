@@ -138,7 +138,7 @@ The first reply names the server `RepoQuiver` and its version; the second lists 
 |---|---|
 | The client cannot start `repoquiver` | Use the full path of the binary as the command. |
 | Old behaviour after upgrading | Check `repoquiver --version`. A 1.x binary from `go install` may come first on `PATH`; see [upgrading](docs/upgrading.md). |
-| No or few files indexed | Check `--project`. Files ignored by `.gitignore`, in hidden, `node_modules` or `vendor` directories, larger than 1 MiB, binary or minified are skipped. Outside git, `dist`, `build`, `target`, `out`, `coverage`, `venv` and `env` are skipped too. |
+| No or few files indexed | Check `--project`. Files ignored by `.gitignore`, in hidden, `node_modules` or `vendor` directories, binary or minified are skipped. Outside git, `dist`, `build`, `target`, `out`, `coverage`, `venv` and `env` are skipped too. |
 | Git tools fail | `git` must be on `PATH` and the project inside a git repository. |
 | `doctor` reports memory-only storage | Another RepoQuiver process holds this project's index. The second one still works but does not save its index. |
 | File watch limit reached | Start with `--watch=false`; queries still rescan changed files. |

@@ -410,7 +410,7 @@ Measured with 3.0.0 on **10,000 files** (200 MB of Rust, C, JavaScript, TypeScri
 | Peak memory | about 700 MB |
 | Index on disk | 65 MB |
 
-3.1.0 indexes and searches at the same speed, memory and size as 3.0.0. Its `analyze_impact` walks callers and takes 0.15 to 0.4 s on 50,000 files. Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
+3.2.0 indexes 50,000 files at the same speed, memory and size as 3.0.0; lookups there are up to 10% slower than in 3.1.0. `analyze_impact` walks callers and takes 0.25 to 0.6 s for a function on 50,000 files. Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
 
 ## 🔒 Privacy and security
 
@@ -438,7 +438,8 @@ We would rather you hear these from us.
 - **A secret written into source code** is redacted in findings and signatures. Search results and packed context show the file as it is.
 - **`semantic_search`** expands a topic into related words. It does not use embeddings.
 - **Token counts** are estimates, within about 5% of common tokenizers on source code on average.
-- **Size limits:** files over 1 MB, binaries and minified files are skipped. A project is indexed up to 50,000 files, and replies say when there are more.
+- **No size limits, so memory is yours to watch.** Every source file is indexed, however large and however many. Memory grows with the source: about 2 GB at peak for 50,000 files (440 MB of code). Binary and minified files and whatever git ignores are skipped; use `.gitignore` for generated code you do not want.
+- **Very large answers take time.** `analyze_impact` on a function with thousands of callers answers within seconds with what it has found and says what it left out. Asking for all of it (`limit` over 200) took 7 minutes for 20,000 callers in 70,000 files.
 
 ## 🎛️ Configuration
 

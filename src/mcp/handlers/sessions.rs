@@ -166,7 +166,7 @@ pub(crate) fn get_session(runtime: &Runtime, args: &Args) -> ToolResult {
 }
 
 pub(crate) fn list_sessions(runtime: &Runtime, args: &Args) -> ToolResult {
-    let limit = args::bounded(args, "limit", 20, 1, 500);
+    let limit = args::bounded(args, "limit", 20, 1, args::ANY);
     let all = runtime.sessions.list_sessions();
     let notes = unreadable(runtime) + &unsaved(runtime);
     if all.is_empty() {

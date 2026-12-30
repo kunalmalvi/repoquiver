@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::discover::{detect_language, discover_files, excluded, linked_parent, Discovered};
 use super::search::history::git_dir;
-use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer, MAX_FILE_SIZE};
+use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer};
 use crate::config::DEFAULT_REFRESH_INTERVAL;
 use crate::graph::Graph;
 use crate::model::{FileSnapshot, PackedFacts, Symbol};
@@ -27,12 +28,12 @@ use crate::{log_debug, log_info, log_warn, parser};
 
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 8;
+const PARSER_VERSION: u32 = 9;
 
 /// Tells one listing of a project from another.
 fn listing_hash(found: &Discovered) -> u64 {
     let mut hasher = DefaultHasher::new();
-    (&found.files, &found.settings, found.over_cap).hash(&mut hasher);
+    (&found.files, &found.settings).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -146,8 +147,7 @@ impl Indexer {
             return false;
         }
         // Git rewrites its index for much else: only other files matter.
-        let pinned = lock(&self.pinned).clone();
-        let Ok(found) = discover_files(&self.root, &self.root, &pinned, self.max_files) else {
+        let Ok(found) = discover_files(&self.root, &self.root) else {
             return true;
         };
         let mut state = lock(&self.scan_state);
@@ -164,25 +164,12 @@ impl Indexer {
         let started_at = Local::now();
         let invalidations = self.invalidations.load(Ordering::SeqCst);
         let (dir, prefix) = self.resolve_dir(target)?;
-        let pinned = {
-            let mut pinned = lock(&self.pinned);
-            // A directory asked for by name stays indexed, over the cap too.
-            if !prefix.is_empty() {
-                pinned.retain(|dir| *dir != prefix);
-                pinned.insert(0, prefix.clone());
-            }
-            pinned.clone()
-        };
         // Stamped before listing, so that a change during it is seen later.
         let git = prefix.is_empty().then(|| self.git_inputs());
-        let found = discover_files(&self.root, &dir, &pinned, self.max_files)
+        let found = discover_files(&self.root, &dir)
             .map_err(|e| anyhow!("failed to list project files: {e}"))?;
         let listing = listing_hash(&found);
-        let Discovered {
-            files,
-            over_cap,
-            settings,
-        } = found;
+        let Discovered { files, settings } = found;
 
         let mut graph = self.store.current().graph.clone();
         let dirs = Mutex::new(HashMap::new());
@@ -197,10 +184,7 @@ impl Indexer {
             None => process(),
         };
 
-        let mut result = IndexResult {
-            truncated: over_cap.is_some(),
-            ..IndexResult::default()
-        };
+        let mut result = IndexResult::default();
         let previous: Vec<String> = graph.files().iter().map(|f| f.path.clone()).collect();
         let mut seen = HashSet::new();
         let (mut touched, mut rechecked) = (false, false);
@@ -277,13 +261,6 @@ impl Indexer {
             state.scanned = true;
             state.invalidations = invalidations;
             state.last = Some((started, started_at));
-            state.over_cap = over_cap;
-        }
-        if let Some(found) = over_cap {
-            log_warn!(
-                "found {found} indexable files, of which only {} are indexed",
-                self.max_files
-            );
         }
         result.duration = started.elapsed();
         if result.changed() {
@@ -498,7 +475,7 @@ impl Indexer {
                 Ok(meta) => meta,
                 Err(e) => return missing_or_failed(e),
             };
-            if !before.is_file() || before.len() > MAX_FILE_SIZE {
+            if !before.is_file() {
                 return Outcome::Skipped;
             }
             let modified = before.modified().unwrap_or(UNIX_EPOCH);
@@ -512,7 +489,11 @@ impl Indexer {
             }
             let recheck = util::just_written(modified);
             // The file may have been replaced since it was looked at.
-            let bytes = match util::read_regular(&abs, MAX_FILE_SIZE) {
+            // A `.ts` video or the like is not read whole only to be skipped.
+            if before.len() > PEEKED_FROM && starts_binary(&abs) {
+                return Outcome::Skipped;
+            }
+            let bytes = match util::read_regular(&abs, u64::MAX) {
                 Ok(bytes) => bytes,
                 Err(e) => return missing_or_failed(e),
             };
@@ -680,6 +661,16 @@ pub(super) fn convert_symbols(symbols: Vec<Symbol>) -> Vec<Symbol> {
             symbol
         })
         .collect()
+}
+
+/// The size from which a file's first bytes are looked at before it is read.
+const PEEKED_FROM: u64 = 1 << 20;
+
+fn starts_binary(path: &Path) -> bool {
+    let mut head = Vec::new();
+    util::open_regular(path)
+        .and_then(|file| file.take(8000).read_to_end(&mut head))
+        .is_ok_and(|_| is_binary(&head))
 }
 
 pub(crate) fn is_binary(content: &[u8]) -> bool {

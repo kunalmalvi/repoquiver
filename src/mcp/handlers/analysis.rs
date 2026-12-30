@@ -219,7 +219,7 @@ pub(crate) fn semantic_search(runtime: &Runtime, args: &Args) -> ToolResult {
     let results = index.search(&SearchOptions {
         query: query.to_string(),
         scope: scope.to_string(),
-        limit: args::bounded(args, "limit", 10, 1, 50),
+        limit: args::bounded(args, "limit", 10, 1, args::ANY),
         extra_terms: concept_terms(&concepts),
         ..SearchOptions::default()
     });

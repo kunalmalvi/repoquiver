@@ -31,20 +31,15 @@ use rayon::prelude::*;
 
 use crate::cancel::Cancel;
 use crate::git::LineRange;
-use crate::model::{FileSnapshot, Symbol};
+use crate::model::{Around, FileSnapshot, Symbol};
 use crate::parser::{blank_spans, is_test_path};
 use crate::util;
-
-/// The most lines of a symbol's body that [`Indexer::find_symbols`] returns.
-pub const MAX_SYMBOL_BODY_LINES: usize = 120;
 
 /// Longer symbol queries are cut: no name is that long, and each is compared
 /// with every symbol.
 pub const MAX_SYMBOL_QUERY_BYTES: usize = 256;
 const DEFAULT_SYMBOL_LIMIT: usize = 20;
-const MAX_SYMBOL_LIMIT: usize = 100;
 const DEFAULT_REFERENCE_LIMIT: usize = 60;
-const MAX_REFERENCE_LIMIT: usize = 300;
 /// How far above a symbol its decorators are looked for.
 const MAX_DECORATOR_LINES: usize = 40;
 /// The occurrences on one line whose receivers are looked at.
@@ -83,7 +78,7 @@ pub struct SymbolMatch {
     pub score: f64,
     /// The source lines, when the options asked for them.
     pub body: String,
-    /// Whether the body was cut at [`MAX_SYMBOL_BODY_LINES`].
+    /// Whether the body was cut at the line limit.
     pub truncated: bool,
 }
 
@@ -169,7 +164,7 @@ impl Indexer {
         }
         let limit = match options.limit {
             0 => DEFAULT_SYMBOL_LIMIT,
-            limit => limit.min(MAX_SYMBOL_LIMIT),
+            limit => limit,
         };
         let Some(scope) = self.resolve_scope(&options.scope) else {
             return Vec::new();
@@ -232,7 +227,7 @@ impl Indexer {
             .into_iter()
             .map(|(score, file, symbol)| {
                 let (body, truncated) = if options.include_body {
-                    extract_symbol_body(&file.content, symbol, MAX_SYMBOL_BODY_LINES)
+                    extract_symbol_body(&file.content, symbol, usize::MAX)
                 } else {
                     Default::default()
                 };
@@ -553,7 +548,9 @@ impl Indexer {
         if def_file.is_empty() {
             return Asked::Defined;
         }
-        let Some(file) = files.iter().find(|f| f.path == def_file) else {
+        // The files are in path order.
+        let found = files.binary_search_by(|f| f.path.as_str().cmp(def_file));
+        let Ok(file) = found.map(|at| &files[at]) else {
             // Source left out of the index, not a file of another kind.
             let source = !crate::parser::detect_language(def_file).is_empty();
             return if source && self.root.join(def_file).is_file() {
@@ -836,16 +833,7 @@ fn line_span(symbol: &Symbol) -> (usize, usize) {
 /// The tightest symbol containing a 1-based line, such as a method rather than
 /// its class.
 pub fn enclosing_symbol(file: &FileSnapshot, line: usize) -> Option<&Symbol> {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            let (start, end) = line_span(s);
-            (start..=end).contains(&line)
-        })
-        .min_by_key(|s| {
-            let (start, end) = line_span(s);
-            end - start
-        })
+    file.tightest(Around::Any, line, |_| true)
 }
 
 /// Every symbol whose lines, with the decorators above them, overlap one of the
@@ -959,7 +947,7 @@ struct Bounds<'a> {
 impl Bounds<'_> {
     /// Those of [`Indexer::find_references`].
     const LISTED: Bounds<'static> = Bounds {
-        limit: MAX_REFERENCE_LIMIT,
+        limit: usize::MAX,
         among: None,
         naming: None,
     };

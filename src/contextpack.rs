@@ -20,7 +20,8 @@ use crate::parser::is_test_path;
 use crate::util;
 
 pub const DEFAULT_BUDGET: usize = 8000;
-pub const MAX_BUDGET: usize = 100_000;
+/// A token count as wide as any expected, for measuring what an entry costs.
+const MAX_BUDGET: usize = 100_000;
 pub const DEFAULT_MAX_FILES: usize = 12;
 
 /// Covers the "~N of M tokens used" line.
@@ -176,7 +177,7 @@ struct Candidate {
 pub fn build(index: &Indexer, request: &Request) -> Result<TaskContext> {
     let budget = match request.budget {
         0 => DEFAULT_BUDGET,
-        budget => budget.min(MAX_BUDGET),
+        budget => budget,
     };
     let max_files = match request.max_files {
         0 => DEFAULT_MAX_FILES,
