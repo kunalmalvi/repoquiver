@@ -4,6 +4,7 @@ mod alias;
 mod imports;
 mod modules;
 mod receiver;
+mod stdlib;
 #[cfg(test)]
 mod tests;
 pub(super) mod types;

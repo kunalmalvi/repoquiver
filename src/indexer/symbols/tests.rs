@@ -1189,3 +1189,87 @@ fn a_java_call_is_of_the_method_where_a_field_has_its_name() {
     assert_eq!(used_from(&index, "Other.create", "A.java"), "");
     assert_eq!(used_from(&index, "Builder.create", "A.java"), "A.java:11");
 }
+
+#[test]
+fn standard_library_values_are_not_the_projects_types() {
+    let (_root, index) = project(&[
+        ("go.mod", "module ex.com/q\n\ngo 1.22\n"),
+        (
+            "a.go",
+            "package q\n\ntype Ctx struct{}\n\nfunc (c *Ctx) Set() {}\nfunc (c *Ctx) Write(b []byte) {}\nfunc (c *Ctx) Close() {}\n",
+        ),
+        (
+            "a_test.go",
+            "package q\n\nimport (\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"sync\"\n\t\"testing\"\n)\n\n\
+             func TestUse(t *testing.T) {\n\
+             \treq := httptest.NewRequest(\"GET\", \"/\", nil)\n\
+             \treq.Header.Set(\"a\", \"b\")\n\
+             \tw := httptest.NewRecorder()\n\
+             \tw.Body.Write(nil)\n\
+             \tts := httptest.NewServer(nil)\n\
+             \tdefer ts.Close()\n\
+             \tvar once sync.Once\n\
+             \tonce.Set()\n\
+             }\n\n\
+             func handle(w http.ResponseWriter, out io.Writer) {\n\
+             \tw.Write(nil)\n\
+             \tout.Write(nil)\n\
+             }\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "Ctx.Set", "a.go"), "");
+    assert_eq!(used_from(&index, "Ctx.Close", "a.go"), "");
+    // `Ctx` lacks `Header` and `WriteHeader`, so it is no `ResponseWriter`,
+    // but it may be the `io.Writer`.
+    assert_eq!(used_from(&index, "Ctx.Write", "a.go"), "a_test.go:24?");
+}
+
+#[test]
+fn a_jdk_value_is_a_project_type_only_where_the_project_says_so() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "import java.util.List;\n\
+         class A {\n\
+         \x20 static class Bag implements Iterable<String> {\n\
+         \x20   public void add(String s) {}\n\
+         \x20   public java.util.Iterator<String> iterator() { return null; }\n\
+         \x20 }\n\
+         \x20 void use(List<String> list, Iterable<String> any, Bag bag) {\n\
+         \x20   list.add(\"a\");\n\
+         \x20   any.add(\"b\");\n\
+         \x20   bag.add(\"c\");\n\
+         \x20 }\n\
+         }\n",
+    )]);
+    assert_eq!(
+        used_from(&index, "Bag.add", "A.java"),
+        "A.java:9? A.java:10"
+    );
+}
+
+#[test]
+fn pythons_standard_library_is_not_the_packages_modules() {
+    let (_root, index) = project(&[
+        ("app/__init__.py", ""),
+        (
+            "app/json/__init__.py",
+            "def dumps(value):\n    return value\n",
+        ),
+        (
+            "app/json/provider.py",
+            "import json\nimport socket\nfrom . import dumps\n\n\
+             class Cache:\n\
+             \x20   def close(self):\n\
+             \x20       self.__dict__.close()\n\
+             \x20       s = socket.socket()\n\
+             \x20       s.close()\n\
+             \x20       json.dumps(1)\n\
+             \x20       dumps(2)\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "dumps", "app/json/__init__.py"),
+        "app/json/provider.py:3 app/json/provider.py:11"
+    );
+    assert_eq!(used_from(&index, "Cache.close", "app/json/provider.py"), "");
+}

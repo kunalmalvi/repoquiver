@@ -2,6 +2,7 @@
 //! that may be of the project but cannot be found is [`Target::Unknown`], not
 //! external: only what is certainly elsewhere rules anything out.
 
+use super::stdlib;
 use super::types::{Evaluator, Family, TypeIndex};
 use crate::model::{FileSnapshot, TypeExpr, TypeFacts};
 use crate::util::{base, dir};
@@ -199,6 +200,20 @@ fn python(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
             _ => format!("{at}/{rest}"),
         };
         return one(python_file(index, &path));
+    }
+    // An absolute import of a standard library module means it, not a module
+    // of the same name inside a package: only one at the top, or beside a
+    // script, is found before it.
+    let module = spec.split('.').next().unwrap_or_default();
+    if stdlib::python_module(module) {
+        let here = dir(&file.path);
+        let script = index.position(&format!("{here}/__init__.py")).is_none();
+        let beside = script.then(|| format!("{here}/{rest}"));
+        let found = [Some(rest.clone()), Some(format!("src/{rest}")), beside]
+            .iter()
+            .flatten()
+            .find_map(|path| python_file(index, path.trim_start_matches("./")));
+        return found.map_or(Target::External, |at| Target::Files(vec![at]));
     }
     let matches = |path: &str| {
         let module = path

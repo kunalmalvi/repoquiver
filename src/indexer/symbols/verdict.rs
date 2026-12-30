@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use super::receiver::Receiver;
+use super::stdlib;
 use super::types::{is_wrapper, wrapper_method, Evaluator, Family, Origin, Shape, TypeId, Value};
 use super::{declared_column, CodeText};
 use crate::model::{Symbol, TypeExpr};
@@ -305,7 +306,7 @@ impl Targets {
             }
             Some(expr) => match evaluator.eval(file, expr) {
                 Value::Module(files) => evaluator.module_origin(&files, alias, 0),
-                Value::Outside | Value::External(..) => Origin::Outside,
+                ref value if value.is_outside() => Origin::Outside,
                 // A typed value's own member is not a module's name.
                 Value::Instance(id, _) | Value::Class(id)
                     if !evaluator.lookup(&id, alias).declarers.is_empty() =>
@@ -377,8 +378,11 @@ impl Targets {
                     Origin::Unknown => Receiver::Unknown,
                 }
             }
-            Value::Outside => Receiver::Other,
+            Value::Outside | Value::StdPackage(..) => Receiver::Other,
             Value::External(kind, exact) => self.of_external(evaluator, kind, *exact),
+            Value::Go(kind) | Value::GoType(kind) => self.of_go(evaluator, kind),
+            Value::PyClass(name) => self.of_external(evaluator, name, true),
+            Value::GoFunc(_) => Receiver::Unknown,
             Value::Container(kind, element) => {
                 if is_wrapper(kind) && !wrapper_method(&self.name) {
                     self.of_value(evaluator, element, declared)
@@ -515,6 +519,59 @@ impl Targets {
         }
     }
 
+    /// `x.name` where `x` is of a listed type of Go's standard library.
+    fn of_go(&self, evaluator: &Evaluator, kind: &str) -> Receiver {
+        // No project type is a concrete one of the library's.
+        let Some(methods) = stdlib::go_interface(kind) else {
+            return Receiver::Other;
+        };
+        if !methods.contains(&self.name.as_str()) {
+            return Receiver::Other;
+        }
+        // Only a type with the interface's methods can be behind the value.
+        let may_be = |class: &TypeId| {
+            let shape = evaluator.shape(class);
+            shape.open || methods.iter().all(|m| shape.names.contains(*m))
+        };
+        if self
+            .types
+            .iter()
+            .chain(self.descendants(evaluator))
+            .any(may_be)
+        {
+            Receiver::Unknown
+        } else {
+            Receiver::Other
+        }
+    }
+
+    /// Whether a value declared as the JDK type `kind` may be of `class`: not
+    /// where all its ancestors are known and `kind` is none of them.
+    fn may_be_jdk(&self, evaluator: &Evaluator, class: &TypeId, kind: &str) -> bool {
+        let lineage = evaluator.lineage(class);
+        let mut pending = Vec::new();
+        for at in &lineage.types {
+            let Some(written) = evaluator.library_supertypes(at) else {
+                return true;
+            };
+            pending.extend(written);
+        }
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if name == kind {
+                return true;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            match stdlib::jdk_supertypes(&name) {
+                Some(above) => pending.extend(above.iter().map(|&s| s.to_string())),
+                None => return true,
+            }
+        }
+        false
+    }
+
     /// `x.name` where `x` is a library value.
     fn of_external(&self, evaluator: &Evaluator, kind: &str, exact: bool) -> Receiver {
         let family = self
@@ -548,6 +605,17 @@ impl Targets {
         // interface.
         if family == Some(Family::Go) || family == Some(Family::Java) && kind == "Object" {
             return Receiver::Unknown;
+        }
+        if family == Some(Family::Java) && stdlib::jdk_supertypes(kind).is_some() {
+            let classes = self.types.iter().chain(self.descendants(evaluator));
+            return if classes
+                .into_iter()
+                .any(|class| self.may_be_jdk(evaluator, class, kind))
+            {
+                Receiver::Unknown
+            } else {
+                Receiver::Other
+            };
         }
         // An abstract type of the library may be what a project type extends.
         let library = *self.library_ancestry.get_or_init(|| {
