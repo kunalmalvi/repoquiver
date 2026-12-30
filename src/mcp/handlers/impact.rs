@@ -134,9 +134,11 @@ fn risk_line(report: &ImpactReport) -> String {
             ("functions", "call")
         };
         return format!(
-            "{level}: {count} {functions} outside tests {call} into it ({} other files call it directly), within {} hops",
+            "{level}: {count} {functions} outside tests {call} into it ({} other {} directly), within {} {}",
             direct.len(),
-            report.depth
+            if direct.len() == 1 { "file calls it" } else { "files call it" },
+            report.depth,
+            if report.depth == 1 { "hop" } else { "hops" }
         );
     }
     if report.risk_level == "unknown" {
@@ -318,7 +320,8 @@ fn write_tests(out: &mut String, report: &ImpactReport) {
         .iter()
         .map(String::as_str)
         .partition(|t| direct.contains(t));
-    let _ = writeln!(out, "\nAffected tests to run ({} files):", tests.len());
+    let files = if tests.len() == 1 { "file" } else { "files" };
+    let _ = writeln!(out, "\nAffected tests to run ({} {files}):", tests.len());
     let mut room = TESTS_LISTED;
     for (title, files) in [("call it", first), ("reach it through callers", through)] {
         let shown = &files[..files.len().min(room)];
