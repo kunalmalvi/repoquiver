@@ -3,12 +3,14 @@
 //! is something else, listed as confirmed when it provably is the right thing,
 //! and otherwise as matched by name only.
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use super::receiver::Receiver;
+use super::stdlib;
 use super::types::{is_wrapper, wrapper_method, Evaluator, Family, Origin, Shape, TypeId, Value};
-use crate::model::TypeExpr;
+use super::{declared_column, CodeText};
+use crate::model::{Symbol, TypeExpr};
 
 /// Platform classes that nothing extends.
 const JAVA_FINAL: [&str; 10] = [
@@ -24,6 +26,20 @@ const JAVA_FINAL: [&str; 10] = [
     "StringBuilder",
 ];
 
+/// Python's types that classes extend, each with the name `typing` gives it.
+const PYTHON_TYPES: [(&str, &str); 10] = [
+    ("bytearray", "bytearray"),
+    ("bytes", "bytes"),
+    ("dict", "Dict"),
+    ("float", "float"),
+    ("frozenset", "FrozenSet"),
+    ("int", "int"),
+    ("list", "List"),
+    ("set", "Set"),
+    ("str", "str"),
+    ("tuple", "Tuple"),
+];
+
 /// The definitions searched for.
 #[derive(Default)]
 pub(super) struct Targets {
@@ -32,6 +48,19 @@ pub(super) struct Targets {
     pub types: Vec<TypeId>,
     /// The files defining one outside any type.
     pub modules: HashSet<usize>,
+    /// For each file with a definition declared inside a function, the scopes
+    /// in which its name means it.
+    locals: HashMap<usize, Vec<(u32, u32)>>,
+    /// Whether every definition is one of those.
+    only_locals: bool,
+    /// The definitions, where they are told apart: overloads of one type, or
+    /// of one module, are one.
+    groups: Vec<Group>,
+    /// How many of `groups` have each parent.
+    parents: HashMap<String, usize>,
+    /// Which of `groups` a type, module, or local scope has, `None` where it
+    /// has several.
+    owners: OnceLock<HashMap<Owner, Option<usize>>>,
     /// The languages defining one.
     families: Vec<Family>,
     /// The ancestors of `types`.
@@ -45,38 +74,171 @@ pub(super) struct Targets {
     /// Whether `types` or a type descending from one has ancestors outside the
     /// project.
     library_ancestry: OnceLock<bool>,
+    /// The verdicts on values of library types, by type.
+    library_values: RwLock<HashMap<String, Receiver>>,
+}
+
+/// One of the definitions that share a name.
+pub(super) struct Group {
+    file: usize,
+    /// The declaring type, for a member.
+    owner: Option<TypeId>,
+    /// The scope it is a local of, for a function declared inside another.
+    local: Option<(u32, u32)>,
+    parent: String,
+    line: usize,
+}
+
+/// What a use can be traced to.
+#[derive(PartialEq, Eq, Hash)]
+enum Owner {
+    Type(TypeId),
+    Module(usize),
+    Local(usize, (u32, u32)),
 }
 
 impl Targets {
-    /// `definitions` are the files and parent names of the definitions.
-    pub(super) fn new(
+    /// `definitions` are the definitions and the files they are in.
+    pub(super) fn new<'a>(
         evaluator: &Evaluator,
         name: &str,
-        definitions: impl Iterator<Item = (usize, String)>,
+        definitions: impl Iterator<Item = (usize, &'a Symbol)>,
     ) -> Targets {
         let mut targets = Targets {
             name: name.to_string(),
+            only_locals: true,
             ..Targets::default()
         };
         let mut seen = HashSet::new();
-        for (file, parent) in definitions {
+        let mut grouped = HashSet::new();
+        for (file, symbol) in definitions {
+            let parent = &symbol.parent;
             let family = Family::of(&evaluator.files[file].language);
-            if let Some(family) = family.filter(|f| !targets.families.contains(f)) {
-                targets.families.push(family);
-            }
-            if parent.is_empty() {
-                targets.modules.insert(file);
-                continue;
-            }
-            let owner = evaluator.own(file, &parent).unwrap_or_else(|| TypeId {
+            let mut group = Group {
                 file,
-                name: parent.as_str().into(),
-            });
-            if seen.insert(owner.clone()) {
-                targets.types.push(owner);
+                owner: None,
+                local: None,
+                parent: parent.clone(),
+                line: symbol.location.line,
+            };
+            if let Some(family) = family {
+                if !targets.families.contains(&family) {
+                    targets.families.push(family);
+                }
+                if parent.is_empty() {
+                    targets.modules.insert(file);
+                    group.local = local_scope(evaluator, file, symbol);
+                    match group.local {
+                        Some(scope) => targets.locals.entry(file).or_default().push(scope),
+                        None => targets.only_locals = false,
+                    }
+                } else {
+                    targets.only_locals = false;
+                    let owner = evaluator.own(file, parent).unwrap_or_else(|| TypeId {
+                        file,
+                        name: parent.as_str().into(),
+                    });
+                    if seen.insert(owner.clone()) {
+                        targets.types.push(owner.clone());
+                    }
+                    group.owner = Some(owner);
+                }
+            }
+            if grouped.insert((file, group.parent.clone(), group.local)) {
+                targets.groups.push(group);
             }
         }
+        for group in &targets.groups {
+            *targets.parents.entry(group.parent.clone()).or_default() += 1;
+        }
         targets
+    }
+
+    /// For a search of `file_path`, which is not indexed: uses in any language
+    /// are read by their types, to leave out those of indexed definitions.
+    pub(super) fn cover_all(&mut self) {
+        self.families = vec![
+            Family::Java,
+            Family::Go,
+            Family::Rust,
+            Family::Script,
+            Family::Python,
+        ];
+    }
+
+    /// The definitions, where more than one shares the name.
+    pub(super) fn groups(&self) -> &[Group] {
+        if self.groups.len() > 1 {
+            &self.groups
+        } else {
+            &[]
+        }
+    }
+
+    /// How a use of a definition is marked: `Type.name`, or `file:line` where
+    /// that would not tell it from another.
+    pub(super) fn label(&self, evaluator: &Evaluator, group: &Group) -> String {
+        if !group.parent.is_empty() && self.parents[&group.parent] == 1 {
+            format!("{}.{}", group.parent, self.name)
+        } else {
+            format!("{}:{}", evaluator.files[group.file].path, group.line)
+        }
+    }
+
+    /// Which of several definitions the occurrence at byte `offset` of `file`
+    /// uses, where its receiver, its imports, or its scope show it.
+    pub(super) fn attribute(
+        &self,
+        evaluator: &Evaluator,
+        file: usize,
+        offset: usize,
+    ) -> Option<String> {
+        if self.groups().is_empty() {
+            return None;
+        }
+        // The declaring type of a member of a value of `class`.
+        let member = |class: &TypeId| {
+            let found = evaluator.lookup(class, &self.name);
+            found
+                .declarers
+                .first()
+                .map(|(owner, ..)| Owner::Type(owner.clone()))
+        };
+        let origin = |origin| match origin {
+            Origin::Defined(at) => Some(Owner::Module(at)),
+            _ => None,
+        };
+        let owner = match use_at(evaluator, file, offset) {
+            Some(expr) => {
+                let expr = evaluator.receiver(file, expr, &self.name);
+                match evaluator.eval(file, expr) {
+                    Value::Instance(class, _) | Value::Class(class) => member(&class),
+                    Value::Module(files) => origin(evaluator.module_origin(&files, &self.name, 0)),
+                    _ => None,
+                }
+            }
+            None => match holding(evaluator, file, offset, &self.name) {
+                Some(held) => Some(Owner::Local(file, held)),
+                None => origin(evaluator.origin(file, &self.name, 0)),
+            },
+        }?;
+        let owners = self.owners.get_or_init(|| {
+            let mut found = HashMap::new();
+            for (at, group) in self.groups.iter().enumerate() {
+                let owner = match (&group.owner, group.local) {
+                    (Some(class), _) => Owner::Type(class.clone()),
+                    (None, Some(scope)) => Owner::Local(group.file, scope),
+                    (None, None) => Owner::Module(group.file),
+                };
+                found
+                    .entry(owner)
+                    .and_modify(|held| *held = None)
+                    .or_insert(Some(at));
+            }
+            found
+        });
+        let at = (*owners.get(&owner)?)?;
+        Some(self.label(evaluator, &self.groups[at]))
     }
 
     /// Whether types tell anything about uses in a file of this language: a
@@ -170,7 +332,7 @@ impl Targets {
             }
             Some(expr) => match evaluator.eval(file, expr) {
                 Value::Module(files) => evaluator.module_origin(&files, alias, 0),
-                Value::Outside | Value::External(..) => Origin::Outside,
+                ref value if value.is_outside() => Origin::Outside,
                 // A typed value's own member is not a module's name.
                 Value::Instance(id, _) | Value::Class(id)
                     if !evaluator.lookup(&id, alias).declarers.is_empty() =>
@@ -192,8 +354,30 @@ impl Targets {
 
     /// A name on its own.
     fn bare(&self, evaluator: &Evaluator, file: usize, offset: usize) -> Receiver {
+        // What a script imports from a package by name is the package's: no
+        // method of the project is imported that way.
+        let script = Family::of(&evaluator.files[file].language) == Some(Family::Script);
+        if script
+            && !self.types.is_empty()
+            && !shadowed(evaluator, file, offset, &self.name)
+            && evaluator.origin(file, &self.name, 0) == Origin::Outside
+        {
+            return Receiver::Other;
+        }
         if self.modules.is_empty() {
             return Receiver::Unknown;
+        }
+        if !self.locals.is_empty() {
+            // A function declared inside another is meant wherever the nearest
+            // local of its name is that declaration, and nowhere outside it.
+            let held = holding(evaluator, file, offset, &self.name);
+            let scopes = self.locals.get(&file);
+            if held.is_some_and(|held| scopes.is_some_and(|s| s.contains(&held))) {
+                return Receiver::Target;
+            }
+            if self.only_locals && self.types.is_empty() {
+                return Receiver::Other;
+            }
         }
         if shadowed(evaluator, file, offset, &self.name) {
             return if self.types.is_empty() {
@@ -215,6 +399,8 @@ impl Targets {
         match value {
             Value::Instance(id, exact) => self.of_type(evaluator, id, *exact, declared),
             Value::Class(id) => self.of_type(evaluator, id, true, false),
+            // No module passes on a function declared inside another.
+            Value::Module(_) if self.only_locals => Receiver::Other,
             Value::Module(files) => {
                 let member = evaluator.module_member(files, &self.name, 0);
                 if let Value::Method(id, _) = &member {
@@ -228,8 +414,11 @@ impl Targets {
                     Origin::Unknown => Receiver::Unknown,
                 }
             }
-            Value::Outside => Receiver::Other,
+            Value::Outside | Value::StdPackage(..) => Receiver::Other,
             Value::External(kind, exact) => self.of_external(evaluator, kind, *exact),
+            Value::Go(kind) | Value::GoType(kind) => self.of_go(evaluator, kind),
+            Value::PyClass(name) => self.of_external(evaluator, name, true),
+            Value::GoFunc(_) => Receiver::Unknown,
             Value::Container(kind, element) => {
                 if is_wrapper(kind) && !wrapper_method(&self.name) {
                     self.of_value(evaluator, element, declared)
@@ -366,6 +555,77 @@ impl Targets {
         }
     }
 
+    /// A verdict on values of the library type `kind`, worked out once per
+    /// search.
+    fn of_library(&self, kind: &str, judge: impl FnOnce() -> Receiver) -> Receiver {
+        let known = self.library_values.read();
+        if let Some(&found) = known.unwrap_or_else(PoisonError::into_inner).get(kind) {
+            return found;
+        }
+        let found = judge();
+        self.library_values
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kind.to_string(), found);
+        found
+    }
+
+    /// `x.name` where `x` is of a listed type of Go's standard library.
+    fn of_go(&self, evaluator: &Evaluator, kind: &str) -> Receiver {
+        // No project type is a concrete one of the library's.
+        let Some(methods) = stdlib::go_interface(kind) else {
+            return Receiver::Other;
+        };
+        if !methods.contains(&self.name.as_str()) {
+            return Receiver::Other;
+        }
+        // Only a type with the interface's methods can be behind the value.
+        let may_be = |class: &TypeId| {
+            let shape = evaluator.shape(class);
+            shape.open || methods.iter().all(|m| shape.names.contains(*m))
+        };
+        self.of_library(kind, || {
+            let mut classes = self.types.iter().chain(self.descendants(evaluator));
+            if classes.any(may_be) {
+                Receiver::Unknown
+            } else {
+                Receiver::Other
+            }
+        })
+    }
+
+    /// Whether a value declared as the JDK type `kind` may be of `class`: not
+    /// where all its ancestors are known and `kind` is none of them.
+    fn may_be_jdk(&self, evaluator: &Evaluator, class: &TypeId, kind: &str) -> bool {
+        let lineage = evaluator.lineage(class);
+        let mut pending = Vec::new();
+        for at in &lineage.types {
+            let Some(written) = evaluator.library_supertypes(at) else {
+                return true;
+            };
+            pending.extend(written);
+            // Every enum extends `Enum`, without saying so.
+            let mut symbols = evaluator.files[at.file].symbols.iter();
+            if symbols.any(|s| s.kind == "enum" && s.name == *at.name) {
+                pending.extend(["Comparable".to_string(), "Serializable".to_string()]);
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some(name) = pending.pop() {
+            if name == kind {
+                return true;
+            }
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            match stdlib::jdk_supertypes(&name) {
+                Some(above) => pending.extend(above.iter().map(|&s| s.to_string())),
+                None => return true,
+            }
+        }
+        false
+    }
+
     /// `x.name` where `x` is a library value.
     fn of_external(&self, evaluator: &Evaluator, kind: &str, exact: bool) -> Receiver {
         let family = self
@@ -395,10 +655,42 @@ impl Targets {
                 Receiver::Other
             };
         }
+        // A value of one of Python's own types can only be an object of a
+        // project class that extends it, not of any class with a library base.
+        let typed = (family == Some(Family::Python))
+            .then(|| PYTHON_TYPES.iter().find(|(own, _)| *own == kind))
+            .flatten();
+        if let Some(&(own, alias)) = typed {
+            return self.of_library(kind, || {
+                let mut classes = self.types.iter().chain(self.descendants(evaluator));
+                let extends = classes.any(|class| {
+                    let lineage = evaluator.lineage(class);
+                    let mut written = std::iter::once(class).chain(&lineage.types);
+                    written.any(|t| {
+                        evaluator.writes_supertype(t, own) || evaluator.writes_supertype(t, alias)
+                    })
+                });
+                if extends {
+                    Receiver::Unknown
+                } else {
+                    Receiver::Other
+                }
+            });
+        }
         // Java's `Object` is every class; a Go value may be of a library
         // interface.
         if family == Some(Family::Go) || family == Some(Family::Java) && kind == "Object" {
             return Receiver::Unknown;
+        }
+        if family == Some(Family::Java) && stdlib::jdk_supertypes(kind).is_some() {
+            return self.of_library(kind, || {
+                let mut classes = self.types.iter().chain(self.descendants(evaluator));
+                if classes.any(|class| self.may_be_jdk(evaluator, class, kind)) {
+                    Receiver::Unknown
+                } else {
+                    Receiver::Other
+                }
+            });
         }
         // An abstract type of the library may be what a project type extends.
         let library = *self.library_ancestry.get_or_init(|| {
@@ -426,12 +718,60 @@ fn use_at(evaluator: &Evaluator, file: usize, offset: usize) -> Option<u32> {
 
 /// Whether a local called `name` holds at `offset`.
 fn shadowed(evaluator: &Evaluator, file: usize, offset: usize, name: &str) -> bool {
+    scopes_of(evaluator, file, name)
+        .any(|(start, end)| (start as usize..end as usize).contains(&offset))
+}
+
+/// The scope of the nearest local called `name` around `offset`.
+fn holding(evaluator: &Evaluator, file: usize, offset: usize, name: &str) -> Option<(u32, u32)> {
+    scopes_of(evaluator, file, name)
+        .filter(|&(start, end)| (start as usize..end as usize).contains(&offset))
+        .min_by_key(|&(start, end)| end - start)
+}
+
+/// Where the locals called `name` hold in `file`.
+fn scopes_of<'e>(
+    evaluator: &'e Evaluator,
+    file: usize,
+    name: &'e str,
+) -> impl Iterator<Item = (u32, u32)> + 'e {
     let facts = evaluator.facts(file);
-    facts.locals.iter().any(|&(local, start, end)| {
+    facts.locals.iter().filter_map(move |&(local, start, end)| {
         let named = matches!(
             facts.exprs.get(local as usize),
             Some(TypeExpr::Name(n)) if n == name
         );
-        named && (start as usize..end as usize).contains(&offset)
+        named.then_some((start, end))
     })
+}
+
+/// The scope a definition declared inside a function is a local of; `None`
+/// for any other definition.
+fn local_scope(evaluator: &Evaluator, file: usize, symbol: &Symbol) -> Option<(u32, u32)> {
+    // Most definitions start their line, inside nothing: not worth reading
+    // the file's scopes for.
+    let written = evaluator.files[file]
+        .content
+        .lines()
+        .nth(symbol.location.line.checked_sub(1)?)?;
+    let indented = written.starts_with([' ', '\t']);
+    if !indented && !written.split(symbol.name.as_str()).next()?.contains('{') {
+        return None;
+    }
+    let text = CodeText::new(&evaluator.files[file]);
+    let mut lines = text.code().split_inclusive('\n');
+    let above = symbol.location.line.checked_sub(1)?;
+    let before: usize = lines.by_ref().take(above).map(str::len).sum();
+    let line = lines.next()?;
+    let at = before + declared_column(line, &symbol.name)?;
+    // A function's parameter can share its name: that scope starts on the
+    // declaration itself, with no line or block between.
+    let encloses = |start: u32| {
+        text.code()
+            .get(start as usize..at)
+            .is_some_and(|between| between.contains(['\n', '{']))
+    };
+    scopes_of(evaluator, file, &symbol.name)
+        .filter(|&(start, end)| (start as usize..end as usize).contains(&at) && encloses(start))
+        .min_by_key(|&(start, end)| end - start)
 }

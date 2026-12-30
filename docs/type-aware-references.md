@@ -2,7 +2,7 @@
 
 By default RepoQuiver reads the types a project declares. It leaves out a use whose receiver is provably something else, and marks `matched by name only` the ones it cannot tell, such as a method called on a library's result. With type-aware references on, it asks an installed language server which usages belong to the definition you mean.
 
-It applies to `find_references` and to `analyze_impact` with a `symbol`. `review_changes` always matches by name.
+It applies to `find_references` and to the direct callers in `analyze_impact` with a `symbol`. `review_changes` always matches by name.
 
 ## Turn it on
 
@@ -39,7 +39,7 @@ CI tests gopls, typescript-language-server, Pyright, rust-analyzer and clangd on
 ## How results are reported
 
 - The output names the servers that answered.
-- Name matches a server did not report are listed separately as "matched by name only". A server sees only what the project settings include (build tags, `tsconfig.json`, Cargo features), so check these before treating code as unused.
+- A server sees only what the project settings include (build tags, `tsconfig.json`, pyright's `include`, Cargo features). What it did not report is not dropped. A use the declared types show stays in the list, marked `not reported by the language server`. A use that only shares the name is listed separately, up to the limit. Check both before treating code as unused.
 - Without a server for a language, or if it cannot answer, the result is the name matches and a note saying why.
 - When more than 8 definitions share a name, pass `file_path` or `Type.name`.
 - Only indexed files appear in results.

@@ -32,21 +32,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Sent to clients during initialization to guide AI coding harnesses on how
 /// to use the server without being asked.
-pub const INSTRUCTIONS: &str = "RepoQuiver is a local-first codebase intelligence MCP server (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf and GraphQL parsed with tree-sitter; SQL with its own reader). Where the host supports MCP instructions, rules, or hooks, operate RepoQuiver automatically without asking the user to manually index or refresh.
+pub const INSTRUCTIONS: &str = "RepoQuiver is a local-first index of this codebase (Go, JS/TS, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL). It stays current by itself: use it without asking the user to index or refresh.
 
-Recommended Agent Workflow:
-1. SESSION START / ORIENTATION:
-   - Read resource repoquiver://brief or call get_harness_brief() on your first turn in a repository to load the PageRank architecture map, recent session notes, active git state, and storage health in one call.
-   - For any specific task, call get_task_context(task, file_path) before reading raw files manually.
-2. NAVIGATION & SAFE EDITING:
-   - Use find_symbol (supports Type.Method, kind/language filters, and include_body=true) and find_references to locate definitions and callers.
-   - Use search_codebase (BM25, globs, regex=true) and semantic_search (concept-expanded lexical search).
-   - Before modifying shared/core files, call analyze_impact(file_path, symbol) to check transitive dependents, callers, and affected tests.
-3. POST-EDIT SYNCHRONIZATION:
-   - Live filesystem watching updates the index automatically as files change on disk.
-   - After finishing code edits, call sync_after_edit(files, summary) to incrementally re-index touched files, check local import cycles, run heuristic static checks, list affected tests, and record project memory for future sessions.
+Workflow:
+- First turn in a repository: get_harness_brief (or resource repoquiver://brief) for the architecture map, session notes and git state.
+- Each task: get_task_context(task, file_path) before reading files by hand.
+- To locate code: find_symbol, find_references, search_codebase (words, globs, regex) or semantic_search (topics).
+- Before changing shared code: analyze_impact(file_path, symbol).
+- After editing: sync_after_edit(files, summary) for checks, import cycles, affected tests and a note for later sessions.
 
-Notes: Token counts are fast estimates, not exact for any model. Static findings are heuristic checks and do not replace dedicated SAST or test execution. Paths must stay inside the project and sensitive credential files (.env, private keys) are excluded.";
+Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
 
 /// Keeps any single response to roughly 25k tokens.
 const MAX_OUTPUT_CHARS: usize = 100_000;

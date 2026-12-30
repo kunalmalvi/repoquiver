@@ -26,17 +26,17 @@ In the tables, **bold** parameters are required.
 | `get_file_context` | **`file_path`**, `context_type` (`all`, `imports`, `exports`, `dependencies`) | One file's imports, exports, dependencies, users, symbols and recent commits |
 | `get_related_files` | **`file_path`**, `depth` (2, 1–8), `direction` (`both`, `dependencies`, `dependents`) | Files connected through imports |
 | `find_symbol` | **`query`**, `kind`, `scope`, `language`, `exported_only`, `include_body`, `limit` (20, 1–100) | Definitions with signatures and line ranges. `query` may be qualified, such as `Store.Save` |
-| `find_references` | **`symbol`**, `file_path`, `scope`, `include_tests` (true), `limit` (60, 1–300) | Usages of a name, outside comments and strings, with the enclosing symbol. `file_path` is listed first; it does not filter |
-| `analyze_impact` | **`file_path`**, `symbol`, `depth` (3, 1–6) | Dependents, affected tests, files committed together at least twice, and a risk level counted from dependents and references; with `symbol`, its callers |
+| `find_references` | **`symbol`**, `file_path`, `scope`, `include_tests` (true), `limit` (60, 1–300; bounds test usages too above 60, else they stop at 40) | Usages of a name, outside comments and strings, with the enclosing symbol. `file_path` is listed first; it does not filter |
+| `analyze_impact` | **`file_path`**, `symbol`, `depth` (2, 1–6) | The functions that call `symbol` (without it, the file's public and top-level symbols), then their callers, hop by hop with lines, following interface and base methods; the test files among them; a risk level from those callers, `unknown` where they cannot be told; then, apart, importers and tests with no call found, and files committed together at least twice. Says what a bound cut off |
 | `index_project` | `path` | Rescans and reports what changed |
 
-With [type-aware references](docs/type-aware-references.md) on, `find_references` and `analyze_impact` (with `symbol`) use language servers. The output names the servers used and lists other name matches separately. When more than 8 definitions share a name, pass `file_path` or `Type.name`.
+With [type-aware references](docs/type-aware-references.md) on, `find_references` and `analyze_impact` (with `symbol`, for the first hop) use language servers. The output names the servers used and lists other name matches separately. When more than 8 definitions share a name, pass `file_path` or `Type.name`.
 
 ## Search, context and analysis
 
 | Tool | Parameters (default, range) | Result |
 |---|---|---|
-| `get_task_context` | `task` and/or `file_path`, `scope`, `exclude_tests`, `max_tokens` (8000, 500–100000), `max_files` (12, 1–50) | Relevant code within a token budget: whole files, excerpts and outlines |
+| `get_task_context` | `task` and/or `file_path`, `scope`, `exclude_tests`, `max_tokens` (8000, 500–100000), `max_files` (12, 1–50) | Relevant code within a token budget: whole files, excerpts and outlines. Then up to 30 further files by name, among them the tests and shared test setup of the source shown |
 | `search_codebase` | **`query`**, `scope`, `language`, `exclude`, `regex`, `limit` (10, 1–100) | BM25-ranked matches in paths, symbols and contents; globs and RE2-style regular expressions |
 | `semantic_search` | **`query`**, `file_path`, `limit` (10, 1–50) | Matches for a topic expanded with related words. No embeddings |
 | `analyze_code` | **`file_path`**, `include_patterns`, `include_summary` | Summary, cyclomatic complexity per function (estimate), pattern findings, duplicates |

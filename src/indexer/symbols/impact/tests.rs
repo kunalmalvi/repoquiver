@@ -1,0 +1,403 @@
+use std::fs;
+
+use tempfile::TempDir;
+
+use super::*;
+use crate::storage::MemoryStorage;
+
+fn project(files: &[(&str, &str)]) -> (TempDir, Indexer) {
+    let root = tempfile::tempdir().unwrap();
+    for (rel, content) in files {
+        let full = root.path().join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+    let index = Indexer::new(root.path(), 2, Box::new(MemoryStorage::default()));
+    index.index("").unwrap();
+    (root, index)
+}
+
+fn impact(index: &Indexer, file: &str, symbol: &str, depth: usize) -> ImpactReport {
+    let options = ImpactOptions {
+        file_path: file.to_string(),
+        symbol: symbol.to_string(),
+        depth,
+        ..ImpactOptions::default()
+    };
+    index.analyze_impact(&options).unwrap()
+}
+
+/// Each call as `hop file:line caller`, `?` where matched by name.
+fn calls(sites: &[CallSite]) -> Vec<String> {
+    sites
+        .iter()
+        .map(|s| {
+            let doubt = if s.by_name { "?" } else { "" };
+            format!("{} {}:{} {}{doubt}", s.hop, s.file_path, s.line, s.caller)
+        })
+        .collect()
+}
+
+const GO_MOD: (&str, &str) = ("go.mod", "module ex.com/app\n\ngo 1.23\n");
+
+fn chain() -> (TempDir, Indexer) {
+    project(&[
+        GO_MOD,
+        ("store/store.go", "package store\n\nfunc Save() {}\n"),
+        (
+            "svc/svc.go",
+            "package svc\n\nimport \"ex.com/app/store\"\n\nfunc Put() { store.Save() }\n",
+        ),
+        (
+            "api/api.go",
+            "package api\n\nimport \"ex.com/app/svc\"\n\nfunc Handle() { svc.Put() }\n",
+        ),
+        (
+            "api/api_test.go",
+            "package api\n\nimport \"testing\"\n\nfunc TestHandle(t *testing.T) { Handle() }\n",
+        ),
+        (
+            "store/other_test.go",
+            "package store\n\nimport \"testing\"\n\nfunc TestNothing(t *testing.T) {}\n",
+        ),
+    ])
+}
+
+#[test]
+fn callers_are_walked_to_the_depth_asked() {
+    let (_root, index) = chain();
+    let report = impact(&index, "store/store.go", "Save", 1);
+    assert_eq!(calls(&report.callers), ["1 svc/svc.go:5 Put"]);
+    assert_eq!(report.affected_tests, Vec::<String>::new());
+
+    // The default is two hops.
+    let report = impact(&index, "store/store.go", "Save", 0);
+    assert_eq!(report.depth, 2);
+    assert_eq!(
+        calls(&report.callers),
+        ["1 svc/svc.go:5 Put", "2 api/api.go:5 Handle"]
+    );
+
+    let report = impact(&index, "store/store.go", "Save", 3);
+    assert_eq!(report.affected_tests, ["api/api_test.go"]);
+    assert_eq!(report.risk_level, "low");
+    // A test of the package that calls nothing is not claimed to be affected,
+    // and not lost either.
+    assert_eq!(report.uncalled_tests, ["store/other_test.go"]);
+    assert_eq!(report.direct_dependents, ["svc/svc.go"]);
+}
+
+#[test]
+fn a_cycle_of_calls_ends() {
+    let (_root, index) = project(&[
+        ("a.py", "from b import g\n\ndef f(n):\n    g(n)\n    f(n)\n"),
+        ("b.py", "from a import f\n\ndef g(n):\n    f(n)\n"),
+        ("c.py", "from b import g\n\ndef h():\n    g(1)\n"),
+    ]);
+    let report = impact(&index, "a.py", "f", 6);
+    assert_eq!(
+        calls(&report.callers),
+        ["1 b.py:4 g", "2 c.py:4 h"],
+        "{report:?}"
+    );
+}
+
+#[test]
+fn calls_through_an_interface_reach_its_implementations() {
+    let files = [
+        GO_MOD,
+        (
+            "bind/bind.go",
+            "package bind\n\ntype Binding interface {\n\tBind() error\n}\n\n\
+             type JSON struct{}\n\nfunc (JSON) Bind() error { return nil }\n\n\
+             func Use(b Binding) error { return b.Bind() }\n",
+        ),
+        (
+            "bind/bind_test.go",
+            "package bind\n\nimport \"testing\"\n\nfunc TestUse(t *testing.T) { Use(JSON{}) }\n",
+        ),
+    ];
+    let (_root, index) = project(&files);
+    let report = impact(&index, "bind/bind.go", "JSON.Bind", 2);
+    let site = &report.callers[0];
+    assert_eq!(
+        (site.caller.as_str(), site.calls.as_str(), site.through),
+        ("Use", "Binding.Bind", true),
+        "{report:?}"
+    );
+    assert_eq!(report.affected_tests, ["bind/bind_test.go"]);
+
+    // Changing the interface's method names what implements it.
+    let report = impact(&index, "bind/bind.go", "Binding.Bind", 1);
+    assert_eq!(report.implementations, ["JSON.Bind (bind/bind.go:9)"]);
+}
+
+#[test]
+fn a_method_many_types_implement_is_not_counted_as_a_call_of_one() {
+    let mut source = String::from("package s\n\ntype Shape interface {\n\tArea() int\n}\n\n");
+    for name in ["A", "B", "C", "D", "E"] {
+        source.push_str(&format!(
+            "type {name} struct{{}}\n\nfunc ({name}) Area() int {{ return 1 }}\n\n"
+        ));
+    }
+    source.push_str("func Total(s Shape) int { return s.Area() }\n");
+    let (_root, index) = project(&[GO_MOD, ("s/s.go", &source)]);
+    let report = impact(&index, "s/s.go", "C.Area", 2);
+    assert_eq!(report.callers, [], "{report:?}");
+    assert_eq!(report.dispatched.len(), 1);
+    assert_eq!(report.dispatched[0].one_of, 5);
+    // It may well be called, so it is not said to be safe.
+    assert_eq!(report.risk_level, "unknown");
+}
+
+#[test]
+fn name_matches_are_followed_only_where_names_point_at_the_type() {
+    let (_root, index) = project(&[
+        (
+            "client.ts",
+            "export class SocketClient {\n  close() {}\n}\n",
+        ),
+        (
+            "use.ts",
+            "export function stop(ctx: any) {\n  ctx.socketClient.close();\n}\n",
+        ),
+        (
+            "other.ts",
+            "export function end(server: any) {\n  server.close();\n}\n",
+        ),
+    ]);
+    let report = impact(&index, "client.ts", "SocketClient.close", 2);
+    assert_eq!(calls(&report.callers), ["1 use.ts:2 stop?"], "{report:?}");
+    assert_eq!(report.unverified_total, 1);
+    assert_eq!(report.unverified[0].file_path, "other.ts");
+}
+
+#[test]
+fn unknown_callers_are_never_called_low_risk() {
+    let (_root, index) = project(&[
+        GO_MOD,
+        (
+            "a/a.go",
+            "package a\n\ntype T struct{}\n\nfunc (T) Write() {}\n",
+        ),
+        (
+            "b/b.go",
+            "package b\n\nfunc use() {\n\tx := something()\n\tx.Write()\n}\n",
+        ),
+        ("c/schema.sql", "CREATE TABLE orders (id int);\n"),
+        ("d/app.py", "@app.route('/')\ndef home():\n    pass\n"),
+    ]);
+    let report = impact(&index, "a/a.go", "T.Write", 2);
+    assert_eq!(report.callers, []);
+    assert_eq!(report.unverified_total, 1);
+    assert_eq!(report.risk_level, "unknown", "{report:?}");
+    // Kinds whose callers cannot be told, and what a framework calls.
+    assert_eq!(impact(&index, "c/schema.sql", "", 2).risk_level, "unknown");
+    let report = impact(&index, "d/app.py", "home", 2);
+    assert_eq!(report.risk_level, "unknown", "{report:?}");
+    assert!(report.unknown_reason.contains("decorated"), "{report:?}");
+}
+
+#[test]
+fn a_files_symbols_are_followed_together() {
+    let (_root, index) = project(&[
+        GO_MOD,
+        (
+            "m/m.go",
+            "package m\n\nfunc Add() {}\n\nfunc Sub() {}\n\nfunc helper() { Add() }\n",
+        ),
+        (
+            "u/u.go",
+            "package u\n\nimport \"ex.com/app/m\"\n\nfunc One() { m.Add() }\n\nfunc Two() { m.Sub() }\n",
+        ),
+        (
+            "u/u_test.go",
+            "package u\n\nimport \"testing\"\n\nfunc TestTwo(t *testing.T) { Two() }\n",
+        ),
+    ]);
+    let report = impact(&index, "m/m.go", "", 2);
+    assert_eq!(report.targets, ["Add", "Sub", "helper"]);
+    assert_eq!(
+        calls(&report.callers),
+        [
+            "1 u/u.go:5 One",
+            "1 u/u.go:7 Two",
+            "2 u/u_test.go:5 TestTwo"
+        ]
+    );
+    assert_eq!(report.affected_tests, ["u/u_test.go"]);
+}
+
+#[test]
+fn a_function_inside_another_is_reached_through_it() {
+    let (_root, index) = project(&[
+        (
+            "a.py",
+            "def outer():\n    def inner():\n        pass\n    return inner\n",
+        ),
+        ("b.py", "from a import outer\n\ndef main():\n    outer()\n"),
+    ]);
+    let report = impact(&index, "a.py", "inner", 2);
+    let callers: Vec<(usize, &str)> = report
+        .callers
+        .iter()
+        .map(|s| (s.hop, s.caller.as_str()))
+        .collect();
+    assert_eq!(callers, [(1, "outer"), (2, "main")], "{report:?}");
+}
+
+#[test]
+fn calls_of_other_overloads_are_left_out() {
+    let (_root, index) = project(&[
+        (
+            "A.java",
+            "public class A {\n  static void low() {}\n  public static void save(int a) { low(); }\n  public static void save(int a, int b) {}\n}\n",
+        ),
+        (
+            "B.java",
+            "public class B {\n  void one() { A.save(1); }\n  void two() { A.save(1, 2); }\n}\n",
+        ),
+    ]);
+    let report = impact(&index, "A.java", "A.low", 2);
+    assert_eq!(
+        calls(&report.callers),
+        ["1 A.java:3 A.save", "2 B.java:2 B.one"],
+        "{report:?}"
+    );
+}
+
+#[test]
+fn a_hub_is_bounded_and_says_so() {
+    let mut files = vec![("hub.py".to_string(), "def hub():\n    pass\n".to_string())];
+    for n in 0..60 {
+        files.push((
+            format!("m{n}.py"),
+            format!("from hub import hub\n\ndef f{n}():\n    hub()\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_root, index) = project(&files);
+    let report = impact(&index, "hub.py", "hub", 2);
+    assert_eq!(report.callers.len(), 60);
+    assert_eq!(report.risk_level, "critical");
+    assert_eq!(
+        report.cut_off,
+        ["the callers of only 40 of 60 functions at hop 1 were looked up"]
+    );
+}
+
+#[test]
+fn lines_that_only_declare_are_not_calls() {
+    for (language, line, name) in [
+        (
+            "java",
+            "      @Override public void write(JsonWriter out, T value) {",
+            "write",
+        ),
+        (
+            "java",
+            "  public Object read(JsonReader in) throws IOException {",
+            "read",
+        ),
+        ("ts", "  close() {", "close"),
+        ("js", "  async load(id): Promise<void> {", "load"),
+    ] {
+        let column = line.find(&format!("{name}(")).unwrap();
+        assert!(declares_unindexed(language, line, column), "{line}");
+    }
+    for (language, line, name) in [
+        ("java", "    if (ready(x)) {", "ready"),
+        ("java", "    return new Gson() {", "Gson"),
+        ("java", "    out.write(value);", "write"),
+        ("java", "    writer.write(x, () -> {", "write"),
+        ("ts", "  it('works', () => {", "it"),
+        ("ts", "  if (close()) {", "close"),
+        ("ts", "  const x = load(1) || {", "load"),
+    ] {
+        let column = line.find(&format!("{name}(")).unwrap();
+        assert!(!declares_unindexed(language, line, column), "{line}");
+    }
+}
+
+#[test]
+fn words_of_names() {
+    assert_eq!(words("initTRPC"), ["init", "trpc"]);
+    assert_eq!(words("WsClient"), ["client"]);
+    assert_eq!(words("socket_client2"), ["socket", "client2"]);
+    assert!(resembles("reply", "Reply"));
+    assert!(resembles("wsClient", "WsClient"));
+    assert!(!resembles("server", "WsClient"));
+}
+
+#[test]
+fn tests_to_run_are_those_that_call_the_change() {
+    let (_root, index) = project(&[
+        GO_MOD,
+        (
+            "p/p.go",
+            "package p\n\nfunc Changed() {}\n\nfunc Other() {}\n",
+        ),
+        (
+            "p/changed_test.go",
+            "package p\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { Changed() }\n",
+        ),
+        (
+            "p/unrelated_test.go",
+            "package p\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) { Other() }\n",
+        ),
+    ]);
+    let found = index.tests_to_run(&[("p/p.go".to_string(), vec!["Changed".to_string()])]);
+    assert_eq!(Vec::from_iter(found.reached), ["p/changed_test.go"]);
+    assert!(found.by_import.is_empty());
+    // Where no call reaches a test, the package's tests are named apart.
+    let found = index.tests_to_run(&[("p/p.go".to_string(), vec!["Missing".to_string()])]);
+    assert!(found.reached.is_empty());
+    assert_eq!(
+        Vec::from_iter(found.by_import),
+        ["p/changed_test.go", "p/unrelated_test.go"]
+    );
+}
+
+#[test]
+fn a_bare_name_means_the_top_level_definition() {
+    let (_root, index) = project(&[
+        GO_MOD,
+        (
+            "web/serve.go",
+            "package web\n\ntype Server struct{}\n\nfunc Serve() {}\n\nfunc (s *Server) Serve() {}\n",
+        ),
+        (
+            "web/use.go",
+            "package web\n\nfunc Start() { Serve() }\n\nfunc Run(s *Server) { s.Serve() }\n",
+        ),
+    ]);
+    let report = impact(&index, "web/serve.go", "Serve", 1);
+    assert_eq!(calls(&report.callers), ["1 web/use.go:3 Start"]);
+    let report = impact(&index, "web/serve.go", "Server.Serve", 1);
+    assert_eq!(calls(&report.callers), ["1 web/use.go:5 Run"]);
+}
+
+#[test]
+fn a_guess_is_not_chained_onto_another() {
+    let (_root, index) = project(&[
+        (
+            "lib/store.js",
+            "export class Store {\n  persist() {}\n}\n",
+        ),
+        (
+            "lib/job.js",
+            "import { Store } from './store.js'\n\nexport class Job {\n  run(thing) {\n    thing.persist()\n  }\n}\n",
+        ),
+        (
+            "lib/task.js",
+            "export class Task {\n  run() {}\n}\n",
+        ),
+        ("lib/main.js", "export function main(x) {\n  x.run()\n}\n"),
+    ]);
+    let report = impact(&index, "lib/store.js", "Store.persist", 2);
+    // `Job.run` may call it. What calls some `run` is a second guess.
+    assert_eq!(calls(&report.callers), ["1 lib/job.js:5 Job.run?"]);
+}

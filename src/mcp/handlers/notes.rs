@@ -28,24 +28,50 @@ pub(super) fn unused_focus(index: &Indexer, focus: &[String], scope: &str) -> St
     )
 }
 
-/// For a `file_path` that says nothing about the symbol looked up.
+/// For a symbol, or a `file_path`, that the uses listed may not be about.
 pub(super) fn reference_file(
     index: &Indexer,
     file_path: &str,
+    scope: &str,
     symbol: &str,
     result: &ReferenceResult,
 ) -> Option<String> {
+    let used = result.total_hits > result.definitions_total;
+    // Under a scope, the definition may be outside it.
+    let undefined = (used && scope.is_empty() && result.definitions.is_empty()).then(|| {
+        format!("no definition of {symbol} is indexed; the lines below name it, and may not all use the same thing.")
+    });
     if file_path.is_empty() {
-        return None;
+        return undefined;
     }
     let Some(file) = index.get_file_info(file_path) else {
-        return Some(format!(
-            "file_path {file_path} is not in the index, so it did not affect the results."
-        ));
+        let unindexed = index.resolve_path(file_path).is_ok_and(|rel| {
+            !crate::parser::detect_language(&rel).is_empty() && index.root().join(rel).is_file()
+        });
+        return Some(if unindexed {
+            format!("{file_path} is not indexed (vendored, ignored, or too large), so the callers of what it defines cannot be told: the uses below only share the name, and those of indexed definitions are left out.")
+        } else {
+            format!("file_path {file_path} is not in the index, so it did not affect the results.")
+        });
     };
     let elsewhere = !result.definitions.is_empty()
         && result.definitions.iter().all(|d| d.file_path != file.path);
-    elsewhere.then(|| format!("{} does not define {symbol}.", file.path))
+    if !elsewhere {
+        return undefined;
+    }
+    let by_name = result
+        .references
+        .iter()
+        .chain(&result.test_refs)
+        .all(|hit| hit.by_name);
+    Some(if used && by_name {
+        format!(
+            "{} does not define {symbol}. It imports nothing that does, so the uses below are matched by name only.",
+            file.path
+        )
+    } else {
+        format!("{} does not define {symbol}.", file.path)
+    })
 }
 
 /// For an impact report whose callers may not be those of the file's symbol.

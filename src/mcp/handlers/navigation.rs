@@ -3,12 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use super::{limited_query, notes, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
+use super::{limited_query, notes, short_hash, truncate};
 use crate::contextpack;
 use crate::indexer::{
-    format_duration, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions,
-    SearchOptions, SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE,
-    MAX_SYMBOL_QUERY_BYTES,
+    format_duration, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions, SearchOptions,
+    SearchResult, SymbolSearchOptions, MAX_FILES, MAX_FILE_SIZE, MAX_SYMBOL_QUERY_BYTES,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{cap_output, Runtime, ToolResult};
@@ -29,7 +28,7 @@ const MAX_PATHS_SUGGESTED: usize = 3;
 
 /// The reply about a file that is not in the index, saying why, or which file
 /// was probably meant.
-fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
+pub(super) fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
     let mut message = format!("File not found in index: {path}");
     let Ok(relative) = index.resolve_path(path) else {
         return ToolResult::error(message);
@@ -227,7 +226,8 @@ fn write_hits(out: &mut String, hits: &[ReferenceHit], write: fn(&mut String, &R
     }
 }
 
-/// `line [kind in caller -> target, as alias, matched by name only]: text`
+/// `line [kind in caller -> target, as alias, matched by name only, not
+/// reported by the language server]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -241,6 +241,9 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     }
     if hit.by_name {
         caller.push_str(", matched by name only");
+    }
+    if hit.unreported {
+        caller.push_str(", not reported by the language server");
     }
     let _ = writeln!(out, "{} [{}{caller}]: {}", hit.line, hit.kind, hit.text);
 }
@@ -273,7 +276,7 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         limit: args::bounded(args, "limit", 60, 1, 300),
         ..ReferenceOptions::default()
     });
-    let note = notes::reference_file(index, file_path, symbol, &result);
+    let note = notes::reference_file(index, file_path, scope, symbol, &result);
     result.notes.extend(note);
     if result.total_hits == 0 && result.unconfirmed_total == 0 {
         let mut lines = vec![format!("No references found for {}.", quote(symbol))];
@@ -336,162 +339,15 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             out,
             "\nMatched by name only, not reported by the language server ({unconfirmed}):"
         );
-        let shown = result.unconfirmed.len().min(MAX_UNCONFIRMED_SHOWN);
-        write_hits(&mut out, &result.unconfirmed[..shown], write_unconfirmed);
-        // Of very many, not all are kept: the count says how many there were.
-        if unconfirmed > shown && result.unconfirmed.len() > shown {
+        write_hits(&mut out, &result.unconfirmed, write_unconfirmed);
+        // They stop at the limit: the count says how many there were.
+        let shown = result.unconfirmed.len();
+        if unconfirmed > shown {
             let _ = writeln!(out, "  ... +{} more", unconfirmed - shown);
         }
     }
     if result.truncated {
         out.push_str("\n[additional references omitted; pass scope or raise limit]\n");
-    }
-    Ok(ToolResult::text(out))
-}
-
-pub(crate) fn analyze_impact(runtime: &Runtime, args: &Args) -> ToolResult {
-    impact(runtime, args).unwrap_or_else(|reply| reply)
-}
-
-fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
-    args::require(args, &["file_path"]).map_err(ToolResult::error)?;
-    let index = runtime.fresh_index().map_err(ToolResult::error)?;
-    let file_path = args::string(args, "file_path", "");
-    runtime
-        .resolve_path(file_path, false)
-        .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
-    let depth = args::bounded(args, "depth", 3, 1, 6);
-    let Some(report) = index.analyze_impact(&ImpactOptions {
-        file_path: file_path.to_string(),
-        symbol: args::string(args, "symbol", "").to_string(),
-        depth,
-        deadline: None,
-    }) else {
-        return Err(not_indexed(index, file_path));
-    };
-
-    let mut out = String::new();
-    let mut target = report.target_file.clone();
-    if !report.target_symbol.is_empty() {
-        let _ = write!(target, " :: {}", report.target_symbol);
-    }
-    let _ = writeln!(out, "Impact analysis for {target}");
-    let _ = writeln!(out, "Risk level: {}", report.risk_level.to_uppercase());
-    out.push_str(&notes::impact_symbol(&report));
-    let undefined = report
-        .symbol_references
-        .as_ref()
-        .is_some_and(|refs| refs.definitions.is_empty());
-    if undefined {
-        let symbol = quote(&report.target_symbol);
-        let mut line = if report.symbol_missing {
-            format!("Symbol {symbol} was not found: the index has no definition or use of it.")
-        } else {
-            format!("No definition of {symbol} is indexed; its references are matched by name.")
-        };
-        if !report.similar_symbols.is_empty() {
-            let _ = write!(
-                line,
-                " Did you mean: {}?",
-                report.similar_symbols.join(", ")
-            );
-        }
-        let _ = writeln!(out, "{line}");
-    }
-    let _ = writeln!(
-        out,
-        "Direct dependents: {} | Transitive dependents: {} | Affected tests: {}",
-        report.direct_dependents.len(),
-        report.transitive_dependents.len(),
-        report.affected_tests.len()
-    );
-    if let Some(refs) = &report.symbol_references {
-        if !refs.engines.is_empty() {
-            let _ = writeln!(
-                out,
-                "Type-aware references from {}; {} further matches are by name only.",
-                refs.engines.join(", "),
-                refs.unconfirmed_total
-            );
-        }
-        for note in &refs.notes {
-            let _ = writeln!(out, "Note: {note}");
-        }
-    }
-    let note = index.file_dependency_note(&report.target_file);
-    if !note.is_empty() {
-        let _ = writeln!(out, "{note}");
-    }
-
-    let exported = &report.exported_symbols;
-    if !exported.is_empty() && report.target_symbol.is_empty() {
-        out.push_str("\nExported API surface:\n");
-        for symbol in exported.iter().take(15) {
-            let _ = writeln!(out, "  - {} (L{})", label(symbol), symbol.location.line);
-        }
-        if exported.len() > 15 {
-            let _ = writeln!(out, "  ... +{} more exported symbols", exported.len() - 15);
-        }
-    }
-    if !report.direct_dependents.is_empty() {
-        out.push_str("\nDirect dependents (distance 1):\n");
-        for dependent in group_paths(report.direct_dependents.iter().map(String::as_str)) {
-            let _ = writeln!(out, "  - {dependent}");
-        }
-    }
-    let transitive = &report.transitive_dependents;
-    if !transitive.is_empty() {
-        let _ = writeln!(out, "\nTransitive dependents (distance 2..{depth}):");
-        let shown: Vec<(usize, &str)> = transitive
-            .iter()
-            .take(25)
-            .map(|d| (d.distance, d.file_path.as_str()))
-            .collect();
-        write_by_distance(&mut out, &shown, 2);
-        if transitive.len() > 25 {
-            let _ = writeln!(out, "  ... +{} more", transitive.len() - 25);
-        }
-    }
-    let found = report.symbol_references.as_ref();
-    if let Some(refs) = found.filter(|_| !report.symbol_missing) {
-        let _ = writeln!(
-            out,
-            "\nSymbol callers & references for {} ({} non-test, {} test):",
-            quote(&report.target_symbol),
-            refs.references.len(),
-            refs.test_refs.len()
-        );
-        let shown = refs.references.len().min(25);
-        write_hits(&mut out, &refs.references[..shown], write_usage);
-        if refs.references.len() > 25 {
-            let _ = writeln!(out, "  ... +{} more references", refs.references.len() - 25);
-        }
-    }
-    if !report.affected_tests.is_empty() {
-        out.push_str("\nAffected tests to run:\n");
-        for test in group_paths(report.affected_tests.iter().map(String::as_str)) {
-            let _ = writeln!(out, "  - {test}");
-        }
-    }
-
-    let mut coupled = runtime
-        .git()
-        .and_then(|git| git.get_co_changed_files(&report.target_file, 50, 8).ok())
-        .unwrap_or_default();
-    // One shared commit, such as the first one, is not coupling.
-    coupled.retain(|file| file.co_change_count > 1);
-    if !coupled.is_empty() {
-        out.push_str("\nHistorical co-change coupling (committed together at least twice):\n");
-        for file in &coupled {
-            let _ = writeln!(
-                out,
-                "  - {} ({}/{} commits, {:.0}%)",
-                file.path,
-                file.co_change_count,
-                file.total_commits,
-                file.coupling_ratio * 100.0
-            );
-        }
     }
     Ok(ToolResult::text(out))
 }

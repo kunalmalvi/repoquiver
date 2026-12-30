@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::visibility::{chain_root, FileContext};
+use super::visibility::{chain_root, code_before, FileContext};
 use super::{find_identifier, line_span};
 use crate::model::{FileSnapshot, Symbol};
 
@@ -258,7 +258,8 @@ impl<'a> Member<'a> {
         index: usize,
         column: usize,
     ) -> Receiver {
-        let before = lines[index][..column].trim_end();
+        let before = code_before(lines, index, column);
+        let before = before.as_ref();
         let language = file.language.as_str();
         let receiver = ["?.", "->", "::", "."]
             .iter()

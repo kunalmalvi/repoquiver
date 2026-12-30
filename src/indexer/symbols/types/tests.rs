@@ -210,7 +210,8 @@ func f(p *Pool, w Wrapped) {
     ]);
     assert_eq!(
         uses(&index, "Conn.Close", "db/db.go"),
-        "app/app.go:19 app/app.go:21 app/app.go:24 app/app.go:25 app/app.go:29? app/app.go:31?"
+        // Line 29 closes an `*os.File`, which is the standard library's.
+        "app/app.go:19 app/app.go:21 app/app.go:24 app/app.go:25 app/app.go:31?"
     );
 }
 

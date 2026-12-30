@@ -3,6 +3,7 @@
 //! through an import, a method is never named on its own, and a local, a key, or
 //! another package's selector is something else. Anything in doubt stays.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -26,6 +27,60 @@ pub(super) fn family(language: &str) -> &str {
 
 /// The most lines outside methods searched for a Java field's declaration.
 const MAX_FIELD_LINES: usize = 400;
+
+/// The most lines a chain broken over several is followed back through.
+const MAX_CHAIN_LINES: usize = 200;
+
+/// The code before byte `at` of `lines[index]`, trimmed, with the lines it
+/// continues a chain from: a line that starts with `.` belongs to what is above
+/// it, and one that ends with `.` to what is below. `lines` have comments and
+/// literals blanked.
+pub(super) fn code_before<'a>(lines: &[&'a str], index: usize, at: usize) -> Cow<'a, str> {
+    let own = lines[index][..at].trim();
+    let mut parts = vec![own];
+    // Closing brackets in `parts` whose opening ones are further up.
+    let mut open = 0isize;
+    let mut chained = false;
+    let above = lines[..index].iter().rev().map(|line| line.trim());
+    for line in above.filter(|line| !line.is_empty()).take(MAX_CHAIN_LINES) {
+        let first = parts.last().copied().unwrap_or_default();
+        // A dot above continues onto a name that starts its line.
+        let joins = leads_with_dot(first)
+            || (chained || own.is_empty()) && ends_with_dot(line)
+            || chained && open > 0;
+        if !joins {
+            break;
+        }
+        chained = true;
+        let count = |set: &str| line.chars().filter(|&c| set.contains(c)).count() as isize;
+        if parts.len() == 1 {
+            let closed = |set: &str| own.chars().filter(|&c| set.contains(c)).count() as isize;
+            open = (closed(")]}") - closed("([{")).max(0);
+        }
+        open = (open + count(")]}") - count("([{")).max(0);
+        parts.push(line);
+    }
+    if parts.len() == 1 {
+        return Cow::Borrowed(own);
+    }
+    parts.reverse();
+    Cow::Owned(parts.concat())
+}
+
+/// `.name` or `?.name` opening a line, but not a range, spread, or number.
+fn leads_with_dot(line: &str) -> bool {
+    let rest = line.strip_prefix('?').unwrap_or(line);
+    rest.strip_prefix('.')
+        .is_some_and(|r| !r.starts_with(|c: char| c == '.' || c.is_ascii_digit()))
+}
+
+/// `value.` closing a line, but not a range, ellipsis, or number such as `1.`.
+fn ends_with_dot(line: &str) -> bool {
+    line.strip_suffix('.').is_some_and(|rest| {
+        let word = trailing_word(rest);
+        !rest.ends_with('.') && (word.is_empty() || !word.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
 /// What the rules read from one file, each the first time it is asked for.
 pub(super) struct FileContext<'a> {
@@ -65,7 +120,9 @@ impl<'a> FileContext<'a> {
     /// Whether a call of `parent`'s method by name alone can be at a line.
     fn inherits(&self, line: usize, parent: &str) -> bool {
         self.visibility.types.inside(self.file, line, parent)
-            // An anonymous subclass has no symbol.
+            // An anonymous class has no symbol of its own, only its methods'.
+            || enclosing_symbol(self.file, line).is_some_and(|s| s.parent == parent)
+            // The members of an anonymous subclass see `parent`'s.
             || *self
                 .subclasses
                 .get_or_init(|| self.file.content.contains(&format!("new {parent}")))
@@ -136,6 +193,9 @@ pub(super) struct Visibility<'a> {
     pub modules: HashSet<&'a str>,
     /// How the types of the project descend from each other.
     pub types: Hierarchy<'a>,
+    /// The directories, ending in `/`, of applications whose framework imports
+    /// exported names unasked: "" for the project itself.
+    auto_imports: Vec<&'a str>,
 }
 
 impl<'a> Visibility<'a> {
@@ -146,6 +206,7 @@ impl<'a> Visibility<'a> {
             target: Target::Any,
             modules: HashSet::new(),
             types: Hierarchy::default(),
+            auto_imports: Vec::new(),
         }
     }
 
@@ -231,11 +292,12 @@ impl<'a> Visibility<'a> {
         // where nothing imports them that way says nothing. CommonJS they leave
         // alone.
         let es_export = |f: &FileSnapshot| f.content.lines().any(|l| l.starts_with("export "));
-        if language == "js"
-            && found.iter().any(|(f, s)| s.exported && es_export(f))
-            && (reaching.is_empty() || imports_by_itself(files))
-        {
+        let exported = language == "js" && found.iter().any(|(f, s)| s.exported && es_export(f));
+        if exported && reaching.is_empty() {
             return visibility;
+        }
+        if exported {
+            visibility.auto_imports = auto_imports(files);
         }
         let mut rivals = importers(files, &others);
         rivals.extend(others.iter().copied());
@@ -282,11 +344,13 @@ impl<'a> Visibility<'a> {
         at: usize,
     ) -> bool {
         let file = context.file;
-        if !self.applies(file) {
+        let auto = |root: &&str| file.path.starts_with(*root);
+        if !self.applies(file) || self.auto_imports.iter().any(auto) {
             return true;
         }
         let code = lines[index];
-        let before = code[..at].trim_end();
+        let before = code_before(lines, index, at);
+        let before = before.as_ref();
         let after = code[at + self.name.len()..].trim_start();
         // `name!` invokes a macro, which nothing else is.
         let invoked = after.starts_with('!') && !after.starts_with("!=");
@@ -317,7 +381,7 @@ impl<'a> Visibility<'a> {
                 let qualified = ["::", "->"].iter().any(|s| before.ends_with(s))
                     // `value.<T>name()`
                     || *family == "java" && type_arguments(before);
-                qualified || self.bare_method(family, parent, context, lines, index, at)
+                qualified || self.bare_method(family, parent, context, lines, index, at, before)
             }
             Target::Module(module) => {
                 self.module_use(module, context, lines, index, at, before, after)
@@ -335,8 +399,8 @@ impl<'a> Visibility<'a> {
         lines: &[&str],
         index: usize,
         at: usize,
+        before: &str,
     ) -> bool {
-        let before = lines[index][..at].trim_end();
         let after = lines[index][at + self.name.len()..].trim_start();
         match family {
             // Only the body of the class itself sees its members by name.
@@ -540,16 +604,24 @@ fn importable(file: &FileSnapshot, symbol: &Symbol) -> bool {
     }
 }
 
-/// Whether the project has a tool that imports exported names unasked.
-fn imports_by_itself(files: &[Arc<FileSnapshot>]) -> bool {
-    files.iter().any(|f| {
-        let name = base(&f.path);
-        name.starts_with("nuxt.config.") || name == "auto-imports.d.ts"
-    })
+/// The directories of the applications with a tool that imports exported names
+/// unasked.
+fn auto_imports(files: &[Arc<FileSnapshot>]) -> Vec<&str> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let name = base(&f.path);
+            let marker = name.starts_with("nuxt.config.") || name == "auto-imports.d.ts";
+            marker.then(|| &f.path[..f.path.len() - name.len()])
+        })
+        .collect()
 }
 
 /// The files that import one of `targets`, directly or through others.
-fn importers<'a>(files: &'a [Arc<FileSnapshot>], targets: &HashSet<&'a str>) -> HashSet<&'a str> {
+pub(super) fn importers<'a>(
+    files: &'a [Arc<FileSnapshot>],
+    targets: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     for file in files {
         for dependency in &file.resolved_imports {
@@ -578,6 +650,25 @@ fn module_names(files: &[Arc<FileSnapshot>]) -> HashSet<&str> {
         }
     }
     names
+}
+
+/// Whether the line declares a method called `name` at byte `column`, as
+/// `async name(a) {` in a class or object does: no call.
+pub(super) fn declares_method(code: &str, column: usize, name: &str) -> bool {
+    let modifiers = [
+        "async",
+        "static",
+        "get",
+        "set",
+        "public",
+        "private",
+        "protected",
+        "override",
+        "*",
+    ];
+    let mut before = code[..column].split_whitespace();
+    before.all(|word| modifiers.contains(&word))
+        && method_body(code[column + name.len()..].trim_start())
 }
 
 /// Whether `after` a name is a parameter list and the start of a body, as in

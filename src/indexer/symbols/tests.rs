@@ -181,7 +181,8 @@ fn impact_of_a_symbol() {
         .unwrap();
     assert_eq!(report.direct_dependents, ["main.go"]);
     assert_eq!(report.affected_tests, ["lib/util_test.go"]);
-    assert_eq!(report.risk_level, "medium");
+    // One function outside tests calls it.
+    assert_eq!(report.risk_level, "low");
     assert_eq!(report.exported_symbols.len(), 1);
     assert_eq!(report.symbol_references.unwrap().references.len(), 1);
     let missing = ImpactOptions {
@@ -440,7 +441,7 @@ fn impact_of_a_missing_symbol_is_unknown_and_suggests_names() {
     }
     let found = impact("charge");
     assert!(!found.symbol_missing && found.similar_symbols.is_empty());
-    assert_eq!(found.risk_level, "medium");
+    assert_eq!(found.risk_level, "low");
     // Used but defined elsewhere, as library functions are.
     let external = impact("requests.get");
     assert!(!external.symbol_missing);
@@ -682,6 +683,9 @@ fn hits_past_the_limit_are_counted_and_the_listed_ones_do_not_change() {
     assert_eq!((few.total_hits, many.total_hits), (904, 904));
     assert_eq!((few.total_files, many.total_files), (303, 303));
     assert!(few.truncated && many.truncated);
+    // A limit over the default bounds the uses in tests as it does the others.
+    assert_eq!(search(0).test_refs.len(), 40);
+    assert_eq!(many.test_refs.len(), 201);
 }
 
 /// The usages of `symbol` defined in `file`, tests included.
@@ -953,4 +957,469 @@ fn methods_destructured_over_lines_are_uses() {
         "class Cache {\n  load() {}\n}\nconst {\n  load,\n} = new Cache()\n",
     )]);
     assert_eq!(used_from(&index, "Cache.load", "a.ts"), "a.ts:5?");
+}
+
+#[test]
+fn functions_declared_inside_another_are_found_where_their_name_holds() {
+    let (_root, index) = project(&[
+        (
+            "a.ts",
+            "export function outer() {\n\
+             \x20 const arrow = (x: number) => x;\n\
+             \x20 function declared() { return arrow(1); }\n\
+             \x20 const named = function () { return declared(); };\n\
+             \x20 return [named(), later()];\n\
+             \x20 function later() { return 2; }\n\
+             }\n\
+             export function other() { return arrow(2) + declared(); }\n",
+        ),
+        ("b.ts", "arrow(3);\n"),
+        (
+            "c.py",
+            "def outer():\n\
+             \x20   def rec(n):\n\
+             \x20       return rec(n - 1) if n else 0\n\
+             \x20   return rec(3)\n\
+             \n\
+             def shadow():\n\
+             \x20   rec = 1\n\
+             \x20   return rec\n\
+             \n\
+             def free():\n\
+             \x20   return rec(1)\n",
+        ),
+        (
+            "d.rs",
+            "pub fn outer() -> u32 {\n    let a = inner();\n    fn inner() -> u32 { 1 }\n    a + inner()\n}\n\
+             pub fn other() -> u32 { inner() }\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "arrow", "a.ts"), "a.ts:3");
+    assert_eq!(used_from(&index, "declared", "a.ts"), "a.ts:4");
+    assert_eq!(used_from(&index, "named", "a.ts"), "a.ts:5");
+    assert_eq!(used_from(&index, "later", "a.ts"), "a.ts:5");
+    assert_eq!(used_from(&index, "rec", "c.py"), "c.py:3 c.py:4");
+    assert_eq!(used_from(&index, "inner", "d.rs"), "d.rs:2 d.rs:4");
+}
+
+#[test]
+fn a_nested_and_a_module_function_of_one_name_keep_their_own_callers() {
+    let (_root, index) = project(&[
+        ("lib.py", "def parse(text):\n    return text\n"),
+        (
+            "use.py",
+            "from lib import parse\n\
+             \n\
+             def outer():\n\
+             \x20   def parse(t):\n\
+             \x20       return t\n\
+             \x20   return parse(1)\n\
+             \n\
+             def plain():\n\
+             \x20   return parse(2)\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "parse", "lib.py"), "use.py:1 use.py:9");
+    assert_eq!(used_from(&index, "parse", "use.py"), "use.py:6");
+}
+
+#[test]
+fn a_parameter_named_like_its_function_leaves_the_function_to_the_module() {
+    let (_root, index) = project(&[(
+        "a.js",
+        "export function wrap(wrap) { return wrap; }\nexport const two = () => wrap(2);\n",
+    )]);
+    assert_eq!(used_from(&index, "wrap", "a.js"), "a.js:2");
+}
+
+#[test]
+fn calls_continued_on_another_line_are_uses() {
+    let (_root, index) = project(&[
+        ("go.mod", "module ex.com/q\n\ngo 1.22\n"),
+        (
+            "a.go",
+            "package q\n\ntype H struct{}\n\nfunc New() H { return H{} }\n\nfunc (h H) Route(a string) H { return h }\n\nfunc use() {\n\th := New().\n\t\tRoute(\"a\"). // trailing\n\n\t\tRoute(\"b\")\n\t_ = h\n}\n",
+        ),
+        ("lib.ts", "export function strict(x: object) { return x; }\n"),
+        (
+            "use.ts",
+            "import * as z from \"./lib\";\nexport const a = z\n  .strict({});\nexport const b = z.\n  strict({});\nexport const c = z\n  .make({\n    k: 1,\n  })\n  ?.strict({});\nconst d = [...\n  strict];\n",
+        ),
+        (
+            "B.java",
+            "class B {\n  B step() { return this; }\n  static void use() {\n    new B()\n        .step()\n        .step();\n    new B().\n        step();\n  }\n}\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "H.Route", "a.go"), "a.go:11 a.go:13");
+    assert_eq!(used_from(&index, "strict", "lib.ts"), "use.ts:3 use.ts:5");
+    assert_eq!(
+        used_from(&index, "B.step", "B.java"),
+        "B.java:5 B.java:6 B.java:8"
+    );
+}
+
+#[test]
+fn methods_of_anonymous_classes_are_declarations_and_call_each_other() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "class A {\n\
+         \x20 interface Shape { int area(); }\n\
+         \x20 static final Shape SQ = new Shape() {\n\
+         \x20   int side() { return 2; }\n\
+         \x20   public int area() { return side() * side(); }\n\
+         \x20 };\n\
+         \x20 int all(Shape s) { return s.area() + SQ.area(); }\n\
+         }\n",
+    )]);
+    assert_eq!(used_from(&index, "Shape$L3.side", "A.java"), "A.java:5");
+    // A value of the interface may be the anonymous one.
+    assert_eq!(used_from(&index, "Shape$L3.area", "A.java"), "A.java:7?");
+    assert_eq!(used_from(&index, "Shape.area", "A.java"), "A.java:7");
+}
+
+/// Usages as `file:line -> definition`, `?` marking those by name only.
+fn attributed(found: &ReferenceResult) -> String {
+    let places: Vec<String> = found
+        .references
+        .iter()
+        .chain(&found.test_refs)
+        .map(|h| {
+            let mark = if h.by_name { "?" } else { "" };
+            let target = if h.target.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {}", h.target)
+            };
+            format!("{}:{}{mark}{target}", h.file_path, h.line)
+        })
+        .collect();
+    places.join(", ")
+}
+
+#[test]
+fn a_shared_name_says_so_and_marks_whose_each_use_is() {
+    let (_root, index) = project(&[
+        (
+            "a.ts",
+            "export class Run {\n  go() {}\n}\nexport class Walk {\n  go() {}\n  stop() {}\n}\n",
+        ),
+        (
+            "b.ts",
+            "import { Run, Walk } from './a';\nnew Run().go();\nexport function f(w: Walk, x) {\n  w.go();\n  x.go();\n}\n",
+        ),
+    ]);
+    let found = references(&index, "go");
+    assert_eq!(
+        attributed(&found),
+        "b.ts:2 -> Run.go, b.ts:4 -> Walk.go, b.ts:5?"
+    );
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|n| n.starts_with("2 definitions share the name `go` (Run.go, Walk.go).")),
+        "{:?}",
+        found.notes
+    );
+    // One definition needs neither.
+    let found = references(&index, "Run.go");
+    // `w` holds a `Walk`, which is no `Run`: `Run` lacks `stop`.
+    assert_eq!(attributed(&found), "b.ts:2, b.ts:5?");
+    assert!(found.notes.is_empty(), "{:?}", found.notes);
+}
+
+#[test]
+fn an_unindexed_files_function_does_not_claim_anothers_callers() {
+    let (_root, index) = project(&[
+        (
+            "vendor/is.js",
+            "export function isObject(v) { return v; }\n",
+        ),
+        (
+            "lib/utils.js",
+            "export function isObject(v) { return !!v; }\n",
+        ),
+        (
+            "lib/a.js",
+            "import { isObject } from './utils';\nisObject(1);\n",
+        ),
+        (
+            "lib/b.js",
+            "import { isObject } from '../vendor/is';\nisObject(2);\n",
+        ),
+    ]);
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "isObject".to_string(),
+        file_path: "vendor/is.js".to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    });
+    assert_eq!(attributed(&found), "lib/b.js:1?, lib/b.js:2?");
+    // A file that neither defines the name nor imports what does: nothing is
+    // proven.
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "isObject".to_string(),
+        file_path: "lib/b.js".to_string(),
+        ..ReferenceOptions::default()
+    });
+    assert!(
+        found.references.iter().all(|h| h.by_name),
+        "{}",
+        attributed(&found)
+    );
+}
+
+#[test]
+fn a_java_call_is_of_the_method_where_a_field_has_its_name() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "class A {\n\
+         \x20 static class Builder {\n\
+         \x20   boolean nulls;\n\
+         \x20   Builder nulls() { return this; }\n\
+         \x20   Object create() { return null; }\n\
+         \x20 }\n\
+         \x20 static class Other {\n\
+         \x20   Object create() { return null; }\n\
+         \x20 }\n\
+         \x20 void use() {\n\
+         \x20   new Builder().nulls().create();\n\
+         \x20 }\n\
+         }\n",
+    )]);
+    assert_eq!(used_from(&index, "Other.create", "A.java"), "");
+    assert_eq!(used_from(&index, "Builder.create", "A.java"), "A.java:11");
+}
+
+#[test]
+fn standard_library_values_are_not_the_projects_types() {
+    let (_root, index) = project(&[
+        ("go.mod", "module ex.com/q\n\ngo 1.22\n"),
+        (
+            "a.go",
+            "package q\n\ntype Ctx struct{}\n\nfunc (c *Ctx) Set() {}\nfunc (c *Ctx) Write(b []byte) {}\nfunc (c *Ctx) Close() {}\n",
+        ),
+        (
+            "a_test.go",
+            "package q\n\nimport (\n\t\"io\"\n\t\"net/http\"\n\t\"net/http/httptest\"\n\t\"sync\"\n\t\"testing\"\n)\n\n\
+             func TestUse(t *testing.T) {\n\
+             \treq := httptest.NewRequest(\"GET\", \"/\", nil)\n\
+             \treq.Header.Set(\"a\", \"b\")\n\
+             \tw := httptest.NewRecorder()\n\
+             \tw.Body.Write(nil)\n\
+             \tts := httptest.NewServer(nil)\n\
+             \tdefer ts.Close()\n\
+             \tvar once sync.Once\n\
+             \tonce.Set()\n\
+             }\n\n\
+             func handle(w http.ResponseWriter, out io.Writer) {\n\
+             \tw.Write(nil)\n\
+             \tout.Write(nil)\n\
+             }\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "Ctx.Set", "a.go"), "");
+    assert_eq!(used_from(&index, "Ctx.Close", "a.go"), "");
+    // `Ctx` lacks `Header` and `WriteHeader`, so it is no `ResponseWriter`,
+    // but it may be the `io.Writer`.
+    assert_eq!(used_from(&index, "Ctx.Write", "a.go"), "a_test.go:24?");
+}
+
+#[test]
+fn a_jdk_value_is_a_project_type_only_where_the_project_says_so() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "import java.util.List;\n\
+         class A {\n\
+         \x20 static class Bag implements Iterable<String> {\n\
+         \x20   public void add(String s) {}\n\
+         \x20   public java.util.Iterator<String> iterator() { return null; }\n\
+         \x20 }\n\
+         \x20 void use(List<String> list, Iterable<String> any, Bag bag) {\n\
+         \x20   list.add(\"a\");\n\
+         \x20   any.add(\"b\");\n\
+         \x20   bag.add(\"c\");\n\
+         \x20 }\n\
+         }\n",
+    )]);
+    assert_eq!(
+        used_from(&index, "Bag.add", "A.java"),
+        "A.java:9? A.java:10"
+    );
+}
+
+#[test]
+fn pythons_standard_library_is_not_the_packages_modules() {
+    let (_root, index) = project(&[
+        ("app/__init__.py", ""),
+        (
+            "app/json/__init__.py",
+            "def dumps(value):\n    return value\n",
+        ),
+        (
+            "app/json/provider.py",
+            "import json\nimport socket\nfrom . import dumps\n\n\
+             class Cache:\n\
+             \x20   def close(self):\n\
+             \x20       self.__dict__.close()\n\
+             \x20       s = socket.socket()\n\
+             \x20       s.close()\n\
+             \x20       json.dumps(1)\n\
+             \x20       dumps(2)\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "dumps", "app/json/__init__.py"),
+        "app/json/provider.py:3 app/json/provider.py:11"
+    );
+    assert_eq!(used_from(&index, "Cache.close", "app/json/provider.py"), "");
+}
+
+#[test]
+fn a_java_local_never_assigned_again_is_exactly_what_was_constructed() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "class A {\n\
+         \x20 static class Writer {\n    void value(int v) {}\n  }\n\
+         \x20 static class Tree extends Writer {\n    void value(int v) {}\n  }\n\
+         \x20 void use(Writer given) {\n\
+         \x20   Writer made = new Writer();\n\
+         \x20   made.value(1);\n\
+         \x20   given.value(2);\n\
+         \x20   Writer later = new Writer();\n\
+         \x20   later = given;\n\
+         \x20   later.value(3);\n\
+         \x20 }\n\
+         }\n",
+    )]);
+    // Line 10 writes to a `Writer`, never a `Tree`.
+    assert_eq!(
+        used_from(&index, "Tree.value", "A.java"),
+        "A.java:11? A.java:14?"
+    );
+    assert_eq!(
+        used_from(&index, "Writer.value", "A.java"),
+        "A.java:10 A.java:11 A.java:14"
+    );
+}
+
+#[test]
+fn a_workspace_package_imported_by_name_carries_its_types() {
+    let (_root, index) = project(&[
+        (
+            "package.json",
+            "{\"private\": true, \"workspaces\": [\"packages/*\"]}",
+        ),
+        (
+            "packages/server/package.json",
+            "{\"name\": \"@acme/server\"}",
+        ),
+        (
+            "packages/server/src/index.ts",
+            "export class Builder {\n  create() {}\n}\nexport const init = new Builder();\n",
+        ),
+        ("packages/app/package.json", "{\"name\": \"@acme/app\"}"),
+        (
+            "packages/app/src/main.ts",
+            "import { init } from '@acme/server';\ninit.create();\n",
+        ),
+    ]);
+    assert_eq!(
+        used_from(&index, "Builder.create", "packages/server/src/index.ts"),
+        "packages/app/src/main.ts:2"
+    );
+}
+
+#[test]
+fn a_method_written_in_an_object_is_no_call() {
+    let (_root, index) = project(&[(
+        "a.ts",
+        "class Rule {\n  create() {}\n}\nexport const rule = {\n  create(context) {\n    return context;\n  },\n};\nnew Rule().create();\n",
+    )]);
+    let found = references(&index, "Rule.create");
+    let kinds: Vec<(usize, &str)> = found.references.iter().map(|h| (h.line, h.kind)).collect();
+    assert_eq!(kinds, [(9, "call"), (5, "reference")]);
+}
+
+#[test]
+fn a_keyword_given_as_an_alias_stays_a_keyword() {
+    let (_root, index) = project(&[
+        (
+            "z.ts",
+            "export function _function() {}\nexport { _function as function };\n",
+        ),
+        (
+            "use.ts",
+            "import * as z from './z';\nexport function other() {}\nz.function();\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "_function", "z.ts"), "use.ts:3 z.ts:2");
+}
+
+#[test]
+fn a_name_imported_from_a_package_is_no_method() {
+    let (_root, index) = project(&[
+        ("vitest.config.ts", "export default {}\n"),
+        ("a.ts", "export class Type {\n  describe() {}\n}\n"),
+        (
+            "a.test.ts",
+            "import { describe } from 'vitest';\nimport { Type } from './a';\ndescribe('x', () => {});\nnew Type().describe();\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "Type.describe", "a.ts"), "a.test.ts:4");
+}
+
+#[test]
+fn one_applications_auto_imports_leave_the_others_to_their_imports() {
+    let (_root, index) = project(&[
+        ("examples/nuxt/nuxt.config.ts", "export default {}\n"),
+        ("examples/nuxt/page.ts", "const a = check()\n"),
+        ("lib/check.ts", "export function check() {}\n"),
+        ("lib/use.ts", "import { check } from './check'\ncheck()\n"),
+        ("lib/other.ts", "const b = check()\n"),
+    ]);
+    assert_eq!(
+        used_from(&index, "check", "lib/check.ts"),
+        "examples/nuxt/page.ts:1? lib/use.ts:1 lib/use.ts:2"
+    );
+}
+
+#[test]
+fn a_class_exported_by_module_exports_types_its_instances() {
+    let (_root, index) = project(&[
+        (
+            "lib/base.js",
+            "class Base {\n  run() {}\n}\nmodule.exports = Base\n",
+        ),
+        (
+            "lib/other.js",
+            "class Other {\n  run() {}\n}\nmodule.exports = Other\n",
+        ),
+        (
+            "lib/use.js",
+            "const Base = require('./base.js')\nconst Other = require('./other.js')\n\nfunction f() {\n  new Base().run()\n  new Other().run()\n  process.stdout.run()\n}\n",
+        ),
+    ]);
+    let found = references(&index, "Base.run");
+    assert_eq!(lines(&found.references), "lib/use.js:5");
+    assert!(found.references.iter().all(|h| !h.by_name));
+}
+
+#[test]
+fn a_literal_list_is_not_a_project_class_with_another_base() {
+    let (_root, index) = project(&[
+        (
+            "pkg/compat.py",
+            "class ListCompat(dict[str, str]):\n    def append(self, item):\n        pass\n\n\nclass Items(list):\n    def extend(self, item):\n        pass\n",
+        ),
+        (
+            "pkg/use.py",
+            "def run(anything, items: list):\n    commands = []\n    commands.append(1)\n    anything.append(2)\n    items.extend([])\n",
+        ),
+    ]);
+    let found = references(&index, "ListCompat.append");
+    assert_eq!(lines(&found.references), "pkg/use.py:4");
+    // A value declared as a list may be of a class that extends it.
+    let found = references(&index, "Items.extend");
+    assert_eq!(lines(&found.references), "pkg/use.py:5");
 }
