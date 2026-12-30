@@ -754,6 +754,22 @@ pub fn extract_symbol_body(content: &str, symbol: &Symbol, max_lines: usize) -> 
     (lines[start..=end].join("\n"), truncated)
 }
 
+/// The names of changed symbols, without those holding another of them: a
+/// class is touched by every change to one of its methods.
+pub fn innermost_names(touched: &[&Symbol]) -> Vec<String> {
+    touched
+        .iter()
+        .filter(|outer| {
+            let (start, end) = line_span(outer);
+            !touched.iter().any(|inner| {
+                let (from, to) = line_span(inner);
+                start <= from && to <= end && (from, to) != (start, end)
+            })
+        })
+        .map(|symbol| symbol.qualified_name())
+        .collect()
+}
+
 /// The first and last line of a symbol.
 fn line_span(symbol: &Symbol) -> (usize, usize) {
     let start = symbol.location.line;

@@ -330,63 +330,49 @@ impl Indexer {
     }
 
     /// The tests that call into the changed symbols of each file, or into any
-    /// of a file's public and top-level symbols where none are named; for
-    /// review and edit notes, within tighter bounds than
-    /// [`Indexer::analyze_impact`].
+    /// of a file's public and top-level symbols where none are named, for
+    /// review and edit notes: within tighter bounds than
+    /// [`Indexer::analyze_impact`]. Where no call reaches a test, those that
+    /// import the file or are named after it.
     pub(crate) fn tests_to_run(&self, changes: &[(String, Vec<String>)]) -> TestsToRun {
+        let until = Instant::now() + SIDE_NOTE.time;
         let mut found = TestsToRun::default();
         let snapshot = self.snapshot();
         let walker = Walker::new(self, &snapshot);
-        let mut targets: Vec<Target> = Vec::new();
-        let mut changed = Vec::new();
         for (path, symbols) in changes {
             let Some(at) = walker.types.position(path) else {
                 continue;
             };
-            changed.push(at);
-            let room = MAX_TARGETS.saturating_sub(targets.len());
-            if symbols.is_empty() {
-                targets.extend(walker.file_targets(at, room).0);
-            } else {
-                let named = symbols.iter().take(room);
-                targets.extend(named.map(|symbol| walker.named_target(at, symbol)));
-            }
-        }
-        let walked = walker.walk(targets.clone(), DEFAULT_DEPTH, SIDE_NOTE, None, true);
-        // Which changed file each test was reached from is not kept; a file
-        // falls back to imports when no test at all was reached through calls
-        // of a symbol it defines.
-        let calls: HashSet<&str> = walked
-            .sites
-            .iter()
-            .filter(|s| s.is_test)
-            .map(|s| s.calls.as_str())
-            .collect();
-        found.reached = walked
-            .sites
-            .iter()
-            .filter(|s| s.is_test)
-            .map(|s| s.file_path.clone())
-            .collect();
-        let covered: HashSet<usize> = if walked.sites.iter().any(|s| s.is_test && s.hop > 1) {
-            changed.iter().copied().collect()
-        } else {
-            targets
-                .iter()
-                .filter(|t| calls.contains(t.symbol.as_str()))
-                .map(|t| t.file)
-                .collect()
-        };
-        for at in changed.into_iter().filter(|at| !covered.contains(at)) {
             let file = &walker.files[at];
-            let importers = self.get_related(&file.path, DEFAULT_DEPTH, "dependents");
-            let importers = importers.into_iter().map(|d| d.file_path);
-            found.by_import.extend(
-                importers
-                    .chain(walker.tests_by_name(file))
-                    .filter(|path| is_test_path(path) && !found.reached.contains(path)),
-            );
+            let targets = if symbols.is_empty() {
+                walker.file_targets(at, MAX_TARGETS).0
+            } else {
+                let named = symbols.iter().take(MAX_TARGETS);
+                named.map(|name| walker.named_target(at, name)).collect()
+            };
+            let limits = Limits {
+                time: until.saturating_duration_since(Instant::now()),
+                ..SIDE_NOTE
+            };
+            let walked = walker.walk(targets, DEFAULT_DEPTH, limits, None, true);
+            let reached: Vec<String> = walked
+                .sites
+                .into_iter()
+                .filter(|site| site.is_test)
+                .map(|site| site.file_path)
+                .collect();
+            if reached.is_empty() {
+                let importers = self.get_related(path, DEFAULT_DEPTH, "dependents");
+                let importers = importers.into_iter().map(|d| d.file_path);
+                found.by_import.extend(
+                    importers
+                        .chain(walker.tests_by_name(file))
+                        .filter(|test| is_test_path(test)),
+                );
+            }
+            found.reached.extend(reached);
         }
+        found.by_import.retain(|test| !found.reached.contains(test));
         found
     }
 }

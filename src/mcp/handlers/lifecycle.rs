@@ -10,9 +10,7 @@ use rayon::prelude::*;
 
 use super::{describe_removed, sessions, truncate};
 use crate::git::LineRange;
-use crate::indexer::{
-    estimate_tokens, format_duration, parse_version, ImpactOptions, RepoMapOptions,
-};
+use crate::indexer::{estimate_tokens, format_duration, parse_version, RepoMapOptions};
 use crate::mcp::args::{self, Args};
 use crate::mcp::runtime::{detect_language, SyncEvent};
 use crate::mcp::{Runtime, ToolResult};
@@ -148,6 +146,7 @@ fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
 fn check(runtime: &Runtime, touched: &[String]) -> Checks {
     let mut checks = Checks::default();
     check_deleted(runtime, touched, &mut checks);
+    let mut changed = Vec::new();
     for relative in touched {
         let (absolute, _, content) = match runtime.read_file(relative) {
             Ok(file) => file,
@@ -171,15 +170,18 @@ fn check(runtime: &Runtime, touched: &[String]) -> Checks {
                 ));
             }
         }
-        if let Some(impact) = runtime.indexer.analyze_impact(&ImpactOptions {
-            file_path: absolute.to_string_lossy().into_owned(),
-            depth: 2,
-            ..ImpactOptions::default()
-        }) {
-            checks.dependents.extend(impact.direct_dependents);
-            checks.tests.extend(impact.affected_tests);
+        if let Some(file) = runtime.indexer.get_file_info(&absolute.to_string_lossy()) {
+            let importers = runtime.indexer.get_related(&file.path, 1, "dependents");
+            let importers = importers.into_iter().map(|d| d.file_path);
+            checks
+                .dependents
+                .extend(importers.filter(|path| !is_test_path(path)));
+            changed.push((file.path.clone(), Vec::new()));
         }
     }
+    let to_run = runtime.indexer.tests_to_run(&changed);
+    checks.tests.extend(to_run.reached);
+    checks.tests.extend(to_run.by_import);
     checks
 }
 

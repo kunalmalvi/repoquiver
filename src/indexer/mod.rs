@@ -52,8 +52,8 @@ pub use search::{
     MAX_QUERY_WORDS,
 };
 pub use symbols::{
-    enclosing_symbol, extract_symbol_body, symbols_touching_lines, CallSite, ImpactOptions,
-    ImpactReport, ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch,
+    enclosing_symbol, extract_symbol_body, innermost_names, symbols_touching_lines, CallSite,
+    ImpactOptions, ImpactReport, ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch,
     SymbolSearchOptions, MAX_SYMBOL_BODY_LINES, MAX_SYMBOL_QUERY_BYTES,
 };
 
