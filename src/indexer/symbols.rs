@@ -131,6 +131,10 @@ pub struct ReferenceHit {
     pub by_name: bool,
     /// The other name used here, when an import or export renamed the symbol.
     pub alias: String,
+    /// Found by reading the code, though the language server asked did not
+    /// report it: it may not see the file, as with tests its project leaves
+    /// out.
+    pub unreported: bool,
 }
 
 /// The definitions of a symbol and its uses across the project.
@@ -1462,6 +1466,8 @@ fn summarize(search: NameSearch) -> ReferenceResult {
     });
     // Matched by name only, listed after the confirmed ones.
     let (mut named, mut named_tests) = (Vec::new(), Vec::new());
+    // Those a server asked did not report, listed after those it did.
+    let (mut missed, mut missed_tests) = (Vec::new(), Vec::new());
     for bucket in buckets {
         result.ruled_out += bucket.ruled_out;
         let dropped = bucket.dropped();
@@ -1482,16 +1488,18 @@ fn summarize(search: NameSearch) -> ReferenceResult {
         result
             .definitions
             .extend(bucket.defs.into_iter().take(room));
-        for (hits, confirmed, doubtful, room) in [
+        for (hits, confirmed, unreported, doubtful, room) in [
             (
                 bucket.refs,
                 &mut result.references,
+                &mut missed,
                 &mut named,
                 listed.references,
             ),
             (
                 bucket.tests,
                 &mut result.test_refs,
+                &mut missed_tests,
                 &mut named_tests,
                 listed.tests,
             ),
@@ -1500,6 +1508,8 @@ fn summarize(search: NameSearch) -> ReferenceResult {
                 let by_name = hit.by_name;
                 let list = if by_name {
                     &mut *doubtful
+                } else if hit.unreported {
+                    &mut *unreported
                 } else {
                     &mut *confirmed
                 };
@@ -1519,10 +1529,16 @@ fn summarize(search: NameSearch) -> ReferenceResult {
             .any(|n| n.contains("definitions share this name"));
     let used = result.total_hits > result.definitions_total;
     result.notes.extend(shared.filter(|_| used && !told));
-    for (list, doubtful, room) in [
-        (&mut result.references, named, listed.references),
-        (&mut result.test_refs, named_tests, listed.tests),
+    for (list, unreported, doubtful, room) in [
+        (&mut result.references, missed, named, listed.references),
+        (
+            &mut result.test_refs,
+            missed_tests,
+            named_tests,
+            listed.tests,
+        ),
     ] {
+        list.extend(unreported);
         list.extend(doubtful);
         if list.len() > room[0] {
             list.truncate(room[0]);
@@ -1530,6 +1546,11 @@ fn summarize(search: NameSearch) -> ReferenceResult {
         }
     }
     result
+}
+
+/// Whether the receivers of uses in a language are read by their types.
+pub(super) fn reads_types(language: &str) -> bool {
+    Family::of(language).is_some()
 }
 
 /// The byte offset of the first whole-word occurrence of `name`.

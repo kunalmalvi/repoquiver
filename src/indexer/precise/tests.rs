@@ -274,3 +274,33 @@ fn declared_column_skips_the_receiver() {
     }
     assert_eq!(declared_column("x := 1", "y"), None);
 }
+
+#[test]
+fn uses_the_code_shows_stay_listed_where_the_server_reports_none() {
+    let (_root, index) = project(&[
+        (
+            "a.go",
+            "package m\n\ntype A struct{}\n\nfunc (A) Close() {}\n",
+        ),
+        ("use.go", "package m\n\nfunc use(a A) {\n\ta.Close()\n}\n"),
+        (
+            "use_test.go",
+            "package m\n\nfunc helper(a A, x X) {\n\ta.Close()\n\tx.Close()\n}\n",
+        ),
+    ]);
+    index.set_reference_provider(Arc::new(Fake {
+        answers: HashMap::from([("a.go", vec![position("use.go", 4, 3)])]),
+        error: None,
+    }));
+    let found = index.find_references(&ReferenceOptions {
+        include_tests: true,
+        ..options("A.Close")
+    });
+    assert_eq!(places(&found.references), "use.go:4");
+    assert!(!found.references[0].unreported);
+    // Left out by the server, as by a project that excludes its tests.
+    assert_eq!(places(&found.test_refs), "use_test.go:4");
+    assert!(found.test_refs[0].unreported && !found.test_refs[0].by_name);
+    // Its receiver's type is unknown, so only the name says it is a use.
+    assert_eq!(places(&found.unconfirmed), "use_test.go:5");
+}

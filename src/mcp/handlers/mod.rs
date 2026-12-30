@@ -15,9 +15,6 @@ use std::borrow::Cow;
 use super::{Runtime, ToolResult};
 use crate::indexer::{limit_query, RemovedSymbol, MAX_DISTINCT_QUERY_WORDS, MAX_QUERY_WORDS};
 
-/// Keeps unrelated same-named matches from crowding out confirmed ones.
-const MAX_UNCONFIRMED_SHOWN: usize = 25;
-
 /// The first `limit` characters, marked when there were more.
 fn truncate(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     let head = crate::util::take_chars(text, limit);

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
-use super::{limited_query, notes, short_hash, truncate, MAX_UNCONFIRMED_SHOWN};
+use super::{limited_query, notes, short_hash, truncate};
 use crate::contextpack;
 use crate::indexer::{
     format_duration, ImpactOptions, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions,
@@ -227,7 +227,8 @@ fn write_hits(out: &mut String, hits: &[ReferenceHit], write: fn(&mut String, &R
     }
 }
 
-/// `line [kind in caller -> target, as alias, matched by name only]: text`
+/// `line [kind in caller -> target, as alias, matched by name only, not
+/// reported by the language server]: text`
 fn write_usage(out: &mut String, hit: &ReferenceHit) {
     let mut caller = String::new();
     if !hit.enclosing_symbol.is_empty() {
@@ -241,6 +242,9 @@ fn write_usage(out: &mut String, hit: &ReferenceHit) {
     }
     if hit.by_name {
         caller.push_str(", matched by name only");
+    }
+    if hit.unreported {
+        caller.push_str(", not reported by the language server");
     }
     let _ = writeln!(out, "{} [{}{caller}]: {}", hit.line, hit.kind, hit.text);
 }
@@ -336,10 +340,10 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             out,
             "\nMatched by name only, not reported by the language server ({unconfirmed}):"
         );
-        let shown = result.unconfirmed.len().min(MAX_UNCONFIRMED_SHOWN);
-        write_hits(&mut out, &result.unconfirmed[..shown], write_unconfirmed);
-        // Of very many, not all are kept: the count says how many there were.
-        if unconfirmed > shown && result.unconfirmed.len() > shown {
+        write_hits(&mut out, &result.unconfirmed, write_unconfirmed);
+        // They stop at the limit: the count says how many there were.
+        let shown = result.unconfirmed.len();
+        if unconfirmed > shown {
             let _ = writeln!(out, "  ... +{} more", unconfirmed - shown);
         }
     }
