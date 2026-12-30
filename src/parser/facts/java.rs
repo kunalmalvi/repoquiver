@@ -4,6 +4,7 @@ use tree_sitter::Node;
 
 use super::{child_of, children, line, Bind, Collector, Language, Receiver, Returns, ScopeKind};
 use crate::model::{TypeDecl, TypeExpr};
+use crate::parser::jvm::anonymous_class;
 
 pub(super) struct Java;
 
@@ -52,7 +53,7 @@ impl<'t> Language<'t> for Java {
                     .filter(|&id| id != super::LOCAL)
                     .into_iter()
                     .collect();
-                let name = anonymous(creation);
+                let name = anonymous_class(c.source, creation);
                 c.declare_type(TypeDecl {
                     name: name.clone(),
                     line: line(creation),
@@ -281,7 +282,7 @@ impl<'t> Language<'t> for Java {
             }
             "object_creation_expression" => {
                 if child_of(node, &["class_body"]).is_some() {
-                    let name = anonymous(node);
+                    let name = anonymous_class(c.source, node);
                     return c.expr(TypeExpr::New(name));
                 }
                 let Some(kind) = node.child_by_field_name("type") else {
@@ -596,9 +597,4 @@ fn import<'t>(c: &mut Collector<'_, 't>, node: Node<'t>) {
     let (from, name) = path.rsplit_once('.').unwrap_or(("", path));
     let value = c.expr(TypeExpr::Import(from.to_string(), name.to_string()));
     c.declare_name(name, value);
-}
-
-/// The name an anonymous class is known by.
-fn anonymous(creation: Node) -> String {
-    format!("${}", creation.start_byte())
 }

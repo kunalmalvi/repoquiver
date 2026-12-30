@@ -716,7 +716,7 @@ impl<'a> Evaluator<'a> {
     /// not unpacked to find out.
     fn declaration(&self, file: usize, name: &str) -> Option<&TypeDecl> {
         // Anonymous classes are named after their position.
-        if !name.starts_with('$') && !self.files[file].content.contains(name) {
+        if !name.contains('$') && !self.files[file].content.contains(name) {
             return None;
         }
         self.facts(file)

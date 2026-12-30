@@ -1053,3 +1053,22 @@ fn calls_continued_on_another_line_are_uses() {
         "B.java:5 B.java:6 B.java:8"
     );
 }
+
+#[test]
+fn methods_of_anonymous_classes_are_declarations_and_call_each_other() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "class A {\n\
+         \x20 interface Shape { int area(); }\n\
+         \x20 static final Shape SQ = new Shape() {\n\
+         \x20   int side() { return 2; }\n\
+         \x20   public int area() { return side() * side(); }\n\
+         \x20 };\n\
+         \x20 int all(Shape s) { return s.area() + SQ.area(); }\n\
+         }\n",
+    )]);
+    assert_eq!(used_from(&index, "Shape$L3.side", "A.java"), "A.java:5");
+    // A value of the interface may be the anonymous one.
+    assert_eq!(used_from(&index, "Shape$L3.area", "A.java"), "A.java:7?");
+    assert_eq!(used_from(&index, "Shape.area", "A.java"), "A.java:7");
+}

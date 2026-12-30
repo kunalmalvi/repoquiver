@@ -117,7 +117,9 @@ impl<'a> FileContext<'a> {
     /// Whether a call of `parent`'s method by name alone can be at a line.
     fn inherits(&self, line: usize, parent: &str) -> bool {
         self.visibility.types.inside(self.file, line, parent)
-            // An anonymous subclass has no symbol.
+            // An anonymous class has no symbol of its own, only its methods'.
+            || enclosing_symbol(self.file, line).is_some_and(|s| s.parent == parent)
+            // The members of an anonymous subclass see `parent`'s.
             || *self
                 .subclasses
                 .get_or_init(|| self.file.content.contains(&format!("new {parent}")))

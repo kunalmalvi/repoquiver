@@ -782,7 +782,8 @@ record Point(int x, int y) {}
     assert_eq!(
         describe(&result),
         "class:OrderService method:OrderService.OrderService method:OrderService.toString \
-         method:OrderService.create class:OrderService.Nested method:Nested.inner \
+         method:OrderService.create method:Runnable$L19.run class:OrderService.Nested \
+         method:Nested.inner \
          interface:Repo method:Repo.find enum:Color method:Color.lower record:Point"
     );
     let create = symbol_named(&result, "OrderService.create");
@@ -2200,9 +2201,37 @@ fn java_constants_and_annotation_elements_are_definitions() {
     let result = clean("C.java", source);
     assert_eq!(
         describe(&result),
-        "class:C constant:C.MAX constant:C.MIN constant:C.TASK interface:I constant:I.NAME \
-         interface:Since method:Since.value"
+        "class:C constant:C.MAX constant:C.MIN constant:C.TASK method:Runnable$L5.run \
+         interface:I constant:I.NAME interface:Since method:Since.value"
     );
     assert!(symbol_named(&result, "C.MAX").exported);
     assert!(symbol_named(&result, "I.NAME").exported);
+}
+
+#[test]
+fn java_anonymous_classes_and_enum_constants_declare_methods() {
+    let code = "class A {\n\
+                \x20 static final Runnable R = new Runnable() {\n\
+                \x20   public void run() {}\n\
+                \x20 };\n\
+                \x20 enum K {\n\
+                \x20   ONE {\n\
+                \x20     @Override int code() { return 1; }\n\
+                \x20   };\n\
+                \x20   abstract int code();\n\
+                \x20 }\n\
+                \x20 Object make() {\n\
+                \x20   return new java.util.Comparator<String>() {\n\
+                \x20     static final int LIMIT = 1;\n\
+                \x20     public int compare(String a, String b) { return 0; }\n\
+                \x20   };\n\
+                \x20 }\n\
+                }\n";
+    let result = clean("A.java", code);
+    assert_eq!(
+        describe(&result),
+        "class:A constant:A.R method:Runnable$L2.run enum:A.K method:K.code method:K.code \
+         method:A.make method:Comparator$L12.compare"
+    );
+    assert!(!symbol_named(&result, "Runnable$L2.run").exported);
 }
