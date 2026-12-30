@@ -42,6 +42,11 @@ pub(super) struct Targets {
     /// The definitions, where they are told apart: overloads of one type, or
     /// of one module, are one.
     groups: Vec<Group>,
+    /// How many of `groups` have each parent.
+    parents: HashMap<String, usize>,
+    /// Which of `groups` a type, module, or local scope has, `None` where it
+    /// has several.
+    owners: OnceLock<HashMap<Owner, Option<usize>>>,
     /// The languages defining one.
     families: Vec<Family>,
     /// The ancestors of `types`.
@@ -68,9 +73,14 @@ pub(super) struct Group {
     local: Option<(u32, u32)>,
     parent: String,
     line: usize,
-    /// How a use of it is marked: `Type.name`, or `file:line` where that would
-    /// not tell it from another.
-    pub(super) label: String,
+}
+
+/// What a use can be traced to.
+#[derive(PartialEq, Eq, Hash)]
+enum Owner {
+    Type(TypeId),
+    Module(usize),
+    Local(usize, (u32, u32)),
 }
 
 impl Targets {
@@ -96,7 +106,6 @@ impl Targets {
                 local: None,
                 parent: parent.clone(),
                 line: symbol.location.line,
-                label: String::new(),
             };
             if let Some(family) = family {
                 if !targets.families.contains(&family) {
@@ -125,17 +134,8 @@ impl Targets {
                 targets.groups.push(group);
             }
         }
-        let mut parents: HashMap<String, usize> = HashMap::new();
         for group in &targets.groups {
-            *parents.entry(group.parent.clone()).or_default() += 1;
-        }
-        for group in &mut targets.groups {
-            let alone = !group.parent.is_empty() && parents[&group.parent] == 1;
-            group.label = if alone {
-                format!("{}.{name}", group.parent)
-            } else {
-                format!("{}:{}", evaluator.files[group.file].path, group.line)
-            };
+            *targets.parents.entry(group.parent.clone()).or_default() += 1;
         }
         targets
     }
@@ -161,6 +161,16 @@ impl Targets {
         }
     }
 
+    /// How a use of a definition is marked: `Type.name`, or `file:line` where
+    /// that would not tell it from another.
+    pub(super) fn label(&self, evaluator: &Evaluator, group: &Group) -> String {
+        if !group.parent.is_empty() && self.parents[&group.parent] == 1 {
+            format!("{}.{}", group.parent, self.name)
+        } else {
+            format!("{}:{}", evaluator.files[group.file].path, group.line)
+        }
+    }
+
     /// Which of several definitions the occurrence at byte `offset` of `file`
     /// uses, where its receiver, its imports, or its scope show it.
     pub(super) fn attribute(
@@ -168,47 +178,53 @@ impl Targets {
         evaluator: &Evaluator,
         file: usize,
         offset: usize,
-    ) -> Option<&str> {
-        let groups = self.groups();
-        if groups.is_empty() {
+    ) -> Option<String> {
+        if self.groups().is_empty() {
             return None;
         }
-        let only = |matches: &dyn Fn(&Group) -> bool| {
-            let mut found = groups.iter().filter(|g| matches(g));
-            found
-                .next()
-                .filter(|_| found.next().is_none())
-                .map(|g| g.label.as_str())
-        };
-        let module = |at: usize| only(&|g| g.file == at && g.owner.is_none() && g.local.is_none());
         // The declaring type of a member of a value of `class`.
         let member = |class: &TypeId| {
             let found = evaluator.lookup(class, &self.name);
-            let (owner, ..) = found.declarers.first()?;
-            only(&|g| g.owner.as_ref() == Some(owner))
+            found
+                .declarers
+                .first()
+                .map(|(owner, ..)| Owner::Type(owner.clone()))
         };
-        match use_at(evaluator, file, offset) {
+        let origin = |origin| match origin {
+            Origin::Defined(at) => Some(Owner::Module(at)),
+            _ => None,
+        };
+        let owner = match use_at(evaluator, file, offset) {
             Some(expr) => {
                 let expr = evaluator.receiver(file, expr, &self.name);
                 match evaluator.eval(file, expr) {
                     Value::Instance(class, _) | Value::Class(class) => member(&class),
-                    Value::Module(files) => match evaluator.module_origin(&files, &self.name, 0) {
-                        Origin::Defined(at) => module(at),
-                        _ => None,
-                    },
+                    Value::Module(files) => origin(evaluator.module_origin(&files, &self.name, 0)),
                     _ => None,
                 }
             }
-            None => {
-                if let Some(held) = holding(evaluator, file, offset, &self.name) {
-                    return only(&|g| g.file == file && g.local == Some(held));
-                }
-                match evaluator.origin(file, &self.name, 0) {
-                    Origin::Defined(at) => module(at),
-                    _ => None,
-                }
+            None => match holding(evaluator, file, offset, &self.name) {
+                Some(held) => Some(Owner::Local(file, held)),
+                None => origin(evaluator.origin(file, &self.name, 0)),
+            },
+        }?;
+        let owners = self.owners.get_or_init(|| {
+            let mut found = HashMap::new();
+            for (at, group) in self.groups.iter().enumerate() {
+                let owner = match (&group.owner, group.local) {
+                    (Some(class), _) => Owner::Type(class.clone()),
+                    (None, Some(scope)) => Owner::Local(group.file, scope),
+                    (None, None) => Owner::Module(group.file),
+                };
+                found
+                    .entry(owner)
+                    .and_modify(|held| *held = None)
+                    .or_insert(Some(at));
             }
-        }
+            found
+        });
+        let at = (*owners.get(&owner)?)?;
+        Some(self.label(evaluator, &self.groups[at]))
     }
 
     /// Whether types tell anything about uses in a file of this language: a

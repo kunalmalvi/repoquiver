@@ -20,7 +20,7 @@ use std::time::Instant;
 use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
-use self::verdict::{Group, Targets};
+use self::verdict::Targets;
 use self::visibility::{code_before, declares_method, importers, FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
@@ -549,7 +549,12 @@ impl Indexer {
         search.buckets = buckets;
         search.files_read = order.len();
         let groups = targets.groups();
-        search.shared = (!groups.is_empty()).then(|| shared_name(name, groups));
+        search.shared = (!groups.is_empty()).then(|| {
+            let evaluator = Evaluator::new(files, &types, &shared);
+            let label = |group| targets.label(&evaluator, group);
+            let named: Vec<String> = groups.iter().take(DEFINITIONS_NAMED).map(label).collect();
+            shared_name(name, &named, groups.len())
+        });
         search
     }
 
@@ -1129,21 +1134,15 @@ enum Asked {
 const DEFINITIONS_NAMED: usize = 5;
 
 /// The note for a search that several definitions answer to.
-fn shared_name(name: &str, groups: &[Group]) -> String {
-    let named: Vec<&str> = groups
-        .iter()
-        .take(DEFINITIONS_NAMED)
-        .map(|g| g.label.as_str())
-        .collect();
-    let more = groups.len() - named.len();
+fn shared_name(name: &str, named: &[String], definitions: usize) -> String {
+    let more = definitions - named.len();
     let more = if more > 0 {
         format!(", +{more} more")
     } else {
         String::new()
     };
     format!(
-        "{} definitions share the name `{name}` ({}{more}). `-> definition` marks a use of that one, where the code shows it; the others may use any of them. Pass Type.name and file_path to ask about one.",
-        groups.len(),
+        "{definitions} definitions share the name `{name}` ({}{more}). `-> definition` marks a use of that one, where the code shows it; the others may use any of them. Pass Type.name and file_path to ask about one.",
         named.join(", ")
     )
 }
@@ -1340,7 +1339,7 @@ fn scan_lines(
             let target = types.and_then(|(evaluator, position, _)| {
                 targets.attribute(evaluator, position, start + column)
             });
-            hit.target = target.unwrap_or_default().to_string();
+            hit.target = target.unwrap_or_default();
         }
         hit.enclosing_symbol = enclosing.map(Symbol::qualified_name).unwrap_or_default();
         hit.text = snippet(raw);
