@@ -4,6 +4,7 @@ mod alias;
 mod imports;
 mod modules;
 mod receiver;
+mod stdlib;
 #[cfg(test)]
 mod tests;
 pub(super) mod types;
@@ -20,7 +21,7 @@ use self::alias::{aliases_of, Alias};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
 use self::verdict::Targets;
-use self::visibility::{FileContext, Visibility};
+use self::visibility::{code_before, declares_method, importers, FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{
@@ -98,8 +99,9 @@ pub struct ReferenceOptions {
     pub file_path: String,
     pub scope: String,
     pub include_tests: bool,
-    /// 0 means 60; at most 300. It also bounds the definitions listed, which
-    /// are never cut below 100.
+    /// 0 means 60; at most 300. It bounds the uses outside tests, and those in
+    /// tests where it is over 60 (else they stop at half of it and 10). It also
+    /// bounds the definitions listed, which are never cut below 100.
     pub limit: usize,
     /// When language servers must have answered; they never get more than a
     /// minute. A server not asked by then, or still busy, leaves its files
@@ -129,6 +131,10 @@ pub struct ReferenceHit {
     pub by_name: bool,
     /// The other name used here, when an import or export renamed the symbol.
     pub alias: String,
+    /// Found by reading the code, though the language server asked did not
+    /// report it: it may not see the file, as with tests its project leaves
+    /// out.
+    pub unreported: bool,
 }
 
 /// The definitions of a symbol and its uses across the project.
@@ -406,6 +412,7 @@ impl Indexer {
             s.name == name
                 && (parent.is_empty() || s.parent == parent || module && s.parent.is_empty())
         };
+        let asked = self.asked(files, &search.def_file, &defines);
         // The defining files and their importers are listed first.
         let definers: HashSet<&str> = if search.def_file.is_empty() {
             files
@@ -420,12 +427,20 @@ impl Indexer {
             in_scope(path, &search.scope) && (options.include_tests || !is_test_path(path))
         };
         let type_name = member.as_ref().map(|_| parent);
-        let visibility = Visibility::new(files, name, &search.def_file, type_name, &defines);
+        // What imports a file that is not indexed cannot be told.
+        let visibility = if asked == Asked::Unindexed {
+            Visibility::open(name)
+        } else {
+            Visibility::new(files, name, &search.def_file, type_name, &defines)
+        };
         let types = self
             .type_index
             .get_or_build(snapshot.generation, || TypeIndex::build(files));
         let shared = Shared::new(files.len());
-        let targets = targets(files, &types, &shared, name, &search.def_file, &defines);
+        let mut targets = targets(files, &types, &shared, name, &search.def_file, &defines);
+        if asked == Asked::Unindexed {
+            targets.cover_all();
+        }
         // Only what is imported by name can be renamed, not a type's members.
         let aliases = if parent.is_empty() || module {
             aliases_of(files, name, &definers)
@@ -500,6 +515,7 @@ impl Indexer {
                     member: member.as_ref(),
                     visibility: &visibility,
                     targets: &targets,
+                    asked,
                 };
                 let types = Family::of(&file.language)
                     .filter(|&family| targets.covers(family))
@@ -532,7 +548,49 @@ impl Indexer {
         }
         search.buckets = buckets;
         search.files_read = order.len();
+        let groups = targets.groups();
+        search.shared = (!groups.is_empty()).then(|| {
+            let evaluator = Evaluator::new(files, &types, &shared);
+            let label = |group| targets.label(&evaluator, group);
+            let named: Vec<String> = groups.iter().take(DEFINITIONS_NAMED).map(label).collect();
+            shared_name(name, &named, groups.len())
+        });
         search
+    }
+
+    /// What `def_file` says about the definitions that `defines` picks.
+    fn asked(
+        &self,
+        files: &[Arc<FileSnapshot>],
+        def_file: &str,
+        defines: &dyn Fn(&Symbol) -> bool,
+    ) -> Asked {
+        if def_file.is_empty() {
+            return Asked::Defined;
+        }
+        let Some(file) = files.iter().find(|f| f.path == def_file) else {
+            // Source left out of the index, not a file of another kind.
+            let source = !crate::parser::detect_language(def_file).is_empty();
+            return if source && self.root.join(def_file).is_file() {
+                Asked::Unindexed
+            } else {
+                Asked::Defined
+            };
+        };
+        if file.symbols.iter().any(defines) {
+            return Asked::Defined;
+        }
+        let definers: HashSet<&str> = files
+            .iter()
+            .filter(|f| f.symbols.iter().any(defines))
+            .map(|f| f.path.as_str())
+            .collect();
+        // A file that passes a definition on stands for it.
+        if definers.is_empty() || importers(files, &definers).contains(def_file) {
+            Asked::Defined
+        } else {
+            Asked::Elsewhere
+        }
     }
 
     /// The blast radius of modifying a file or symbol: direct and transitive
@@ -1011,10 +1069,17 @@ impl Room {
 
     /// What [`summarize`] lists under `limit`.
     fn listed(limit: usize) -> Room {
+        // By default tests get less room than the code that runs; a caller who
+        // asks for more gets it for both.
+        let tests = if limit > DEFAULT_REFERENCE_LIMIT {
+            limit
+        } else {
+            limit / 2 + 10
+        };
         Room {
             definitions: limit.max(MIN_DEFINITION_LIMIT),
             references: [limit; 2],
-            tests: [limit / 2 + 10; 2],
+            tests: [tests; 2],
         }
     }
 
@@ -1055,6 +1120,35 @@ struct Declared {
     others: HashMap<usize, bool>,
 }
 
+/// What a request's `file_path` says about the definitions searched for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// Nothing, or that one of them is in it or in what it imports.
+    Defined,
+    /// It is indexed and neither defines the name nor imports what does.
+    Elsewhere,
+    /// It is on disk and not indexed, as vendored code is: what is indexed
+    /// under the name is something else.
+    Unindexed,
+}
+
+/// The definitions named in the note about a shared name.
+const DEFINITIONS_NAMED: usize = 5;
+
+/// The note for a search that several definitions answer to.
+fn shared_name(name: &str, named: &[String], definitions: usize) -> String {
+    let more = definitions - named.len();
+    let more = if more > 0 {
+        format!(", +{more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "{definitions} definitions share the name `{name}` ({}{more}). `-> definition` marks a use of that one, where the code shows it; the others may use any of them. Pass Type.name and file_path to ask about one.",
+        named.join(", ")
+    )
+}
+
 /// What one request looks for in each file.
 struct Query<'a> {
     name: &'a str,
@@ -1062,6 +1156,7 @@ struct Query<'a> {
     member: Option<&'a Member<'a>>,
     visibility: &'a Visibility<'a>,
     targets: &'a Targets,
+    asked: Asked,
 }
 
 /// The definitions asked for, as type inference sees them.
@@ -1076,7 +1171,6 @@ fn targets(
     let mut found: Vec<(usize, &Symbol)> = files
         .iter()
         .enumerate()
-        .filter(|(_, f)| Family::of(&f.language).is_some())
         .flat_map(|(at, f)| f.symbols.iter().map(move |s| (at, s)))
         .filter(|(_, s)| s.name == name && defines(s))
         .collect();
@@ -1084,11 +1178,7 @@ fn targets(
         found.retain(|&(at, _)| files[at].path == def_file);
     }
     let evaluator = Evaluator::new(files, types, shared);
-    Targets::new(
-        &evaluator,
-        name,
-        found.into_iter().map(|(at, s)| (at, s.parent.clone())),
-    )
+    Targets::new(&evaluator, name, found.into_iter())
 }
 
 /// Sorts the occurrences of the name in a file into definitions, usages, and
@@ -1108,6 +1198,7 @@ fn scan_lines(
         member,
         visibility,
         targets,
+        asked,
     } = *query;
     let is_test = is_test_path(&file.path);
     let text = CodeText::new(file);
@@ -1173,7 +1264,7 @@ fn scan_lines(
             }
             let found = match types {
                 Some((evaluator, position, family)) => {
-                    let before = code[..at].trim_end();
+                    let before = code_before(&code_lines, index, at);
                     let access = before.ends_with('.') && !before.ends_with("..")
                         || family == Family::Rust && before.ends_with("::");
                     let found = targets.judge(evaluator, position, start + at, access);
@@ -1202,6 +1293,15 @@ fn scan_lines(
             }
         }
         let enclosing = enclosing_symbol(file, line);
+        let verdict = match (asked, verdict) {
+            // What types show to be an indexed definition is not the one asked
+            // for, which is not indexed.
+            (Asked::Unindexed, Some(Receiver::Target)) if types.is_some() => Some(Receiver::Other),
+            (Asked::Unindexed | Asked::Elsewhere, Some(Receiver::Target)) => {
+                Some(Receiver::Unknown)
+            }
+            _ => verdict,
+        };
         match verdict {
             None | Some(Receiver::Other) => {
                 hits.ruled_out += usize::from(ruled_out || verdict.is_some());
@@ -1233,10 +1333,65 @@ fn scan_lines(
         *count += 1;
         hit.column = column + 1;
         hit.kind = classify_reference(code, column, name);
+        let script = matches!(file.language.as_str(), "js" | "ts");
+        if script && hit.kind == "call" && declares_method(code, column, name) {
+            hit.kind = "reference";
+        }
+        if asked == Asked::Defined {
+            let target = types.and_then(|(evaluator, position, _)| {
+                targets.attribute(evaluator, position, start + column)
+            });
+            hit.target = target.unwrap_or_default();
+        }
         hit.enclosing_symbol = enclosing.map(Symbol::qualified_name).unwrap_or_default();
         hit.text = snippet(raw);
         kept.push(hit);
     }
+}
+
+/// Words an alias can be spelled as that no bare use of it can be.
+fn is_reserved(language: &str, word: &str) -> bool {
+    let words: &[&str] = match language {
+        "js" | "ts" => &[
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "enum",
+            "export",
+            "extends",
+            "false",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "import",
+            "in",
+            "instanceof",
+            "new",
+            "null",
+            "return",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "with",
+        ],
+        _ => &[],
+    };
+    words.contains(&word)
 }
 
 /// Adds the uses of a symbol under other names to a file's hits.
@@ -1255,9 +1410,10 @@ fn scan_aliases(
         .chain(&hits.tests)
         .map(|hit| hit.line)
         .collect();
-    let lines = text.raw().split('\n').zip(text.code().split('\n'));
+    let code_lines: Vec<&str> = text.code().split('\n').collect();
+    let lines = text.raw().split('\n').zip(&code_lines);
     let mut offset = 0;
-    for (index, (raw, code)) in lines.enumerate() {
+    for (index, (raw, &code)) in lines.enumerate() {
         let line = index + 1;
         let start = offset;
         offset += code.len() + 1;
@@ -1274,9 +1430,16 @@ fn scan_aliases(
             if listed.contains(&line) {
                 continue;
             }
+            // `export { f as function }` leaves the keyword a keyword: only
+            // `module.function` can mean the alias.
+            if is_reserved(&file.language, &alias.text)
+                && !code_before(&code_lines, index, at).ends_with('.')
+            {
+                continue;
+            }
             let column = at + alias.text.len() - alias.name.len();
             let found = judge.map_or(Receiver::Target, |(evaluator, position, targets)| {
-                let access = code[..column].trim_end().ends_with('.');
+                let access = code_before(&code_lines, index, column).ends_with('.');
                 targets.judge_alias(evaluator, position, start + column, access, &alias.name)
             });
             if found == Receiver::Other {
@@ -1351,6 +1514,7 @@ fn summarize(search: NameSearch) -> ReferenceResult {
         notes: search.notes,
         ..ReferenceResult::default()
     };
+    let shared = search.shared;
     let mut buckets: Vec<FileHits> = search.buckets.into_values().collect();
     buckets.sort_by(|a, b| {
         b.priority
@@ -1359,6 +1523,8 @@ fn summarize(search: NameSearch) -> ReferenceResult {
     });
     // Matched by name only, listed after the confirmed ones.
     let (mut named, mut named_tests) = (Vec::new(), Vec::new());
+    // Those a server asked did not report, listed after those it did.
+    let (mut missed, mut missed_tests) = (Vec::new(), Vec::new());
     for bucket in buckets {
         result.ruled_out += bucket.ruled_out;
         let dropped = bucket.dropped();
@@ -1379,16 +1545,18 @@ fn summarize(search: NameSearch) -> ReferenceResult {
         result
             .definitions
             .extend(bucket.defs.into_iter().take(room));
-        for (hits, confirmed, doubtful, room) in [
+        for (hits, confirmed, unreported, doubtful, room) in [
             (
                 bucket.refs,
                 &mut result.references,
+                &mut missed,
                 &mut named,
                 listed.references,
             ),
             (
                 bucket.tests,
                 &mut result.test_refs,
+                &mut missed_tests,
                 &mut named_tests,
                 listed.tests,
             ),
@@ -1397,6 +1565,8 @@ fn summarize(search: NameSearch) -> ReferenceResult {
                 let by_name = hit.by_name;
                 let list = if by_name {
                     &mut *doubtful
+                } else if hit.unreported {
+                    &mut *unreported
                 } else {
                     &mut *confirmed
                 };
@@ -1408,10 +1578,24 @@ fn summarize(search: NameSearch) -> ReferenceResult {
             }
         }
     }
-    for (list, doubtful, room) in [
-        (&mut result.references, named, listed.references),
-        (&mut result.test_refs, named_tests, listed.tests),
+    // Servers tell definitions apart, or say that they were not asked to.
+    let told = !result.engines.is_empty()
+        || result
+            .notes
+            .iter()
+            .any(|n| n.contains("definitions share this name"));
+    let used = result.total_hits > result.definitions_total;
+    result.notes.extend(shared.filter(|_| used && !told));
+    for (list, unreported, doubtful, room) in [
+        (&mut result.references, missed, named, listed.references),
+        (
+            &mut result.test_refs,
+            missed_tests,
+            named_tests,
+            listed.tests,
+        ),
     ] {
+        list.extend(unreported);
         list.extend(doubtful);
         if list.len() > room[0] {
             list.truncate(room[0]);
@@ -1419,6 +1603,11 @@ fn summarize(search: NameSearch) -> ReferenceResult {
         }
     }
     result
+}
+
+/// Whether the receivers of uses in a language are read by their types.
+pub(super) fn reads_types(language: &str) -> bool {
+    Family::of(language).is_some()
 }
 
 /// The byte offset of the first whole-word occurrence of `name`.

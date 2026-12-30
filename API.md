@@ -26,7 +26,7 @@ In the tables, **bold** parameters are required.
 | `get_file_context` | **`file_path`**, `context_type` (`all`, `imports`, `exports`, `dependencies`) | One file's imports, exports, dependencies, users, symbols and recent commits |
 | `get_related_files` | **`file_path`**, `depth` (2, 1–8), `direction` (`both`, `dependencies`, `dependents`) | Files connected through imports |
 | `find_symbol` | **`query`**, `kind`, `scope`, `language`, `exported_only`, `include_body`, `limit` (20, 1–100) | Definitions with signatures and line ranges. `query` may be qualified, such as `Store.Save` |
-| `find_references` | **`symbol`**, `file_path`, `scope`, `include_tests` (true), `limit` (60, 1–300) | Usages of a name, outside comments and strings, with the enclosing symbol. `file_path` is listed first; it does not filter |
+| `find_references` | **`symbol`**, `file_path`, `scope`, `include_tests` (true), `limit` (60, 1–300; bounds test usages too above 60, else they stop at 40) | Usages of a name, outside comments and strings, with the enclosing symbol. `file_path` is listed first; it does not filter |
 | `analyze_impact` | **`file_path`**, `symbol`, `depth` (3, 1–6) | Dependents, affected tests, files committed together at least twice, and a risk level counted from dependents and references; with `symbol`, its callers |
 | `index_project` | `path` | Rescans and reports what changed |
 

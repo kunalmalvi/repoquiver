@@ -7,7 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::search::snippet;
-use super::symbols::{classify_reference, declared_column, enclosing_symbol, CodeText};
+use super::symbols::{
+    classify_reference, declared_column, enclosing_symbol, reads_types, CodeText,
+};
 use super::{in_scope, Indexer, ReferenceHit};
 use crate::cancel::Cancel;
 use crate::lsp::{Position, ReferenceProvider};
@@ -61,6 +63,8 @@ pub(super) struct NameSearch {
     pub name: String,
     pub parent: String,
     pub def_file: String,
+    /// The note that several definitions answer to the name.
+    pub shared: Option<String>,
     pub scope: String,
     pub include_tests: bool,
     pub limit: usize,
@@ -297,8 +301,9 @@ fn ask(
 }
 
 /// Rebuilds a search's buckets around the usages its servers reported. A server
-/// only sees what its project settings include, so the name matches it did not
-/// report are kept apart, never dropped. Declarations of the name are not
+/// only sees what its project settings include, so what it did not report is
+/// never dropped: uses that reading the code shows stay among the others,
+/// marked, and name matches are kept apart. Declarations of the name are not
 /// usages.
 fn apply(
     search: &mut NameSearch,
@@ -324,11 +329,25 @@ fn apply(
             .filter(|s| s.name == search.name)
             .map(|s| s.location.line)
             .collect();
-        let hits = bucket.refs.drain(..).chain(bucket.tests.drain(..));
-        bucket.unconfirmed.extend(hits.filter(|hit| {
+        // Only types show a use; in other languages a name is all there is.
+        let typed = reads_types(&file.language);
+        let unreported = |hit: &ReferenceHit| {
             !declared.contains(&hit.line)
                 && !confirmed.contains(&(hit.file_path.as_str(), hit.line))
-        }));
+        };
+        for list in [&mut bucket.refs, &mut bucket.tests] {
+            for mut hit in std::mem::take(list) {
+                if !unreported(&hit) {
+                    continue;
+                }
+                if typed && !hit.by_name {
+                    hit.unreported = true;
+                    list.push(hit);
+                } else {
+                    bucket.unconfirmed.push(hit);
+                }
+            }
+        }
     }
 
     let mut seen = HashSet::new();
@@ -375,6 +394,7 @@ fn apply(
             },
             by_name: false,
             alias: String::new(),
+            unreported: false,
         };
         let bucket = search.buckets.entry(index).or_insert_with(|| FileHits {
             file_path: file.path.clone(),

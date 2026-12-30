@@ -2,6 +2,7 @@
 //! that may be of the project but cannot be found is [`Target::Unknown`], not
 //! external: only what is certainly elsewhere rules anything out.
 
+use super::stdlib;
 use super::types::{Evaluator, Family, TypeIndex};
 use crate::model::{FileSnapshot, TypeExpr, TypeFacts};
 use crate::util::{base, dir};
@@ -121,6 +122,9 @@ fn script(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
     if let [_] = found[..] {
         return Target::Files(found);
     }
+    if let Some(found) = packaged(index, file, spec) {
+        return Target::Files(vec![found]);
+    }
     // An alias such as `@/x` or `~/x` is the project's own, and so may be a
     // module of the project's name.
     let scoped = name.starts_with('@') || name.starts_with(['~', '#', '$']);
@@ -136,6 +140,34 @@ fn script(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
         Target::Unknown
     } else {
         Target::External
+    }
+}
+
+/// The entry of the workspace package a scoped `spec` names, among those the
+/// indexer resolved the file's imports to: `@scope/name` is usually kept in a
+/// directory `name`.
+fn packaged(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Option<usize> {
+    let (scope, name) = spec.strip_prefix('@')?.split_once('/')?;
+    if scope.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    // A relative import of the same name would be taken for it.
+    let relative = file.imports.iter().any(|other| {
+        other.starts_with('.') && other.trim_end_matches('/').rsplit('/').next() == Some(name)
+    });
+    if relative {
+        return None;
+    }
+    let mut found = file.resolved_imports.iter().filter(|path| {
+        let path = without_extension(path);
+        let entry = path.strip_suffix("/index").unwrap_or_default();
+        let package = entry.strip_suffix("/src").unwrap_or(entry);
+        package == name || package.ends_with(&format!("/{name}"))
+    });
+    let first = found.next()?;
+    match found.next() {
+        Some(_) => None,
+        None => index.position(first),
     }
 }
 
@@ -199,6 +231,20 @@ fn python(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
             _ => format!("{at}/{rest}"),
         };
         return one(python_file(index, &path));
+    }
+    // An absolute import of a standard library module means it, not a module
+    // of the same name inside a package: only one at the top, or beside a
+    // script, is found before it.
+    let module = spec.split('.').next().unwrap_or_default();
+    if stdlib::python_module(module) {
+        let here = dir(&file.path);
+        let script = index.position(&format!("{here}/__init__.py")).is_none();
+        let beside = script.then(|| format!("{here}/{rest}"));
+        let found = [Some(rest.clone()), Some(format!("src/{rest}")), beside]
+            .iter()
+            .flatten()
+            .find_map(|path| python_file(index, path.trim_start_matches("./")));
+        return found.map_or(Target::External, |at| Target::Files(vec![at]));
     }
     let matches = |path: &str| {
         let module = path

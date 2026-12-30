@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use super::modules::{self, CrateRoot, Target};
 use super::receiver::Receiver;
+use super::stdlib::{self, GoMember};
 use crate::model::{FileSnapshot, TypeDecl, TypeExpr, TypeFacts};
 use crate::parser::is_test_path;
 use crate::util::{base, dir};
@@ -197,6 +198,16 @@ pub(super) enum Value {
     Outside,
     /// A value of a library type, of exactly it when `true`.
     External(Arc<str>, bool),
+    /// A standard library package or module of Go or Python, by its path.
+    StdPackage(Family, Arc<str>),
+    /// A listed type of Go's standard library itself.
+    GoType(&'static str),
+    /// A value of it.
+    Go(&'static str),
+    /// A function of Go's standard library that gives one.
+    GoFunc(&'static str),
+    /// A listed class of Python's standard library itself.
+    PyClass(Arc<str>),
     /// A collection or wrapper of the library, and its element.
     Container(Arc<str>, Box<Value>),
     /// A library method giving the value, such as `unwrap`.
@@ -280,7 +291,13 @@ impl TypeIndex {
             return;
         };
         for part in file.path.split('/') {
-            let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
+            // `vitest.config.ts` is no module `vitest`.
+            let stem = match family {
+                Family::Script => part
+                    .rsplit_once('.')
+                    .map_or(part, |(stem, _)| stem.strip_suffix(".d").unwrap_or(stem)),
+                _ => part.split_once('.').map_or(part, |(stem, _)| stem),
+            };
             if !self.modules.contains(&(family, stem.to_string())) {
                 self.modules.insert((family, stem.to_string()));
             }
@@ -463,6 +480,9 @@ pub(super) struct Supers {
 #[derive(Default)]
 pub(super) struct Members {
     declared: HashMap<String, (usize, u32)>,
+    /// The methods of names a field has too, which Java keeps apart: the call
+    /// is of the method, whichever is declared first.
+    called: HashMap<String, (usize, u32)>,
     /// Fields only assigned, which an ancestor may declare.
     assigned: HashMap<String, (usize, u32)>,
     /// Those of the type itself, not of its values.
@@ -611,7 +631,9 @@ impl<'a> Evaluator<'a> {
                 .own(file, class)
                 .map_or(Value::Unknown, |t| Value::Instance(t, false)),
             TypeExpr::Call(function) => {
-                let function = self.eval_at(file, *function, depth);
+                let function = self
+                    .method_called(file, *function, depth)
+                    .unwrap_or_else(|| self.eval_at(file, *function, depth));
                 self.call(&function, depth)
             }
             TypeExpr::Item(collection) => {
@@ -656,6 +678,27 @@ impl<'a> Evaluator<'a> {
                 self.name(file, name, depth)
             }
             TypeExpr::Fixture(name) => self.fixture(file, name, depth),
+        }
+    }
+
+    /// What a Java `value.name()` calls, where a field has the method's name.
+    fn method_called(&self, file: usize, function: u32, depth: u8) -> Option<Value> {
+        let Some(TypeExpr::Member(base, name)) = self.facts(file).exprs.get(function as usize)
+        else {
+            return None;
+        };
+        if self.family(file) != Some(Family::Java) {
+            return None;
+        }
+        let base = self.receiver(file, *base, name);
+        match self.eval_at(file, base, depth) {
+            Value::Instance(id, _) | Value::Class(id) => {
+                let found = self.lookup(&id, name);
+                let (owner, ..) = found.declarers.first()?;
+                let shared = self.own_members(owner).called.contains_key(name);
+                shared.then(|| Value::Method(owner.clone(), name.as_str().into()))
+            }
+            _ => None,
         }
     }
 
@@ -716,7 +759,7 @@ impl<'a> Evaluator<'a> {
     /// not unpacked to find out.
     fn declaration(&self, file: usize, name: &str) -> Option<&TypeDecl> {
         // Anonymous classes are named after their position.
-        if !name.starts_with('$') && !self.files[file].content.contains(name) {
+        if !name.contains('$') && !self.files[file].content.contains(name) {
             return None;
         }
         self.facts(file)
@@ -940,6 +983,8 @@ impl<'a> Evaluator<'a> {
                     && !self.is_interface(&id);
                 Value::Instance(id, exact || sealed)
             }
+            Value::GoType(kind) => Value::Go(kind),
+            Value::PyClass(name) => Value::External(name, exact),
             Value::Outside | Value::External(..) => {
                 let last = name.rsplit('.').next().unwrap_or(name);
                 Value::External(last.into(), exact || pointer)
@@ -962,7 +1007,7 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 if found == Target::External {
-                    Value::Outside
+                    self.outside(file, spec, name)
                 } else {
                     Value::Unknown
                 }
@@ -991,6 +1036,27 @@ impl<'a> Evaluator<'a> {
                     _ => Value::Unknown,
                 }
             }
+        }
+    }
+
+    /// What `name`, or with "" the module itself, is in a module from outside
+    /// the project.
+    fn outside(&self, file: usize, spec: &str, name: &str) -> Value {
+        match self.family(file) {
+            // Only the standard library's paths do not start with a domain.
+            Some(Family::Go) if !spec.split('/').next().is_some_and(|s| s.contains('.')) => {
+                Value::StdPackage(Family::Go, spec.into())
+            }
+            Some(Family::Python) if stdlib::python_module(spec) => {
+                if name.is_empty() {
+                    Value::StdPackage(Family::Python, spec.into())
+                } else if stdlib::python_class(spec, name) {
+                    Value::PyClass(name.into())
+                } else {
+                    Value::Outside
+                }
+            }
+            _ => Value::Outside,
         }
     }
 
@@ -1095,6 +1161,12 @@ impl<'a> Evaluator<'a> {
             return Value::Unknown;
         }
         match value {
+            // Python's attribute dictionary, which only `dict` declares.
+            Value::Instance(id, _)
+                if name == "__dict__" && self.family(id.file) == Some(Family::Python) =>
+            {
+                Value::External("dict".into(), true)
+            }
             Value::Instance(id, _) | Value::Class(id) => {
                 let found = self.lookup(id, name);
                 match found.declarers.first() {
@@ -1117,6 +1189,17 @@ impl<'a> Evaluator<'a> {
             }
             Value::Module(files) => self.module_member(files, name, depth + 1),
             Value::Outside => Value::Outside,
+            Value::StdPackage(Family::Go, path) => go_value(stdlib::go_package(path, name)),
+            Value::StdPackage(_, path) if stdlib::python_class(path, name) => {
+                Value::PyClass(name.into())
+            }
+            Value::StdPackage(..) => Value::Outside,
+            Value::Go(kind) => match stdlib::go_member(kind, name) {
+                Some(found) => go_value(Some(found)),
+                None => Value::Unknown,
+            },
+            // A context manager of the standard library gives itself.
+            Value::External(..) if name == "__enter__" => Value::Yields(Box::new(value.clone())),
             Value::Container(kind, element) => match name {
                 "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else"
                     if matches!(&**kind, "Option" | "Result") =>
@@ -1140,16 +1223,21 @@ impl<'a> Evaluator<'a> {
         }
         match value {
             Value::Class(id) => Value::Instance(id.clone(), true),
+            // A conversion, or a listed function's result.
+            Value::GoType(kind) | Value::GoFunc(kind) => Value::Go(kind),
+            Value::PyClass(name) => Value::External(name.clone(), true),
             Value::Function(file, result) => self.eval_at(*file, *result, depth + 1),
             Value::Method(id, name) => {
                 let found = self.lookup(id, name);
-                let Some(&(_, file, value)) = found.declarers.first() else {
+                let Some(&(ref owner, file, value)) = found.declarers.first() else {
                     // Derived implementations give the type itself.
                     return match &**name {
                         "default" | "clone" => Value::Instance(id.clone(), true),
                         _ => Value::Unknown,
                     };
                 };
+                let called = self.own_members(owner).called.get(&**name).copied();
+                let (file, value) = called.unwrap_or((file, value));
                 match self.eval_at(file, value, depth + 1) {
                     Value::Function(at, result) => {
                         // `return this` gives the receiver's own type.
@@ -1317,7 +1405,13 @@ impl<'a> Evaluator<'a> {
                                 found.types.push(s);
                             }
                         }
-                        Value::Outside | Value::External(..) | Value::Container(..) => {
+                        Value::Outside
+                        | Value::External(..)
+                        | Value::Container(..)
+                        | Value::StdPackage(..)
+                        | Value::GoType(_)
+                        | Value::Go(_)
+                        | Value::PyClass(_) => {
                             found.external = true;
                         }
                         _ => found.unknown = true,
@@ -1326,6 +1420,42 @@ impl<'a> Evaluator<'a> {
             }
         }
         found
+    }
+
+    /// The names of the library types `id` is written to extend or implement,
+    /// or `None` where a supertype cannot be told at all.
+    pub(super) fn library_supertypes(&self, id: &TypeId) -> Option<Vec<String>> {
+        let mut found = Vec::new();
+        for file in self.index.around(id) {
+            if self.family(file) != self.family(id.file) {
+                continue;
+            }
+            let facts = self.facts(file);
+            let declared = facts
+                .types
+                .iter()
+                // Another file adds to the type only as an `impl` does.
+                .filter(|d| d.name == *id.name && (file == id.file || d.extension));
+            for declaration in declared {
+                if declaration.open {
+                    return None;
+                }
+                for &expr in &declaration.supers {
+                    match self.eval_at(file, expr, 1) {
+                        // Its own ancestors are read with it.
+                        Value::Class(_) | Value::Instance(..) => {}
+                        Value::Container(kind, _) => found.push(kind.to_string()),
+                        value if value.is_outside() => {
+                            let name = written_name(&facts.exprs, expr)?;
+                            let name = name.rsplit('.').next().unwrap_or(name);
+                            found.push(name.to_string());
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        Some(found)
     }
 
     /// Whether a trait implemented for `kind`, or for every type, declares
@@ -1389,8 +1519,25 @@ impl<'a> Evaluator<'a> {
                 } else {
                     &mut found.declared
                 };
-                into.entry(member.name.clone())
+                let held = *into
+                    .entry(member.name.clone())
                     .or_insert((file, member.value));
+                let method = |file: usize, value: u32| {
+                    matches!(
+                        self.facts(file).exprs.get(value as usize),
+                        Some(TypeExpr::Function(_))
+                    )
+                };
+                if self.family(file) == Some(Family::Java)
+                    && method(held.0, held.1) != method(file, member.value)
+                {
+                    let called = if method(file, member.value) {
+                        (file, member.value)
+                    } else {
+                        held
+                    };
+                    found.called.insert(member.name.clone(), called);
+                }
             }
         }
         let found = Arc::new(found);
@@ -1585,7 +1732,7 @@ impl<'a> Evaluator<'a> {
             Some(TypeExpr::Member(base, member)) if !defines(file) => {
                 return match self.eval(file, *base) {
                     Value::Module(found) => self.module_origin(&found, member, depth + 1),
-                    Value::Outside => Origin::Outside,
+                    ref value if value.is_outside() => Origin::Outside,
                     _ => Origin::Unknown,
                 };
             }
@@ -1694,6 +1841,32 @@ impl<'a> Evaluator<'a> {
             }
         }
         Origin::Unknown
+    }
+}
+
+/// What a listed member of Go's standard library gives.
+fn go_value(found: Option<GoMember>) -> Value {
+    match found {
+        Some(GoMember::Type(kind)) => Value::GoType(kind),
+        Some(GoMember::Value(kind)) => Value::Go(kind),
+        Some(GoMember::Func(kind)) => Value::GoFunc(kind),
+        None => Value::Outside,
+    }
+}
+
+impl Value {
+    /// Whether the value is something a library declares.
+    pub(super) fn is_outside(&self) -> bool {
+        matches!(
+            self,
+            Value::Outside
+                | Value::External(..)
+                | Value::StdPackage(..)
+                | Value::GoType(_)
+                | Value::Go(_)
+                | Value::GoFunc(_)
+                | Value::PyClass(_)
+        )
     }
 }
 

@@ -1,5 +1,7 @@
 //! Java and Kotlin.
 
+use std::borrow::Cow;
+
 use tree_sitter::Node;
 
 use super::declaration::{has_modifier, Declaration};
@@ -7,28 +9,68 @@ use super::tree::{child_of_kind, children, field, named, preorder, Builder, Sour
 
 const COMMENTS: &[&str] = &["///", "//", "#"];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Scope<'t> {
     /// Innermost enclosing type.
-    class: &'t str,
+    class: Cow<'t, str>,
     /// Directly inside a type body, where methods are declarations.
     member: bool,
+    /// In an anonymous class, whose members nothing outside names.
+    anonymous: bool,
+}
+
+/// The name an anonymous class is known by: the type it is made from and the
+/// line it is on, as in `Runnable$L12`.
+pub(super) fn anonymous_class(source: &Source, creation: Node) -> String {
+    let written = field(creation, "type").map_or("", |t| source.of(t));
+    let base = written.split('<').next().unwrap_or_default().trim_end();
+    let simple = base
+        .rsplit(|c: char| c == '.' || c.is_whitespace())
+        .next()
+        .unwrap_or_default();
+    format!("{simple}$L{}", creation.start_position().row + 1)
 }
 
 pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder) {
     // Methods at the top level only occur when a fragment is parsed on its own.
     let top = Scope {
-        class: "",
         member: true,
+        ..Scope::default()
     };
     preorder(root, top, |node, scope, next| {
         let inner = match node.kind() {
-            "program" | "enum_body" | "enum_body_declarations" | "ERROR" => scope,
+            "program" | "enum_body" | "enum_body_declarations" | "ERROR" => scope.clone(),
             _ => Scope {
                 member: false,
-                ..scope
+                ..scope.clone()
             },
         };
+        // The body of an enum constant or an anonymous class declares methods
+        // as a type's does.
+        let body = match node.kind() {
+            "enum_constant" => field(node, "body").map(|body| (body, scope.class.clone(), false)),
+            "object_creation_expression" => child_of_kind(node, "class_body").map(|body| {
+                let name = anonymous_class(source, node);
+                (body, Cow::Owned(name), true)
+            }),
+            _ => None,
+        };
+        if let Some((body, class, anonymous)) = body {
+            let members = Scope {
+                class,
+                member: true,
+                anonymous: anonymous || scope.anonymous,
+            };
+            next.extend(named(node).into_iter().flat_map(|child| {
+                if child == body {
+                    let declared = named(body).into_iter();
+                    declared.map(|c| (c, members.clone())).collect()
+                } else {
+                    vec![(child, inner.clone())]
+                }
+            }));
+            return;
+        }
         match node.kind() {
             "import_declaration" => java_import(source, node, out),
             "class_declaration"
@@ -53,25 +95,27 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                     name,
                     name_node,
                     kind,
-                    parent: scope.class,
+                    parent: &scope.class,
                     exported,
                     body,
                     comments: COMMENTS,
                 };
                 found.emit(source, exported && scope.class.is_empty(), out);
                 let members = Scope {
-                    class: name,
+                    class: Cow::Borrowed(name),
                     member: true,
+                    anonymous: scope.anonymous,
                 };
-                next.extend(body.into_iter().flat_map(named).map(|c| (c, members)));
+                let declared = body.into_iter().flat_map(named);
+                next.extend(declared.map(|c| (c, members.clone())));
                 return;
             }
             // `static final` fields, and the fields of an interface, which
             // always are, are the constants other code names.
             "field_declaration" | "constant_declaration"
-                if scope.member && !scope.class.is_empty() =>
+                if scope.member && !scope.anonymous && !scope.class.is_empty() =>
             {
-                java_constants(source, node, scope.class, out);
+                java_constants(source, node, &scope.class, out);
             }
             "method_declaration"
             | "constructor_declaration"
@@ -84,8 +128,9 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                 };
                 let name = source.of(name_node);
                 // An annotation's elements are public without saying so.
-                let exported = has_modifier(source, node, &["public"])
-                    || node.kind() == "annotation_type_element_declaration";
+                let exported = !scope.anonymous
+                    && (has_modifier(source, node, &["public"])
+                        || node.kind() == "annotation_type_element_declaration");
                 let found = Declaration {
                     node,
                     name,
@@ -95,7 +140,7 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                     } else {
                         "method"
                     },
-                    parent: scope.class,
+                    parent: &scope.class,
                     exported,
                     body: field(node, "body"),
                     comments: COMMENTS,
@@ -104,7 +149,7 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
             }
             _ => {}
         }
-        next.extend(named(node).into_iter().map(|c| (c, inner)));
+        next.extend(named(node).into_iter().map(|c| (c, inner.clone())));
     });
 }
 
