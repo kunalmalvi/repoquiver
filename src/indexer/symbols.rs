@@ -98,8 +98,9 @@ pub struct ReferenceOptions {
     pub file_path: String,
     pub scope: String,
     pub include_tests: bool,
-    /// 0 means 60; at most 300. It also bounds the definitions listed, which
-    /// are never cut below 100.
+    /// 0 means 60; at most 300. It bounds the uses outside tests, and those in
+    /// tests where it is over 60 (else they stop at half of it and 10). It also
+    /// bounds the definitions listed, which are never cut below 100.
     pub limit: usize,
     /// When language servers must have answered; they never get more than a
     /// minute. A server not asked by then, or still busy, leaves its files
@@ -1056,10 +1057,17 @@ impl Room {
 
     /// What [`summarize`] lists under `limit`.
     fn listed(limit: usize) -> Room {
+        // By default tests get less room than the code that runs; a caller who
+        // asks for more gets it for both.
+        let tests = if limit > DEFAULT_REFERENCE_LIMIT {
+            limit
+        } else {
+            limit / 2 + 10
+        };
         Room {
             definitions: limit.max(MIN_DEFINITION_LIMIT),
             references: [limit; 2],
-            tests: [limit / 2 + 10; 2],
+            tests: [tests; 2],
         }
     }
 

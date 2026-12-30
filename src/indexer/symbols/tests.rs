@@ -682,6 +682,9 @@ fn hits_past_the_limit_are_counted_and_the_listed_ones_do_not_change() {
     assert_eq!((few.total_hits, many.total_hits), (904, 904));
     assert_eq!((few.total_files, many.total_files), (303, 303));
     assert!(few.truncated && many.truncated);
+    // A limit over the default bounds the uses in tests as it does the others.
+    assert_eq!(search(0).test_refs.len(), 40);
+    assert_eq!(many.test_refs.len(), 201);
 }
 
 /// The usages of `symbol` defined in `file`, tests included.

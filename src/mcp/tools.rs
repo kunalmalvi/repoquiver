@@ -97,7 +97,7 @@ pub(super) const TOOLS: [Tool; 36] = [
         params: &[
             text("file_path", "Optional defining file, listed first with its importers. Use Type.name to pick one of several definitions"),
             flag("include_tests", "Include references inside test files (default true)"),
-            number("limit", "Maximum non-test references to return (default 60, max 300)"),
+            number("limit", "Maximum references to return outside tests, and in tests (default 60 and 40, max 300 each)"),
             text("scope", "Optional directory to restrict the search to"),
             text("symbol", "Symbol name or qualified name (e.g. Save or Store.Save)"),
         ],
