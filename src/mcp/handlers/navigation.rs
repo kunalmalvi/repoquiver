@@ -277,7 +277,7 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         limit: args::bounded(args, "limit", 60, 1, 300),
         ..ReferenceOptions::default()
     });
-    let note = notes::reference_file(index, file_path, &scope, symbol, &result);
+    let note = notes::reference_file(index, file_path, scope, symbol, &result);
     result.notes.extend(note);
     if result.total_hits == 0 && result.unconfirmed_total == 0 {
         let mut lines = vec![format!("No references found for {}.", quote(symbol))];

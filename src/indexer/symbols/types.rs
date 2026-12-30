@@ -1428,7 +1428,8 @@ impl<'a> Evaluator<'a> {
             let declared = facts
                 .types
                 .iter()
-                .filter(|d| d.name == *id.name && (file == id.file && !d.extension || d.extension));
+                // Another file adds to the type only as an `impl` does.
+                .filter(|d| d.name == *id.name && (file == id.file || d.extension));
             for declaration in declared {
                 if declaration.open {
                     return None;
