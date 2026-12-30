@@ -193,6 +193,9 @@ pub(super) struct Visibility<'a> {
     pub modules: HashSet<&'a str>,
     /// How the types of the project descend from each other.
     pub types: Hierarchy<'a>,
+    /// The directories, ending in `/`, of applications whose framework imports
+    /// exported names unasked: "" for the project itself.
+    auto_imports: Vec<&'a str>,
 }
 
 impl<'a> Visibility<'a> {
@@ -203,6 +206,7 @@ impl<'a> Visibility<'a> {
             target: Target::Any,
             modules: HashSet::new(),
             types: Hierarchy::default(),
+            auto_imports: Vec::new(),
         }
     }
 
@@ -288,11 +292,12 @@ impl<'a> Visibility<'a> {
         // where nothing imports them that way says nothing. CommonJS they leave
         // alone.
         let es_export = |f: &FileSnapshot| f.content.lines().any(|l| l.starts_with("export "));
-        if language == "js"
-            && found.iter().any(|(f, s)| s.exported && es_export(f))
-            && (reaching.is_empty() || imports_by_itself(files))
-        {
+        let exported = language == "js" && found.iter().any(|(f, s)| s.exported && es_export(f));
+        if exported && reaching.is_empty() {
             return visibility;
+        }
+        if exported {
+            visibility.auto_imports = auto_imports(files);
         }
         let mut rivals = importers(files, &others);
         rivals.extend(others.iter().copied());
@@ -339,7 +344,8 @@ impl<'a> Visibility<'a> {
         at: usize,
     ) -> bool {
         let file = context.file;
-        if !self.applies(file) {
+        let auto = |root: &&str| file.path.starts_with(*root);
+        if !self.applies(file) || self.auto_imports.iter().any(auto) {
             return true;
         }
         let code = lines[index];
@@ -598,12 +604,17 @@ fn importable(file: &FileSnapshot, symbol: &Symbol) -> bool {
     }
 }
 
-/// Whether the project has a tool that imports exported names unasked.
-fn imports_by_itself(files: &[Arc<FileSnapshot>]) -> bool {
-    files.iter().any(|f| {
-        let name = base(&f.path);
-        name.starts_with("nuxt.config.") || name == "auto-imports.d.ts"
-    })
+/// The directories of the applications with a tool that imports exported names
+/// unasked.
+fn auto_imports(files: &[Arc<FileSnapshot>]) -> Vec<&str> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let name = base(&f.path);
+            let marker = name.starts_with("nuxt.config.") || name == "auto-imports.d.ts";
+            marker.then(|| &f.path[..f.path.len() - name.len()])
+        })
+        .collect()
 }
 
 /// The files that import one of `targets`, directly or through others.

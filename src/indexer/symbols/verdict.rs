@@ -340,6 +340,16 @@ impl Targets {
 
     /// A name on its own.
     fn bare(&self, evaluator: &Evaluator, file: usize, offset: usize) -> Receiver {
+        // What a script imports from a package by name is the package's: no
+        // method of the project is imported that way.
+        let script = Family::of(&evaluator.files[file].language) == Some(Family::Script);
+        if script
+            && !self.types.is_empty()
+            && !shadowed(evaluator, file, offset, &self.name)
+            && evaluator.origin(file, &self.name, 0) == Origin::Outside
+        {
+            return Receiver::Other;
+        }
         if self.modules.is_empty() {
             return Receiver::Unknown;
         }

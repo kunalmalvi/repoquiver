@@ -1339,3 +1339,46 @@ fn a_method_written_in_an_object_is_no_call() {
     let kinds: Vec<(usize, &str)> = found.references.iter().map(|h| (h.line, h.kind)).collect();
     assert_eq!(kinds, [(9, "call"), (5, "reference")]);
 }
+
+#[test]
+fn a_keyword_given_as_an_alias_stays_a_keyword() {
+    let (_root, index) = project(&[
+        (
+            "z.ts",
+            "export function _function() {}\nexport { _function as function };\n",
+        ),
+        (
+            "use.ts",
+            "import * as z from './z';\nexport function other() {}\nz.function();\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "_function", "z.ts"), "use.ts:3 z.ts:2");
+}
+
+#[test]
+fn a_name_imported_from_a_package_is_no_method() {
+    let (_root, index) = project(&[
+        ("vitest.config.ts", "export default {}\n"),
+        ("a.ts", "export class Type {\n  describe() {}\n}\n"),
+        (
+            "a.test.ts",
+            "import { describe } from 'vitest';\nimport { Type } from './a';\ndescribe('x', () => {});\nnew Type().describe();\n",
+        ),
+    ]);
+    assert_eq!(used_from(&index, "Type.describe", "a.ts"), "a.test.ts:4");
+}
+
+#[test]
+fn one_applications_auto_imports_leave_the_others_to_their_imports() {
+    let (_root, index) = project(&[
+        ("examples/nuxt/nuxt.config.ts", "export default {}\n"),
+        ("examples/nuxt/page.ts", "const a = check()\n"),
+        ("lib/check.ts", "export function check() {}\n"),
+        ("lib/use.ts", "import { check } from './check'\ncheck()\n"),
+        ("lib/other.ts", "const b = check()\n"),
+    ]);
+    assert_eq!(
+        used_from(&index, "check", "lib/check.ts"),
+        "examples/nuxt/page.ts:1? lib/use.ts:1 lib/use.ts:2"
+    );
+}

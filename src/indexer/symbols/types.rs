@@ -291,7 +291,13 @@ impl TypeIndex {
             return;
         };
         for part in file.path.split('/') {
-            let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
+            // `vitest.config.ts` is no module `vitest`.
+            let stem = match family {
+                Family::Script => part
+                    .rsplit_once('.')
+                    .map_or(part, |(stem, _)| stem.strip_suffix(".d").unwrap_or(stem)),
+                _ => part.split_once('.').map_or(part, |(stem, _)| stem),
+            };
             if !self.modules.contains(&(family, stem.to_string())) {
                 self.modules.insert((family, stem.to_string()));
             }

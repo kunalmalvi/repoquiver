@@ -1349,6 +1349,51 @@ fn scan_lines(
     }
 }
 
+/// Words an alias can be spelled as that no bare use of it can be.
+fn is_reserved(language: &str, word: &str) -> bool {
+    let words: &[&str] = match language {
+        "js" | "ts" => &[
+            "break",
+            "case",
+            "catch",
+            "class",
+            "const",
+            "continue",
+            "default",
+            "delete",
+            "do",
+            "else",
+            "enum",
+            "export",
+            "extends",
+            "false",
+            "finally",
+            "for",
+            "function",
+            "if",
+            "import",
+            "in",
+            "instanceof",
+            "new",
+            "null",
+            "return",
+            "super",
+            "switch",
+            "this",
+            "throw",
+            "true",
+            "try",
+            "typeof",
+            "var",
+            "void",
+            "while",
+            "with",
+        ],
+        _ => &[],
+    };
+    words.contains(&word)
+}
+
 /// Adds the uses of a symbol under other names to a file's hits.
 fn scan_aliases(
     file: &FileSnapshot,
@@ -1383,6 +1428,13 @@ fn scan_aliases(
                 continue;
             };
             if listed.contains(&line) {
+                continue;
+            }
+            // `export { f as function }` leaves the keyword a keyword: only
+            // `module.function` can mean the alias.
+            if is_reserved(&file.language, &alias.text)
+                && !code_before(&code_lines, index, at).ends_with('.')
+            {
                 continue;
             }
             let column = at + alias.text.len() - alias.name.len();
