@@ -604,7 +604,10 @@ fn imports_by_itself(files: &[Arc<FileSnapshot>]) -> bool {
 }
 
 /// The files that import one of `targets`, directly or through others.
-fn importers<'a>(files: &'a [Arc<FileSnapshot>], targets: &HashSet<&'a str>) -> HashSet<&'a str> {
+pub(super) fn importers<'a>(
+    files: &'a [Arc<FileSnapshot>],
+    targets: &HashSet<&'a str>,
+) -> HashSet<&'a str> {
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     for file in files {
         for dependency in &file.resolved_imports {

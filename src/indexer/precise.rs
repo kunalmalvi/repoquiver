@@ -61,6 +61,8 @@ pub(super) struct NameSearch {
     pub name: String,
     pub parent: String,
     pub def_file: String,
+    /// The note that several definitions answer to the name.
+    pub shared: Option<String>,
     pub scope: String,
     pub include_tests: bool,
     pub limit: usize,

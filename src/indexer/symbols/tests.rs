@@ -1072,3 +1072,95 @@ fn methods_of_anonymous_classes_are_declarations_and_call_each_other() {
     assert_eq!(used_from(&index, "Shape$L3.area", "A.java"), "A.java:7?");
     assert_eq!(used_from(&index, "Shape.area", "A.java"), "A.java:7");
 }
+
+/// Usages as `file:line -> definition`, `?` marking those by name only.
+fn attributed(found: &ReferenceResult) -> String {
+    let places: Vec<String> = found
+        .references
+        .iter()
+        .chain(&found.test_refs)
+        .map(|h| {
+            let mark = if h.by_name { "?" } else { "" };
+            let target = if h.target.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {}", h.target)
+            };
+            format!("{}:{}{mark}{target}", h.file_path, h.line)
+        })
+        .collect();
+    places.join(", ")
+}
+
+#[test]
+fn a_shared_name_says_so_and_marks_whose_each_use_is() {
+    let (_root, index) = project(&[
+        (
+            "a.ts",
+            "export class Run {\n  go() {}\n}\nexport class Walk {\n  go() {}\n  stop() {}\n}\n",
+        ),
+        (
+            "b.ts",
+            "import { Run, Walk } from './a';\nnew Run().go();\nexport function f(w: Walk, x) {\n  w.go();\n  x.go();\n}\n",
+        ),
+    ]);
+    let found = references(&index, "go");
+    assert_eq!(
+        attributed(&found),
+        "b.ts:2 -> Run.go, b.ts:4 -> Walk.go, b.ts:5?"
+    );
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|n| n.starts_with("2 definitions share the name `go` (Run.go, Walk.go).")),
+        "{:?}",
+        found.notes
+    );
+    // One definition needs neither.
+    let found = references(&index, "Run.go");
+    // `w` holds a `Walk`, which is no `Run`: `Run` lacks `stop`.
+    assert_eq!(attributed(&found), "b.ts:2, b.ts:5?");
+    assert!(found.notes.is_empty(), "{:?}", found.notes);
+}
+
+#[test]
+fn an_unindexed_files_function_does_not_claim_anothers_callers() {
+    let (_root, index) = project(&[
+        (
+            "vendor/is.js",
+            "export function isObject(v) { return v; }\n",
+        ),
+        (
+            "lib/utils.js",
+            "export function isObject(v) { return !!v; }\n",
+        ),
+        (
+            "lib/a.js",
+            "import { isObject } from './utils';\nisObject(1);\n",
+        ),
+        (
+            "lib/b.js",
+            "import { isObject } from '../vendor/is';\nisObject(2);\n",
+        ),
+    ]);
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "isObject".to_string(),
+        file_path: "vendor/is.js".to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    });
+    assert_eq!(attributed(&found), "lib/b.js:1?, lib/b.js:2?");
+    // A file that neither defines the name nor imports what does: nothing is
+    // proven.
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "isObject".to_string(),
+        file_path: "lib/b.js".to_string(),
+        ..ReferenceOptions::default()
+    });
+    assert!(
+        found.references.iter().all(|h| h.by_name),
+        "{}",
+        attributed(&found)
+    );
+}
