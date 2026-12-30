@@ -45,11 +45,11 @@ pub(super) fn reference_file(
         return undefined;
     }
     let Some(file) = index.get_file_info(file_path) else {
-        let on_disk = index
-            .resolve_path(file_path)
-            .is_ok_and(|rel| index.root().join(rel).is_file());
-        return Some(if on_disk {
-            format!("{file_path} is not indexed (vendored, ignored, or unsupported), so the callers of what it defines cannot be told: the uses below only share the name, and those of indexed definitions are left out.")
+        let unindexed = index.resolve_path(file_path).is_ok_and(|rel| {
+            !crate::parser::detect_language(&rel).is_empty() && index.root().join(rel).is_file()
+        });
+        return Some(if unindexed {
+            format!("{file_path} is not indexed (vendored, ignored, or too large), so the callers of what it defines cannot be told: the uses below only share the name, and those of indexed definitions are left out.")
         } else {
             format!("file_path {file_path} is not in the index, so it did not affect the results.")
         });

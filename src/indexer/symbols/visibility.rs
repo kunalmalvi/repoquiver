@@ -44,7 +44,10 @@ pub(super) fn code_before<'a>(lines: &[&'a str], index: usize, at: usize) -> Cow
     let above = lines[..index].iter().rev().map(|line| line.trim());
     for line in above.filter(|line| !line.is_empty()).take(MAX_CHAIN_LINES) {
         let first = parts.last().copied().unwrap_or_default();
-        let joins = leads_with_dot(first) || ends_with_dot(line) || chained && open > 0;
+        // A dot above continues onto a name that starts its line.
+        let joins = leads_with_dot(first)
+            || (chained || own.is_empty()) && ends_with_dot(line)
+            || chained && open > 0;
         if !joins {
             break;
         }

@@ -569,7 +569,9 @@ impl Indexer {
             return Asked::Defined;
         }
         let Some(file) = files.iter().find(|f| f.path == def_file) else {
-            return if self.root.join(def_file).is_file() {
+            // Source left out of the index, not a file of another kind.
+            let source = !crate::parser::detect_language(def_file).is_empty();
+            return if source && self.root.join(def_file).is_file() {
                 Asked::Unindexed
             } else {
                 Asked::Defined

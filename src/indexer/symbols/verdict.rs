@@ -580,6 +580,11 @@ impl Targets {
                 return true;
             };
             pending.extend(written);
+            // Every enum extends `Enum`, without saying so.
+            let mut symbols = evaluator.files[at.file].symbols.iter();
+            if symbols.any(|s| s.kind == "enum" && s.name == *at.name) {
+                pending.extend(["Comparable".to_string(), "Serializable".to_string()]);
+            }
         }
         let mut seen = HashSet::new();
         while let Some(name) = pending.pop() {
