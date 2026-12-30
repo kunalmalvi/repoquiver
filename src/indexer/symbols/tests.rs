@@ -1167,3 +1167,25 @@ fn an_unindexed_files_function_does_not_claim_anothers_callers() {
         attributed(&found)
     );
 }
+
+#[test]
+fn a_java_call_is_of_the_method_where_a_field_has_its_name() {
+    let (_root, index) = project(&[(
+        "A.java",
+        "class A {\n\
+         \x20 static class Builder {\n\
+         \x20   boolean nulls;\n\
+         \x20   Builder nulls() { return this; }\n\
+         \x20   Object create() { return null; }\n\
+         \x20 }\n\
+         \x20 static class Other {\n\
+         \x20   Object create() { return null; }\n\
+         \x20 }\n\
+         \x20 void use() {\n\
+         \x20   new Builder().nulls().create();\n\
+         \x20 }\n\
+         }\n",
+    )]);
+    assert_eq!(used_from(&index, "Other.create", "A.java"), "");
+    assert_eq!(used_from(&index, "Builder.create", "A.java"), "A.java:11");
+}

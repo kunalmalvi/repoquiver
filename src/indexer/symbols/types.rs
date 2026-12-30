@@ -463,6 +463,9 @@ pub(super) struct Supers {
 #[derive(Default)]
 pub(super) struct Members {
     declared: HashMap<String, (usize, u32)>,
+    /// The methods of names a field has too, which Java keeps apart: the call
+    /// is of the method, whichever is declared first.
+    called: HashMap<String, (usize, u32)>,
     /// Fields only assigned, which an ancestor may declare.
     assigned: HashMap<String, (usize, u32)>,
     /// Those of the type itself, not of its values.
@@ -611,7 +614,9 @@ impl<'a> Evaluator<'a> {
                 .own(file, class)
                 .map_or(Value::Unknown, |t| Value::Instance(t, false)),
             TypeExpr::Call(function) => {
-                let function = self.eval_at(file, *function, depth);
+                let function = self
+                    .method_called(file, *function, depth)
+                    .unwrap_or_else(|| self.eval_at(file, *function, depth));
                 self.call(&function, depth)
             }
             TypeExpr::Item(collection) => {
@@ -656,6 +661,27 @@ impl<'a> Evaluator<'a> {
                 self.name(file, name, depth)
             }
             TypeExpr::Fixture(name) => self.fixture(file, name, depth),
+        }
+    }
+
+    /// What a Java `value.name()` calls, where a field has the method's name.
+    fn method_called(&self, file: usize, function: u32, depth: u8) -> Option<Value> {
+        let Some(TypeExpr::Member(base, name)) = self.facts(file).exprs.get(function as usize)
+        else {
+            return None;
+        };
+        if self.family(file) != Some(Family::Java) {
+            return None;
+        }
+        let base = self.receiver(file, *base, name);
+        match self.eval_at(file, base, depth) {
+            Value::Instance(id, _) | Value::Class(id) => {
+                let found = self.lookup(&id, name);
+                let (owner, ..) = found.declarers.first()?;
+                let shared = self.own_members(owner).called.contains_key(name);
+                shared.then(|| Value::Method(owner.clone(), name.as_str().into()))
+            }
+            _ => None,
         }
     }
 
@@ -1143,13 +1169,15 @@ impl<'a> Evaluator<'a> {
             Value::Function(file, result) => self.eval_at(*file, *result, depth + 1),
             Value::Method(id, name) => {
                 let found = self.lookup(id, name);
-                let Some(&(_, file, value)) = found.declarers.first() else {
+                let Some(&(ref owner, file, value)) = found.declarers.first() else {
                     // Derived implementations give the type itself.
                     return match &**name {
                         "default" | "clone" => Value::Instance(id.clone(), true),
                         _ => Value::Unknown,
                     };
                 };
+                let called = self.own_members(owner).called.get(&**name).copied();
+                let (file, value) = called.unwrap_or((file, value));
                 match self.eval_at(file, value, depth + 1) {
                     Value::Function(at, result) => {
                         // `return this` gives the receiver's own type.
@@ -1389,8 +1417,25 @@ impl<'a> Evaluator<'a> {
                 } else {
                     &mut found.declared
                 };
-                into.entry(member.name.clone())
+                let held = *into
+                    .entry(member.name.clone())
                     .or_insert((file, member.value));
+                let method = |file: usize, value: u32| {
+                    matches!(
+                        self.facts(file).exprs.get(value as usize),
+                        Some(TypeExpr::Function(_))
+                    )
+                };
+                if self.family(file) == Some(Family::Java)
+                    && method(held.0, held.1) != method(file, member.value)
+                {
+                    let called = if method(file, member.value) {
+                        (file, member.value)
+                    } else {
+                        held
+                    };
+                    found.called.insert(member.name.clone(), called);
+                }
             }
         }
         let found = Arc::new(found);

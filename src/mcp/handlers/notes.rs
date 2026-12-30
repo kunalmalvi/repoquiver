@@ -32,11 +32,13 @@ pub(super) fn unused_focus(index: &Indexer, focus: &[String], scope: &str) -> St
 pub(super) fn reference_file(
     index: &Indexer,
     file_path: &str,
+    scope: &str,
     symbol: &str,
     result: &ReferenceResult,
 ) -> Option<String> {
     let used = result.total_hits > result.definitions_total;
-    let undefined = (used && result.definitions.is_empty()).then(|| {
+    // Under a scope, the definition may be outside it.
+    let undefined = (used && scope.is_empty() && result.definitions.is_empty()).then(|| {
         format!("no definition of {symbol} is indexed; the lines below name it, and may not all use the same thing.")
     });
     if file_path.is_empty() {
