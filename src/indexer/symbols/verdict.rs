@@ -4,7 +4,7 @@
 //! and otherwise as matched by name only.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use super::receiver::Receiver;
 use super::stdlib;
@@ -55,6 +55,8 @@ pub(super) struct Targets {
     /// Whether `types` or a type descending from one has ancestors outside the
     /// project.
     library_ancestry: OnceLock<bool>,
+    /// The verdicts on values of library types, by type.
+    library_values: RwLock<HashMap<String, Receiver>>,
 }
 
 /// One of the definitions that share a name.
@@ -84,6 +86,7 @@ impl Targets {
             ..Targets::default()
         };
         let mut seen = HashSet::new();
+        let mut grouped = HashSet::new();
         for (file, symbol) in definitions {
             let parent = &symbol.parent;
             let family = Family::of(&evaluator.files[file].language);
@@ -118,28 +121,21 @@ impl Targets {
                     group.owner = Some(owner);
                 }
             }
-            let same = |g: &Group| {
-                (g.file, &g.parent, g.local) == (group.file, &group.parent, group.local)
-            };
-            if !targets.groups.iter().any(same) {
+            if grouped.insert((file, group.parent.clone(), group.local)) {
                 targets.groups.push(group);
             }
         }
-        let qualified = |g: &Group| format!("{}.{name}", g.parent);
-        let labels: Vec<String> = targets
-            .groups
-            .iter()
-            .map(|group| {
-                let shared = targets.groups.iter().filter(|g| g.parent == group.parent);
-                if group.parent.is_empty() || shared.count() > 1 {
-                    format!("{}:{}", evaluator.files[group.file].path, group.line)
-                } else {
-                    qualified(group)
-                }
-            })
-            .collect();
-        for (group, label) in targets.groups.iter_mut().zip(labels) {
-            group.label = label;
+        let mut parents: HashMap<String, usize> = HashMap::new();
+        for group in &targets.groups {
+            *parents.entry(group.parent.clone()).or_default() += 1;
+        }
+        for group in &mut targets.groups {
+            let alone = !group.parent.is_empty() && parents[&group.parent] == 1;
+            group.label = if alone {
+                format!("{}.{name}", group.parent)
+            } else {
+                format!("{}:{}", evaluator.files[group.file].path, group.line)
+            };
         }
         targets
     }
@@ -519,6 +515,21 @@ impl Targets {
         }
     }
 
+    /// A verdict on values of the library type `kind`, worked out once per
+    /// search.
+    fn of_library(&self, kind: &str, judge: impl FnOnce() -> Receiver) -> Receiver {
+        let known = self.library_values.read();
+        if let Some(&found) = known.unwrap_or_else(PoisonError::into_inner).get(kind) {
+            return found;
+        }
+        let found = judge();
+        self.library_values
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kind.to_string(), found);
+        found
+    }
+
     /// `x.name` where `x` is of a listed type of Go's standard library.
     fn of_go(&self, evaluator: &Evaluator, kind: &str) -> Receiver {
         // No project type is a concrete one of the library's.
@@ -533,16 +544,14 @@ impl Targets {
             let shape = evaluator.shape(class);
             shape.open || methods.iter().all(|m| shape.names.contains(*m))
         };
-        if self
-            .types
-            .iter()
-            .chain(self.descendants(evaluator))
-            .any(may_be)
-        {
-            Receiver::Unknown
-        } else {
-            Receiver::Other
-        }
+        self.of_library(kind, || {
+            let mut classes = self.types.iter().chain(self.descendants(evaluator));
+            if classes.any(may_be) {
+                Receiver::Unknown
+            } else {
+                Receiver::Other
+            }
+        })
     }
 
     /// Whether a value declared as the JDK type `kind` may be of `class`: not
@@ -607,15 +616,14 @@ impl Targets {
             return Receiver::Unknown;
         }
         if family == Some(Family::Java) && stdlib::jdk_supertypes(kind).is_some() {
-            let classes = self.types.iter().chain(self.descendants(evaluator));
-            return if classes
-                .into_iter()
-                .any(|class| self.may_be_jdk(evaluator, class, kind))
-            {
-                Receiver::Unknown
-            } else {
-                Receiver::Other
-            };
+            return self.of_library(kind, || {
+                let mut classes = self.types.iter().chain(self.descendants(evaluator));
+                if classes.any(|class| self.may_be_jdk(evaluator, class, kind)) {
+                    Receiver::Unknown
+                } else {
+                    Receiver::Other
+                }
+            });
         }
         // An abstract type of the library may be what a project type extends.
         let library = *self.library_ancestry.get_or_init(|| {
@@ -673,6 +681,16 @@ fn scopes_of<'e>(
 /// The scope a definition declared inside a function is a local of; `None`
 /// for any other definition.
 fn local_scope(evaluator: &Evaluator, file: usize, symbol: &Symbol) -> Option<(u32, u32)> {
+    // Most definitions start their line, inside nothing: not worth reading
+    // the file's scopes for.
+    let written = evaluator.files[file]
+        .content
+        .lines()
+        .nth(symbol.location.line.checked_sub(1)?)?;
+    let indented = written.starts_with([' ', '\t']);
+    if !indented && !written.split(symbol.name.as_str()).next()?.contains('{') {
+        return None;
+    }
     let text = CodeText::new(&evaluator.files[file]);
     let mut lines = text.code().split_inclusive('\n');
     let above = symbol.location.line.checked_sub(1)?;
