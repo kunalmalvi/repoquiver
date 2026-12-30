@@ -536,6 +536,13 @@ impl Shared {
     }
 }
 
+/// A file's facts, ordered for looking them up by name.
+fn unpacked(file: &FileSnapshot) -> Box<TypeFacts> {
+    let mut facts = Box::new(file.facts.unpack());
+    facts.sort_by_name();
+    facts
+}
+
 /// Evaluates expressions for one search; cheap to make for each file.
 pub(super) struct Evaluator<'a> {
     pub files: &'a [Arc<FileSnapshot>],
@@ -576,7 +583,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn scanning(mut self, file: usize) -> Self {
         let known = self.shared.facts[file].get();
         if known.is_none() {
-            self.scanned = Some((file, Box::new(self.files[file].facts.unpack())));
+            self.scanned = Some((file, unpacked(&self.files[file])));
         }
         self
     }
@@ -585,7 +592,7 @@ impl<'a> Evaluator<'a> {
     pub(super) fn facts(&self, file: usize) -> &TypeFacts {
         match &self.scanned {
             Some((at, facts)) if *at == file => facts,
-            _ => self.shared.facts[file].get_or_init(|| Box::new(self.files[file].facts.unpack())),
+            _ => self.shared.facts[file].get_or_init(|| unpacked(&self.files[file])),
         }
     }
 
@@ -763,9 +770,9 @@ impl<'a> Evaluator<'a> {
             return None;
         }
         self.facts(file)
-            .types
+            .types_named(name)
             .iter()
-            .find(|d| !d.extension && d.name == name)
+            .find(|d| !d.extension)
     }
 
     /// What `name` means at the top of `file`.
@@ -790,12 +797,7 @@ impl<'a> Evaluator<'a> {
     fn resolve_name(&self, file: usize, name: &str, depth: u8) -> Value {
         let snapshot = &self.files[file];
         let facts = self.facts(file);
-        let bound: Vec<u32> = facts
-            .names
-            .iter()
-            .filter(|(n, _)| n == name)
-            .map(|&(_, id)| id)
-            .collect();
+        let bound: Vec<u32> = facts.bound(name).iter().map(|&(_, id)| id).collect();
         if !bound.is_empty() {
             let value = self.agreed(file, &bound, depth);
             // An object members are assigned to, such as `const app = {}`.
@@ -927,11 +929,10 @@ impl<'a> Evaluator<'a> {
                 }
                 let facts = self.facts(sibling);
                 let bound: Vec<u32> = facts
-                    .names
+                    .bound(name)
                     .iter()
-                    .filter(|(n, id)| {
-                        n == name
-                            && !matches!(facts.exprs.get(*id as usize), Some(TypeExpr::Import(..)))
+                    .filter(|(_, id)| {
+                        !matches!(facts.exprs.get(*id as usize), Some(TypeExpr::Import(..)))
                     })
                     .map(|&(_, id)| id)
                     .collect();
@@ -1128,7 +1129,7 @@ impl<'a> Evaluator<'a> {
         }
         // `module.exports = X`.
         let exports = "module.exports";
-        if value == Value::Unknown && facts.names.iter().any(|(n, _)| n == exports) {
+        if value == Value::Unknown && !facts.bound(exports).is_empty() {
             let exported = self.name(file, exports, depth + 1);
             if !matches!(exported, Value::Module(_)) {
                 value = self.member(&exported, name, depth + 1);
@@ -1142,7 +1143,7 @@ impl<'a> Evaluator<'a> {
     /// the name is not unpacked to find out.
     fn binds(&self, file: usize, name: &str) -> bool {
         let said = name.contains('.') || self.files[file].content.contains(name);
-        said && self.facts(file).names.iter().any(|(n, _)| n == name)
+        said && !self.facts(file).bound(name).is_empty()
     }
 
     fn submodule(&self, file: usize, name: &str) -> Option<usize> {
@@ -1344,11 +1345,7 @@ impl<'a> Evaluator<'a> {
             if !self.files[candidate].content.contains(name) {
                 return None;
             }
-            let found = self
-                .facts(candidate)
-                .names
-                .iter()
-                .find(|(n, _)| *n == wanted);
+            let found = self.facts(candidate).bound(&wanted).first();
             found.map(|&(_, id)| (candidate, id))
         })
     }
@@ -1408,7 +1405,13 @@ impl<'a> Evaluator<'a> {
             if self.family(file) != family {
                 continue;
             }
-            for declaration in &self.facts(file).types {
+            let facts = self.facts(file);
+            let blankets = if &*id.name == "*" {
+                &[]
+            } else {
+                facts.types_named("*")
+            };
+            for declaration in blankets.iter().chain(facts.types_named(&id.name)) {
                 let own = !declaration.extension && file == id.file;
                 let blanket = declaration.extension && declaration.name == "*";
                 // An `impl` elsewhere may be of another type of the same name.
@@ -1453,10 +1456,10 @@ impl<'a> Evaluator<'a> {
             }
             let facts = self.facts(file);
             let declared = facts
-                .types
+                .types_named(&id.name)
                 .iter()
                 // Another file adds to the type only as an `impl` does.
-                .filter(|d| d.name == *id.name && (file == id.file || d.extension));
+                .filter(|d| file == id.file || d.extension);
             for declaration in declared {
                 if declaration.open {
                     return None;
@@ -1488,10 +1491,16 @@ impl<'a> Evaluator<'a> {
             if self.family(file) != Some(Family::Rust) {
                 return false;
             }
-            self.facts(file)
-                .types
+            let facts = self.facts(file);
+            let blankets = if kind == "*" {
+                &[]
+            } else {
+                facts.types_named("*")
+            };
+            blankets
                 .iter()
-                .filter(|d| d.extension && (d.name == "*" || d.name == kind))
+                .chain(facts.types_named(kind))
+                .filter(|d| d.extension)
                 .flat_map(|d| d.supers.iter())
                 .any(|&s| match self.eval(file, s) {
                     Value::Instance(t, _) | Value::Class(t) => {
@@ -1507,9 +1516,9 @@ impl<'a> Evaluator<'a> {
         self.index.around(id).into_iter().any(|file| {
             let facts = self.facts(file);
             facts
-                .types
+                .types_named(&id.name)
                 .iter()
-                .filter(|d| d.name == *id.name && (d.extension || file == id.file))
+                .filter(|d| d.extension || file == id.file)
                 .flat_map(|d| d.supers.iter())
                 .any(|&s| written_name(&facts.exprs, s) == Some(name))
         })
@@ -1530,8 +1539,7 @@ impl<'a> Evaluator<'a> {
             if !owns {
                 continue;
             }
-            let members = &self.facts(file).members;
-            for member in members.iter().filter(|m| *m.owner == *class.name) {
+            for member in self.facts(file).members_of(&class.name) {
                 if member.is_static {
                     found.statics.insert(member.name.clone());
                 }
@@ -1736,7 +1744,7 @@ impl<'a> Evaluator<'a> {
             return Origin::Unknown;
         }
         let facts = self.facts(file);
-        let bound = facts.names.iter().find(|(n, _)| n == name);
+        let bound = facts.bound(name).first();
         let expr = bound.and_then(|&(_, id)| facts.exprs.get(id as usize));
         match expr {
             Some(TypeExpr::Import(spec, orig)) => {

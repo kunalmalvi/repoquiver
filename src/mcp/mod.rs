@@ -43,8 +43,11 @@ Workflow:
 
 Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
 
-/// Keeps any single response to roughly 25k tokens.
+/// Keeps a response to roughly 25k tokens, the most some clients accept, unless
+/// the call says how much it wants.
 const MAX_OUTPUT_CHARS: usize = 100_000;
+/// The arguments that say so.
+const SIZE_ARGUMENTS: [&str; 3] = ["limit", "max_files", "max_tokens"];
 
 /// What a tool replies: text, possibly describing a failure.
 #[derive(Clone, Debug)]
@@ -56,7 +59,7 @@ pub struct ToolResult {
 impl ToolResult {
     fn text(text: impl Into<String>) -> Self {
         ToolResult {
-            text: cap_output(text.into(), MAX_OUTPUT_CHARS, ""),
+            text: text.into(),
             is_error: false,
         }
     }
@@ -119,24 +122,14 @@ impl Runtime {
         .text
     }
 
-    /// `text`, followed by a note when the index does not hold every file.
-    fn noting_truncation(&self, mut text: String) -> String {
-        let note = self.indexer.truncation_note();
-        if !note.is_empty() {
-            text.truncate(text.trim_end().len());
-            text.push_str("\n\n");
-            text.push_str(&note);
-        }
-        text
-    }
-
     /// Runs a tool. It never panics.
     pub fn call_tool(&self, name: &str, args: &Args) -> ToolResult {
         match tools::TOOLS.iter().find(|t| t.name == name) {
             Some(tool) => {
                 let mut result = guarded(name, || (tool.handler)(self, args));
-                if tools::INDEX_QUERIES.contains(&name) {
-                    result.text = self.noting_truncation(result.text);
+                if !SIZE_ARGUMENTS.iter().any(|key| args.contains_key(*key)) {
+                    let hint = "narrow it, or pass limit or max_tokens for all of it";
+                    result.text = cap_output(result.text, MAX_OUTPUT_CHARS, hint);
                 }
                 result.text.push_str(&tool.ignored(args));
                 result

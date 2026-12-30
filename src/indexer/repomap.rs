@@ -8,9 +8,7 @@ use crate::model::{FileSnapshot, Symbol};
 use crate::parser::is_test_path;
 
 const DEFAULT_BUDGET: usize = 3000;
-const MAX_BUDGET: usize = 30_000;
 const DEFAULT_MAP_FILES: usize = 40;
-const MAX_MAP_FILES: usize = 150;
 const SYMBOLS_PER_FILE: usize = 14;
 
 /// Options for [`Indexer::build_repo_map`]. Zero means the default.
@@ -70,11 +68,11 @@ pub struct RepoMapResult {
     pub rendered: String,
 }
 
-fn capped(value: usize, default: usize, max: usize) -> usize {
+fn or_default(value: usize, default: usize) -> usize {
     if value == 0 {
         default
     } else {
-        value.min(max)
+        value
     }
 }
 
@@ -82,8 +80,8 @@ impl Indexer {
     /// Ranks files by PageRank over the local import graph and renders their
     /// public signatures within a token budget.
     pub fn build_repo_map(&self, options: RepoMapOptions) -> RepoMapResult {
-        let budget = capped(options.max_tokens, DEFAULT_BUDGET, MAX_BUDGET);
-        let max_files = capped(options.max_files, DEFAULT_MAP_FILES, MAX_MAP_FILES);
+        let budget = or_default(options.max_tokens, DEFAULT_BUDGET);
+        let max_files = or_default(options.max_files, DEFAULT_MAP_FILES);
         // A scope outside the project is ignored.
         let scope = self.resolve_scope(&options.scope).unwrap_or_default();
 

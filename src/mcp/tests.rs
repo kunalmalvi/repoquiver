@@ -1012,7 +1012,7 @@ fn definitions_that_only_move_or_stop_parsing_are_not_called_removed() {
 }
 
 #[test]
-fn review_of_many_changed_symbols_checks_a_bounded_number_and_says_so() {
+fn review_checks_the_callers_of_every_changed_symbol() {
     let module = |value: &str| -> String {
         (0..12)
             .map(|i| format!("def name{i}():\n    return {value}\n\n"))
@@ -1031,14 +1031,9 @@ fn review_of_many_changed_symbols_checks_a_bounded_number_and_says_so() {
     for path in &paths {
         project.write(path, &module("2"));
     }
-    contains_all(
-        &project.review(),
-        &[
-            "Note: report truncated: callers were checked for only the first 300 of 360 changed exported symbols",
-            "def name11()",
-            "callers not checked",
-        ],
-    );
+    let review = project.review();
+    lacks(&review, &["report truncated", "callers not checked"]);
+    contains_all(&review, &["def name11()"]);
     contains_all(
         &project.ok("find_references", json!({"symbol": "name0", "limit": 1})),
         &["Definitions (30):"],
@@ -1096,41 +1091,6 @@ fn long_free_text_is_shortened_and_the_reply_says_so() {
     );
 }
 
-#[test]
-fn replies_say_when_the_index_does_not_hold_every_file() {
-    let mut project = Project::sample();
-    let complete = project.ok("find_symbol", json!({"query": "Save"}));
-    assert!(!complete.contains("incomplete"), "{complete}");
-
-    let runtime = Arc::get_mut(&mut project.runtime).unwrap();
-    Arc::get_mut(&mut runtime.indexer).unwrap().set_max_files(1);
-    let note = "Note: the index is incomplete: the project has 2 source files and only 1";
-    let missing = project.fails("get_file_context", json!({"file_path": "store/store.go"}));
-    let want = format!("File not found in index: store/store.go\n\n{note}");
-    assert!(missing.starts_with(&want), "{missing}");
-    for (tool, arguments) in [
-        ("find_symbol", json!({"query": "Save"})),
-        ("find_references", json!({"symbol": "Save"})),
-        ("search_codebase", json!({"query": "persists"})),
-        ("get_project_graph", json!({})),
-        ("get_harness_brief", json!({})),
-        ("index_project", json!({})),
-    ] {
-        let reply = project.ok(tool, arguments);
-        assert_eq!(reply.matches(note).count(), 1, "{tool}: {reply}");
-    }
-    for uri in ["repoquiver://brief", "repoquiver://repo-map"] {
-        let (_, text) = resources::read(&project.runtime, uri).unwrap();
-        assert!(text.contains(note), "{uri}: {text}");
-    }
-
-    // Named directories stay, although queries rescan every time.
-    project.ok("index_project", json!({"path": "store"}));
-    let found = project.ok("get_file_context", json!({"file_path": "store/store.go"}));
-    assert!(found.contains(note), "{found}");
-}
-
-/// Claude Code runs a prompt as a slash command, mostly with no arguments.
 #[test]
 fn a_prompt_passes_on_only_the_arguments_it_was_given() {
     let post_edit = |files: &'static str, summary: &'static str| {
@@ -1214,4 +1174,27 @@ fn impact_lists_callers_by_hop_then_tests_then_what_only_imports() {
         &["Recommended Tests To Run (1)\n  - svc/svc_test.go"],
     );
     lacks(&review, &["other_test.go"]);
+}
+
+#[test]
+fn replies_are_compact_by_default_and_complete_on_request() {
+    let mut files: Vec<(String, String)> = vec![("hub.py".into(), "def hub():\n    pass\n".into())];
+    for n in 0..60 {
+        files.push((
+            format!("m{n:02}.py"),
+            format!("from hub import hub\n\ndef f{n}():\n    hub()\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let project = committed(&files);
+    let about = json!({"file_path": "hub.py", "symbol": "hub"});
+    let compact = project.ok("analyze_impact", about);
+    contains_all(&compact, &["hop 1 (60)", "... +20 more files"]);
+    lacks(&compact, &["m59.py: f59"]);
+    let all = project.ok(
+        "analyze_impact",
+        json!({"file_path": "hub.py", "symbol": "hub", "limit": 1000}),
+    );
+    contains_all(&all, &["hop 1 (60)", "m59.py: f59"]);
+    lacks(&all, &["more files"]);
 }

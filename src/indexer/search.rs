@@ -25,7 +25,6 @@ use crate::parser::is_test_path;
 use crate::util;
 
 const DEFAULT_SEARCH_LIMIT: usize = 10;
-const MAX_SEARCH_LIMIT: usize = 200;
 const DEFAULT_LINE_MATCHES: usize = 3;
 const DEFAULT_REGEX_LINE_MATCHES: usize = 5;
 const MAX_SNIPPET_CHARS: usize = 200;
@@ -395,7 +394,7 @@ impl Indexer {
 fn bounded_limit(limit: usize) -> usize {
     match limit {
         0 => DEFAULT_SEARCH_LIMIT,
-        limit => limit.min(MAX_SEARCH_LIMIT),
+        limit => limit,
     }
 }
 

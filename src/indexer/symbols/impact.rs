@@ -29,16 +29,11 @@ use super::{
 };
 use crate::cancel::Cancel;
 use crate::indexer::{dependents_unknown, language_family, Indexer, RelatedResult, Snapshot};
-use crate::model::{FileSnapshot, Symbol};
+use crate::model::{Around, FileSnapshot, Symbol};
 use crate::parser::is_test_path;
 use crate::util;
 
 const DEFAULT_DEPTH: usize = 2;
-const MAX_DEPTH: usize = 6;
-/// The symbols of a file followed when none is named.
-const MAX_TARGETS: usize = 50;
-/// The uses of one symbol that are read; half as many in tests, plus ten.
-const MAX_USES: usize = 3000;
 /// Past this many files naming a symbol, only those that can see its
 /// definition through imports are read: for callers, and for the symbols of a
 /// whole file. A symbol asked for by name is searched everywhere.
@@ -52,34 +47,21 @@ const MAX_STAND_INS: usize = 4;
 const NARROW_DISPATCH: usize = 3;
 /// The calls through widely implemented methods kept.
 const MAX_DISPATCHED: usize = 50;
-/// The implementations named.
-const MAX_IMPLEMENTATIONS: usize = 20;
+/// The names past which they are looked up word by word rather than by one
+/// pattern.
+const MAX_PATTERN_NAMES: usize = 64;
 /// The lines a declaration or call is read over for its parameter list.
 const MAX_CALL_LINES: usize = 20;
 /// The unfollowed uses kept.
 const MAX_UNVERIFIED: usize = 50;
 
-/// The work one walk may do.
-#[derive(Clone, Copy)]
-struct Limits {
-    /// Callers whose own callers are looked up: at each hop, and in all.
-    per_hop: usize,
-    total: usize,
-    /// The time for hops past the first.
-    time: Duration,
-}
-
-const ANALYSIS: Limits = Limits {
-    per_hop: 40,
-    total: 100,
-    time: Duration::from_secs(5),
-};
+/// How long one walk looks past the first hop before it says what it left out,
+/// unless everything is asked for. Every caller found in that time is followed.
+const ANALYSIS_TIME: Duration = Duration::from_secs(5);
+/// Longer than any walk.
+const UNBOUNDED_TIME: Duration = Duration::from_secs(60 * 60 * 24 * 365);
 /// For the test lists of a review or an edit, which must not slow it much.
-const SIDE_NOTE: Limits = Limits {
-    per_hop: 20,
-    total: 30,
-    time: Duration::from_millis(1500),
-};
+const SIDE_NOTE_TIME: Duration = Duration::from_millis(1500);
 
 /// What [`Indexer::analyze_impact`] analyzes.
 #[derive(Clone, Debug, Default)]
@@ -88,8 +70,10 @@ pub struct ImpactOptions {
     /// The symbol to follow; without one, the file's public and top-level
     /// symbols are followed together.
     pub symbol: String,
-    /// Caller hops to follow; 0 means 2, at most 6. Importers are listed to
-    /// the same depth.
+    /// Follow every caller, however long it takes.
+    pub exhaustive: bool,
+    /// Caller hops to follow; 0 means 2. Importers are listed to the same
+    /// depth.
     pub depth: usize,
     /// As [`ReferenceOptions::deadline`].
     pub deadline: Option<Instant>,
@@ -239,7 +223,7 @@ impl Indexer {
         let file = self.get_file_info(&options.file_path)?;
         let depth = match options.depth {
             0 => DEFAULT_DEPTH,
-            depth => depth.min(MAX_DEPTH),
+            depth => depth,
         };
         let snapshot = self.snapshot();
         let walker = Walker::new(self, &snapshot);
@@ -258,15 +242,7 @@ impl Indexer {
         };
 
         let targets = if report.target_symbol.is_empty() {
-            let (targets, left) = walker.file_targets(at, MAX_TARGETS);
-            if left > 0 {
-                report.cut_off.push(format!(
-                    "only {} of the file's {} symbols were followed; pass symbol for the others",
-                    targets.len(),
-                    targets.len() + left
-                ));
-            }
-            targets
+            walker.file_targets(at)
         } else {
             match walker.unindexed(at, &report.target_symbol) {
                 true => Vec::new(),
@@ -278,7 +254,18 @@ impl Indexer {
         // symbols would each wait for them.
         let servers = (!report.target_symbol.is_empty()).then_some(options.deadline);
         let whole_file = report.target_symbol.is_empty();
-        let walked = walker.walk(targets.clone(), depth, ANALYSIS, servers, whole_file);
+        let walked = walker.walk(
+            targets.clone(),
+            depth,
+            Instant::now()
+                + if options.exhaustive {
+                    UNBOUNDED_TIME
+                } else {
+                    ANALYSIS_TIME
+                },
+            servers,
+            whole_file,
+        );
 
         if let Some(references) = walked.first.filter(|_| !report.target_symbol.is_empty()) {
             if references.definitions.is_empty() {
@@ -343,7 +330,7 @@ impl Indexer {
     /// [`Indexer::analyze_impact`]. Where no call reaches a test, those that
     /// import the file or are named after it.
     pub(crate) fn tests_to_run(&self, changes: &[(String, Vec<String>)]) -> TestsToRun {
-        let until = Instant::now() + SIDE_NOTE.time;
+        let until = Instant::now() + SIDE_NOTE_TIME;
         let mut found = TestsToRun::default();
         let snapshot = self.snapshot();
         let walker = Walker::new(self, &snapshot);
@@ -353,21 +340,12 @@ impl Indexer {
             };
             let file = &walker.files[at];
             let targets = if symbols.is_empty() {
-                walker.file_targets(at, MAX_TARGETS).0
+                walker.file_targets(at)
             } else {
-                let named = symbols.iter().take(MAX_TARGETS);
+                let named = symbols.iter();
                 named.map(|name| walker.named_target(at, name)).collect()
             };
-            let limits = Limits {
-                time: until.saturating_duration_since(Instant::now()),
-                ..SIDE_NOTE
-            };
-            let targets = if limits.time.is_zero() {
-                Vec::new()
-            } else {
-                targets
-            };
-            let walked = walker.walk(targets, DEFAULT_DEPTH, limits, None, true);
+            let walked = walker.walk(targets, DEFAULT_DEPTH, until, None, true);
             let reached: Vec<String> = walked
                 .sites
                 .into_iter()
@@ -621,8 +599,8 @@ impl<'a> Walker<'a> {
     }
 
     /// The public and top-level symbols of a file, the most called kinds
-    /// first, at most `room`, and how many did not fit.
-    fn file_targets(&self, at: usize, room: usize) -> (Vec<Target>, usize) {
+    /// first.
+    fn file_targets(&self, at: usize) -> Vec<Target> {
         let file = &self.files[at];
         let mut found: Vec<(u8, usize, &Symbol)> = file
             .symbols
@@ -645,23 +623,22 @@ impl<'a> Walker<'a> {
         found.sort_by_key(|&(rank, line, _)| (rank, line));
         let mut seen = HashSet::new();
         found.retain(|(_, _, s)| seen.insert(s.qualified_name()));
-        let left = found.len().saturating_sub(room);
-        let targets = found.into_iter().take(room);
-        (targets.map(|(_, _, s)| self.target(at, s)).collect(), left)
+        let targets = found.into_iter();
+        targets.map(|(_, _, s)| self.target(at, s)).collect()
     }
 
     /// The uses of `targets`, and of the functions making them, to `depth`.
     /// Language servers are asked about the first targets when `servers` holds
-    /// their deadline. `many` first targets are bounded as callers are.
+    /// their deadline. `many` first targets are bounded as callers are. Past
+    /// `until` no further symbol is looked up.
     fn walk(
         &self,
         targets: Vec<Target>,
         depth: usize,
-        limits: Limits,
+        until: Instant,
         servers: Option<Option<Instant>>,
         many: bool,
     ) -> Walked {
-        let started = Instant::now();
         let mut walked = Walked::default();
         // The code of the files whose argument lists were counted.
         let mut code: HashMap<usize, Vec<String>> = HashMap::new();
@@ -672,7 +649,9 @@ impl<'a> Walker<'a> {
         let mut reached: HashSet<(usize, String)> = HashSet::new();
         let mut lines: HashSet<(usize, usize)> = HashSet::new();
         let mut level = targets;
-        let mut followed = 0;
+        // The hop each caller is listed at, and what has a use listed.
+        let mut listed: HashMap<(usize, String), usize> = HashMap::new();
+        let mut called: HashSet<String> = HashSet::new();
         for hop in 1..=depth {
             if level.is_empty() || self.cancel.requested() {
                 break;
@@ -686,31 +665,19 @@ impl<'a> Walker<'a> {
             let bounded = hop > 1 || many;
             let names: Vec<&str> = level.iter().map(|t| t.name.as_str()).collect();
             let naming = self.naming(&names);
-            let results = self.search(
-                &level,
-                naming.as_deref(),
-                hop,
-                servers,
-                bounded,
-                started + limits.time,
-            );
+            let results = self.search(&level, naming.as_deref(), hop, servers, bounded, until);
             let skipped = results.iter().filter(|r| r.is_none()).count();
             if skipped > 0 {
                 walked.cut.push(format!(
-                    "time ran out: the uses of {skipped} symbols at hop {hop} were not looked up"
+                    "time ran out: the uses of {skipped} symbols at hop {hop} were not looked up (a limit over 200 waits for all)"
                 ));
             }
             let mut next: Vec<(bool, bool, usize, usize, Target)> = Vec::new();
+            let mut queued: HashMap<(usize, String), usize> = HashMap::new();
             for (position, (target, found)) in level.iter().zip(results).enumerate() {
                 let Some((mut result, narrowed)) = found else {
                     continue;
                 };
-                if result.truncated {
-                    walked.cut.push(format!(
-                        "{} has more than {MAX_USES} uses; some callers are missing",
-                        target.symbol
-                    ));
-                }
                 if narrowed {
                     walked.cut.push(format!(
                         "{} is a common name: only files that can import it were searched for its callers",
@@ -737,7 +704,7 @@ impl<'a> Walker<'a> {
                     {
                         continue;
                     }
-                    let raw = line_of(file, hit.line);
+                    let raw = file.line(hit.line);
                     let column = hit.column.saturating_sub(1);
                     let name = if hit.alias.is_empty() {
                         &target.name
@@ -795,14 +762,11 @@ impl<'a> Walker<'a> {
                         continue;
                     }
                     // A function already listed at an earlier hop stays there.
-                    if !first
-                        && walked
-                            .sites
-                            .iter()
-                            .any(|s| s.hop < hop && s.file_path == file.path && s.caller == caller)
-                    {
+                    let at_hop = *listed.entry((at, caller.clone())).or_insert(hop);
+                    if !first && at_hop < hop {
                         continue;
                     }
+                    called.insert(site.calls.clone());
                     walked.sites.push(site);
                     // A type that only names another in passing does not call it.
                     let passing = hit.kind == "reference" && self.is_type(target);
@@ -819,16 +783,16 @@ impl<'a> Walker<'a> {
                     }
                     let following = self.caller_target(at, holder);
                     // Overloads reached at one hop are searched together.
-                    let pending = next
-                        .iter_mut()
-                        .find(|n| n.4.file == at && n.4.symbol == following.symbol);
-                    if let Some(pending) = pending {
+                    let pending = queued.get(&(at, following.symbol.clone()));
+                    if let Some(&pending) = pending {
+                        let pending = &mut next[pending];
                         if following.arities.is_empty() {
                             pending.4.arities.clear();
                         } else if !pending.4.arities.is_empty() {
                             pending.4.arities.extend(following.arities);
                         }
                     } else if queried.insert((at, following.symbol.clone())) {
+                        queued.insert((at, following.symbol.clone()), next.len());
                         next.push((hit.is_test, hit.by_name, at, hit.line, following));
                     }
                 }
@@ -836,7 +800,7 @@ impl<'a> Walker<'a> {
             // A function inside another with no use found is still reached
             // through the one declaring it.
             for target in &level {
-                if target.through || walked.sites.iter().any(|s| s.calls == target.symbol) {
+                if target.through || called.contains(&target.symbol) {
                     continue;
                 }
                 let Some((site, outer)) = self.declarer(target, hop) else {
@@ -850,6 +814,8 @@ impl<'a> Walker<'a> {
                 }
                 let is_test = site.is_test;
                 let line = site.line;
+                listed.entry((at, site.caller.clone())).or_insert(hop);
+                called.insert(site.calls.clone());
                 walked.sites.push(site);
                 let following = self.caller_target(at, outer.1);
                 if hop < depth
@@ -860,15 +826,6 @@ impl<'a> Walker<'a> {
                 }
             }
             next.sort_by_key(|&(is_test, by_name, at, line, _)| (is_test, by_name, at, line));
-            let room = limits.per_hop.min(limits.total - followed);
-            if next.len() > room {
-                walked.cut.push(format!(
-                    "the callers of only {room} of {} functions at hop {hop} were looked up",
-                    next.len()
-                ));
-                next.truncate(room);
-            }
-            followed += next.len();
             level = next.into_iter().map(|n| n.4).collect();
         }
         walked
@@ -879,28 +836,37 @@ impl<'a> Walker<'a> {
     }
 
     /// For each name, the files holding it as a word, ascending: one reading of
-    /// the project for all the searches of a hop. `None` where the names make
-    /// too large a pattern, and each search reads for itself.
+    /// the project for all the searches of a hop. `None` where the pattern for
+    /// them cannot be built, and each search reads for itself.
     fn naming(&self, names: &[&str]) -> Option<Vec<Vec<usize>>> {
+        let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+        let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, name) in names.iter().enumerate() {
+            wanted.entry(name).or_default().push(at);
+        }
+        // A pattern of thousands of names is far slower than looking up each
+        // word of the text, which finds those made of word bytes alone.
+        let many = wanted.len() > MAX_PATTERN_NAMES;
+        let by_word = |name: &str| many && !name.is_empty() && name.bytes().all(|b| is_word(&b));
         // Bounded at both ends, no name can hide another, such as `get` does
         // `getAll`. Where an end is not of word bytes, as in `$ref`, it stays
         // open.
         let bound = |byte: Option<u8>| match byte {
-            Some(b) if b.is_ascii_alphanumeric() || b == b'_' => "(?-u:\\b)",
+            Some(b) if is_word(&b) => "(?-u:\\b)",
             _ => "",
         };
-        let pattern: Vec<String> = names
-            .iter()
+        let pattern: Vec<String> = wanted
+            .keys()
+            .filter(|name| !by_word(name))
             .map(|name| {
                 let (start, end) = (name.bytes().next(), name.bytes().next_back());
                 format!("{}{}{}", bound(start), regex::escape(name), bound(end))
             })
             .collect();
-        let pattern = Regex::new(&pattern.join("|")).ok()?;
-        let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (at, name) in names.iter().enumerate() {
-            wanted.entry(name).or_default().push(at);
-        }
+        let pattern = match pattern.is_empty() {
+            true => None,
+            false => Some(Regex::new(&pattern.join("|")).ok()?),
+        };
         let held: Vec<Vec<usize>> = self
             .files
             .par_iter()
@@ -909,16 +875,25 @@ impl<'a> Walker<'a> {
                 if self.cancel.requested() {
                     return held;
                 }
-                let mut left = wanted.len();
-                for found in pattern.find_iter(&file.content) {
-                    let Some(at) = wanted.get(found.as_str()) else {
-                        continue;
-                    };
-                    if !held.contains(&at[0]) {
+                let mut seen: HashSet<usize> = HashSet::new();
+                let mut hold = |at: &Vec<usize>| {
+                    if seen.insert(at[0]) {
                         held.extend(at);
-                        left -= 1;
-                        if left == 0 {
-                            break;
+                    }
+                };
+                if many {
+                    let words = file.content.as_bytes().split(|b| !is_word(b));
+                    for word in words.filter(|word| !word.is_empty()) {
+                        let word = std::str::from_utf8(word).unwrap_or_default();
+                        if let Some(at) = wanted.get(word) {
+                            hold(at);
+                        }
+                    }
+                }
+                if let Some(pattern) = &pattern {
+                    for found in pattern.find_iter(&file.content) {
+                        if let Some(at) = wanted.get(found.as_str()) {
+                            hold(at);
                         }
                     }
                 }
@@ -963,13 +938,13 @@ impl<'a> Walker<'a> {
                     file_path: self.files[target.file].path.clone(),
                     scope: target.scope.clone(),
                     include_tests: true,
-                    limit: MAX_USES,
+                    limit: usize::MAX,
                     deadline: provider.as_ref().and_then(|p| p.1),
                     names_only: provider.is_none(),
                 };
                 let among = bounded.then(|| self.reach(target.file));
                 let bounds = Bounds {
-                    limit: MAX_USES,
+                    limit: usize::MAX,
                     among: among.as_deref().map(|files| (files, WIDE_NAME)),
                     naming: naming.map(|naming| naming[position].as_slice()),
                 };
@@ -1038,7 +1013,7 @@ impl<'a> Walker<'a> {
     /// likely enough a use of `target` to follow.
     fn follows(&self, target: &Target, at: usize, hit: &ReferenceHit, name: &str) -> bool {
         let file = &self.files[at];
-        let raw = line_of(file, hit.line);
+        let raw = file.line(hit.line);
         let column = hit.column.saturating_sub(1).min(raw.len());
         let before = raw.get(..column).unwrap_or_default().trim_end();
         let member = before.ends_with('.') && !before.ends_with("..");
@@ -1334,7 +1309,6 @@ impl<'a> Walker<'a> {
         found.dedup();
         found
             .into_iter()
-            .take(MAX_IMPLEMENTATIONS)
             .map(|(at, label)| match label.split_once(" (") {
                 Some((method, line)) => {
                     format!("{method} ({}:{line}", self.files[at].path)
@@ -1431,11 +1405,6 @@ impl<'a> Walker<'a> {
     }
 }
 
-fn line_of(file: &FileSnapshot, line: usize) -> &str {
-    let found = file.content.split('\n').nth(line.saturating_sub(1));
-    found.unwrap_or_default().trim_end_matches('\r')
-}
-
 fn is_function(kind: &str) -> bool {
     matches!(
         kind,
@@ -1447,7 +1416,7 @@ fn is_function(kind: &str) -> bool {
 fn is_callable(file: &FileSnapshot, symbol: &Symbol) -> bool {
     is_function(&symbol.kind)
         || matches!(symbol.kind.as_str(), "constant" | "variable") && {
-            let line = line_of(file, symbol.location.line);
+            let line = file.line(symbol.location.line);
             ["=>", "function", "lambda ", "func("]
                 .iter()
                 .any(|mark| line.contains(mark))
@@ -1456,16 +1425,7 @@ fn is_callable(file: &FileSnapshot, symbol: &Symbol) -> bool {
 
 /// The innermost function containing a line.
 fn function_at(file: &FileSnapshot, line: usize) -> Option<&Symbol> {
-    file.symbols
-        .iter()
-        .filter(|s| {
-            let (start, end) = line_span(s);
-            (start..=end).contains(&line) && is_callable(file, s)
-        })
-        .min_by_key(|s| {
-            let (start, end) = line_span(s);
-            end - start
-        })
+    file.tightest(Around::Callable, line, |s| is_callable(file, s))
 }
 
 /// Whether a symbol is declared inside a function.

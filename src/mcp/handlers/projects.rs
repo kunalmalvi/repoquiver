@@ -96,7 +96,7 @@ pub(crate) fn list_projects(runtime: &Runtime, args: &Args) -> ToolResult {
         Ok(projects) => projects,
         Err(reply) => return reply,
     };
-    let recent = projects.get_recent_projects(args::bounded(args, "limit", 10, 1, 100));
+    let recent = projects.get_recent_projects(args::bounded(args, "limit", 10, 1, args::ANY));
     if recent.is_empty() {
         return ToolResult::text("No projects recorded yet. Projects are recorded when they are indexed or a session is created.");
     }

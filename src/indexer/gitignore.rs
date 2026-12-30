@@ -6,7 +6,6 @@ use std::path::Path;
 
 use regex::Regex;
 
-use super::MAX_FILE_SIZE;
 use crate::util;
 
 struct Rule {
@@ -72,7 +71,7 @@ fn read_rules(root: &Path, file: &Path) -> Vec<Rule> {
     if linked {
         return Vec::new();
     }
-    util::read_within(root, file, MAX_FILE_SIZE).map_or_else(
+    util::read_within(root, file, util::MAX_NAMED_FILE_BYTES).map_or_else(
         |_| Vec::new(),
         |data| {
             String::from_utf8_lossy(&data)

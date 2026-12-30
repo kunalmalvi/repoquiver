@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::gitignore::IgnoreTree;
-use super::{in_scope, lock};
+use super::lock;
 use crate::parser;
 
 const GIT_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,8 +49,6 @@ fn is_settings_file(path: &str) -> bool {
 pub(super) struct Discovered {
     /// Indexable files, in path order.
     pub files: Vec<String>,
-    /// How many there were, when more than were asked for.
-    pub over_cap: Option<usize>,
     /// The settings files, in path order.
     pub settings: Vec<String>,
 }
@@ -58,15 +56,7 @@ pub(super) struct Discovered {
 /// Lists indexable files under `dir` as slash-separated paths relative to
 /// `root`. Inside a git repository it asks git, which applies .gitignore
 /// exactly; otherwise it walks the tree and applies .gitignore.
-///
-/// At most `max` are listed, those in the `pinned` directories first, in their
-/// order.
-pub(super) fn discover_files(
-    root: &Path,
-    dir: &Path,
-    pinned: &[String],
-    max: usize,
-) -> io::Result<Discovered> {
+pub(super) fn discover_files(root: &Path, dir: &Path) -> io::Result<Discovered> {
     let listed = match git_list_files(root, dir) {
         Some(files) => files,
         None => walk_files(root, dir)?,
@@ -76,23 +66,7 @@ pub(super) fn discover_files(
         .partition(|file| !detect_language(file).is_empty());
     settings.sort_unstable();
     files.sort_unstable();
-    let over = (files.len() > max).then_some(files.len());
-    if over.is_some() {
-        if !pinned.is_empty() {
-            // Stable, so that files stay in name order within a directory.
-            files.sort_by_cached_key(|rel| {
-                let pin = pinned.iter().position(|dir| in_scope(rel, dir));
-                pin.unwrap_or(pinned.len())
-            });
-        }
-        files.truncate(max);
-        files.sort_unstable();
-    }
-    Ok(Discovered {
-        files,
-        over_cap: over,
-        settings,
-    })
+    Ok(Discovered { files, settings })
 }
 
 /// Runs git in `root` and returns its output, or `None` when git is missing,

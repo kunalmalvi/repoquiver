@@ -494,7 +494,7 @@ pub(crate) fn brief_text(runtime: &Runtime, max_tokens: usize) -> Result<String,
 }
 
 pub(crate) fn get_harness_brief(runtime: &Runtime, args: &Args) -> ToolResult {
-    let max_tokens = args::bounded(args, "max_tokens", 2500, 500, 12000);
+    let max_tokens = args::bounded(args, "max_tokens", 2500, 500, args::ANY);
     match brief_text(runtime, max_tokens) {
         Ok(text) => ToolResult::text(text),
         Err(e) => ToolResult::error(e),

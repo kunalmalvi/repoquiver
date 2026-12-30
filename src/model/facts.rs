@@ -112,6 +112,39 @@ pub struct TypeFacts {
     pub package: String,
 }
 
+impl TypeFacts {
+    /// Orders what is looked up by name, keeping those of one name in the order
+    /// written. A generated file may declare tens of thousands of types, too
+    /// many to look through each time.
+    pub fn sort_by_name(&mut self) {
+        self.types.sort_by(|a, b| a.name.cmp(&b.name));
+        self.members.sort_by(|a, b| a.owner.cmp(&b.owner));
+        self.names.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    /// The declarations of a type name. Needs [`TypeFacts::sort_by_name`].
+    pub fn types_named(&self, name: &str) -> &[TypeDecl] {
+        named(&self.types, name, |d| &d.name)
+    }
+
+    /// The members written for an owner. Needs [`TypeFacts::sort_by_name`].
+    pub fn members_of(&self, owner: &str) -> &[MemberDecl] {
+        named(&self.members, owner, |m| &m.owner)
+    }
+
+    /// What a top-level name is bound to. Needs [`TypeFacts::sort_by_name`].
+    pub fn bound(&self, name: &str) -> &[(String, u32)] {
+        named(&self.names, name, |n| &n.0)
+    }
+}
+
+/// The run of `items`, ordered by `key`, whose key is `name`.
+fn named<'a, T>(items: &'a [T], name: &str, key: impl Fn(&T) -> &str) -> &'a [T] {
+    let start = items.partition_point(|item| key(item) < name);
+    let length = items[start..].partition_point(|item| key(item) == name);
+    &items[start..start + length]
+}
+
 /// [`TypeFacts`] packed into bytes: a table of the file's distinct names, then
 /// every list with its numbers written in as few bytes as they need. Persisted
 /// as base64.

@@ -3,7 +3,7 @@
 //! files that a project names.
 
 use std::cell::RefCell;
-use std::fs::{self, Metadata, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -120,9 +120,9 @@ pub fn read_within(root: &Path, path: &Path, limit: u64) -> io::Result<Vec<u8>> 
     read_regular(&real, limit)
 }
 
-/// Reads a regular file of at most `limit` bytes. Never blocks on a pipe and
-/// never reads a device.
-pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+/// Opens a regular file to read. Never blocks on a pipe and never opens what
+/// is not a file.
+pub fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -145,17 +145,29 @@ pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
+    Ok(file)
+}
+
+/// Reads a regular file of at most `limit` bytes; `u64::MAX` reads any that
+/// fits in memory. Never blocks on a pipe and never reads a device.
+pub fn read_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    let length = file.metadata()?.len();
     let too_large = || {
         io::Error::new(
             io::ErrorKind::FileTooLarge,
             format!("larger than {limit} bytes"),
         )
     };
-    if meta.len() > limit {
+    if length > limit {
         return Err(too_large());
     }
-    // Growing as it is read would leave up to half of the buffer unused.
-    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0) + 1);
+    // Sized at once: growing as it is read would leave up to half unused. A
+    // file too large for memory is an error, not the end of the server.
+    let mut data = Vec::new();
+    let expected = usize::try_from(length).map_err(|_| io::ErrorKind::OutOfMemory)?;
+    data.try_reserve_exact(expected.saturating_add(1))
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
         return Err(too_large());

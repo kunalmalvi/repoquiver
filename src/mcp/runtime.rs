@@ -19,7 +19,6 @@ use crate::project;
 use crate::session::SessionManager;
 use crate::{log_debug, log_info, log_warn, util};
 
-const MAX_TOOL_FILE_BYTES: u64 = 5 << 20;
 /// How many post-edit syncs are remembered for `repoquiver://sync-history`.
 const SYNC_HISTORY: usize = 50;
 
@@ -276,13 +275,7 @@ impl Runtime {
         if !info.is_file() {
             return Err(format!("not a regular file: {path}"));
         }
-        if info.len() > MAX_TOOL_FILE_BYTES {
-            return Err(format!(
-                "file exceeds the {MAX_TOOL_FILE_BYTES} byte analysis limit"
-            ));
-        }
-        let data =
-            util::read_regular(&absolute, MAX_TOOL_FILE_BYTES).map_err(|e| failed("open", e))?;
+        let data = util::read_regular(&absolute, u64::MAX).map_err(|e| failed("open", e))?;
         let text = String::from_utf8(data).unwrap_or_else(|e| super::json::lossy(e.as_bytes()));
         Ok((absolute, relative, text))
     }

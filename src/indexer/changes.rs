@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::discover::detect_language;
 use super::scan::{convert_symbols, is_binary};
 use super::symbols::{find_identifier, symbols_touching_lines, CodeText};
-use super::{lock, resolver, Indexer, MAX_FILE_SIZE};
+use super::{lock, resolver, Indexer};
 use crate::git::LineRange;
 use crate::model::{FileSnapshot, Symbol};
 use crate::parser::is_test_path;
@@ -16,12 +16,6 @@ use crate::{parser, util};
 
 /// Re-export chains followed from a changed file.
 const MAX_REEXPORT_DEPTH: usize = 3;
-/// The removed definitions looked for in each changed file.
-const MAX_REMOVED: usize = 50;
-/// The lines naming one removed definition that are listed. Past them, only the
-/// first in each further file is, so that every such file is still known.
-const MAX_LISTED_USES: usize = 1000;
-
 /// An import of a file that has been deleted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrokenImport {
@@ -42,15 +36,13 @@ pub struct RemovedSymbol {
     /// The files and lines that still name it, matched by name. Of very many,
     /// every file is here but not every line.
     pub uses: Vec<(String, usize)>,
-    /// The lines left out of `uses`.
-    pub more_uses: usize,
 }
 
 /// An earlier version of a file, parsed like an indexed one. `None` for a file
 /// that would not be indexed.
 pub fn parse_version(path: &str, content: &[u8]) -> Option<FileSnapshot> {
     let language = detect_language(path);
-    if language.is_empty() || content.len() as u64 > MAX_FILE_SIZE || is_binary(content) {
+    if language.is_empty() || is_binary(content) {
         return None;
     }
     let mut file = FileSnapshot {
@@ -139,7 +131,6 @@ impl Indexer {
         if !gone.is_empty() {
             let moved = moved_to(&snapshot.files, before, now);
             gone.retain(|s| !moved.contains(&(s.parent.as_str(), s.name.as_str())));
-            gone.truncate(MAX_REMOVED);
         }
         if gone.is_empty() {
             return Vec::new();
@@ -223,7 +214,7 @@ impl Indexer {
             sources.push(modules);
         }
 
-        let mut uses = vec![(Vec::new(), 0); gone.len()];
+        let mut uses = vec![Vec::new(); gone.len()];
         for (path, symbols) in wanted {
             let Some(&file) = files.get(path) else {
                 continue;
@@ -250,14 +241,13 @@ impl Indexer {
         gone.into_iter()
             .zip(uses)
             // Unused private functions and tests leave nothing to follow up.
-            .filter(|(symbol, (uses, _))| {
+            .filter(|(symbol, uses)| {
                 !uses.is_empty() || (is_public(before, symbol) && !is_test_path(&before.path))
             })
-            .map(|(symbol, (uses, more_uses))| RemovedSymbol {
+            .map(|(symbol, uses)| RemovedSymbol {
                 name: symbol.qualified_name(),
                 ambiguous: defined.contains(symbol.name.as_str()),
                 uses,
-                more_uses,
             })
             .collect()
     }
@@ -271,7 +261,7 @@ fn find_uses(
     before: &FileSnapshot,
     symbol: &Symbol,
     sources: &HashSet<String>,
-    (uses, more): &mut (Vec<(String, usize)>, usize),
+    uses: &mut Vec<(String, usize)>,
 ) {
     let name = symbol.name.as_str();
     // A file with its own definition of the name means that one.
@@ -296,11 +286,7 @@ fn find_uses(
         if !used {
             continue;
         }
-        if uses.len() < MAX_LISTED_USES || uses.last().is_some_and(|(path, _)| *path != file.path) {
-            uses.push((file.path.clone(), index + 1));
-        } else {
-            *more += 1;
-        }
+        uses.push((file.path.clone(), index + 1));
     }
 }
 

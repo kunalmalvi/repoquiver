@@ -74,6 +74,10 @@ fn leading_int(text: &str) -> Option<i64> {
     text[..sign + digits].parse().ok()
 }
 
+/// The `max` of a number with no ceiling of its own: as much as is asked for,
+/// and small enough that sums of it do not overflow.
+pub(super) const ANY: usize = u32::MAX as usize;
+
 /// An integer argument within `min..=max`; zero and absent mean `default`.
 pub(super) fn bounded(args: &Args, key: &str, default: usize, min: usize, max: usize) -> usize {
     let value = match int(args, key, default as i64) {

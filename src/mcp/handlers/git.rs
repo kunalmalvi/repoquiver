@@ -6,12 +6,9 @@ use std::fmt::Write;
 use super::{git_unavailable, short_hash, truncate};
 use crate::git::{Commit, GitAnalyzer};
 use crate::mcp::args::{self, Args};
-use crate::mcp::{cap_output, Runtime, ToolResult};
+use crate::mcp::{Runtime, ToolResult};
 use crate::smartsearch::function_complexity;
 use crate::util::quote;
-
-/// Diffs are rarely read in full, so they are capped tighter than other output.
-const MAX_DIFF_CHARS: usize = 60000;
 
 type Reply = Result<ToolResult, ToolResult>;
 
@@ -104,7 +101,7 @@ pub(crate) fn get_commits(runtime: &Runtime, args: &Args) -> ToolResult {
 fn commits(runtime: &Runtime, args: &Args) -> Reply {
     let git = analyzer(runtime)?;
     let commits = git
-        .get_commits(args::bounded(args, "limit", 10, 1, 200))
+        .get_commits(args::bounded(args, "limit", 10, 1, args::ANY))
         .map_err(failed("get commits"))?;
     Ok(ToolResult::text(if commits.is_empty() {
         "No commits yet".to_string()
@@ -122,7 +119,7 @@ fn file_history(runtime: &Runtime, args: &Args) -> Reply {
     let git = analyzer(runtime)?;
     let path = relative(runtime, args::string(args, "file_path", ""))?;
     let commits = git
-        .get_file_history(&path, args::bounded(args, "limit", 10, 1, 200))
+        .get_file_history(&path, args::bounded(args, "limit", 10, 1, args::ANY))
         .map_err(failed("get file history"))?;
     Ok(ToolResult::text(if commits.is_empty() {
         if runtime.config().project_path.join(&path).exists() {
@@ -248,8 +245,8 @@ pub(crate) fn get_code_hotspots(runtime: &Runtime, args: &Args) -> ToolResult {
 fn hotspots(runtime: &Runtime, args: &Args) -> Reply {
     let git = analyzer(runtime)?;
     let index = runtime.fresh_index().map_err(ToolResult::error)?;
-    let days = args::bounded(args, "days", 90, 1, 3650);
-    let limit = args::bounded(args, "limit", 15, 1, 50);
+    let days = args::bounded(args, "days", 90, 1, 36_500);
+    let limit = args::bounded(args, "limit", 15, 1, args::ANY);
     let churn = git
         .get_file_churn(days, limit * 3)
         .map_err(failed("compute git churn"))?;
@@ -330,7 +327,7 @@ fn matching_commits(runtime: &Runtime, args: &Args) -> Reply {
     let git = analyzer(runtime)?;
     let query = args::string(args, "query", "");
     let commits = git
-        .search_commits(query, args::bounded(args, "limit", 10, 1, 200))
+        .search_commits(query, args::bounded(args, "limit", 10, 1, args::ANY))
         .map_err(failed("search commits"))?;
     Ok(ToolResult::text(if commits.is_empty() {
         format!("No commit messages match {}", quote(query))
@@ -386,14 +383,7 @@ fn diff(runtime: &Runtime, args: &Args) -> Reply {
     if diff.trim().is_empty() {
         return Ok(ToolResult::text("No differences."));
     }
-    Ok(ToolResult {
-        text: cap_output(
-            diff,
-            MAX_DIFF_CHARS,
-            "pass file_path or a narrower from/to range",
-        ),
-        is_error: false,
-    })
+    Ok(ToolResult::text(diff))
 }
 
 pub(crate) fn get_changed_files(runtime: &Runtime, args: &Args) -> ToolResult {

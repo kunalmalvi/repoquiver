@@ -986,17 +986,13 @@ fn review_includes_untracked_files_but_no_secret_ignored_binary_or_large_content
     assert_eq!(
         found,
         [
-            ("big.txt", "added", 0),
+            ("big.txt", "added", 600_000),
             ("new.py", "added", 3),
             ("sp ace é.py", "added", 2),
         ]
     );
     assert_eq!(changes.files[1].ranges, [LineRange { start: 1, end: 3 }]);
-    assert!(
-        changes.notes[0].starts_with("big.txt is larger than"),
-        "{:?}",
-        changes.notes
-    );
+    assert!(changes.notes.is_empty(), "{:?}", changes.notes);
     // Only the working tree has untracked files.
     assert!(analyzer
         .get_changed_hunks("HEAD", "HEAD")
@@ -1016,19 +1012,16 @@ fn review_includes_untracked_files_but_no_secret_ignored_binary_or_large_content
 }
 
 #[test]
-fn review_limits_the_untracked_files_it_reads() {
+fn review_reads_every_untracked_file() {
     let repo = Repo::new();
     repo.write("a.txt", "a\n");
     repo.commit("root");
-    for number in 0..MAX_UNTRACKED_FILES + 3 {
+    for number in 0..250 {
         repo.write(&format!("n{number:04}.txt"), "n\n");
     }
     let changes = repo.analyzer().get_changes("", "").unwrap();
-    assert_eq!(changes.files.len(), MAX_UNTRACKED_FILES);
-    assert_eq!(
-        changes.notes,
-        ["3 more untracked file(s) were not reviewed (limit 200)"]
-    );
+    assert_eq!(changes.files.len(), 250);
+    assert!(changes.notes.is_empty(), "{:?}", changes.notes);
 }
 
 #[test]
