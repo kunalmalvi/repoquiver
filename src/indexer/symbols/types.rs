@@ -1013,6 +1013,13 @@ impl<'a> Evaluator<'a> {
                 }
             }
             Target::Files(found) => {
+                // `require('./x')` and `import x from './x'` of a module that
+                // exports a class are that class.
+                if matches!(name, "" | "default") && self.family(file) == Some(Family::Script) {
+                    if let Some(class) = self.exported_class(&found, depth) {
+                        return class;
+                    }
+                }
                 if name.is_empty() {
                     return Value::Module(Arc::new(found));
                 }
@@ -1037,6 +1044,18 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
+    }
+
+    /// The class that is `module.exports` of the one file of a module.
+    fn exported_class(&self, files: &[usize], depth: u8) -> Option<Value> {
+        let &[file] = files else {
+            return None;
+        };
+        if !self.binds(file, "module.exports") {
+            return None;
+        }
+        let exported = self.name(file, "module.exports", depth + 1);
+        matches!(exported, Value::Class(_)).then_some(exported)
     }
 
     /// What `name`, or with "" the module itself, is in a module from outside
@@ -1189,6 +1208,8 @@ impl<'a> Evaluator<'a> {
             }
             Value::Module(files) => self.module_member(files, name, depth + 1),
             Value::Outside => Value::Outside,
+            // Node's `process.stdout` and the like are the runtime's own.
+            Value::External(kind, false) if &**kind == "process" => Value::Outside,
             Value::StdPackage(Family::Go, path) => go_value(stdlib::go_package(path, name)),
             Value::StdPackage(_, path) if stdlib::python_class(path, name) => {
                 Value::PyClass(name.into())

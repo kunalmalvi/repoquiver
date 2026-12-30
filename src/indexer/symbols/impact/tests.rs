@@ -360,3 +360,44 @@ fn tests_to_run_are_those_that_call_the_change() {
         ["p/changed_test.go", "p/unrelated_test.go"]
     );
 }
+
+#[test]
+fn a_bare_name_means_the_top_level_definition() {
+    let (_root, index) = project(&[
+        GO_MOD,
+        (
+            "web/serve.go",
+            "package web\n\ntype Server struct{}\n\nfunc Serve() {}\n\nfunc (s *Server) Serve() {}\n",
+        ),
+        (
+            "web/use.go",
+            "package web\n\nfunc Start() { Serve() }\n\nfunc Run(s *Server) { s.Serve() }\n",
+        ),
+    ]);
+    let report = impact(&index, "web/serve.go", "Serve", 1);
+    assert_eq!(calls(&report.callers), ["1 web/use.go:3 Start"]);
+    let report = impact(&index, "web/serve.go", "Server.Serve", 1);
+    assert_eq!(calls(&report.callers), ["1 web/use.go:5 Run"]);
+}
+
+#[test]
+fn a_guess_is_not_chained_onto_another() {
+    let (_root, index) = project(&[
+        (
+            "lib/store.js",
+            "export class Store {\n  persist() {}\n}\n",
+        ),
+        (
+            "lib/job.js",
+            "import { Store } from './store.js'\n\nexport class Job {\n  run(thing) {\n    thing.persist()\n  }\n}\n",
+        ),
+        (
+            "lib/task.js",
+            "export class Task {\n  run() {}\n}\n",
+        ),
+        ("lib/main.js", "export function main(x) {\n  x.run()\n}\n"),
+    ]);
+    let report = impact(&index, "lib/store.js", "Store.persist", 2);
+    // `Job.run` may call it. What calls some `run` is a second guess.
+    assert_eq!(calls(&report.callers), ["1 lib/job.js:5 Job.run?"]);
+}

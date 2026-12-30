@@ -4,7 +4,9 @@
 //! Each symbol's uses come from the reference search. The function holding a
 //! use is a caller, whose own uses are looked up in turn, to a bounded depth.
 //! A method is also reached through the interface or base method it
-//! implements. A use whose receiver cannot be typed is followed only in
+//! implements. A caller found by name alone is not followed further where its
+//! own name is shared, which would chain one guess onto another. A use whose
+//! receiver cannot be typed is followed only in
 //! JavaScript, TypeScript, Python and languages without type inference, and
 //! there only where imports or naming point at the definition.
 //!
@@ -462,6 +464,10 @@ impl<'a> Walker<'a> {
                 return self.target(at, first);
             }
         }
+        // A bare name also held by a method means the top-level definition.
+        if let Some(&top) = defined.iter().find(|s| s.parent.is_empty()) {
+            return self.target(at, top);
+        }
         // Defined elsewhere, or nowhere, or in several types of this file.
         let elsewhere = || {
             self.files.iter().any(|f| {
@@ -536,6 +542,24 @@ impl<'a> Walker<'a> {
             }
         }
         target
+    }
+
+    /// Whether a use the search attributed to `label`, a `Type.name` or a
+    /// `file:line`, is of `target`.
+    fn is_of(&self, label: &str, target: &Target) -> bool {
+        let path = self.files[target.file].path.as_str();
+        match label.rsplit_once(':') {
+            Some((file, line)) if line.parse::<usize>().is_ok() => file == path,
+            _ => label.rsplit_once('.').is_none_or(|(owner, _)| {
+                owner == target.parent
+                    // A bare name that several types of the file declare.
+                    || target.parent.is_empty()
+                        && !self.files[target.file]
+                            .symbols
+                            .iter()
+                            .any(|s| s.name == target.name && s.parent.is_empty())
+            }),
+        }
     }
 
     /// The function declaring a nested target, with the site saying so.
@@ -707,6 +731,7 @@ impl<'a> Walker<'a> {
                     };
                     let file = &self.files[at];
                     if hit.kind == "import"
+                        || !hit.target.is_empty() && !self.is_of(&hit.target, target)
                         || lines.contains(&(at, hit.line))
                         || !self.can_use(at, target.file)
                     {
@@ -784,7 +809,12 @@ impl<'a> Walker<'a> {
                     let Some(holder) = holder.filter(|_| hop < depth && !target.undefined) else {
                         continue;
                     };
-                    if passing || is_implicit(file, holder) || is_test_entry(file, holder) {
+                    let guess_on_guess = hit.by_name && self.defined(&holder.name) > 1;
+                    if passing
+                        || guess_on_guess
+                        || is_implicit(file, holder)
+                        || is_test_entry(file, holder)
+                    {
                         continue;
                     }
                     let following = self.caller_target(at, holder);

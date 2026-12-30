@@ -26,6 +26,20 @@ const JAVA_FINAL: [&str; 10] = [
     "StringBuilder",
 ];
 
+/// Python's types that classes extend, each with the name `typing` gives it.
+const PYTHON_TYPES: [(&str, &str); 10] = [
+    ("bytearray", "bytearray"),
+    ("bytes", "bytes"),
+    ("dict", "Dict"),
+    ("float", "float"),
+    ("frozenset", "FrozenSet"),
+    ("int", "int"),
+    ("list", "List"),
+    ("set", "Set"),
+    ("str", "str"),
+    ("tuple", "Tuple"),
+];
+
 /// The definitions searched for.
 #[derive(Default)]
 pub(super) struct Targets {
@@ -640,6 +654,28 @@ impl Targets {
             } else {
                 Receiver::Other
             };
+        }
+        // A value of one of Python's own types can only be an object of a
+        // project class that extends it, not of any class with a library base.
+        let typed = (family == Some(Family::Python))
+            .then(|| PYTHON_TYPES.iter().find(|(own, _)| *own == kind))
+            .flatten();
+        if let Some(&(own, alias)) = typed {
+            return self.of_library(kind, || {
+                let mut classes = self.types.iter().chain(self.descendants(evaluator));
+                let extends = classes.any(|class| {
+                    let lineage = evaluator.lineage(class);
+                    let mut written = std::iter::once(class).chain(&lineage.types);
+                    written.any(|t| {
+                        evaluator.writes_supertype(t, own) || evaluator.writes_supertype(t, alias)
+                    })
+                });
+                if extends {
+                    Receiver::Unknown
+                } else {
+                    Receiver::Other
+                }
+            });
         }
         // Java's `Object` is every class; a Go value may be of a library
         // interface.

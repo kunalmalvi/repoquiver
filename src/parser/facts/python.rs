@@ -8,22 +8,6 @@ use crate::model::{TypeDecl, TypeExpr};
 pub(super) struct Python;
 
 /// The types of the language and their literals.
-const BUILTINS: [&str; 14] = [
-    "bool",
-    "bytearray",
-    "bytes",
-    "complex",
-    "dict",
-    "float",
-    "frozenset",
-    "int",
-    "list",
-    "object",
-    "range",
-    "set",
-    "str",
-    "tuple",
-];
 /// Annotations naming a collection whose first argument iterating it gives.
 /// Iterating a mapping gives keys, so mappings are not among them.
 const COLLECTIONS: [&str; 12] = [
@@ -342,9 +326,9 @@ impl Python {
             } else {
                 c.expr(TypeExpr::SelfType(this.to_string()))
             }
-        } else if BUILTINS.contains(&name) {
-            c.builtin(name)
         } else {
+            // A value annotated `list` may be of a class that extends it,
+            // which a `[]` written out cannot be.
             c.named(name)
         }
     }
@@ -392,7 +376,7 @@ impl Python {
                 let element = self.annotation_text(c, element, scope, depth + 1);
                 c.container(head_name, element)
             }
-            "Dict" | "dict" => c.builtin("dict"),
+            "Dict" | "dict" => c.named("dict"),
             _ => self.annotated_name(c, head, scope),
         }
     }

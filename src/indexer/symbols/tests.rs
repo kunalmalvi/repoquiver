@@ -1383,3 +1383,43 @@ fn one_applications_auto_imports_leave_the_others_to_their_imports() {
         "examples/nuxt/page.ts:1? lib/use.ts:1 lib/use.ts:2"
     );
 }
+
+#[test]
+fn a_class_exported_by_module_exports_types_its_instances() {
+    let (_root, index) = project(&[
+        (
+            "lib/base.js",
+            "class Base {\n  run() {}\n}\nmodule.exports = Base\n",
+        ),
+        (
+            "lib/other.js",
+            "class Other {\n  run() {}\n}\nmodule.exports = Other\n",
+        ),
+        (
+            "lib/use.js",
+            "const Base = require('./base.js')\nconst Other = require('./other.js')\n\nfunction f() {\n  new Base().run()\n  new Other().run()\n  process.stdout.run()\n}\n",
+        ),
+    ]);
+    let found = references(&index, "Base.run");
+    assert_eq!(lines(&found.references), "lib/use.js:5");
+    assert!(found.references.iter().all(|h| !h.by_name));
+}
+
+#[test]
+fn a_literal_list_is_not_a_project_class_with_another_base() {
+    let (_root, index) = project(&[
+        (
+            "pkg/compat.py",
+            "class ListCompat(dict[str, str]):\n    def append(self, item):\n        pass\n\n\nclass Items(list):\n    def extend(self, item):\n        pass\n",
+        ),
+        (
+            "pkg/use.py",
+            "def run(anything, items: list):\n    commands = []\n    commands.append(1)\n    anything.append(2)\n    items.extend([])\n",
+        ),
+    ]);
+    let found = references(&index, "ListCompat.append");
+    assert_eq!(lines(&found.references), "pkg/use.py:4");
+    // A value declared as a list may be of a class that extends it.
+    let found = references(&index, "Items.extend");
+    assert_eq!(lines(&found.references), "pkg/use.py:5");
+}
