@@ -228,7 +228,7 @@ fn write_callers(out: &mut String, report: &ImpactReport) {
         return;
     }
     // Only one symbol followed: what a first-hop call uses goes without saying.
-    let single = !report.target_symbol.is_empty();
+    let single = !report.target_symbol.is_empty() || report.targets.len() == 1;
     for hop in 1..=report.depth {
         // By file and caller: the first line, and what is used there.
         let mut files: BTreeMap<&str, Vec<(&CallSite, Vec<String>)>> = BTreeMap::new();

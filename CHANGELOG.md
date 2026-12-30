@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- `analyze_impact` reports who calls into a change instead of who imports the file: callers hop by hop with their lines (2 hops by default, was 3), through interface and base methods, then the test files among them. Importers and tests with no call found are listed apart. The risk level comes from the callers and is `unknown` where they cannot be told.
+- `review_changes`, the edit guard and `sync_after_edit` recommend the tests that call into the change, and fall back to tests that import it or are named after it, labelled so.
+
 ### Fixed
 - The Claude Code edit guard reported "signature changed" when only a constant's value, the body of a one-line function or the layout of a parameter list changed, and listed files of other languages as callers.
 - The edit guard read the index as the server last saved it, up to 10 seconds old, so quick successive edits drew warnings about callers just fixed and missed callers just written.
