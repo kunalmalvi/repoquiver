@@ -698,3 +698,145 @@ fn ternaries_and_when_branches_are_decisions() {
         assert_eq!(found, [expected], "{path}");
     }
 }
+
+/// Forms that slip past naive patterns. Each must be masked both in what is
+/// echoed from a line and in a signature or doc comment.
+#[test]
+fn adversarial_credential_forms_are_masked() {
+    for (text, secret) in [
+        // Formats of particular services, under any name. Each made-up token is
+        // written in halves, so that no scanner takes it for a real one.
+        (
+            concat!(
+                r#"google = "AIza"#,
+                r#"SyD-9tSrke72PouQMnMXa7eZSW0jkFMBWY""#
+            ),
+            "9tSrke72PouQMnMX",
+        ),
+        (
+            concat!(r#"gl = "glp"#, r#"at-xYz123abcDEF456ghiJK""#),
+            "xYz123abcDEF456",
+        ),
+        (
+            concat!(r#"hub = "hf"#, r#"_AbCdEfGhIjKlMnOpQrStUvWxYz012345""#),
+            "AbCdEfGhIjKlMnOp",
+        ),
+        (
+            concat!(r#"pay = "sk_te"#, r#"st_4eC39HqLyjWZp7aBcD""#),
+            "4eC39HqLyjWZ",
+        ),
+        (
+            concat!(r#"aws = "ASIA"#, r#"IOSFODNN7EXAMPLQ""#),
+            "IOSFODNN7",
+        ),
+        (
+            concat!(
+                "Call with eyJhbGciOiJIUzI1NiJ9.",
+                "eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N"
+            ),
+            "dozjgNryP4J3",
+        ),
+        // A format of one's own, under a name that only ends in "key".
+        (r#"MYCO_KEY = "mc9f8a7b6c5d4e3f2a1b0c""#, "9f8a7b6c5d4e"),
+        (
+            r#"signing_key = "Zm9vYmFyYmF6cXV4MTIzNDU2""#,
+            "Zm9vYmFyYmF6",
+        ),
+        // Not quoted.
+        ("# DB_PASSWORD=hunter2abc", "hunter2abc"),
+        ("export API_KEY=abcd1234efgh5678", "abcd1234efgh"),
+        ("password: S3cretPass!", "S3cretPass!"),
+        ("// token = 9f8a7b6c5d4e3f2a", "9f8a7b6c"),
+        // Connection strings.
+        (
+            r#"url = "postgres://admin:s3cretpw9@db:5432/app""#,
+            "s3cretpw9",
+        ),
+        (
+            r#"MONGO = "mongodb+srv://u:Passw0rd@cluster0.net""#,
+            "Passw0rd",
+        ),
+        (
+            r#"REDIS = "redis://:p4ssw0rdz@localhost:6379""#,
+            "p4ssw0rdz",
+        ),
+        (
+            r#"cs = "Server=db;User Id=sa;Password=Str0ngPass9;""#,
+            "Str0ngPass9",
+        ),
+        (
+            r#"az = "AccountName=x;AccountKey=abc123DEF456ghi789==;""#,
+            "abc123DEF456",
+        ),
+        // Split into parts.
+        (r#"password = "hunt" + "er2!""#, "er2!"),
+        (r#"const apiKey = "a1b2" + "c3d4e5";"#, "c3d4e5"),
+        (r#"$token = 'qq11' . 'zz22';"#, "zz22"),
+    ] {
+        let signature = super::redact_secrets(text).unwrap_or_else(|| text.to_string());
+        assert!(
+            !signature.contains(secret),
+            "signature of {text}: {signature}"
+        );
+        let line = format!("{text} # TODO");
+        for found in findings(&line, "TODO") {
+            assert!(!found.content.contains(secret), "{}", found.content);
+        }
+    }
+}
+
+#[test]
+fn a_private_key_spread_over_a_comment_is_masked_whole() {
+    let doc = "Example:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0Z3VS5JJcds3\nAoGBAPkfVQzKtQ0yAb\n-----END RSA PRIVATE KEY-----\nThen load it.";
+    let shown = super::redact_secrets(doc).unwrap();
+    assert!(
+        !shown.contains("MIIEow") && !shown.contains("AoGBAP"),
+        "{shown}"
+    );
+    assert!(shown.contains("Then load it."), "{shown}");
+    // Cut off before its end, as long comments are.
+    let cut = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQ";
+    assert!(!super::redact_secrets(cut).unwrap().contains("MIIEv"));
+}
+
+/// Masking must not eat the code that signatures are made of.
+#[test]
+fn ordinary_declarations_are_not_masked() {
+    for text in [
+        "def login(username: str, password: str) -> bool:",
+        "def refresh(token: Oauth2Token, secret: Base64Encoder) -> None:",
+        "func (s *Server) SetKey(key string, token TokenV2) error",
+        "token = lexer.next()",
+        "password = userInput2",
+        "secret = client_secret_v2",
+        "public static final String PASSWORD_FIELD = \"user_password\";",
+        "cache_key = \"user:profile:settings:v2\"",
+        "primary_key = \"id\"",
+        "const KEY_ENTER = \"Enter\";",
+        "idempotency_key: Optional[str] = None",
+        "url = \"https://example.com:8080/path/to/page\"",
+        "remote = \"git@github.com:org/repo.git\"",
+        "dsn = \"postgres://${USER}:${PASSWORD}@db/app\"",
+        "name = \"first\" + \"last\"",
+        "fn token_count(tokens: &[Token], max_tokens: usize) -> usize",
+    ] {
+        assert_eq!(super::redact_secrets(text), None, "{text}");
+    }
+}
+
+#[test]
+fn a_password_in_a_connection_string_is_reported() {
+    let line = r#"db = connect("postgres://admin:s3cretpw9@db/app")"#;
+    let found = findings(line, "HardcodedSecret");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].content.contains("s3cretpw9"), "{found:?}");
+    for harmless in [
+        r#"db = connect("postgres://user:password@localhost/app")"#,
+        r#"db = connect(f"postgres://admin:{password}@db/app")"#,
+    ] {
+        assert!(
+            findings(harmless, "HardcodedSecret").is_empty(),
+            "{harmless}"
+        );
+    }
+}

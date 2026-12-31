@@ -25,6 +25,24 @@ macro_rules! sql_column {
     };
 }
 
+/// Credentials recognizable by their own shape, whatever they are called.
+macro_rules! token_forms {
+    () => {
+        concat!(
+            r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+            r"|\b[sr]k_(?:live|test)_[0-9A-Za-z]{10,}|\bwhsec_[0-9A-Za-z]{20,}",
+            r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}",
+            r"|\bglpat-[A-Za-z0-9_-]{20,}|\bhf_[A-Za-z0-9]{30,}|\bnpm_[A-Za-z0-9]{36}",
+            r"|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}",
+            r"|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
+            r"|\bAIza[0-9A-Za-z_-]{30,}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+            // A JSON Web Token.
+            r"|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+            r"|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY(?: BLOCK)?-----",
+        )
+    };
+}
+
 patterns! {
     ERROR_ASSIGNMENT = r"(?i)\b((?:err|error)\w*)\s*:?=(?:[^=>]|$)";
     RESOURCE_OPEN = r"(?i)\b(os\.(Open|OpenFile|Create)|sql\.Open|net\.Dial|http\.Get)\s*\(";
@@ -57,18 +75,17 @@ patterns! {
     );
 
     HARDCODED_SECRET = concat!(
-        "(?i)(",
+        "((?i)",
         r#"(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"][^'"\s]{16,}['"]"#,
-        "|AKIA[0-9A-Z]{16}",
-        r"|\b[sr]k_live_[0-9A-Za-z]{10,}",
-        "|gh[pousr]_[A-Za-z0-9]{20,}",
-        "|xox[baprs]-[0-9A-Za-z-]{10,}",
-        "|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+        "|(?-i)",
+        token_forms!(),
         ")"
     );
     CREDENTIAL_NAME = r#"(?i)(api[_-]?key|secret|passw(or)?d|token|private[_-]?key)\w*['"]?\s*(:=|=>|[=:])\s*['"]"#;
 
-    SECRET_TOKEN = r"(AKIA[0-9A-Z]{16}|\b[sr]k_live_[0-9A-Za-z]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----)";
+    SECRET_TOKEN = concat!("(", token_forms!(), ")");
+    // The body of a key that spans lines, as in a doc comment.
+    KEY_BLOCK = r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----\r?\n(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)";
     SECRET_QUOTED = r#"([=:]>?\s*)(['"])([^'"\s]{8,})(['"])"#;
     // A value whose closing quote was cut off with the rest of a long line.
     CUT_VALUE = r#"(['"`])[^'"`\s]{6,}$"#;
@@ -585,27 +602,20 @@ fn hands_over(line: &str, name: &str) -> bool {
     })
 }
 
-/// A declaration or comment with the secrets the detector reports masked, or
-/// `None` when it has none. Used on what is shown without the rest of a file.
+/// A declaration or comment with secrets masked, or `None` when none is seen.
+/// Used on what is shown without the rest of a file.
 pub(crate) fn redact_secrets(text: &str) -> Option<String> {
-    // Every secret is quoted, or a token with a recognizable prefix.
-    const PREFIXES: [&str; 11] = [
-        "AKIA",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "sk-",
-        "_live_",
-        "xox",
-        "PRIVATE KEY",
-    ];
-    if !text.contains(['"', '\'', '`']) && !PREFIXES.iter().any(|prefix| text.contains(prefix)) {
+    // Every secret is quoted, a token with a shape of its own, in a URL, or
+    // given to a name. This is asked of every symbol, so ask cheaply first.
+    if !text.contains(['"', '\'', '`'])
+        && !text.contains("://")
+        && !text.contains(['=', ':'])
+        && !SECRET_TOKEN.is_match(text)
+    {
         return None;
     }
-    let named = secrets::mask(text, &secrets::named_secrets(text));
+    let whole = KEY_BLOCK.replace_all(text, "[REDACTED]");
+    let named = secrets::mask(&whole, &secrets::maskable(&whole));
     let mut redacted: Cow<str> =
         if HARDCODED_SECRET.is_match(&named) && !SECRET_PLACEHOLDER.is_match(&named) {
             redact_secret_line(&named).into()
@@ -623,7 +633,7 @@ pub(crate) fn redact_secrets(text: &str) -> Option<String> {
 
 /// A source line as it may be echoed in a result.
 fn safe_snippet(line: &str) -> String {
-    let named = secrets::named_secrets(line);
+    let named = secrets::maskable(line);
     if !named.is_empty() {
         let masked = secrets::mask(line, &named);
         return redact_quoted(&SECRET_TOKEN.replace_all(&masked, "[REDACTED]"));
