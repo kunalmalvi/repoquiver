@@ -1459,3 +1459,29 @@ fn guesses_that_cannot_be_right_are_not_callers() {
     );
     assert!(text.contains("f:4"), "{text}");
 }
+
+#[test]
+fn call_sites_in_tests_are_counted_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.py", "def helper():\n    pass\n");
+    write_file(
+        dir.path(),
+        "b.py",
+        "from a import helper\n\ndef use():\n    helper()\n",
+    );
+    write_file(
+        dir.path(),
+        "test_a.py",
+        "from a import helper\n\ndef test_one():\n    helper()\n\ndef test_two():\n    helper()\n",
+    );
+    let project = Project::open(dir, "", false);
+    let text = project.ok(
+        "analyze_impact",
+        json!({"file_path": "a.py", "symbol": "helper"}),
+    );
+    assert!(text.contains("Call sites: 1 confirmed"), "{text}");
+    assert!(
+        text.contains("0 likely (inferred from names); 2 more in tests"),
+        "{text}"
+    );
+}
