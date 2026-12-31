@@ -1198,3 +1198,50 @@ fn replies_are_compact_by_default_and_complete_on_request() {
     contains_all(&all, &["hop 1 (60)", "m59.py: f59"]);
     lacks(&all, &["more files"]);
 }
+
+#[test]
+fn review_counts_every_caller_and_leaves_shared_name_notes_out() {
+    let mut files: Vec<(String, String)> = vec![(
+        "lib.py".into(),
+        "def helper(x):\n    return x\n\n\nclass A:\n    def helper(self):\n        pass\n".into(),
+    )];
+    for n in 0..60 {
+        files.push((
+            format!("m{n:02}.py"),
+            format!("from lib import helper\n\ndef use{n}():\n    helper({n})\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (&**a, &**b)).collect();
+    let project = committed(&files);
+    project.write(
+        "lib.py",
+        "def helper(x, y=0):\n    return x\n\n\nclass A:\n    def helper(self):\n        pass\n",
+    );
+    let review = project.review();
+    // An import and a call in each of the 60 files.
+    contains_all(&review, &["external callers: 120 reference(s)"]);
+    lacks(&review, &["definitions share the name"]);
+}
+
+#[test]
+fn references_name_the_tests_that_reach_a_symbol_through_its_callers() {
+    let project = committed(&[
+        ("lib.py", "def inner():\n    pass\n\ndef lonely():\n    pass\n"),
+        (
+            "app.py",
+            "from lib import inner\n\ndef outer():\n    inner()\n",
+        ),
+        (
+            "test_app.py",
+            "from app import outer\nfrom lib import lonely\n\ndef test_outer():\n    outer()\n    lonely()\n",
+        ),
+    ]);
+    let called = project.ok("find_references", json!({"symbol": "inner"}));
+    contains_all(
+        &called,
+        &["reach it only through these callers (1):\n  - test_app.py"],
+    );
+    // Only a test calls it, so there is nothing further to follow.
+    let direct = project.ok("find_references", json!({"symbol": "lonely"}));
+    lacks(&direct, &["through these callers"]);
+}

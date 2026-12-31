@@ -93,7 +93,7 @@ pub(super) const TOOLS: [Tool; 36] = [
     Tool {
         name: "find_references",
         access: Access::Read,
-        description: "Where a symbol is used: calls and references outside comments and strings, with the enclosing function. Uses that imports and syntax show are something else are left out and counted; with --lsp, language servers decide.",
+        description: "Where a symbol is used: calls and references outside comments and strings, with the enclosing function. Uses that imports and syntax show are something else are left out and counted; also names the test files that reach it only through its callers. With --lsp, language servers decide.",
         params: &[
             text("file_path", "Defining file, listed first with its importers. Type.name also picks one of several definitions"),
             flag("include_tests", "Include references inside test files (default true)"),
@@ -107,7 +107,7 @@ pub(super) const TOOLS: [Tool; 36] = [
     Tool {
         name: "analyze_impact",
         access: Access::Read,
-        description: "What a change reaches, before you make it: the functions that call a symbol (or the file's public and top-level symbols), and their callers, hop by hop with lines; the test files among them; a risk level from those callers; then importers with no call found. Follows interface and base methods; says what was cut off.",
+        description: "Which tests cover a symbol and what breaks if you change it; call this before changing shared code. Lists the functions that call it (or the file's public and top-level symbols) and their callers, hop by hop with lines; every test file that reaches it, directly or through them; a risk level; then importers with no call found. Follows interface and base methods.",
         params: &[
             number("depth", "Caller hops to follow (default 2)"),
             text("file_path", "Target file to analyze"),

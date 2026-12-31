@@ -237,6 +237,16 @@ impl Store {
     }
 }
 
+fn dependents(files: &[Arc<FileSnapshot>]) -> HashMap<String, Vec<usize>> {
+    let mut found: HashMap<String, Vec<usize>> = HashMap::new();
+    for (at, file) in files.iter().enumerate() {
+        for dependency in &file.resolved_imports {
+            found.entry(dependency.clone()).or_default().push(at);
+        }
+    }
+    found
+}
+
 /// Hands the memory that indexing, saving or loading has freed back to the
 /// system. The allocator does that when it is next used, which an idle server
 /// may not be for hours.
@@ -293,6 +303,8 @@ pub struct Indexer {
     /// Set while a file watcher feeds this index.
     catch_up: Mutex<Option<CatchUp>>,
     rank_cache: Derived<Vec<repomap::Ranked>>,
+    /// For each imported path, the positions of the files that import it.
+    dependents_cache: Derived<HashMap<String, Vec<usize>>>,
     search_cache: Derived<search::SearchCache>,
     history_cache: Derived<search::history::History>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
@@ -404,6 +416,7 @@ impl Indexer {
             invalidations: AtomicU64::new(0),
             catch_up: Mutex::default(),
             rank_cache: Derived::default(),
+            dependents_cache: Derived::default(),
             search_cache: Derived::default(),
             history_cache: Derived::default(),
             cycle_cache: Mutex::default(),
@@ -581,33 +594,38 @@ impl Indexer {
             return results;
         };
         let snapshot = self.snapshot();
-        let files: HashMap<&str, &FileSnapshot> = snapshot
-            .files
-            .iter()
-            .map(|f| (f.path.as_str(), f.as_ref()))
-            .collect();
-        let Some((&start, _)) = files.get_key_value(rel.as_str()) else {
+        // The files are in path order.
+        let find = |path: &str| {
+            let found = snapshot
+                .files
+                .binary_search_by(|f| f.path.as_str().cmp(path));
+            found.ok().map(|at| &snapshot.files[at])
+        };
+        let Some(start) = find(&rel).map(|f| f.path.as_str()) else {
             return results;
         };
-        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
-        for file in &snapshot.files {
-            for dep in &file.resolved_imports {
-                dependents.entry(dep).or_default().push(&file.path);
-            }
-        }
         // Dependencies on files that are no longer indexed are not followed.
 
         if direction != "dependents" {
             walk("dependency", start, depth, &mut results, |current| {
-                files.get(current).map_or_else(Vec::new, |f| {
+                find(current).map_or_else(Vec::new, |f| {
                     let resolved = f.resolved_imports.iter().map(String::as_str);
-                    resolved.filter(|d| files.contains_key(d)).collect()
+                    resolved.filter(|d| find(d).is_some()).collect()
                 })
             });
         }
         if direction != "dependencies" {
+            // Built once for all the files asked about until the index changes.
+            let dependents = self
+                .dependents_cache
+                .get_or_build(snapshot.generation, || dependents(&snapshot.files));
             walk("dependent", start, depth, &mut results, |current| {
-                dependents.get(current).cloned().unwrap_or_default()
+                dependents.get(current).map_or_else(Vec::new, |importers| {
+                    importers
+                        .iter()
+                        .map(|&at| snapshot.files[at].path.as_str())
+                        .collect()
+                })
             });
         }
         results

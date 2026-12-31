@@ -574,7 +574,7 @@ const SYNC_FLAGS: &[Spec] = &[
     flag(
         "hook",
         false,
-        "run as a Claude Code PostToolUse hook: read its JSON on stdin and reply with what the agent should know",
+        "run as an agent's PostToolUse hook: read its JSON on stdin and reply with what the agent should know",
     ),
     text("project", ".", "target repository directory"),
     text(
@@ -672,7 +672,11 @@ fn edited_file(input: impl io::Read) -> Option<String> {
     let mut data = Vec::new();
     input.take(MAX_HOOK_INPUT).read_to_end(&mut data).ok()?;
     let event: Value = serde_json::from_slice(&data).ok()?;
-    let path = event.get("tool_input")?.get("file_path")?.as_str()?;
+    let input = event.get("tool_input")?;
+    // Agents name it differently.
+    let path = ["file_path", "path", "targetFile"]
+        .iter()
+        .find_map(|key| input.get(key)?.as_str())?;
     (!path.is_empty()).then(|| path.to_string())
 }
 
@@ -848,6 +852,22 @@ fn escape_html(json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_edited_file_is_read_from_a_hooks_input() {
+        for (input, want) in [
+            (r#"{"tool_input":{"file_path":"/p/a.rs"}}"#, Some("/p/a.rs")),
+            (
+                r#"{"tool_input":{"path":"/p/b.rs","newStr":"x"}}"#,
+                Some("/p/b.rs"),
+            ),
+            (r#"{"tool_input":{"targetFile":"c.rs"}}"#, Some("c.rs")),
+            (r#"{"tool_input":{"command":"ls"}}"#, None),
+            ("not json", None),
+        ] {
+            assert_eq!(edited_file(input.as_bytes()).as_deref(), want, "{input}");
+        }
+    }
 
     fn run_words(words: &[&str]) -> i32 {
         let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
