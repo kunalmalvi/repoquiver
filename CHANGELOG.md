@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-31
+
+### Added
+- `find_references` names the test files that reach a symbol only through its callers, so "which tests cover this" needs one call. For a symbol with more than 30 callers it points to `analyze_impact`.
+
+### Changed
+- The `analyze_impact` description says that it finds the tests covering a symbol, so agents pick it for that question.
+
 ### Fixed
 - `review_changes` and the edit guard counted only the callers they listed: 60 callers were reported as 15.
 - A review of a large change was filled with a note for every symbol name that has several definitions.
