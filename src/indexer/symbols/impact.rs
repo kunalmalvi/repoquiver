@@ -20,12 +20,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use regex::Regex;
 
 use super::types::{Evaluator, Family, Shared, TypeIndex};
 use super::{
-    decorated_start, enclosing_symbol, line_span, split_qualified, summarize, Bounds, CodeText,
-    ReferenceHit, ReferenceOptions, ReferenceResult,
+    decorated_start, enclosing_symbol, line_span, naming, split_qualified, summarize, Bounds,
+    CodeText, ReferenceHit, ReferenceOptions, ReferenceResult,
 };
 use crate::cancel::Cancel;
 use crate::indexer::{dependents_unknown, language_family, Indexer, RelatedResult, Snapshot};
@@ -47,9 +46,6 @@ const MAX_STAND_INS: usize = 4;
 const NARROW_DISPATCH: usize = 3;
 /// The calls through widely implemented methods kept.
 const MAX_DISPATCHED: usize = 50;
-/// The names past which they are looked up word by word rather than by one
-/// pattern.
-const MAX_PATTERN_NAMES: usize = 64;
 /// The lines a declaration or call is read over for its parameter list.
 const MAX_CALL_LINES: usize = 20;
 /// The unfollowed uses kept.
@@ -664,7 +660,7 @@ impl<'a> Walker<'a> {
             level.extend(stand_ins);
             let bounded = hop > 1 || many;
             let names: Vec<&str> = level.iter().map(|t| t.name.as_str()).collect();
-            let naming = self.naming(&names);
+            let naming = naming(self.files, &names, &self.cancel);
             let results = self.search(&level, naming.as_deref(), hop, servers, bounded, until);
             let skipped = results.iter().filter(|r| r.is_none()).count();
             if skipped > 0 {
@@ -833,80 +829,6 @@ impl<'a> Walker<'a> {
             .sort_by(|a, b| (a.hop, &a.file_path, a.line).cmp(&(b.hop, &b.file_path, b.line)));
         walked.cut.dedup();
         walked
-    }
-
-    /// For each name, the files holding it as a word, ascending: one reading of
-    /// the project for all the searches of a hop. `None` where the pattern for
-    /// them cannot be built, and each search reads for itself.
-    fn naming(&self, names: &[&str]) -> Option<Vec<Vec<usize>>> {
-        let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-        let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (at, name) in names.iter().enumerate() {
-            wanted.entry(name).or_default().push(at);
-        }
-        // A pattern of thousands of names is far slower than looking up each
-        // word of the text, which finds those made of word bytes alone.
-        let many = wanted.len() > MAX_PATTERN_NAMES;
-        let by_word = |name: &str| many && !name.is_empty() && name.bytes().all(|b| is_word(&b));
-        // Bounded at both ends, no name can hide another, such as `get` does
-        // `getAll`. Where an end is not of word bytes, as in `$ref`, it stays
-        // open.
-        let bound = |byte: Option<u8>| match byte {
-            Some(b) if is_word(&b) => "(?-u:\\b)",
-            _ => "",
-        };
-        let pattern: Vec<String> = wanted
-            .keys()
-            .filter(|name| !by_word(name))
-            .map(|name| {
-                let (start, end) = (name.bytes().next(), name.bytes().next_back());
-                format!("{}{}{}", bound(start), regex::escape(name), bound(end))
-            })
-            .collect();
-        let pattern = match pattern.is_empty() {
-            true => None,
-            false => Some(Regex::new(&pattern.join("|")).ok()?),
-        };
-        let held: Vec<Vec<usize>> = self
-            .files
-            .par_iter()
-            .map(|file| {
-                let mut held: Vec<usize> = Vec::new();
-                if self.cancel.requested() {
-                    return held;
-                }
-                let mut seen: HashSet<usize> = HashSet::new();
-                let mut hold = |at: &Vec<usize>| {
-                    if seen.insert(at[0]) {
-                        held.extend(at);
-                    }
-                };
-                if many {
-                    let words = file.content.as_bytes().split(|b| !is_word(b));
-                    for word in words.filter(|word| !word.is_empty()) {
-                        let word = std::str::from_utf8(word).unwrap_or_default();
-                        if let Some(at) = wanted.get(word) {
-                            hold(at);
-                        }
-                    }
-                }
-                if let Some(pattern) = &pattern {
-                    for found in pattern.find_iter(&file.content) {
-                        if let Some(at) = wanted.get(found.as_str()) {
-                            hold(at);
-                        }
-                    }
-                }
-                held
-            })
-            .collect();
-        let mut naming = vec![Vec::new(); names.len()];
-        for (file, held) in held.iter().enumerate() {
-            for &name in held {
-                naming[name].push(file);
-            }
-        }
-        Some(naming)
     }
 
     /// The uses of each target, and whether only part of the project was read

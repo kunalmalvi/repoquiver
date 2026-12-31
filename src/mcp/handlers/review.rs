@@ -1,8 +1,8 @@
 //! `review_changes`: what a diff touches, who depends on it, and what looks
 //! wrong in it.
 
-use crate::smartsearch::PatternDetector;
 use crate::smartsearch::RefactoringDetector;
+use crate::smartsearch::{PatternDetector, PatternMatch};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -132,9 +132,17 @@ fn old_versions(
         .collect();
     let paths: Vec<&str> = wanted.iter().map(|&at| &*hunks[at].old_path).collect();
     let contents = git.get_files_at(base, &paths).unwrap_or_default();
+    let parsed: Vec<(usize, Option<FileSnapshot>)> = wanted
+        .into_par_iter()
+        .zip(contents)
+        .map(|(at, content)| {
+            let version = content.and_then(|c| parse_version(&hunks[at].old_path, &c));
+            (at, version)
+        })
+        .collect();
     let mut versions: Vec<Option<FileSnapshot>> = hunks.iter().map(|_| None).collect();
-    for (at, content) in wanted.into_iter().zip(contents) {
-        versions[at] = content.and_then(|content| parse_version(&hunks[at].old_path, &content));
+    for (at, version) in parsed {
+        versions[at] = version;
     }
     versions
 }
@@ -241,31 +249,29 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
         // Matched by name, so a file of another language can turn up. Schemas
         // are the exception: the code generated from them is used elsewhere.
         let schema = matches!(language, "proto" | "graphql" | "sql");
-        let users: Vec<_> = found
-            .references
-            .iter()
-            .chain(&found.test_refs)
-            .filter(|r| r.file_path != path)
-            .filter(|r| {
-                schema
-                    || language_family(detect_language(&r.file_path)) == language_family(language)
-            })
-            .collect();
-        if users.is_empty() {
+        let user = |file: &str| {
+            file != path
+                && (schema || language_family(detect_language(file)) == language_family(language))
+        };
+        let users = found.uses.iter().filter(|f| user(&f.path));
+        let total: usize = users.clone().map(|f| f.references + f.tests).sum();
+        if total == 0 {
             continue;
         }
         tests.extend(
             users
-                .iter()
-                .filter(|r| r.is_test)
-                .map(|r| r.file_path.clone()),
+                .filter(|f| f.tests > 0 && is_test_path(&f.path))
+                .map(|f| f.path.clone()),
         );
-        let places: Vec<String> = users
+        let places: Vec<String> = found
+            .references
             .iter()
+            .chain(&found.test_refs)
+            .filter(|r| user(&r.file_path))
             .take(EDIT_ITEMS)
             .map(|r| format!("{}:{}", r.file_path, r.line))
             .collect();
-        let more = match users.len() - places.len() {
+        let more = match total.saturating_sub(places.len()) {
             0 => String::new(),
             more => format!(" +{more} more"),
         };
@@ -405,7 +411,9 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             }
         }
         for note in &result.notes {
-            if !notes.contains(&note.as_str()) {
+            // That a name is shared matters to someone asking about it, not
+            // once for every symbol a change touches.
+            if result.shared_note.as_ref() != Some(note) && !notes.contains(&note.as_str()) {
                 notes.push(note);
             }
         }
@@ -436,19 +444,28 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 .collect()
         })
         .collect();
-    // Each looks through the whole index, so they run side by side.
+    // Each looks through the whole index or file, so they run side by side.
     let cancel = Cancel::current();
-    let removed_by_change: Vec<Vec<RemovedSymbol>> = changed
+    let examined: Vec<(Vec<RemovedSymbol>, Vec<PatternMatch>)> = changed
         .par_iter()
         .zip(&lost_by_change)
         .map(|(change, lost)| {
             if cancel.requested() {
-                return Vec::new();
+                return Default::default();
             }
-            change.removed(index, lost)
+            let found = change.file.as_ref().filter(|_| include_analysis);
+            let found = found.map_or_else(Vec::new, |file| {
+                let mut found = PatternDetector::new().analyze_source(&file.path, &file.content);
+                found.retain(|m| {
+                    (m.category == "security" || m.severity == "warning")
+                        && change.is_changed_line(m.line)
+                });
+                found
+            });
+            (change.removed(index, lost), found)
         })
         .collect();
-    for ((change, lost), mut removed) in changed.iter().zip(&lost_by_change).zip(removed_by_change)
+    for ((change, lost), (mut removed, found)) in changed.iter().zip(&lost_by_change).zip(examined)
     {
         if cancel.requested() {
             break;
@@ -480,11 +497,11 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 let Some(refs) = references.next() else {
                     continue;
                 };
-                let external = refs
-                    .references
-                    .iter()
-                    .filter(|r| !changed_paths.contains(r.file_path.as_str()))
-                    .count();
+                let outside = || {
+                    let uses = refs.uses.iter();
+                    uses.filter(|f| !changed_paths.contains(f.path.as_str()))
+                };
+                let external: usize = outside().map(|f| f.references).sum();
                 if external > 0 {
                     let _ = writeln!(
                         out,
@@ -493,23 +510,18 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 }
                 // A server may not see every caller (a package that does not
                 // compile, say), so those matched by name are not dropped.
-                let by_name = refs
-                    .unconfirmed
-                    .iter()
-                    .filter(|r| !changed_paths.contains(r.file_path.as_str()))
-                    .count();
+                let by_name: usize = outside().map(|f| f.unconfirmed).sum();
                 if by_name > 0 {
                     let _ = writeln!(
                         out,
                         "      matched by name only: {by_name} reference(s) outside changed files"
                     );
                 }
-                let tests = refs.unconfirmed.iter().filter(|r| r.is_test);
                 affected_tests.extend(
-                    refs.test_refs
+                    refs.uses
                         .iter()
-                        .chain(tests)
-                        .map(|r| r.file_path.clone()),
+                        .filter(|f| f.tests > 0 || f.unconfirmed > 0 && is_test_path(&f.path))
+                        .map(|f| f.path.clone()),
                 );
             }
             if touched.len() > SYMBOLS_PER_FILE {
@@ -581,23 +593,16 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 .filter(|d| !is_test_path(d) && !changed_paths.contains(d.as_str())),
         );
 
-        if !include_analysis {
-            continue;
-        }
-        for m in PatternDetector::new().analyze_source(&file.path, &file.content) {
-            if (m.category == "security" || m.severity == "warning")
-                && change.is_changed_line(m.line)
-            {
-                findings.push(format!(
-                    "[{}/{}] {}:{} {}: {}",
-                    m.severity,
-                    m.category,
-                    hunk.path,
-                    m.line,
-                    m.pattern,
-                    truncate(&m.content, 120)
-                ));
-            }
+        for m in found {
+            findings.push(format!(
+                "[{}/{}] {}:{} {}: {}",
+                m.severity,
+                m.category,
+                hunk.path,
+                m.line,
+                m.pattern,
+                truncate(&m.content, 120)
+            ));
         }
         for r in RefactoringDetector::new().analyze_snapshot(file) {
             if r.severity == "warning" && change.is_changed_line(r.line) {

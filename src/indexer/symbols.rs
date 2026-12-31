@@ -28,6 +28,7 @@ use super::precise::{self, FileHits, NameSearch};
 use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
 use super::{in_scope, normalize_language_filter, parallel_map, Indexer, Snapshot};
 use rayon::prelude::*;
+use regex::Regex;
 
 use crate::cancel::Cancel;
 use crate::git::LineRange;
@@ -152,6 +153,22 @@ pub struct ReferenceResult {
     /// limit; `unconfirmed_total` counts them all.
     pub unconfirmed: Vec<ReferenceHit>,
     pub unconfirmed_total: usize,
+    /// Every file with uses, in path order, and how many it has: the lists
+    /// above stop at the limit, these do not.
+    pub uses: Vec<FileUses>,
+    /// The note in `notes` saying that several definitions share the name.
+    pub shared_note: Option<String>,
+}
+
+/// The uses of a symbol in one file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileUses {
+    pub path: String,
+    /// Usages outside tests, and in them.
+    pub references: usize,
+    pub tests: usize,
+    /// Name matches a language server did not report.
+    pub unconfirmed: usize,
 }
 
 impl Indexer {
@@ -304,10 +321,23 @@ impl Indexer {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        // Many searches share one reading of the project for where their names
+        // are, rather than each reading all of it.
+        let names: Vec<&str> = requests
+            .iter()
+            .map(|options| split_qualified(options.symbol.trim()).1)
+            .collect();
+        let named = (requests.len() >= BATCH_NAMED && names.iter().all(|n| !n.is_empty()))
+            .then(|| naming(files, &names, cancel))
+            .flatten();
         let mut searches: Vec<NameSearch> = requests
             .iter()
-            .map(|options| {
-                let bounds = Bounds::LISTED;
+            .enumerate()
+            .map(|(at, options)| {
+                let bounds = Bounds {
+                    naming: named.as_ref().map(|named| named[at].as_slice()),
+                    ..Bounds::LISTED
+                };
                 self.name_search(&snapshot, options, provider.is_some(), cancel, &bounds)
             })
             .collect();
@@ -1374,6 +1404,85 @@ fn scan_aliases(
     hits.tests.sort_by_key(|hit| hit.line);
 }
 
+/// The names past which they are looked up word by word rather than by one
+/// pattern.
+const MAX_PATTERN_NAMES: usize = 64;
+/// The searches of a batch from which their names are looked up together.
+const BATCH_NAMED: usize = 4;
+
+/// For each name, the files holding it as a word, ascending: one reading of
+/// the project for all the searches of a hop. `None` where the pattern for
+/// them cannot be built, and each search reads for itself.
+fn naming(files: &[Arc<FileSnapshot>], names: &[&str], cancel: &Cancel) -> Option<Vec<Vec<usize>>> {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, name) in names.iter().enumerate() {
+        wanted.entry(name).or_default().push(at);
+    }
+    // A pattern of thousands of names is far slower than looking up each
+    // word of the text, which finds those made of word bytes alone.
+    let many = wanted.len() > MAX_PATTERN_NAMES;
+    let by_word = |name: &str| many && !name.is_empty() && name.bytes().all(|b| is_word(&b));
+    // Bounded at both ends, no name can hide another, such as `get` does
+    // `getAll`. Where an end is not of word bytes, as in `$ref`, it stays
+    // open.
+    let bound = |byte: Option<u8>| match byte {
+        Some(b) if is_word(&b) => "(?-u:\\b)",
+        _ => "",
+    };
+    let pattern: Vec<String> = wanted
+        .keys()
+        .filter(|name| !by_word(name))
+        .map(|name| {
+            let (start, end) = (name.bytes().next(), name.bytes().next_back());
+            format!("{}{}{}", bound(start), regex::escape(name), bound(end))
+        })
+        .collect();
+    let pattern = match pattern.is_empty() {
+        true => None,
+        false => Some(Regex::new(&pattern.join("|")).ok()?),
+    };
+    let held: Vec<Vec<usize>> = files
+        .par_iter()
+        .map(|file| {
+            let mut held: Vec<usize> = Vec::new();
+            if cancel.requested() {
+                return held;
+            }
+            let mut seen: HashSet<usize> = HashSet::new();
+            let mut hold = |at: &Vec<usize>| {
+                if seen.insert(at[0]) {
+                    held.extend(at);
+                }
+            };
+            if many {
+                let words = file.content.as_bytes().split(|b| !is_word(b));
+                for word in words.filter(|word| !word.is_empty()) {
+                    let word = std::str::from_utf8(word).unwrap_or_default();
+                    if let Some(at) = wanted.get(word) {
+                        hold(at);
+                    }
+                }
+            }
+            if let Some(pattern) = &pattern {
+                for found in pattern.find_iter(&file.content) {
+                    if let Some(at) = wanted.get(found.as_str()) {
+                        hold(at);
+                    }
+                }
+            }
+            held
+        })
+        .collect();
+    let mut naming = vec![Vec::new(); names.len()];
+    for (file, held) in held.iter().enumerate() {
+        for &name in held {
+            naming[name].push(file);
+        }
+    }
+    Some(naming)
+}
+
 /// Whether the line declares a member of an interface or object type.
 fn declares_member(enclosing: &Symbol, code: &str, column: usize, name: &str) -> bool {
     matches!(enclosing.kind.as_str(), "interface" | "type")
@@ -1431,6 +1540,15 @@ fn summarize(search: NameSearch) -> ReferenceResult {
     for bucket in buckets {
         result.ruled_out += bucket.ruled_out;
         let dropped = bucket.dropped();
+        let uses = FileUses {
+            references: bucket.refs.len() + bucket.more_refs,
+            tests: bucket.tests.len() + bucket.more_tests,
+            unconfirmed: bucket.unconfirmed.len(),
+            path: bucket.file_path.clone(),
+        };
+        if uses.references + uses.tests + uses.unconfirmed > 0 {
+            result.uses.push(uses);
+        }
         result.unconfirmed_total += bucket.unconfirmed.len();
         let room = limit - result.unconfirmed.len();
         result
@@ -1488,7 +1606,9 @@ fn summarize(search: NameSearch) -> ReferenceResult {
             .iter()
             .any(|n| n.contains("definitions share this name"));
     let used = result.total_hits > result.definitions_total;
-    result.notes.extend(shared.filter(|_| used && !told));
+    result.shared_note = shared.filter(|_| used && !told);
+    result.notes.extend(result.shared_note.clone());
+    result.uses.sort_by(|a, b| a.path.cmp(&b.path));
     for (list, unreported, doubtful, room) in [
         (&mut result.references, missed, named, listed.references),
         (
