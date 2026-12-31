@@ -105,6 +105,7 @@ def odd_bytes():
         "longname.py": ("def " + "a" * 500_000 + "():\n    pass\n").encode(),
         "manyparams.py": ("def f(" + ",".join(f"a{i}" for i in range(50_000)) + "):\n    pass\n").encode(),
         "manydefs.py": ("def helper():\n    pass\n" * 50_000).encode(),
+        "nested.js": ("function outer() {\n" + "  function helper() {}\n" * 20_000 + "}\n").encode(),
         "samename.js": ("x.run();\n" * 30_000 + "class A { run() {} }\n").encode(),
         "empty.py": b"",
     }

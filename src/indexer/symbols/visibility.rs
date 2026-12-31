@@ -590,12 +590,10 @@ fn importable(file: &FileSnapshot, symbol: &Symbol) -> bool {
         }
         "py" => {
             let above = symbol.location.line.saturating_sub(1);
-            let decorated = file
-                .content
-                .lines()
-                .take(above)
-                .skip(above.saturating_sub(4))
-                .any(|line| line.trim_start().starts_with('@') && line.contains("fixture"));
+            let decorated = (above.saturating_sub(4) + 1..=above).any(|number| {
+                let line = file.line(number);
+                line.trim_start().starts_with('@') && line.contains("fixture")
+            });
             base(&file.path) != "conftest.py" && !decorated
         }
         // Macros and generated code aside, items are reached by path or `use`.

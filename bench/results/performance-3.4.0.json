@@ -6,9 +6,9 @@
  },
  "repositories": {
   "gin": {
-   "first_answer_s": 0.09,
+   "first_answer_s": 0.1,
    "restart_s": 0.03,
-   "peak_mb": 147,
+   "peak_mb": 151,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 1,
@@ -20,7 +20,7 @@
   "chi": {
    "first_answer_s": 0.07,
    "restart_s": 0.02,
-   "peak_mb": 129,
+   "peak_mb": 125,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 1,
@@ -30,21 +30,21 @@
    }
   },
   "zod": {
-   "first_answer_s": 0.32,
+   "first_answer_s": 0.4,
    "restart_s": 0.06,
-   "peak_mb": 173,
+   "peak_mb": 189,
    "median_ms": {
     "find_symbol": 1,
     "find_references": 3,
     "analyze_impact": 12,
     "search_codebase": 2,
-    "get_task_context": 5
+    "get_task_context": 4
    }
   },
   "fastify": {
-   "first_answer_s": 0.22,
+   "first_answer_s": 0.21,
    "restart_s": 0.03,
-   "peak_mb": 155,
+   "peak_mb": 157,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 2,
@@ -54,21 +54,21 @@
    }
   },
   "trpc": {
-   "first_answer_s": 0.64,
-   "restart_s": 0.08,
-   "peak_mb": 172,
+   "first_answer_s": 0.55,
+   "restart_s": 0.07,
+   "peak_mb": 170,
    "median_ms": {
     "find_symbol": 1,
     "find_references": 5,
     "analyze_impact": 15,
     "search_codebase": 3,
-    "get_task_context": 5
+    "get_task_context": 6
    }
   },
   "flask": {
    "first_answer_s": 0.08,
    "restart_s": 0.02,
-   "peak_mb": 137,
+   "peak_mb": 134,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 2,
@@ -80,7 +80,7 @@
   "requests": {
    "first_answer_s": 0.07,
    "restart_s": 0.02,
-   "peak_mb": 127,
+   "peak_mb": 131,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 1,
@@ -90,9 +90,9 @@
    }
   },
   "gson": {
-   "first_answer_s": 0.23,
+   "first_answer_s": 0.22,
    "restart_s": 0.11,
-   "peak_mb": 166,
+   "peak_mb": 161,
    "median_ms": {
     "find_symbol": 1,
     "find_references": 2,

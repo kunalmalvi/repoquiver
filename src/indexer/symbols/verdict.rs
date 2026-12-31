@@ -10,7 +10,7 @@ use super::receiver::Receiver;
 use super::stdlib;
 use super::types::{is_wrapper, wrapper_method, Evaluator, Family, Origin, Shape, TypeId, Value};
 use super::{declared_column, CodeText};
-use crate::model::{Symbol, TypeExpr};
+use crate::model::{FileSnapshot, Symbol, TypeExpr};
 
 /// Platform classes that nothing extends.
 const JAVA_FINAL: [&str; 10] = [
@@ -111,6 +111,7 @@ impl Targets {
         };
         let mut seen = HashSet::new();
         let mut grouped = HashSet::new();
+        let mut masked = HashMap::new();
         for (file, symbol) in definitions {
             let parent = &symbol.parent;
             let family = Family::of(&evaluator.files[file].language);
@@ -127,7 +128,7 @@ impl Targets {
                 }
                 if parent.is_empty() {
                     targets.modules.insert(file);
-                    group.local = local_scope(evaluator, file, symbol);
+                    group.local = local_scope(evaluator, file, symbol, &mut masked);
                     match group.local {
                         Some(scope) => targets.locals.entry(file).or_default().push(scope),
                         None => targets.only_locals = false,
@@ -745,25 +746,45 @@ fn scopes_of<'e>(
     })
 }
 
+/// A file's code and where its lines start in it, made once for all its
+/// definitions.
+struct Masked<'a> {
+    text: CodeText<'a>,
+    starts: Vec<usize>,
+}
+
+impl<'a> Masked<'a> {
+    fn new(file: &'a FileSnapshot) -> Self {
+        let text = CodeText::new(file);
+        let breaks = text.code().match_indices('\n').map(|(at, _)| at + 1);
+        let starts = std::iter::once(0).chain(breaks).collect();
+        Masked { text, starts }
+    }
+}
+
 /// The scope a definition declared inside a function is a local of; `None`
 /// for any other definition.
-fn local_scope(evaluator: &Evaluator, file: usize, symbol: &Symbol) -> Option<(u32, u32)> {
+fn local_scope<'a>(
+    evaluator: &Evaluator<'a>,
+    file: usize,
+    symbol: &Symbol,
+    masked: &mut HashMap<usize, Masked<'a>>,
+) -> Option<(u32, u32)> {
     // Most definitions start their line, inside nothing: not worth reading
     // the file's scopes for.
-    let written = evaluator.files[file]
-        .content
-        .lines()
-        .nth(symbol.location.line.checked_sub(1)?)?;
+    let written = evaluator.files[file].line(symbol.location.line);
     let indented = written.starts_with([' ', '\t']);
     if !indented && !written.split(symbol.name.as_str()).next()?.contains('{') {
         return None;
     }
-    let text = CodeText::new(&evaluator.files[file]);
-    let mut lines = text.code().split_inclusive('\n');
+    let source: &'a [Arc<FileSnapshot>] = evaluator.files;
+    let Masked { text, starts } = masked
+        .entry(file)
+        .or_insert_with(|| Masked::new(&source[file]));
     let above = symbol.location.line.checked_sub(1)?;
-    let before: usize = lines.by_ref().take(above).map(str::len).sum();
-    let line = lines.next()?;
-    let at = before + declared_column(line, &symbol.name)?;
+    let before = *starts.get(above)?;
+    let end = starts.get(above + 1).copied().unwrap_or(text.code().len());
+    let at = before + declared_column(&text.code()[before..end], &symbol.name)?;
     // A function's parameter can share its name: that scope starts on the
     // declaration itself, with no line or block between.
     let encloses = |start: u32| {

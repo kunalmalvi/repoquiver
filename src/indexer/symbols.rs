@@ -902,12 +902,10 @@ fn decorated_start(file: &FileSnapshot, code: &[&str], symbol: &Symbol) -> usize
         let Some(&line) = code.get(number - 1) else {
             break;
         };
-        // Lines of an unrelated symbol are its own.
-        let taken = file.symbols.iter().any(|other| {
-            let (start, end) = line_span(other);
-            (start..=end).contains(&number) && !(start..=end).contains(&symbol.location.line)
-        });
-        if taken {
+        // Lines of an unrelated symbol are its own. Symbols nest, so the
+        // tightest one here tells whether any of them ends above this one.
+        let above = |other: &Symbol| line_span(other).1 < symbol.location.line;
+        if enclosing_symbol(file, number).is_some_and(above) {
             break;
         }
         let trimmed = line.trim();

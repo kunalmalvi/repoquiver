@@ -21,6 +21,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Existing indexes are parsed again once.
 
 ### Fixed
+- A file defining one name tens of thousands of times took `find_references` and `analyze_impact` 40 to 60 seconds; they now answer in under a second.
 - Findings, signatures and doc comments showed unquoted credentials, passwords in connection strings, secrets split with `+`, private keys spread over a comment and several token formats (Google, GitLab, Hugging Face, Stripe test keys, temporary AWS keys, JSON Web Tokens).
 - The helper commands run to find Rust and Java toolchains received credential variables.
 
