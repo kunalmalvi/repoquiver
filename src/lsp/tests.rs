@@ -181,12 +181,12 @@ impl Scenario {
         if restricted {
             manager.restrict();
             let missing = manager.available().1;
+            let reason = format!("{}: restricted mode:", self.server);
+            let refused = missing.iter().find(|why| why.starts_with(&reason));
             if super::restricted::cannot(self.server).is_some() {
-                let reason = format!("{}: restricted mode:", self.server);
-                assert!(missing.iter().any(|why| why.starts_with(&reason)));
+                assert!(refused.is_some(), "{missing:?}");
                 return;
             }
-            let refused = missing.iter().find(|why| why.contains("restricted mode:"));
             if let Some(why) = refused {
                 let required = std::env::var_os("REQUIRE_RESTRICTED_MODE").is_some();
                 assert!(!required, "{why}");
