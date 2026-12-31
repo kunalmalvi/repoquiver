@@ -1,13 +1,14 @@
 //! Project intelligence and symbol navigation tools.
 
+use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 use super::{limited_query, notes, short_hash, truncate};
 use crate::contextpack;
 use crate::indexer::{
-    format_duration, Indexer, ReferenceHit, ReferenceOptions, RepoMapOptions, SearchOptions,
-    SearchResult, SymbolSearchOptions, MAX_SYMBOL_QUERY_BYTES,
+    format_duration, Indexer, ReferenceHit, ReferenceOptions, ReferenceResult, RepoMapOptions,
+    SearchOptions, SearchResult, SymbolSearchOptions, MAX_SYMBOL_QUERY_BYTES,
 };
 use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
@@ -345,15 +346,68 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     if result.truncated {
         out.push_str("\n[additional references omitted; pass scope or raise limit]\n");
     }
-    // Which tests a change reaches is often the next question, and these lines
-    // do not answer it: a test can get here through any of the callers.
-    let called = result.references.iter().any(|hit| hit.kind == "call");
-    if called && args::flag(args, "include_tests", true) {
-        out.push_str(
-            "\nThese are direct uses. Tests that reach it through these callers: analyze_impact.\n",
-        );
+    if args::flag(args, "include_tests", true) {
+        out.push_str(&indirect_tests(index, &result));
     }
     Ok(ToolResult::text(out))
+}
+
+/// The callers past which what reaches them is left to `analyze_impact`.
+const CALLERS_FOLLOWED: usize = 30;
+/// The test files named that reach a symbol only through its callers.
+const INDIRECT_TESTS_LISTED: usize = 20;
+
+/// Which tests a change reaches is often the next question, and the uses alone
+/// do not answer it: a test can get to a symbol through any of its callers
+/// without ever naming it.
+fn indirect_tests(index: &Indexer, result: &ReferenceResult) -> String {
+    let callers: HashSet<(&str, &str)> = result
+        .references
+        .iter()
+        .filter(|hit| hit.kind == "call")
+        .map(|hit| (hit.file_path.as_str(), hit.enclosing_symbol.as_str()))
+        .collect();
+    if callers.is_empty() {
+        return String::new();
+    }
+    let defined: HashSet<&str> = result
+        .definitions
+        .iter()
+        .map(|hit| hit.file_path.as_str())
+        .collect();
+    // Walking the callers of many, or of a name defined in several places,
+    // is a question of its own.
+    let file = defined.iter().next().copied();
+    let (Some(file), 1, ..=CALLERS_FOLLOWED) = (file, defined.len(), callers.len()) else {
+        return "\nThese are direct uses. Tests that reach it through these callers: analyze_impact.\n"
+            .to_string();
+    };
+    let symbol = result.symbol.clone();
+    let found = index.tests_to_run(&[(file.to_string(), vec![symbol])]);
+    let named: HashSet<&str> = result
+        .test_refs
+        .iter()
+        .map(|hit| hit.file_path.as_str())
+        .collect();
+    let through: Vec<&str> = found
+        .reached
+        .iter()
+        .map(String::as_str)
+        .filter(|test| !named.contains(test))
+        .collect();
+    if through.is_empty() {
+        return String::new();
+    }
+    let shown = &through[..through.len().min(INDIRECT_TESTS_LISTED)];
+    let more = match through.len() - shown.len() {
+        0 => String::new(),
+        more => format!(", +{more} more (analyze_impact lists all)"),
+    };
+    format!(
+        "\nTest files that reach it only through these callers ({}):\n  - {}{more}\n",
+        through.len(),
+        group_paths(shown.iter().copied()).join(", ")
+    )
 }
 
 pub(super) fn format_results(title: &str, results: &[SearchResult]) -> String {

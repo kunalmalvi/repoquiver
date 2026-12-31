@@ -1224,7 +1224,7 @@ fn review_counts_every_caller_and_leaves_shared_name_notes_out() {
 }
 
 #[test]
-fn references_with_callers_say_that_indirect_tests_are_elsewhere() {
+fn references_name_the_tests_that_reach_a_symbol_through_its_callers() {
     let project = committed(&[
         ("lib.py", "def inner():\n    pass\n\ndef lonely():\n    pass\n"),
         (
@@ -1237,8 +1237,11 @@ fn references_with_callers_say_that_indirect_tests_are_elsewhere() {
         ),
     ]);
     let called = project.ok("find_references", json!({"symbol": "inner"}));
-    contains_all(&called, &["through these callers: analyze_impact"]);
+    contains_all(
+        &called,
+        &["reach it only through these callers (1):\n  - test_app.py"],
+    );
     // Only a test calls it, so there is nothing further to follow.
     let direct = project.ok("find_references", json!({"symbol": "lonely"}));
-    lacks(&direct, &["analyze_impact"]);
+    lacks(&direct, &["through these callers"]);
 }
