@@ -1,12 +1,12 @@
 {
- "version": "3.4.0",
+ "version": "3.5.0",
  "machine": {
   "cpus": 8,
   "system": "linux"
  },
  "repositories": {
   "gin": {
-   "first_answer_s": 0.1,
+   "first_answer_s": 0.11,
    "restart_s": 0.03,
    "peak_mb": 151,
    "median_ms": {
@@ -20,7 +20,7 @@
   "chi": {
    "first_answer_s": 0.07,
    "restart_s": 0.02,
-   "peak_mb": 125,
+   "peak_mb": 131,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 1,
@@ -30,21 +30,21 @@
    }
   },
   "zod": {
-   "first_answer_s": 0.4,
-   "restart_s": 0.06,
-   "peak_mb": 189,
+   "first_answer_s": 0.33,
+   "restart_s": 0.05,
+   "peak_mb": 174,
    "median_ms": {
     "find_symbol": 1,
-    "find_references": 3,
-    "analyze_impact": 12,
+    "find_references": 4,
+    "analyze_impact": 13,
     "search_codebase": 2,
-    "get_task_context": 4
+    "get_task_context": 5
    }
   },
   "fastify": {
-   "first_answer_s": 0.21,
+   "first_answer_s": 0.22,
    "restart_s": 0.03,
-   "peak_mb": 157,
+   "peak_mb": 156,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 2,
@@ -56,19 +56,19 @@
   "trpc": {
    "first_answer_s": 0.55,
    "restart_s": 0.07,
-   "peak_mb": 170,
+   "peak_mb": 159,
    "median_ms": {
     "find_symbol": 1,
-    "find_references": 5,
-    "analyze_impact": 15,
+    "find_references": 6,
+    "analyze_impact": 16,
     "search_codebase": 3,
-    "get_task_context": 6
+    "get_task_context": 5
    }
   },
   "flask": {
-   "first_answer_s": 0.08,
+   "first_answer_s": 0.09,
    "restart_s": 0.02,
-   "peak_mb": 134,
+   "peak_mb": 139,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 2,
@@ -78,9 +78,9 @@
    }
   },
   "requests": {
-   "first_answer_s": 0.07,
+   "first_answer_s": 0.08,
    "restart_s": 0.02,
-   "peak_mb": 131,
+   "peak_mb": 135,
    "median_ms": {
     "find_symbol": 0,
     "find_references": 1,
@@ -90,12 +90,12 @@
    }
   },
   "gson": {
-   "first_answer_s": 0.22,
-   "restart_s": 0.11,
-   "peak_mb": 161,
+   "first_answer_s": 0.23,
+   "restart_s": 0.1,
+   "peak_mb": 159,
    "median_ms": {
     "find_symbol": 1,
-    "find_references": 2,
+    "find_references": 1,
     "analyze_impact": 10,
     "search_codebase": 2,
     "get_task_context": 4
