@@ -892,9 +892,12 @@ fn doctor(args: &[String]) -> i32 {
         "  Type-aware refs:    {state}; servers found: {}",
         join_or_none(&ready)
     ));
-    let refused = missing.iter().find(|why| why.contains("restricted mode:"));
-    if let Some(why) = refused.and_then(|why| why.split_once(": ")) {
-        out(format_args!("  Warning: {}", why.1));
+    let refused = missing
+        .iter()
+        .filter(|why| why.contains("restricted mode:"));
+    // Where no server can run it is one reason, said once.
+    for why in refused.take(if ready.is_empty() { 1 } else { usize::MAX }) {
+        out(format_args!("  Warning: {why}"));
     }
     0
 }

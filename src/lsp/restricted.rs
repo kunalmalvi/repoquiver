@@ -122,6 +122,12 @@ fn hidden(project: &Project) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Why a server cannot work in isolation here, for one that cannot.
+pub(super) fn cannot(server: &str) -> Option<&'static str> {
+    (cfg!(target_os = "macos") && server == "sourcekit-lsp")
+        .then_some("its sourcekitd service does not start inside the macOS sandbox")
+}
+
 /// A command that runs `program`, and then whatever arguments are added, in
 /// isolation.
 pub(super) fn command(project: &Project, program: &OsStr) -> Result<Command, String> {

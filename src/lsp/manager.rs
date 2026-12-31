@@ -173,13 +173,21 @@ impl Manager {
     pub fn available(&self) -> (Vec<String>, Vec<String>) {
         let (mut ready, mut missing) = (Vec::new(), Vec::new());
         let project = &self.state.project;
+        let restricted = self.state.restricted.load(Ordering::SeqCst);
         // Restricted, none can run where isolation is not to be had.
-        let refused = (self.state.restricted.load(Ordering::SeqCst))
+        let refused = restricted
             .then(|| server_command(project, OsStr::new("true"), true).err())
             .flatten();
         for spec in SERVERS {
             if let Some(why) = &refused {
                 missing.push(format!("{}: {why}", spec.name));
+                continue;
+            }
+            if let Some(why) = restricted
+                .then(|| super::restricted::cannot(spec.name))
+                .flatten()
+            {
+                missing.push(format!("{}: restricted mode: {why}", spec.name));
                 continue;
             }
             match (spec.prepare)(&self.state.project) {
@@ -270,6 +278,15 @@ impl Manager {
         deadline: Instant,
     ) -> Result<Session> {
         let project = &self.state.project;
+        let restricted = self.state.restricted.load(Ordering::SeqCst);
+        if let Some(why) = restricted
+            .then(|| super::restricted::cannot(spec.name))
+            .flatten()
+        {
+            let failure = format!("{}: restricted mode: {why}", spec.name);
+            slot.failed = Some(failure.clone());
+            bail!(failure);
+        }
         let mut run = (spec.prepare)(project).map_err(|e| anyhow!(e))?;
         let mut mirror = None;
         let mut scratch = None;
@@ -307,7 +324,6 @@ impl Manager {
             }
         }
 
-        let restricted = self.state.restricted.load(Ordering::SeqCst);
         let mut command = match server_command(project, run.path.as_os_str(), restricted) {
             Ok(command) => command,
             Err(e) => {

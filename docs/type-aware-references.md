@@ -33,7 +33,7 @@ It is not a full sandbox: other files you can read or write stay readable and wr
 | macOS | `sandbox-exec` | Part of macOS |
 | Windows | Not available | |
 
-Where the isolation cannot be set up, the server is not started: results fall back to name matches with a note saying why, and `repoquiver doctor` shows the reason.
+Where the isolation cannot be set up, the server is not started: results fall back to name matches with a note saying why, and `repoquiver doctor` shows the reason. sourcekit-lsp is one such case on macOS, where its `sourcekitd` service does not start inside the sandbox, so Swift is not type-aware in restricted mode there.
 
 ## Servers
 

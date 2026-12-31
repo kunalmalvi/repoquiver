@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - Resource budgets, all off by default: `--max-file-size`, `--max-files`, `--max-total-size`, `--max-memory`, `--index-timeout` and `--parse-timeout` (also as environment variables and config keys). Replies say what they left out.
-- Restricted mode for language servers, `--lsp-restricted`: no network, no credential files and only the variables toolchains use (Linux and macOS). Where that cannot be done, the server is not started.
+- Restricted mode for language servers, `--lsp-restricted`: no network, no credential files and only the variables toolchains use (Linux and macOS). Where that cannot be done, the server is not started; on macOS that is so for sourcekit-lsp.
 - `analyze_impact` and `find_references` label calls as confirmed (types, imports or a language server) or likely (inferred from names), and count what could not be resolved.
 - An adversarial test that opens hostile repositories runs in CI on every system.
 - A reproducible accuracy and performance benchmark on eight repositories at pinned commits, in [bench/](bench/README.md).
