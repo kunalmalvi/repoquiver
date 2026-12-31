@@ -97,6 +97,9 @@ pub struct CallSite {
     /// The receiver could not be typed: the name matches, and imports or
     /// naming point at the definition.
     pub by_name: bool,
+    /// Declared types, imports or a language server establish this call, and
+    /// every call between it and the change. Otherwise it is only likely.
+    pub confirmed: bool,
     pub is_test: bool,
 }
 
@@ -178,6 +181,9 @@ struct Target {
     arities: Vec<(usize, bool)>,
     /// Nothing defines it, so the callers of its callers are not looked up.
     undefined: bool,
+    /// The call it was found by is not established, so none of its own callers
+    /// is either.
+    guessed: bool,
 }
 
 #[derive(Default)]
@@ -315,6 +321,11 @@ impl Indexer {
                                      which is not indexed, so calls of it cannot be told from \
                                      others of the name"
                 .to_string();
+        }
+        // Nothing found in an index that lacks files is not nothing to find.
+        let no_code_caller = report.callers.iter().all(|site| site.is_test);
+        if no_code_caller && report.unknown_reason.is_empty() && self.incomplete_note().is_some() {
+            report.unknown_reason = "the index does not hold every file".to_string();
         }
         report.risk_level = risk(&report, walked.unverified_code);
         Some(report)
@@ -461,6 +472,7 @@ impl<'a> Walker<'a> {
             construction: false,
             arities: Vec::new(),
             undefined: defined.is_empty() && !elsewhere(),
+            guessed: false,
         }
     }
 
@@ -491,6 +503,7 @@ impl<'a> Walker<'a> {
             construction: false,
             arities: Vec::new(),
             undefined: false,
+            guessed: false,
         };
         if is_constructor(file, symbol) {
             target.symbol.clone_from(&symbol.parent);
@@ -746,8 +759,10 @@ impl<'a> Walker<'a> {
                         one_of: target.one_of,
                         declares: false,
                         by_name: hit.by_name,
+                        confirmed: hit.typed && !hit.by_name && !target.through && !target.guessed,
                         is_test: hit.is_test,
                     };
+                    let guessed = !site.confirmed;
                     // Which of many implementations runs is anyone's guess.
                     if target.one_of > 0 {
                         walked.dispatched_total += 1;
@@ -777,11 +792,14 @@ impl<'a> Walker<'a> {
                     {
                         continue;
                     }
-                    let following = self.caller_target(at, holder);
+                    let mut following = self.caller_target(at, holder);
+                    following.guessed = guessed;
                     // Overloads reached at one hop are searched together.
                     let pending = queued.get(&(at, following.symbol.clone()));
                     if let Some(&pending) = pending {
                         let pending = &mut next[pending];
+                        // One sure way to it is enough.
+                        pending.4.guessed &= following.guessed;
                         if following.arities.is_empty() {
                             pending.4.arities.clear();
                         } else if !pending.4.arities.is_empty() {
@@ -1119,6 +1137,7 @@ impl<'a> Walker<'a> {
                 construction: false,
                 arities: Vec::new(),
                 undefined: false,
+                guessed: target.guessed,
             })
             .map(|mut stand_in| {
                 let implementations = self.implementations(&stand_in).len();

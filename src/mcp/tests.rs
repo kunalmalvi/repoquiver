@@ -1286,3 +1286,84 @@ fn replies_say_when_a_budget_left_files_out() {
     assert!(!text.contains("incomplete"), "{text}");
     runtime.close().unwrap();
 }
+
+#[test]
+fn calls_are_labelled_by_how_they_are_known() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "store.py",
+        "class Store:\n    def save(self):\n        pass\n",
+    );
+    write_file(dir.path(), "use.py", "from store import Store\n\ndef typed(s: Store):\n    s.save()\n\ndef untyped(thing):\n    thing.save()\n\ndef outer():\n    typed(Store())\n\ndef further():\n    untyped(1)\n");
+    write_file(dir.path(), "h.rb", "def helper\nend\n");
+    write_file(dir.path(), "m.rb", "require_relative \"h\"\nhelper()\n");
+    write_file(dir.path(), "alone.py", "def lonely():\n    pass\n");
+    let project = Project::open(dir, "", false);
+    let impact = project.ok(
+        "analyze_impact",
+        json!({"file_path": "store.py", "symbol": "Store.save"}),
+    );
+    // What calls the guess is no surer than the guess.
+    for part in [
+        "2 confirmed",
+        "2 likely",
+        "untyped:7?",
+        "further:13?",
+        "typed:4",
+        "(? = likely",
+    ] {
+        assert!(impact.contains(part), "{part}: {impact}");
+    }
+    assert!(
+        !impact.contains("typed:4?") && !impact.contains("outer:10?"),
+        "{impact}"
+    );
+    let references = project.ok("find_references", json!({"symbol": "Store.save"}));
+    assert!(references.contains("1 confirmed"), "{references}");
+    assert!(references.contains("1 likely"), "{references}");
+    // No types are read for Ruby.
+    let ruby = project.ok(
+        "analyze_impact",
+        json!({"file_path": "h.rb", "symbol": "helper"}),
+    );
+    assert!(
+        ruby.contains("0 confirmed") && ruby.contains("1 likely"),
+        "{ruby}"
+    );
+    for (tool, arguments) in [
+        (
+            "analyze_impact",
+            json!({"file_path": "alone.py", "symbol": "lonely"}),
+        ),
+        ("find_references", json!({"symbol": "lonely"})),
+    ] {
+        let text = project.ok(tool, arguments);
+        assert!(text.contains("not proof that nothing"), "{tool}: {text}");
+    }
+}
+
+#[test]
+fn an_incomplete_index_does_not_make_a_symbol_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.py", "def helper():\n    pass\n");
+    write_file(dir.path(), "b.py", "from a import helper\n\nhelper()\n");
+    let history = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        project_path: dir.path().canonicalize().unwrap(),
+        history_dir: Some(history.path().join("history")),
+        ..Config::default()
+    };
+    config.set_budget("max_files", "1").unwrap();
+    let runtime = Runtime::new(&config).unwrap();
+    let Value::Object(arguments) = json!({"file_path": "a.py", "symbol": "helper"}) else {
+        panic!("arguments must be an object");
+    };
+    let text = runtime.call_tool("analyze_impact", &arguments).text;
+    assert!(text.contains("Risk level: UNKNOWN"), "{text}");
+    assert!(
+        text.contains("the index does not hold every file"),
+        "{text}"
+    );
+    runtime.close().unwrap();
+}

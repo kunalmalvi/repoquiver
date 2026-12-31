@@ -41,7 +41,7 @@ Workflow:
 - Before changing shared code: analyze_impact(file_path, symbol).
 - After editing: sync_after_edit(files, summary) for checks, import cycles, affected tests and a note for later sessions.
 
-Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
+Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Usages come from static analysis: a likely one is inferred from names, and finding none is not proof that nothing uses a symbol. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
 
 /// Keeps a response to roughly 25k tokens, the most some clients accept, unless
 /// the call says how much it wants.

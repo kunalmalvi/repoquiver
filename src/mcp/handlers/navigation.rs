@@ -299,6 +299,15 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             result.engines.join(", ")
         );
     }
+    let listed = result.references.iter().chain(&result.test_refs);
+    let confirmed = listed.clone().filter(|hit| hit.typed).count();
+    let likely = listed.count() - confirmed;
+    if confirmed + likely > 0 {
+        let _ = writeln!(
+            out,
+            "Usages below: {confirmed} confirmed (by types, imports or a language server), {likely} likely (inferred from names)."
+        );
+    }
     for note in &result.notes {
         let _ = writeln!(out, "Note: {note}");
     }
@@ -334,7 +343,9 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     }
     let unconfirmed = result.unconfirmed_total;
     if result.references.is_empty() && result.test_refs.is_empty() && unconfirmed == 0 {
-        out.push_str("\nNo usages found beyond the definition.\n");
+        out.push_str(
+            "\nNo usages found beyond the definition. That is not proof that nothing uses it: reflection and names built at run time are not seen.\n",
+        );
     }
     if unconfirmed > 0 {
         let _ = writeln!(

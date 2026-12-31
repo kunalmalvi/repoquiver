@@ -122,6 +122,9 @@ pub struct ReferenceHit {
     /// For a `Type.name` query: the receiver here cannot be told, so only the
     /// name matches.
     pub by_name: bool,
+    /// Declared types, imports or a language server show what it refers to.
+    /// Otherwise that is inferred from the name and where it is written.
+    pub typed: bool,
     /// The other name used here, when an import or export renamed the symbol.
     pub alias: String,
     /// Found by reading the code, though the language server asked did not
@@ -1252,6 +1255,7 @@ fn scan_lines(
             }
             Some(Receiver::Target) => {}
         }
+        hit.typed = types.is_some() && !hit.by_name;
         let (kept, more, room) = if is_test {
             (&mut hits.tests, &mut hits.more_tests, room.tests)
         } else {
@@ -1390,6 +1394,7 @@ fn scan_aliases(
                 text: snippet(raw),
                 is_test,
                 by_name: found == Receiver::Unknown,
+                typed: judge.is_some() && found == Receiver::Target,
                 alias: alias.name.clone(),
                 ..ReferenceHit::default()
             };
