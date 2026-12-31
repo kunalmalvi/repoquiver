@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- `review_changes` and the edit guard counted only the callers they listed: 60 callers were reported as 15.
+- A review of a large change was filled with a note for every symbol name that has several definitions.
+- `sync --hook` read the edited file only from `file_path`; agents that call it `path` or `targetFile` got no note.
+- Reviewing large changes is faster.
+
 ## [3.2.0] - 2026-12-30
 
 ### Changed
