@@ -175,6 +175,7 @@ jobs:
           "$BIN" init --project . --harness all --dry-run --json
           if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
           "$python" scripts/smoke-test.py "$BIN"
+          "$python" scripts/adversarial-test.py "$BIN"
 
   msrv:
     name: minimum supported Rust version
