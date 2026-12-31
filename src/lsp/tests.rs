@@ -165,10 +165,30 @@ impl Scenario {
     }
 
     fn run(&self) {
+        self.run_as(false);
+    }
+
+    /// The same answers without network, credential files or other variables.
+    fn run_restricted(&self) {
+        self.run_as(true);
+    }
+
+    fn run_as(&self, restricted: bool) {
         let root = temp();
         let root = root.path();
         write(root, self.files);
         let manager = Manager::new(root);
+        if restricted {
+            manager.restrict();
+            let missing = manager.available().1;
+            let refused = missing.iter().find(|why| why.contains("restricted mode:"));
+            if let Some(why) = refused {
+                let required = std::env::var_os("REQUIRE_RESTRICTED_MODE").is_some();
+                assert!(!required, "{why}");
+                eprintln!("skipped: {why}");
+                return;
+            }
+        }
         if !have(&manager, self.language, self.server) {
             return;
         }
@@ -366,6 +386,46 @@ fn swift_packages_are_not_built() {
 #[test]
 fn real_gopls() {
     GO.run();
+}
+
+#[test]
+fn restricted_gopls() {
+    GO.run_restricted();
+}
+
+#[test]
+fn restricted_typescript_language_server() {
+    TS.run_restricted();
+}
+
+#[test]
+fn restricted_pyright() {
+    PY.run_restricted();
+}
+
+#[test]
+fn restricted_rust_analyzer() {
+    RS.run_restricted();
+}
+
+#[test]
+fn restricted_clangd() {
+    CPP.run_restricted();
+}
+
+#[test]
+fn restricted_jdtls() {
+    JAVA.run_restricted();
+}
+
+#[test]
+fn restricted_kotlin_language_server() {
+    KOTLIN.run_restricted();
+}
+
+#[test]
+fn restricted_sourcekit_lsp() {
+    SWIFT.run_restricted();
 }
 
 #[test]

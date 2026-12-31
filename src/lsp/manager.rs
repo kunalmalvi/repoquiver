@@ -3,6 +3,7 @@
 //! run concurrently.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +76,8 @@ struct State {
     /// In the order of `SERVERS`.
     slots: Vec<Mutex<Slot>>,
     closed: AtomicBool,
+    /// Whether servers are started in restricted mode.
+    restricted: AtomicBool,
     /// Every server process started, so that shutdown can reach one whose slot
     /// is held by a query.
     processes: Mutex<Vec<Killer>>,
@@ -111,6 +114,22 @@ pub struct Manager {
     pub(super) patience: Duration,
 }
 
+/// The command for a server, before its arguments.
+fn server_command(project: &Project, program: &OsStr, restricted: bool) -> Result<Command, String> {
+    let mut command = if restricted {
+        let mut command = super::restricted::command(project, program)
+            .map_err(|e| format!("restricted mode: {e}"))?;
+        super::restricted::restrict_environment(&mut command);
+        command
+    } else {
+        let mut command = Command::new(program);
+        withhold_secrets(&mut command);
+        command
+    };
+    command.envs(project.environment());
+    Ok(command)
+}
+
 impl Manager {
     /// Serves the project at `root`.
     pub fn new(root: impl AsRef<Path>) -> Manager {
@@ -134,6 +153,7 @@ impl Manager {
                 project,
                 slots,
                 closed: AtomicBool::new(false),
+                restricted: AtomicBool::new(false),
                 processes: Mutex::default(),
             }),
             reaper: Mutex::new(None),
@@ -142,10 +162,26 @@ impl Manager {
         }
     }
 
+    /// Starts servers from now on without network access, sight of credential
+    /// files, or environment variables beyond those toolchains use. A server
+    /// that cannot be started that way is not started.
+    pub fn restrict(&self) {
+        self.state.restricted.store(true, Ordering::SeqCst);
+    }
+
     /// The servers that can run, and why the others cannot.
     pub fn available(&self) -> (Vec<String>, Vec<String>) {
         let (mut ready, mut missing) = (Vec::new(), Vec::new());
+        let project = &self.state.project;
+        // Restricted, none can run where isolation is not to be had.
+        let refused = (self.state.restricted.load(Ordering::SeqCst))
+            .then(|| server_command(project, OsStr::new("true"), true).err())
+            .flatten();
         for spec in SERVERS {
+            if let Some(why) = &refused {
+                missing.push(format!("{}: {why}", spec.name));
+                continue;
+            }
             match (spec.prepare)(&self.state.project) {
                 Ok(_) => ready.push(spec.name.to_string()),
                 Err(e) => missing.push(format!("{}: {e}", spec.name)),
@@ -271,13 +307,16 @@ impl Manager {
             }
         }
 
-        let mut command = Command::new(&run.path);
-        withhold_secrets(&mut command);
-        command
-            .args(&run.args)
-            .current_dir(directory)
-            .envs(project.environment())
-            .envs(run.env);
+        let restricted = self.state.restricted.load(Ordering::SeqCst);
+        let mut command = match server_command(project, run.path.as_os_str(), restricted) {
+            Ok(command) => command,
+            Err(e) => {
+                let failure = format!("{}: {e}", spec.name);
+                slot.failed = Some(failure.clone());
+                bail!(failure);
+            }
+        };
+        command.args(&run.args).current_dir(directory).envs(run.env);
         let root_uri = file_uri(&workspace);
         let mut client =
             match Client::start(command, root_uri.clone(), run.configure, Limits::default()) {

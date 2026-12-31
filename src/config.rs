@@ -12,7 +12,7 @@ use crate::indexer::Budgets;
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The keys a config file may set, the fields of `FileConfig`.
-const FILE_KEYS: [&str; 14] = [
+const FILE_KEYS: [&str; 15] = [
     "project_path",
     "watch",
     "verbose",
@@ -20,6 +20,7 @@ const FILE_KEYS: [&str; 14] = [
     "refresh_interval",
     "history_dir",
     "lsp",
+    "lsp_restricted",
     "tools",
     "max_file_size",
     "max_files",
@@ -68,6 +69,9 @@ pub struct Config {
     /// Ask installed language servers about references. Off by default because
     /// they can execute code from the project.
     pub lsp: bool,
+    /// Start language servers without network access, sight of credential
+    /// files, or environment variables beyond those toolchains use.
+    pub lsp_restricted: bool,
     /// Offer agents only the core tools, which costs less of their context.
     pub core_tools: bool,
     /// Limits on what is indexed. None by default.
@@ -84,6 +88,7 @@ struct FileConfig {
     refresh_interval: Option<serde_yaml_ng::Value>,
     history_dir: Option<String>,
     lsp: Option<bool>,
+    lsp_restricted: Option<bool>,
     tools: Option<String>,
     max_file_size: Option<serde_yaml_ng::Value>,
     max_files: Option<serde_yaml_ng::Value>,
@@ -111,6 +116,7 @@ impl Default for Config {
             refresh_interval: Some(DEFAULT_REFRESH_INTERVAL),
             history_dir: None,
             lsp: false,
+            lsp_restricted: false,
             core_tools: false,
             budgets: Budgets::default(),
         }
@@ -144,6 +150,7 @@ impl Config {
         config.watch = parsed.watch.unwrap_or(config.watch);
         config.verbose = parsed.verbose.unwrap_or(config.verbose);
         config.lsp = parsed.lsp.unwrap_or(config.lsp);
+        config.lsp_restricted = parsed.lsp_restricted.unwrap_or(config.lsp_restricted);
         if let Some(tools) = parsed.tools {
             config.core_tools = parse_toolset(&tools)?;
         }
@@ -201,6 +208,7 @@ impl Config {
             ("WATCH", &mut self.watch),
             ("VERBOSE", &mut self.verbose),
             ("REPOQUIVER_LSP", &mut self.lsp),
+            ("REPOQUIVER_LSP_RESTRICTED", &mut self.lsp_restricted),
         ] {
             if let Some(value) = var(name) {
                 *target = parse_bool(&value)

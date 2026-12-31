@@ -89,6 +89,9 @@ impl Runtime {
             indexer(&config).map_err(|e| anyhow!("failed to initialize indexer: {e:#}"))?;
         let servers = config.lsp.then(|| {
             let servers = Arc::new(lsp::Manager::new(&config.project_path));
+            if config.lsp_restricted {
+                servers.restrict();
+            }
             indexer.set_reference_provider(servers.clone());
             servers
         });

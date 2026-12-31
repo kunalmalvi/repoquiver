@@ -145,6 +145,11 @@ const SERVE_FLAGS: &[Spec] = &[
         false,
         "type-aware references through installed language servers; trusted projects only",
     ),
+    flag(
+        "lsp-restricted",
+        false,
+        "with --lsp, start them without network, credential files or other variables (Linux, macOS)",
+    ),
     text(
         "index-timeout",
         "",
@@ -212,7 +217,7 @@ fn serve_usage(set: &FlagSet) -> String {
          repoquiver sync [flags]              Run offline post-edit index & heuristic sync\n  \
          repoquiver doctor [flags]            Verify runtime, storage persistence, index, and harness setup\n\n\
          Flags:\n{}\n\
-         Environment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR, REPOQUIVER_LSP, REPOQUIVER_TOOLS,\n  \
+         Environment: PROJECT_PATH, CONFIG_PATH, WATCH, VERBOSE, WORKERS, REFRESH_INTERVAL, HISTORY_DIR, REPOQUIVER_LSP, REPOQUIVER_LSP_RESTRICTED, REPOQUIVER_TOOLS,\n  \
          and for budgets REPOQUIVER_ followed by MAX_FILE_SIZE, MAX_FILES, MAX_TOTAL_SIZE, MAX_MEMORY,\n  \
          INDEX_TIMEOUT or PARSE_TIMEOUT\n", set.defaults())
 }
@@ -265,6 +270,9 @@ fn serve_config(flags: &Parsed) -> Result<Config> {
     }
     if flags.given("lsp") {
         config.lsp = flags.flag("lsp");
+    }
+    if flags.given("lsp-restricted") {
+        config.lsp_restricted = flags.flag("lsp-restricted");
     }
     let invalid = |e: anyhow::Error| anyhow!("invalid configuration: {e:#}");
     if flags.given("tools") {
@@ -799,8 +807,13 @@ fn doctor(args: &[String]) -> i32 {
     let unsaved_sessions = runtime.unsaved_sessions().map(str::to_string);
     // A server holding the index is normal; nothing else may keep it unsaved.
     let healthy = unsaved_sessions.is_none() && (status.persistent || index.held_elsewhere());
-    let enabled = load_config("").is_ok_and(|c| c.lsp);
-    let (ready, missing) = lsp::Manager::new(&project).available();
+    let configured = load_config("").unwrap_or_default();
+    let enabled = configured.lsp;
+    let servers = lsp::Manager::new(&project);
+    if configured.lsp_restricted {
+        servers.restrict();
+    }
+    let (ready, missing) = servers.available();
     let (tools, resources, prompts) = (
         mcp::tool_names().len(),
         mcp::RESOURCE_URIS.len(),
@@ -816,6 +829,7 @@ fn doctor(args: &[String]) -> i32 {
             "ok": healthy,
             "languageServers": {
                 "enabled": enabled,
+                "restricted": configured.lsp_restricted,
                 "ready": list_or_null(&ready),
                 "unavailable": list_or_null(&missing),
             },
@@ -867,7 +881,9 @@ fn doctor(args: &[String]) -> i32 {
         "  Installed configs:  {}",
         join_or_none(&installed)
     ));
-    let state = if enabled {
+    let state = if enabled && configured.lsp_restricted {
+        "on, restricted"
+    } else if enabled {
         "on"
     } else {
         "off (enable with --lsp or REPOQUIVER_LSP=1)"
@@ -876,6 +892,10 @@ fn doctor(args: &[String]) -> i32 {
         "  Type-aware refs:    {state}; servers found: {}",
         join_or_none(&ready)
     ));
+    let refused = missing.iter().find(|why| why.contains("restricted mode:"));
+    if let Some(why) = refused.and_then(|why| why.split_once(": ")) {
+        out(format_args!("  Warning: {}", why.1));
+    }
     0
 }
 
