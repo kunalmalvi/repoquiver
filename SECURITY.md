@@ -38,7 +38,7 @@ Opening a project must not run anything from it. Git is run with its command-run
 
 ## Limits
 
-- **Language servers are not sandboxed by default.** Enable them only for projects you trust. Restricted mode removes the network, the usual credential locations and most environment variables; it does not stop a server from reading or writing other files of yours.
+- **Language servers are not sandboxed by default.** Enable them only for projects you trust. Restricted mode removes the network, the usual credential locations and most environment variables; it does not stop a server from reading or writing other files of yours, so it is not enough for code you believe to be hostile.
 - **Secrets inside ordinary source files** are indexed like other code and can appear in search and context results.
 - **Pattern checks are heuristics.** They do not replace a security scanner, secret scanning or dependency auditing.
 - **Repository content is untrusted input to your agent.** Text in files and commit messages can try to instruct the model; RepoQuiver passes it on as it is.

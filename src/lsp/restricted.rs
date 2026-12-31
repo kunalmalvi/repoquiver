@@ -108,18 +108,49 @@ fn kept(name: &OsStr) -> bool {
     name.starts_with("LC_") || KEPT.contains(&name)
 }
 
-/// The credential files and directories that exist, leaving alone any that the
-/// project is inside of.
+/// The local sockets through which a program can have something outside its
+/// isolation act for it: container engines, the session bus and key agents.
+#[cfg(target_os = "linux")]
+fn sockets() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = ["/run/docker.sock", "/run/podman/podman.sock"]
+        .map(PathBuf::from)
+        .into();
+    // SAFETY: getuid has no requirements.
+    let uid = unsafe { libc::getuid() };
+    found.push(format!("/run/user/{uid}").into());
+    found.extend(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
+    let agents = std::fs::read_dir("/tmp").into_iter().flatten().flatten();
+    found.extend(
+        agents
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("ssh-"))
+            .map(|entry| entry.path()),
+    );
+    found
+}
+
+/// The credential files and directories, and on Linux the sockets, that exist.
+/// Left alone are any that the project or the temporary copies are inside of.
+/// On macOS no socket can be reached without the network.
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn hidden(project: &Project) -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    HIDDEN
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let credentials = home
         .iter()
-        .filter_map(|below| crate::harness::files::eval_symlinks(&home.join(below)).ok())
-        .filter(|path| !project.root.starts_with(path))
-        .collect()
+        .flat_map(|home| HIDDEN.iter().map(|below| home.join(below)));
+    #[cfg(target_os = "linux")]
+    let credentials = credentials.chain(sockets());
+    let real = |path: PathBuf| crate::harness::files::eval_symlinks(&path).ok();
+    let temporary = real(std::env::temp_dir());
+    let mut found: Vec<PathBuf> = credentials
+        .filter_map(real)
+        .filter(|path| {
+            !project.root.starts_with(path)
+                && !temporary.as_ref().is_some_and(|t| t.starts_with(path))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Why a server cannot work in isolation here, for one that cannot.
@@ -137,14 +168,20 @@ pub(super) fn command(project: &Project, program: &OsStr) -> Result<Command, Str
 /// As [`command`], hiding the paths given.
 #[cfg(target_os = "linux")]
 fn isolate(project: &Project, program: &OsStr, hidden: Vec<PathBuf>) -> Result<Command, String> {
-    /// Hides each path before `--`, then runs what follows it.
+    /// Hides each path before `--`, then runs what follows it in a namespace
+    /// of its own, where those mounts are locked: nothing there can undo them,
+    /// whatever user it runs as.
     const SCRIPT: &str = "set -e
+unshare=$1 user=$2 group=$3
+shift 3
 while [ \"$1\" != -- ]; do
-  if [ -d \"$1\" ]; then mount -t tmpfs -o ro tmpfs \"$1\"; else mount --bind /dev/null \"$1\"; fi
+  if [ -d \"$1\" ]; then mount -t tmpfs tmpfs \"$1\"; else mount --bind /dev/null \"$1\"; fi
   shift
 done
 shift
-exec \"$@\"";
+exec \"$unshare\" -U --map-user=\"$user\" --map-group=\"$group\" -m -- \"$@\"";
+    // SAFETY: getuid and getgid have no requirements.
+    let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
     let unshare = project
         .resolve("unshare")
         .map_err(|e| format!("needs unshare from util-linux: {e}"))?;
@@ -152,6 +189,8 @@ exec \"$@\"";
         let mut command = Command::new(&unshare);
         // New user, network and mount namespaces.
         command.args(["-rnm", "--", "/bin/sh", "-c", SCRIPT, "sh"]);
+        command.arg(&unshare);
+        command.args([user.to_string(), group.to_string()]);
         command.args(&hidden).arg("--").arg(program);
         command
     };
@@ -175,7 +214,11 @@ fn isolate(_project: &Project, program: &OsStr, hidden: Vec<PathBuf>) -> Result<
         return Err(format!("{SANDBOX} is missing"));
     }
     let mut command = Command::new(SANDBOX);
-    let mut profile = String::from("(version 1)(allow default)(deny network*)");
+    // Neither may it have another program, outside the sandbox, act for it.
+    let mut profile = String::from(
+        "(version 1)(allow default)(deny network*)\
+         (deny appleevent-send)(deny job-creation)(deny lsopen)",
+    );
     // Paths are passed as parameters, so that none is read as part of the
     // profile.
     for (at, path) in hidden.iter().enumerate() {
@@ -232,8 +275,14 @@ mod tests {
             }
         };
         super::restrict_environment(&mut command);
+        // Also with what a hostile program would try: unmounting, a namespace
+        // of its own, and the files as a process outside sees them.
+        let outside = format!("/proc/{}/root{}", std::process::id(), root.display());
         let script = format!(
-            "cat open; cat keys/id netrc; curl -s --max-time 5 http://{address}/; env; true"
+            "cat open; cat keys/id netrc; curl -s --max-time 5 http://{address}/; env; \
+             umount keys netrc; cat keys/id netrc; \
+             unshare -rm sh -c 'umount keys netrc; cat keys/id netrc'; \
+             cat {outside}/keys/id; true"
         );
         let output = command
             .args(["-c", &script])

@@ -23,13 +23,14 @@ Any one of:
 
 - has no network access;
 - cannot read the usual credential files: `~/.ssh`, `~/.aws`, `~/.azure`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/git/credentials`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.cargo/credentials*`, `~/.gem/credentials`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`;
+- cannot have a program outside act for it: on Linux the sockets of Docker, Podman, the session bus and SSH agents are hidden, and on macOS there is no socket, Apple event or launchd job to use;
 - receives only the environment variables toolchains use (`PATH`, `HOME`, locale, `GO*`, `CARGO_HOME`, `JAVA_HOME` and the like), so a secret in a variable of any name is withheld.
 
-It is not a full sandbox: other files you can read or write stay readable and writable. The short toolchain queries RepoQuiver runs itself, and its compilation of Swift sources, are not isolated.
+It is not a full sandbox, and not a boundary against a determined attacker: other files you can read or write stay readable and writable, including files a later program of yours will run, and on Linux a local socket that is not listed above can still be reached. For a project you do not trust, leave `--lsp` off or use a container or virtual machine. The short toolchain queries RepoQuiver runs itself, and its compilation of Swift sources, are not isolated.
 
 | System | How | Needs |
 |---|---|---|
-| Linux | New user, network and mount namespaces (`unshare`) | util-linux, and unprivileged user namespaces. Ubuntu 23.10 and later turn these off; `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them |
+| Linux | New user, network and mount namespaces (`unshare`), with the hidden files locked in place | util-linux (2.37 is tested), and unprivileged user namespaces. Ubuntu 23.10 and later turn these off; `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them |
 | macOS | `sandbox-exec` | Part of macOS |
 | Windows | Not available | |
 
