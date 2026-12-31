@@ -422,6 +422,7 @@ fn visit<'t>(
         "assignment_expression" => {
             common_js_export(source, node, &scope, out);
             if !scope.local {
+                module_export(source, node, &scope, out);
                 assigned_method(source, node, &scope, out);
             }
             queue_named(Some(node), &scope.inner(), next);
@@ -556,6 +557,28 @@ fn assigned_method(source: &Source, node: Node, scope: &Scope, out: &mut Builder
         node,
         value.and_then(|v| field(v, "body")),
     );
+}
+
+/// `module.exports = function name() {}` and `module.exports = class Name {}`,
+/// perhaps after `exports =`: what a `require` of the module gives.
+fn module_export(source: &Source, node: Node, scope: &Scope, out: &mut Builder) {
+    if source.text_of(field(node, "left")) != "module.exports" {
+        return;
+    }
+    let Some(value) = field(node, "right") else {
+        return;
+    };
+    let kind = match value.kind() {
+        "function_expression" | "generator_function" => "function",
+        "class" => "class",
+        _ => return,
+    };
+    let name = field(value, "name");
+    if name.is_some() {
+        out.add_export(source.text_of(name));
+        let body = field(value, "body");
+        declare(source, out, name, kind, "", true, scope.outer, node, body);
+    }
 }
 
 /// `exports.name = …` and `module.exports.name = …`.

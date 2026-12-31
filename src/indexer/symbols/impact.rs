@@ -979,7 +979,9 @@ impl<'a> Walker<'a> {
                 member
                     && call
                     && (resembles(receiver(before), &target.parent)
-                        || self.reaches(at, target.file)
+                        // Every list, map, and promise has a `get` or `then`.
+                        || !built_in(family, name)
+                            && self.reaches(at, target.file)
                             && (family == Family::Script || self.defined(name) == 1))
             }
             Some(Family::Script | Family::Python) => {
@@ -1108,6 +1110,28 @@ impl<'a> Walker<'a> {
     }
 
     /// The interface and base methods a call may go through to reach a method.
+    /// Whether every method `name` that `parent` declares in the file is
+    /// private, so that no subclass can override it.
+    fn private(&self, at: usize, parent: &str, name: &str) -> bool {
+        let file = &self.files[at];
+        let mut declared = file
+            .symbols
+            .iter()
+            .filter(|s| s.parent == parent && s.name == name)
+            .peekable();
+        declared.peek().is_some()
+            && declared.all(|symbol| match file.language.as_str() {
+                // Java and TypeScript say so before the name.
+                "java" | "ts" => file
+                    .line(symbol.location.line)
+                    .split(name)
+                    .next()
+                    .is_some_and(|head| head.split_whitespace().any(|w| w == "private")),
+                "py" => name.starts_with("__") && !name.ends_with("__"),
+                _ => false,
+            })
+    }
+
     fn stand_ins(&self, target: &Target) -> Vec<Target> {
         if target.parent.is_empty() || target.through || target.undefined {
             return Vec::new();
@@ -1116,6 +1140,10 @@ impl<'a> Walker<'a> {
         let Some(family) = Family::of(&file.language) else {
             return Vec::new();
         };
+        // A private method overrides nothing.
+        if self.private(target.file, &target.parent, &target.name) {
+            return Vec::new();
+        }
         let mut owners: Vec<(usize, String)> = Vec::new();
         if family == Family::Go {
             owners = self.go_interfaces(target);
@@ -1126,6 +1154,9 @@ impl<'a> Walker<'a> {
                 for base in lineage.types.iter().filter(|base| **base != class) {
                     let found = evaluator.lookup(base, &target.name);
                     if let Some(declared) = found.declarers.iter().find(|d| d.0 == *base) {
+                        if self.private(declared.1, &base.name, &target.name) {
+                            continue;
+                        }
                         owners.push((declared.1, base.name.to_string()));
                     }
                 }
@@ -1206,6 +1237,9 @@ impl<'a> Walker<'a> {
         let Some(family) = Family::of(&file.language) else {
             return Vec::new();
         };
+        if self.private(target.file, &target.parent, &target.name) {
+            return Vec::new();
+        }
         let mut found: Vec<(usize, String)> = Vec::new();
         if family == Family::Go {
             let wanted: Vec<&str> = methods_of(file, &target.parent).collect();
@@ -1535,6 +1569,27 @@ fn items(list: &str, generics: bool) -> usize {
 }
 
 /// Whether the line names the file's package or namespace.
+/// Whether the values a script or Python provides have methods of this name, so
+/// that a call of it on an unknown value says little about a class's own.
+fn built_in(family: Family, name: &str) -> bool {
+    const SCRIPT: &str = " abort add all append apply assign bind call cancel catch \
+        clear close concat connect count create decode delete destroy done emit encode end \
+        entries error every exec filter finally find format forEach get has includes indexOf \
+        info init join keys load log map match max min next off on once open parse pipe pop \
+        push race read reduce reject remove replace reset resolve reverse run save send set \
+        shift slice some sort splice split start stop stringify subscribe test then \
+        toString trim unsubscribe update valueOf values warn write ";
+    const PYTHON: &str = " add append clear close copy count decode encode extend find format \
+        get index insert items join keys lower open pop read remove replace run send set \
+        sort split start stop strip update upper values write ";
+    let list = match family {
+        Family::Script => SCRIPT,
+        Family::Python => PYTHON,
+        _ => return false,
+    };
+    list.split_ascii_whitespace().any(|word| word == name)
+}
+
 fn names_package(raw: &str) -> bool {
     let line = raw.trim_start();
     line.starts_with("package ") || line.starts_with("namespace ")

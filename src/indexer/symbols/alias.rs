@@ -35,12 +35,25 @@ static PY_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*import[ \t]+([\w.]+)(?:[ \t]+as[ \t]+(\w+))?").expect("valid pattern")
 });
 
+/// `import X from "…"` and `X = require("…")`: what a file calls a module's
+/// default export, and the module as written.
+static JS_DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?m)\bimport\s+([\w$]+)\s*(?:,\s*(?:\{[^{}]*\}|\*\s*as\s+[\w$]+)\s*)?from\s*['"]([^'"\n]+)['"]"#,
+        r#"|\b(?:const|let|var)\s+([\w$]+)\s*=\s*require\s*\(\s*['"]([^'"\n]+)['"]\s*\)\s*(?:;|$)"#,
+    ))
+    .expect("valid pattern")
+});
+
 /// An alias as one file uses it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Alias {
     /// What to look for: the alias, or `namespace.alias`.
     pub text: String,
     pub name: String,
+    /// The file imports the module's default export under this name, so it
+    /// means the symbol and nothing else.
+    pub imported: bool,
 }
 
 impl Alias {
@@ -48,6 +61,7 @@ impl Alias {
         Alias {
             text: name.to_string(),
             name: name.to_string(),
+            imported: false,
         }
     }
 }
@@ -58,6 +72,9 @@ struct Entry<'a> {
     local: &'a str,
     /// An `export` clause, or an import anyone can import again.
     exported: bool,
+    /// Whether the file itself can use `local`: what it only exports under
+    /// that name it cannot.
+    bound: bool,
 }
 
 fn javascript(language: &str) -> bool {
@@ -67,7 +84,7 @@ fn javascript(language: &str) -> bool {
 /// The entries of every import and export clause in a file's code.
 fn entries<'a>(language: &str, code: &'a str) -> Vec<Entry<'a>> {
     let mut found = Vec::new();
-    let mut add = |list: &'a str, separator: &str, exported: bool| {
+    let mut add = |list: &'a str, separator: &str, exported: bool, bound: bool| {
         for item in list.trim_matches(['(', ')', ';', ' ']).split(',') {
             let mut words = item
                 .split(|c: char| c.is_whitespace() || separator.contains(c) || c == '\\')
@@ -84,22 +101,24 @@ fn entries<'a>(language: &str, code: &'a str) -> Vec<Entry<'a>> {
                 imported,
                 local,
                 exported,
+                bound,
             });
         }
     };
     if javascript(language) {
         for clause in JS_CLAUSE.captures_iter(code) {
             if let (Some(keyword), Some(list)) = (clause.get(1), clause.get(2)) {
-                add(list.as_str(), "", keyword.as_str() == "export");
+                let export = keyword.as_str() == "export";
+                add(list.as_str(), "", export, !export);
             }
         }
         for list in JS_REQUIRE.captures_iter(code).filter_map(|c| c.get(1)) {
-            add(list.as_str(), ":", false);
+            add(list.as_str(), ":", false, true);
         }
     } else {
         for list in PY_FROM.captures_iter(code).filter_map(|c| c.get(1)) {
             // A module's imports are its attributes, so others can import them.
-            add(list.as_str(), "", true);
+            add(list.as_str(), "", true, true);
         }
     }
     found
@@ -134,6 +153,87 @@ fn may_rename(file: &FileSnapshot, name: &str) -> bool {
         })
 }
 
+/// The names bound to `name` as a value, as in `const bigint = Big.create;`
+/// (`value` being "Big.create"), in one of the files that define it.
+pub(super) fn value_aliases(file: &FileSnapshot, value: &str) -> Vec<(String, usize)> {
+    let script = javascript(&file.language);
+    if !(script || file.language == "py") || !file.content.contains(value) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for (at, line) in file.content.lines().enumerate() {
+        // At the top level only: an indented one is a local.
+        if line.starts_with([' ', '\t']) || !line.contains('=') {
+            continue;
+        }
+        let line = line.trim_end().trim_end_matches(';');
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let declared = ["const ", "let ", "var "]
+            .iter()
+            .find_map(|keyword| line.strip_prefix(keyword));
+        if script && declared.is_none() {
+            continue;
+        }
+        let Some((name, bound)) = declared.unwrap_or(line).split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        if bound.trim() == value && !name.is_empty() && name.chars().all(word) && name != value {
+            found.push((name.to_string(), at + 1));
+        }
+    }
+    found
+}
+
+/// Whether the file's default export is what it declares as `name`.
+fn exports_by_default(file: &FileSnapshot, name: &str) -> bool {
+    if !javascript(&file.language) || !file.content.contains(name) {
+        return false;
+    }
+    file.content.lines().any(|line| {
+        let line = line.trim();
+        let Some(rest) = line
+            .strip_prefix("export default ")
+            .or_else(|| line.strip_prefix("module.exports = "))
+            .or_else(|| line.strip_prefix("exports = module.exports = "))
+        else {
+            return false;
+        };
+        let rest = rest.strip_prefix("async ").unwrap_or(rest);
+        let declaration = ["function* ", "function ", "class "]
+            .iter()
+            .find_map(|keyword| rest.strip_prefix(keyword));
+        match declaration.unwrap_or(rest).strip_prefix(name) {
+            Some(after) if declaration.is_some() => !after.starts_with(word_byte),
+            Some(after) => matches!(after.trim_end_matches(';').trim(), ""),
+            None => false,
+        }
+    })
+}
+
+fn word_byte(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+/// Whether the module written `specifier` can be the file at `path`.
+fn names_module(specifier: &str, path: &str) -> bool {
+    let stem = |path: &str| {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name.split('.').next().unwrap_or(name).to_string()
+    };
+    let mut parts = path.rsplit('/');
+    let file = stem(parts.next().unwrap_or_default());
+    let last = specifier.trim_end_matches('/');
+    let last = last.rsplit('/').next().unwrap_or(last);
+    let written = last
+        .rsplit_once('.')
+        .filter(|(_, ext)| matches!(*ext, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"))
+        .map_or(last, |(stem, _)| stem);
+    written == file
+        || file == "index" && (matches!(written, "." | "..") || parts.next() == Some(written))
+}
+
 /// The aliases of `name` in use, by the position of the file using them.
 /// `definers` are the files that define the symbol: an alias counts when its
 /// imports lead to one of them. `naming` are the only files that hold the name,
@@ -150,7 +250,7 @@ pub(super) fn aliases_of(
     }
     // The files that rename `name`, and to what.
     let positions: Vec<usize> = (0..files.len()).collect();
-    let renames: Vec<Vec<(String, bool)>> = parallel_map(&positions, |&at| {
+    let renames: Vec<Vec<(String, bool, bool)>> = parallel_map(&positions, |&at| {
         let file = &files[at];
         if naming.is_some_and(|naming| naming.binary_search(&at).is_err())
             || !may_rename(file, name)
@@ -163,11 +263,17 @@ pub(super) fn aliases_of(
             .filter(|e| e.imported == name && e.local != name && e.local != "default")
             .map(|e| {
                 let exported = e.exported || file.exports.iter().any(|x| x == e.local);
-                (e.local.to_string(), exported)
+                (e.local.to_string(), exported, e.bound)
             })
             .collect()
     });
-    if renames.iter().all(Vec::is_empty) {
+    // The files whose default export it is, which others may call anything.
+    let defaults: Vec<&str> = files
+        .iter()
+        .filter(|f| definers.contains(f.path.as_str()) && exports_by_default(f, name))
+        .map(|f| f.path.as_str())
+        .collect();
+    if renames.iter().all(Vec::is_empty) && defaults.is_empty() {
         return uses;
     }
 
@@ -199,12 +305,45 @@ pub(super) fn aliases_of(
 
     // Each file that gives an alias to others, with the alias.
     let mut pending: Vec<(usize, String)> = Vec::new();
+    for definer in &defaults {
+        let Some(&source) = positions.get(definer) else {
+            continue;
+        };
+        for &at in &importers[source] {
+            let file = &files[at];
+            for found in JS_DEFAULT.captures_iter(&file.content) {
+                let (Some(local), Some(module)) =
+                    (found.get(1).or(found.get(3)), found.get(2).or(found.get(4)))
+                else {
+                    continue;
+                };
+                let local = local.as_str();
+                // Two modules of one file name cannot be told apart here.
+                let alike = file
+                    .resolved_imports
+                    .iter()
+                    .filter(|path| names_module(module.as_str(), path));
+                if local == name || !names_module(module.as_str(), definer) || alike.count() != 1 {
+                    continue;
+                }
+                uses.entry(at).or_default().insert(Alias {
+                    imported: true,
+                    ..Alias::plain(local)
+                });
+                if file.exports.iter().any(|x| x == local) {
+                    pending.push((at, local.to_string()));
+                }
+            }
+        }
+    }
     for (at, renamed) in renames.into_iter().enumerate() {
         if !near.contains(&at) {
             continue;
         }
-        for (alias, exported) in renamed {
-            uses.entry(at).or_default().insert(Alias::plain(&alias));
+        for (alias, exported, bound) in renamed {
+            if bound {
+                uses.entry(at).or_default().insert(Alias::plain(&alias));
+            }
             if exported {
                 pending.push((at, alias));
             }
@@ -223,9 +362,11 @@ pub(super) fn aliases_of(
                     continue;
                 }
                 named = true;
-                uses.entry(at)
-                    .or_default()
-                    .insert(Alias::plain(entry.local));
+                if entry.bound {
+                    uses.entry(at)
+                        .or_default()
+                        .insert(Alias::plain(entry.local));
+                }
                 if entry.exported || file.exports.iter().any(|x| x == entry.local) {
                     again.push(entry.local.to_string());
                 }
@@ -239,6 +380,7 @@ pub(super) fn aliases_of(
                         uses.entry(at).or_default().insert(Alias {
                             text: format!("{module}.{alias}"),
                             name: alias.clone(),
+                            imported: false,
                         });
                     }
                 }
