@@ -37,10 +37,11 @@
     <td align="center" width="20%"><h2>36</h2><sub>tools for your agent</sub></td>
     <td align="center" width="20%"><h2>16</h2><sub>languages</sub></td>
     <td align="center" width="20%"><h2>0.7&nbsp;s</h2><sub>restart on<br/>10,000 files</sub></td>
-    <td align="center" width="20%"><h2>0</h2><sub>network requests,<br/>API keys or accounts</sub></td>
-    <td align="center" width="20%"><h2>1</h2><sub>binary, nothing<br/>else to run</sub></td>
+    <td align="center" width="20%"><h2>0</h2><sub>API keys, accounts or<br/>network requests of its own</sub></td>
+    <td align="center" width="20%"><h2>1</h2><sub>binary; no database<br/>or service</sub></td>
   </tr>
 </table>
+<p align="center"><sub>Git history tools need <code>git</code>. Type-aware references are optional and use language servers you install: separate programs that can use the network unless restricted.</sub></p>
 
 ---
 
@@ -410,14 +411,16 @@ Measured with 3.0.0 on **10,000 files** (200 MB of Rust, C, JavaScript, TypeScri
 | Peak memory | about 700 MB |
 | Index on disk | 65 MB |
 
-3.2.0 indexes 50,000 files at the same speed, memory and size as 3.0.0; lookups there are up to 10% slower than in 3.1.0. `analyze_impact` walks callers and takes 0.25 to 0.6 s for a function on 50,000 files. Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
+[`bench/`](bench/README.md) times eight public repositories anyone can fetch. 3.2.0 indexes 50,000 files at the same speed, memory and size as 3.0.0; lookups there are up to 10% slower than in 3.1.0. `analyze_impact` walks callers and takes 0.25 to 0.6 s for a function on 50,000 files. Results vary with your languages and hardware. In a git repository, the first search after a new commit also reads recent history, which takes up to a few hundred milliseconds.
 
 ## 🔒 Privacy and security
 
-- **Stays local.** RepoQuiver opens no ports, makes no network requests and has no telemetry. What it returns goes to your AI tool, which may send it to its model provider.
+- **Stays local.** RepoQuiver itself opens no ports, makes no network requests and has no telemetry. What it returns goes to your AI tool, which may send it to its model provider.
+- **Language servers are other programs.** They are off unless you pass `--lsp`, and may use the network. Add `--lsp-restricted` to run them without network or your credential files (Linux and macOS).
 - **Built for code you didn't write.** With default settings, nothing from the project is run, including commands hidden in its git configuration.
 - **Stays inside the project.** Paths and symlinks that lead outside it are refused.
 - **Skips credential files.** `.env`, private keys, `.npmrc` and similar are not indexed or returned.
+- **Tested against hostile repositories.** [`scripts/adversarial-test.py`](scripts/adversarial-test.py) runs in CI: deeply nested code, malformed manifests, links and secrets, and Git settings that name commands.
 - **Verifiable releases.** Every binary has a checksum and a build provenance attestation.
 
 The threat model is in [SECURITY.md](SECURITY.md).
@@ -429,16 +432,17 @@ The threat model is in [SECURITY.md](SECURITY.md).
 
 We would rather you hear these from us.
 
-- **Without `--lsp`**, references come from the source text. We checked them on 12 open-source codebases against call graphs built with each language's own type checker. Lines not marked `matched by name only` were **98.7 to 100% correct** and covered 67 to 100% of real calls. With the name-only lines added, coverage rose to 68 to 100% and correctness fell to as low as 35%, on dynamically typed Python. Treat marked lines as leads.
-- **`analyze_impact`** found 93 to 98% of the files within two calls of a change. 19 to 26% of the files it listed were not among them, more in JavaScript, where many receivers cannot be typed.
+- **Calls are labelled by how they are known.** *Confirmed*: types, imports or a language server establish it. *Likely*: inferred from names, which is all there is for C, C++, C#, Ruby, PHP, Kotlin and Swift without `--lsp`. *Unknown*: could not be resolved. Finding no caller is never proof that there is none: reflection, names built at run time and code outside the repository are not seen.
+- **Without `--lsp`**, references come from the source text. On eight open-source repositories (Go, TypeScript, JavaScript, Python, Java), checked against each language's own type checker, calls not marked `matched by name only` were **99.5 to 100% correct** and covered 82 to 100% of real calls, per repository. Treat marked lines as leads. [`bench/`](bench/README.md) reproduces every number here.
+- **`analyze_impact`** found 89 to 100% of the files within two calls of a change on seven of those repositories, and 2 to 21% of the files it listed were not among them. The eighth, fastify, scored 74% and 70%, partly through [gaps in the ground truth](bench/README.md#what-the-numbers-leave-out). Call sites it labels confirmed were right 96% of the time, likely ones 37%.
 - **Finding files for a task** works best in a repository with git history. Without it, ranking relies on words and imports.
 - **Dependency links are read from the source text.** A Go import links to the files of the package that declare a name the file selects, or that have an `init`. Without types, a method or field name links to every such file, and within a package only when one file declares it. Names created by macros or code generators are not seen.
 - **Removed functions and broken imports** in `review_changes` are found by name, so check them before acting.
 - **Vue and Svelte:** script blocks are indexed; uses that appear only in a template are not.
-- **A secret written into source code** is redacted in findings and signatures. Search results and packed context show the file as it is.
+- **Secret masking is pattern matching, not protection.** Findings and signatures mask common token formats, values given to names like `password` or `api_key`, passwords in connection strings and literals joined on one line. An unusual format, or a secret built over several lines, gets through. Search results and packed context show files as they are.
 - **`semantic_search`** expands a topic into related words. It does not use embeddings.
 - **Token counts** are estimates, within about 5% of common tokenizers on source code on average.
-- **No size limits, so memory is yours to watch.** Every source file is indexed, however large and however many. Memory grows with the source: about 2 GB at peak for 50,000 files (440 MB of code). Binary and minified files and whatever git ignores are skipped; use `.gitignore` for generated code you do not want.
+- **No limits by default, so memory is yours to watch.** Every source file is indexed, however large and however many: about 2 GB at peak for 50,000 files (440 MB of code). Huge generated files cost the most: on 5,400 files (266 MB) that include parser tables of up to 36 MB, the peak was 2.7 GB, and 0.7 GB with `--max-file-size 1MB`. Binary and minified files and whatever git ignores are skipped. [Budgets](#-configuration) set limits, and replies say what they left out.
 - **Very large answers take time.** `analyze_impact` on a function with thousands of callers answers within seconds with what it has found and says what it left out. Asking for all of it (`limit` over 200) took 7 minutes for 20,000 callers in 70,000 files.
 
 ## 🎛️ Configuration
@@ -454,11 +458,28 @@ Flags override environment variables, which override the YAML file given by `--c
 | `--watch` | `WATCH` | `watch` | `true` | Watch files and re-index changes |
 | `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once and rely on `--watch` ([limits](API.md#conventions)) |
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
+| `--lsp-restricted` | `REPOQUIVER_LSP_RESTRICTED` | `lsp_restricted` | `false` | Language servers without network, credential files or other variables |
 | `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 36 |
 | `--verbose` | `VERBOSE` | `verbose` | `false` | Debug logging to stderr |
 | — | `WORKERS` | `workers` | CPU count, at most `8` | Parser threads (1–64) |
 | — | `HISTORY_DIR` | `history_dir` | user config directory | Cross-project history |
 | `--config` | `CONFIG_PATH` | — | — | YAML config file |
+
+</details>
+
+<details>
+<summary><b>Resource budgets, for repositories too large or not trusted</b></summary>
+
+All are off by default. When a budget leaves a file out, replies that draw on the index end with a note saying so, and `analyze_impact` reports unknown risk instead of low when it finds no caller.
+
+| Flag | Environment | YAML key | What it limits |
+|---|---|---|---|
+| `--max-file-size` | `REPOQUIVER_MAX_FILE_SIZE` | `max_file_size` | Leave out files larger than this, such as `2MB` |
+| `--max-files` | `REPOQUIVER_MAX_FILES` | `max_files` | Index at most this many files, the first in path order |
+| `--max-total-size` | `REPOQUIVER_MAX_TOTAL_SIZE` | `max_total_size` | Index files in path order while their sizes add up to this, such as `500MB` |
+| `--max-memory` | `REPOQUIVER_MAX_MEMORY` | `max_memory` | Add no file while the process holds more, such as `2GB`. Files being parsed finish, so the peak can go well past it; pair it with `max_file_size` |
+| `--index-timeout` | `REPOQUIVER_INDEX_TIMEOUT` | `index_timeout` | Time one scan spends reading files, such as `30s`. Later scans continue where it stopped |
+| `--parse-timeout` | `REPOQUIVER_PARSE_TIMEOUT` | `parse_timeout` | Parser time per file (2 s by default); a file over it stays searchable but may lack symbols |
 
 </details>
 
@@ -473,13 +494,13 @@ Yes. RepoQuiver is open source under the [MIT license](LICENSE), for personal an
 <details>
 <summary><b>Does my code leave my machine?</b></summary>
 
-RepoQuiver itself makes no network requests. Your AI tool receives what RepoQuiver returns and handles it as it handles any other file it reads.
+RepoQuiver itself makes no network requests. Your AI tool receives what RepoQuiver returns and handles it as it handles any other file it reads. If you turn on `--lsp`, the language servers are separate programs; `--lsp-restricted` cuts them off from the network.
 </details>
 
 <details>
 <summary><b>Do I need an API key, a database or Docker?</b></summary>
 
-No. It is one binary, and the index is a file inside your project.
+No. It is one binary, and the index is a file inside your project. The Git history tools need `git`, and type-aware references need the language server for your language.
 </details>
 
 <details>

@@ -1,0 +1,105 @@
+{
+ "version": "3.4.0",
+ "machine": {
+  "cpus": 8,
+  "system": "linux"
+ },
+ "repositories": {
+  "gin": {
+   "first_answer_s": 0.09,
+   "restart_s": 0.03,
+   "peak_mb": 147,
+   "median_ms": {
+    "find_symbol": 0,
+    "find_references": 1,
+    "analyze_impact": 7,
+    "search_codebase": 1,
+    "get_task_context": 3
+   }
+  },
+  "chi": {
+   "first_answer_s": 0.07,
+   "restart_s": 0.02,
+   "peak_mb": 129,
+   "median_ms": {
+    "find_symbol": 0,
+    "find_references": 1,
+    "analyze_impact": 6,
+    "search_codebase": 1,
+    "get_task_context": 2
+   }
+  },
+  "zod": {
+   "first_answer_s": 0.32,
+   "restart_s": 0.06,
+   "peak_mb": 173,
+   "median_ms": {
+    "find_symbol": 1,
+    "find_references": 3,
+    "analyze_impact": 12,
+    "search_codebase": 2,
+    "get_task_context": 5
+   }
+  },
+  "fastify": {
+   "first_answer_s": 0.22,
+   "restart_s": 0.03,
+   "peak_mb": 155,
+   "median_ms": {
+    "find_symbol": 0,
+    "find_references": 2,
+    "analyze_impact": 8,
+    "search_codebase": 2,
+    "get_task_context": 3
+   }
+  },
+  "trpc": {
+   "first_answer_s": 0.64,
+   "restart_s": 0.08,
+   "peak_mb": 172,
+   "median_ms": {
+    "find_symbol": 1,
+    "find_references": 5,
+    "analyze_impact": 15,
+    "search_codebase": 3,
+    "get_task_context": 5
+   }
+  },
+  "flask": {
+   "first_answer_s": 0.08,
+   "restart_s": 0.02,
+   "peak_mb": 137,
+   "median_ms": {
+    "find_symbol": 0,
+    "find_references": 2,
+    "analyze_impact": 7,
+    "search_codebase": 1,
+    "get_task_context": 3
+   }
+  },
+  "requests": {
+   "first_answer_s": 0.07,
+   "restart_s": 0.02,
+   "peak_mb": 127,
+   "median_ms": {
+    "find_symbol": 0,
+    "find_references": 1,
+    "analyze_impact": 6,
+    "search_codebase": 1,
+    "get_task_context": 3
+   }
+  },
+  "gson": {
+   "first_answer_s": 0.23,
+   "restart_s": 0.11,
+   "peak_mb": 166,
+   "median_ms": {
+    "find_symbol": 1,
+    "find_references": 2,
+    "analyze_impact": 10,
+    "search_codebase": 2,
+    "get_task_context": 4
+   }
+  }
+ }
+}

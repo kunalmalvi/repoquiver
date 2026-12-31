@@ -10,6 +10,9 @@ You need Rust (see `rust-version` in `Cargo.toml`), a C compiler and git. [BUILD
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo build --release
+python3 scripts/smoke-test.py target/release/repoquiver
+python3 scripts/adversarial-test.py target/release/repoquiver
 ```
 
 - Add tests for behaviour you change.

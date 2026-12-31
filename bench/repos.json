@@ -1,0 +1,10 @@
+[
+  {"name": "gin", "language": "Go", "url": "https://github.com/gin-gonic/gin", "commit": "151065a00ee345545a7017968d1eedcf3c4cd8dc", "sources": ""},
+  {"name": "chi", "language": "Go", "url": "https://github.com/go-chi/chi", "commit": "7a71d40988a63728d8a700c0667325ed29fd3933", "sources": "(?!_examples/)"},
+  {"name": "zod", "language": "TS/JS", "url": "https://github.com/colinhacks/zod", "commit": "43ef1883df72bf73116cd49c5f9e5be057a6ced1", "sources": "packages/zod/src/"},
+  {"name": "fastify", "language": "TS/JS", "url": "https://github.com/fastify/fastify", "commit": "cacaf30e2d2b7e476baa06760ccf9aea4cd1d49a", "sources": "(fastify\\.js$|lib/)"},
+  {"name": "trpc", "language": "TS/JS", "url": "https://github.com/trpc/trpc", "commit": "a2e9af9e10191a461119ec4ce7fdfc29c20e0cb8", "sources": "packages/(?!tests|upgrade)[^/]+/src/"},
+  {"name": "flask", "language": "Python", "url": "https://github.com/pallets/flask", "commit": "49943b5a94413a530761350f04e896f76e8d620e", "sources": "src/flask/"},
+  {"name": "requests", "language": "Python", "url": "https://github.com/psf/requests", "commit": "c184a0aa7339f34552864ca8adcd1b9b5191e9ea", "sources": "src/requests/"},
+  {"name": "gson", "language": "Java", "url": "https://github.com/google/gson", "commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd", "sources": "gson/src/main/java/"}
+]

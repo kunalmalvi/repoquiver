@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-31
+
+### Added
+- Resource budgets, all off by default: `--max-file-size`, `--max-files`, `--max-total-size`, `--max-memory`, `--index-timeout` and `--parse-timeout` (also as environment variables and config keys). Replies say what they left out.
+- Restricted mode for language servers, `--lsp-restricted`: no network, no credential files and only the variables toolchains use (Linux and macOS). Where that cannot be done, the server is not started.
+- `analyze_impact` and `find_references` label calls as confirmed (types, imports or a language server) or likely (inferred from names), and count what could not be resolved.
+- An adversarial test that opens hostile repositories runs in CI on every system.
+- A reproducible accuracy and performance benchmark on eight repositories at pinned commits, in [bench/](bench/README.md).
+
+### Changed
+- Replies answered from the index end with a note when files were left out, unreadable or only partly parsed. `analyze_impact` then reports unknown risk, not low, when it finds no caller.
+- Replies that find no use say that this is not proof of none.
+- Existing indexes are parsed again once.
+
+### Fixed
+- Findings, signatures and doc comments showed unquoted credentials, passwords in connection strings, secrets split with `+`, private keys spread over a comment and several token formats (Google, GitLab, Hugging Face, Stripe test keys, temporary AWS keys, JSON Web Tokens).
+- The helper commands run to find Rust and Java toolchains received credential variables.
+
 ## [3.3.0] - 2026-12-31
 
 ### Added

@@ -15,7 +15,25 @@ Any one of:
 
 `repoquiver doctor` lists the servers it can use and why the others are unavailable.
 
-**Turn it on only for projects you trust.** Language servers read, and can execute, code from the project. RepoQuiver limits this (below) but does not sandbox the servers or block their network access.
+**Turn it on only for projects you trust.** Language servers read, and can execute, code from the project. RepoQuiver limits this (below) but, unless you choose restricted mode, does not sandbox the servers or block their network access.
+
+## Restricted mode
+
+`--lsp-restricted` (or `REPOQUIVER_LSP_RESTRICTED=1`, or `lsp_restricted: true`), with `--lsp`, starts every language server so that it, and whatever it starts:
+
+- has no network access;
+- cannot read the usual credential files: `~/.ssh`, `~/.aws`, `~/.azure`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.config/gh`, `~/.config/git/credentials`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.cargo/credentials*`, `~/.gem/credentials`, `~/.m2/settings.xml`, `~/.gradle/gradle.properties`;
+- receives only the environment variables toolchains use (`PATH`, `HOME`, locale, `GO*`, `CARGO_HOME`, `JAVA_HOME` and the like), so a secret in a variable of any name is withheld.
+
+It is not a full sandbox: other files you can read or write stay readable and writable. The short toolchain queries RepoQuiver runs itself, and its compilation of Swift sources, are not isolated.
+
+| System | How | Needs |
+|---|---|---|
+| Linux | New user, network and mount namespaces (`unshare`) | util-linux, and unprivileged user namespaces. Ubuntu 23.10 and later turn these off; `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` allows them |
+| macOS | `sandbox-exec` | Part of macOS |
+| Windows | Not available | |
+
+Where the isolation cannot be set up, the server is not started: results fall back to name matches with a note saying why, and `repoquiver doctor` shows the reason.
 
 ## Servers
 
@@ -52,7 +70,7 @@ Common to all:
 
 - Programs (servers, compilers, `node`, `python`, `java`, ...) are never taken from inside the project, including through symlinks or relative `PATH` entries.
 - Version managers (mise) are told to ignore configuration files in the project.
-- Environment variables whose names mark them as credentials (containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` and the like, and `SSH_AUTH_SOCK`) are not passed to servers. This does not protect credentials kept in files.
+- Environment variables whose names mark them as credentials (containing `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY` and the like, and `SSH_AUTH_SOCK`) are not passed to servers. A secret under another name is, and so are credential files; [restricted mode](#restricted-mode) withholds both.
 
 | Server | What RepoQuiver does | What that costs you |
 |---|---|---|
