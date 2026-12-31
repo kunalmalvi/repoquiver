@@ -7,8 +7,8 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::lines::{
-    brace_delta, classify_comment_line, detect_deep_nesting, indentation, is_brace_function,
-    is_python_function, python_body_end, strip_strings_and_comment,
+    brace_delta, classify_comment_line, detect_deep_nesting, indentation, indented_to,
+    is_brace_function, is_python_function, python_body_end, strip_strings_and_comment,
 };
 use super::re2;
 use crate::indexer::code_only;
@@ -248,6 +248,28 @@ impl RefactoringDetector {
     /// [`RefactoringDetector::analyze_file`] for a parsed file, whose symbols
     /// say where its functions are.
     pub fn analyze_snapshot(&self, file: &FileSnapshot) -> Vec<Refactoring> {
+        let mut results = self.analyze_parsed(file);
+        let normalized = file.content.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        if !indented_to(&lines, 5) {
+            results.retain(|r| r.title != DEEPLY_NESTED);
+        } else if let Some(nested) = crate::parser::deep_nesting(&file.path, &normalized, 5) {
+            results.retain(|r| r.title != DEEPLY_NESTED);
+            results.extend(nested.into_iter().map(deeply_nested));
+            results.sort_by_key(|r| (r.line, r.title));
+        }
+        results
+    }
+
+    /// The warnings of [`RefactoringDetector::analyze_snapshot`], which is what
+    /// a change is checked for, without reading the syntax tree for the rest.
+    pub fn warnings(&self, file: &FileSnapshot) -> Vec<Refactoring> {
+        let mut results = self.analyze_parsed(file);
+        results.retain(|r| r.severity == "warning");
+        results
+    }
+
+    fn analyze_parsed(&self, file: &FileSnapshot) -> Vec<Refactoring> {
         let mut results = self.analyze_file(&file.content);
         // Tests repeat their setup on purpose.
         if crate::parser::is_test_path(&file.path) {
@@ -256,12 +278,6 @@ impl RefactoringDetector {
         // Optional chaining is JavaScript's and TypeScript's here.
         if !matches!(file.language.as_str(), "js" | "ts") {
             results.retain(|r| r.title != "Explicit Null Check");
-        }
-        let normalized = file.content.replace("\r\n", "\n");
-        if let Some(nested) = crate::parser::deep_nesting(&file.path, &normalized, 5) {
-            results.retain(|r| r.title != DEEPLY_NESTED);
-            results.extend(nested.into_iter().map(deeply_nested));
-            results.sort_by_key(|r| (r.line, r.title));
         }
         if functions_of(file).next().is_some() {
             results.retain(|r| r.title != HIGH_COMPLEXITY);

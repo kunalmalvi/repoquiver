@@ -3,8 +3,6 @@
 
 use std::time::Instant;
 
-use tree_sitter::Node;
-
 use super::{nests_too_deep, parse_timeout, tree, Lang};
 
 /// What a node does to the depth of what is inside it.
@@ -15,15 +13,13 @@ enum Kind {
     Neither,
 }
 
-fn kind(node: Node) -> Kind {
-    let parent = node.parent().map(|p| p.kind()).unwrap_or_default();
-    match node.kind() {
+/// What the node of `name` does, inside a node of `parent`, in which it fills
+/// the field `field`.
+fn kind(name: &str, parent: &str, field: Option<&str>) -> Kind {
+    match name {
         "if_statement" | "if_expression" | "if" | "unless" => {
             // `else if` goes on beside the `if`, not inside it.
-            let chained = parent == "else_clause"
-                || node.parent().is_some_and(|p| {
-                    p.kind() == node.kind() && p.child_by_field_name("alternative") == Some(node)
-                });
+            let chained = parent == "else_clause" || parent == name && field == Some("alternative");
             if chained {
                 Kind::Neither
             } else {
@@ -96,15 +92,16 @@ pub fn deep_nesting(path: &str, content: &str, threshold: usize) -> Option<Vec<(
     }
     let tree = tree::parse(lang, content, &[], Instant::now() + parse_timeout())?;
     let mut found: Vec<(usize, usize)> = Vec::new();
-    // For each node above the current one: the depth inside it, and where in
-    // `found` its function is.
-    let mut above: Vec<(usize, Option<usize>)> = vec![(0, None)];
+    // For each node above the current one: the depth inside it, where in
+    // `found` its function is, and its kind. Asking a node for its parent
+    // would search from the root every time.
+    let mut above: Vec<(usize, Option<usize>, &str)> = vec![(0, None, "")];
     let mut cursor = tree.walk();
     loop {
         let node = cursor.node();
-        let (mut depth, mut reported) = above.last().copied().unwrap_or_default();
+        let (mut depth, mut reported, parent) = above.last().copied().unwrap_or_default();
         if node.is_named() {
-            match kind(node) {
+            match kind(node.kind(), parent, cursor.field_name()) {
                 Kind::Deeper => {
                     depth += 1;
                     if depth >= threshold {
@@ -122,7 +119,7 @@ pub fn deep_nesting(path: &str, content: &str, threshold: usize) -> Option<Vec<(
             }
         }
         if cursor.goto_first_child() {
-            above.push((depth, reported));
+            above.push((depth, reported, node.kind()));
             continue;
         }
         // What one branch found stays with the function they share.
@@ -131,7 +128,7 @@ pub fn deep_nesting(path: &str, content: &str, threshold: usize) -> Option<Vec<(
             if !cursor.goto_parent() {
                 return Some(found);
             }
-            let (_, inside) = above.pop().unwrap_or_default();
+            let (_, inside, _) = above.pop().unwrap_or_default();
             carried = inside.or(carried);
         }
         if let Some(top) = above.last_mut() {

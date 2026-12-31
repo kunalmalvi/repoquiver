@@ -283,10 +283,8 @@ pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
         ));
     }
     if let Some(file) = &change.file {
-        let found = PatternDetector::new().analyze_source(&file.path, &file.content);
-        let found = found.iter().filter(|m| {
-            (m.category == "security" || m.severity == "warning") && change.is_changed_line(m.line)
-        });
+        let found = PatternDetector::new().analyze_problems(&file.path, &file.content);
+        let found = found.iter().filter(|m| change.is_changed_line(m.line));
         for m in found.take(EDIT_ITEMS) {
             lines.push(format!(
                 "{path}:{} {}: {}",
@@ -455,11 +453,8 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             }
             let found = change.file.as_ref().filter(|_| include_analysis);
             let found = found.map_or_else(Vec::new, |file| {
-                let mut found = PatternDetector::new().analyze_source(&file.path, &file.content);
-                found.retain(|m| {
-                    (m.category == "security" || m.severity == "warning")
-                        && change.is_changed_line(m.line)
-                });
+                let mut found = PatternDetector::new().analyze_problems(&file.path, &file.content);
+                found.retain(|m| change.is_changed_line(m.line));
                 found
             });
             (change.removed(index, lost), found)
@@ -604,8 +599,8 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 truncate(&m.content, 120)
             ));
         }
-        for r in RefactoringDetector::new().analyze_snapshot(file) {
-            if r.severity == "warning" && change.is_changed_line(r.line) {
+        for r in RefactoringDetector::new().warnings(file) {
+            if change.is_changed_line(r.line) {
                 findings.push(format!(
                     "[warning/{}] {}:{} {}: {}",
                     r.kind, hunk.path, r.line, r.title, r.description

@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::lines::{
-    brace_delta, classify_comment_line, detect_deep_nesting, indentation, is_brace_function,
-    is_python_function, python_body_end, strip_strings_and_comment,
+    brace_delta, classify_comment_line, detect_deep_nesting, indentation, indented_to,
+    is_brace_function, is_python_function, python_body_end, strip_strings_and_comment,
 };
 use super::{calls, re2, secrets};
 
@@ -206,6 +206,19 @@ impl PatternDetector {
     /// [`PatternDetector::analyze_file`] for a file of known path, whose
     /// extension says which language's rules apply.
     pub fn analyze_source(&self, path: &str, content: &str) -> Vec<PatternMatch> {
+        self.analyze(path, content, true)
+    }
+
+    /// Those of [`PatternDetector::analyze_source`] that concern security or
+    /// are warnings: what a change is checked for, without the work of finding
+    /// the rest.
+    pub fn analyze_problems(&self, path: &str, content: &str) -> Vec<PatternMatch> {
+        let mut found = self.analyze(path, content, false);
+        found.retain(|m| m.category == "security" || m.severity == "warning");
+        found
+    }
+
+    fn analyze(&self, path: &str, content: &str, suggestions: bool) -> Vec<PatternMatch> {
         let normalized = content.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
         let mut matches = Vec::new();
@@ -303,12 +316,13 @@ impl PatternDetector {
                 report("EmptyCatch", "warning", "quality", safe_snippet(trimmed));
             }
             // What is declared outside functions has nowhere to be returned.
-            let received = path.is_empty()
-                || ERROR_RECEIVED.is_match(trimmed) && !ERROR_MADE.is_match(trimmed);
+            let received = || {
+                path.is_empty() || ERROR_RECEIVED.is_match(trimmed) && !ERROR_MADE.is_match(trimmed)
+            };
             if go
-                && received
                 && !line.starts_with("var ")
                 && is_error_not_handled_nearby(&lines, index)
+                && received()
             {
                 report(
                     "ErrorNotReturned",
@@ -326,8 +340,8 @@ impl PatternDetector {
                 );
             }
             if !test
-                && !NAMED_NUMBER.is_match(trimmed)
                 && has_suspicious_magic_number(trimmed, &stripped)
+                && !NAMED_NUMBER.is_match(trimmed)
             {
                 report("MagicNumber", "suggestion", "style", safe_snippet(trimmed));
             }
@@ -337,6 +351,10 @@ impl PatternDetector {
             }
         }
 
+        if !suggestions {
+            matches.sort_by_key(|m| (m.line, m.pattern));
+            return matches;
+        }
         for (line, length) in function_lengths(&lines) {
             if length > 100 {
                 matches.push(PatternMatch {
@@ -348,8 +366,11 @@ impl PatternDetector {
                 });
             }
         }
-        let nested = crate::parser::deep_nesting(path, &normalized, 5)
-            .unwrap_or_else(|| detect_deep_nesting(&lines, 5));
+        let nested = indented_to(&lines, 5).then(|| {
+            crate::parser::deep_nesting(path, &normalized, 5)
+                .unwrap_or_else(|| detect_deep_nesting(&lines, 5))
+        });
+        let nested = nested.unwrap_or_default();
         for (line, depth) in nested {
             matches.push(PatternMatch {
                 pattern: "NestedCallbacks",
