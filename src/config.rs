@@ -7,10 +7,12 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
+use crate::indexer::Budgets;
+
 pub const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The keys a config file may set, the fields of `FileConfig`.
-const FILE_KEYS: [&str; 8] = [
+const FILE_KEYS: [&str; 14] = [
     "project_path",
     "watch",
     "verbose",
@@ -19,7 +21,27 @@ const FILE_KEYS: [&str; 8] = [
     "history_dir",
     "lsp",
     "tools",
+    "max_file_size",
+    "max_files",
+    "max_total_size",
+    "max_memory",
+    "index_timeout",
+    "parse_timeout",
 ];
+
+/// The budget settings: config file key, environment variable, and, with
+/// dashes for underscores, command-line flag.
+pub const BUDGET_KEYS: [(&str, &str); 6] = [
+    ("max_file_size", "REPOQUIVER_MAX_FILE_SIZE"),
+    ("max_files", "REPOQUIVER_MAX_FILES"),
+    ("max_total_size", "REPOQUIVER_MAX_TOTAL_SIZE"),
+    ("max_memory", "REPOQUIVER_MAX_MEMORY"),
+    ("index_timeout", "REPOQUIVER_INDEX_TIMEOUT"),
+    ("parse_timeout", "REPOQUIVER_PARSE_TIMEOUT"),
+];
+
+/// Longer than any scan, and short enough to add to the current time.
+const LONGEST_TIMEOUT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// The keys of a config file that set nothing.
 fn unknown_keys(data: &str) -> Vec<String> {
@@ -48,6 +70,8 @@ pub struct Config {
     pub lsp: bool,
     /// Offer agents only the core tools, which costs less of their context.
     pub core_tools: bool,
+    /// Limits on what is indexed. None by default.
+    pub budgets: Budgets,
 }
 
 #[derive(Deserialize, Default)]
@@ -61,6 +85,12 @@ struct FileConfig {
     history_dir: Option<String>,
     lsp: Option<bool>,
     tools: Option<String>,
+    max_file_size: Option<serde_yaml_ng::Value>,
+    max_files: Option<serde_yaml_ng::Value>,
+    max_total_size: Option<serde_yaml_ng::Value>,
+    max_memory: Option<serde_yaml_ng::Value>,
+    index_timeout: Option<serde_yaml_ng::Value>,
+    parse_timeout: Option<serde_yaml_ng::Value>,
 }
 
 /// One parser thread per CPU the process may use, up to a number beyond which
@@ -82,6 +112,7 @@ impl Default for Config {
             history_dir: None,
             lsp: false,
             core_tools: false,
+            budgets: Budgets::default(),
         }
     }
 }
@@ -129,6 +160,23 @@ impl Config {
             if !text.trim().is_empty() {
                 config.refresh_interval = parse_refresh_interval(&text)?;
             }
+        }
+        for (key, value) in [
+            ("max_file_size", parsed.max_file_size),
+            ("max_files", parsed.max_files),
+            ("max_total_size", parsed.max_total_size),
+            ("max_memory", parsed.max_memory),
+            ("index_timeout", parsed.index_timeout),
+            ("parse_timeout", parsed.parse_timeout),
+        ] {
+            let text = match value {
+                None => continue,
+                Some(serde_yaml_ng::Value::String(text)) => text,
+                Some(serde_yaml_ng::Value::Number(number)) => number.to_string(),
+                Some(serde_yaml_ng::Value::Bool(false)) => "off".to_string(),
+                Some(_) => bail!("invalid {key}: use a number, or off"),
+            };
+            config.set_budget(key, &text)?;
         }
         config.history_dir = parsed
             .history_dir
@@ -180,6 +228,11 @@ impl Config {
         if let Some(value) = var("HISTORY_DIR") {
             self.history_dir = Some(PathBuf::from(value));
         }
+        for (key, name) in BUDGET_KEYS {
+            if let Some(value) = var(name) {
+                self.set_budget(key, &value)?;
+            }
+        }
         self.normalize()
     }
 
@@ -190,6 +243,41 @@ impl Config {
             return Config::default();
         }
         config
+    }
+
+    /// Sets the budget named `key`, one of [`BUDGET_KEYS`]. "0" and "off"
+    /// remove it.
+    pub fn set_budget(&mut self, key: &str, value: &str) -> Result<()> {
+        let invalid = |wanted: &str| {
+            anyhow!(
+                "invalid {key} {}: use {wanted}, or off",
+                crate::util::quote(value)
+            )
+        };
+        let size = || parse_size(value).ok_or_else(|| invalid("a size like 500KB, 20MB or 2GB"));
+        let time = || match parse_refresh_interval(value) {
+            Ok(time) => Ok(time
+                .filter(|time| !time.is_zero())
+                .map(|time| time.min(LONGEST_TIMEOUT))),
+            Err(_) => Err(invalid("a duration like 500ms, 30s or 2m")),
+        };
+        let budgets = &mut self.budgets;
+        match key {
+            "max_file_size" => budgets.max_file_size = size()?,
+            "max_total_size" => budgets.max_total_size = size()?,
+            "max_memory" => budgets.max_memory = size()?,
+            "max_files" => {
+                budgets.max_files = match value.trim().to_lowercase().as_str() {
+                    "off" => None,
+                    text => Some(text.parse().map_err(|_| invalid("a number of files"))?)
+                        .filter(|&files| files > 0),
+                }
+            }
+            "index_timeout" => budgets.index_timeout = time()?,
+            "parse_timeout" => budgets.parse_timeout = time()?,
+            _ => bail!("unknown budget {key}"),
+        }
+        Ok(())
     }
 
     /// Clamps the worker count and makes paths absolute.
@@ -289,6 +377,27 @@ pub fn parse_refresh_interval(value: &str) -> Result<Option<Duration>> {
         .map_err(|_| invalid())
 }
 
+/// Bytes, or a number with KB, MB or GB (1024 each): `Some(None)` for "0" and
+/// "off", `None` for anything else.
+fn parse_size(value: &str) -> Option<Option<u64>> {
+    let value = value.trim().to_lowercase();
+    if value == "off" {
+        return Some(None);
+    }
+    let digits = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let unit: u64 = match value[digits..].trim() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        _ => return None,
+    };
+    let number: u64 = value[..digits].parse().ok()?;
+    Some(Some(number.saturating_mul(unit)).filter(|&bytes| bytes > 0))
+}
+
 /// "core" or "all": which tools `tools/list` offers.
 pub fn parse_toolset(value: &str) -> Result<bool> {
     match value.trim().to_lowercase().as_str() {
@@ -354,5 +463,48 @@ mod tests {
         assert_eq!((config.workers, config.lsp), (64, true));
         assert_eq!(config.refresh_interval, Some(Duration::from_secs(5)));
         assert!(config.project_path.is_absolute());
+        assert_eq!(config.budgets, Budgets::default());
+    }
+
+    #[test]
+    fn budgets_are_off_unless_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.yaml");
+        std::fs::write(
+            &file,
+            "max_file_size: 2MB\nmax_files: 100\nmax_total_size: 1gb\nmax_memory: off\n\
+             index_timeout: 30s\nparse_timeout: 5\n",
+        )
+        .unwrap();
+        let config = Config::load(&file).unwrap();
+        assert_eq!(
+            config.budgets,
+            Budgets {
+                max_file_size: Some(2 << 20),
+                max_files: Some(100),
+                max_total_size: Some(1 << 30),
+                max_memory: None,
+                index_timeout: Some(Duration::from_secs(30)),
+                parse_timeout: Some(Duration::from_secs(5)),
+            }
+        );
+        let mut config = config;
+        for (key, _) in BUDGET_KEYS {
+            config.set_budget(key, "0").unwrap();
+        }
+        assert_eq!(config.budgets, Budgets::default());
+        config.set_budget("max_files", "off").unwrap();
+        config.set_budget("max_file_size", "500 KB").unwrap();
+        assert_eq!(config.budgets.max_file_size, Some(500 << 10));
+        for (key, value) in [
+            ("max_file_size", "2TBs"),
+            ("max_file_size", "1.5MB"),
+            ("max_files", "-1"),
+            ("max_files", "many"),
+            ("parse_timeout", "soon"),
+        ] {
+            let error = config.set_budget(key, value).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("invalid {key}")), "{error}");
+        }
     }
 }

@@ -21,6 +21,11 @@ const MAX_PARTLY_PARSED_SHOWN: usize = 10;
 
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
+    if index.left_out().is_some() {
+        // Why is said by the note that follows.
+        let root = index.root().display();
+        return ToolResult::text(format!("The index for {root} holds no files."));
+    }
     ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
 }
 
@@ -47,7 +52,7 @@ pub(super) fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
         }
         Ok(_) => {
             message.push_str(
-                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, or minified.",
+                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, minified, or over a budget.",
             );
         }
         Err(_) => {
@@ -700,6 +705,9 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     );
     if result.skipped > 0 {
         let _ = writeln!(out, "Skipped: {} (binary or minified)", result.skipped);
+    }
+    if let Some(left_out) = index.left_out() {
+        let _ = writeln!(out, "Incomplete: {left_out}");
     }
     if result.failed > 0 {
         let _ = writeln!(

@@ -16,6 +16,7 @@ use chrono::Local;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
+use super::budget::{Gaps, LeftOut};
 use super::discover::{detect_language, discover_files, excluded, linked_parent, Discovered};
 use super::search::history::git_dir;
 use super::{format_duration, in_scope, lock, resolver, IndexResult, Indexer};
@@ -47,6 +48,8 @@ enum Outcome {
     Added(Box<FileSnapshot>),
     Updated(Box<FileSnapshot>),
     Skipped,
+    /// A budget leaves it out.
+    LeftOut(LeftOut),
     Missing,
     Failed(io::Error),
 }
@@ -163,20 +166,35 @@ impl Indexer {
         let started = Instant::now();
         let started_at = Local::now();
         let invalidations = self.invalidations.load(Ordering::SeqCst);
-        let (dir, prefix) = self.resolve_dir(target)?;
+        let (mut dir, mut prefix) = self.resolve_dir(target)?;
+        // What a budget over the whole project admits is only known by
+        // looking at all of it.
+        if self.budgets.project_wide() {
+            (dir, prefix) = (self.root.clone(), String::new());
+        }
         // Stamped before listing, so that a change during it is seen later.
         let git = prefix.is_empty().then(|| self.git_inputs());
         let found = discover_files(&self.root, &dir)
             .map_err(|e| anyhow!("failed to list project files: {e}"))?;
         let listing = listing_hash(&found);
         let Discovered { files, settings } = found;
-
+        let mut gaps = Gaps::default();
+        let files = self.budgets.admit(&self.root, files, &mut gaps);
         let mut graph = self.store.current().graph.clone();
         let dirs = Mutex::new(HashMap::new());
+        // Counted from here, so that listing a large project leaves time to
+        // read some of it, and each scan gets further than the last.
+        let deadline = self
+            .budgets
+            .index_timeout
+            .and_then(|limit| Instant::now().checked_add(limit));
         let process = || -> Vec<Outcome> {
             files
                 .par_iter()
-                .map(|rel| self.process_file(rel, graph.get(rel).as_deref(), Some(&dirs), false))
+                .map(|rel| {
+                    let previous = graph.get(rel);
+                    self.process_file(rel, previous.as_deref(), Some(&dirs), false, deadline)
+                })
                 .collect()
         };
         let outcomes = match &self.pool {
@@ -217,7 +235,12 @@ impl Indexer {
                     continue;
                 }
                 Outcome::Missing => continue,
+                Outcome::LeftOut(why) => {
+                    gaps.add(why, rel);
+                    continue;
+                }
                 Outcome::Failed(error) => {
+                    gaps.add(LeftOut::Unreadable, rel);
                     result.failed += 1;
                     log_debug!("failed to index {rel}: {error}");
                     continue;
@@ -235,6 +258,7 @@ impl Indexer {
             }
         }
         result.files = graph.len();
+        result.left_out = gaps.total() - result.failed;
 
         // Imports are also resolved through files that are not indexed.
         let settings = prefix.is_empty().then(|| {
@@ -261,6 +285,11 @@ impl Indexer {
             state.scanned = true;
             state.invalidations = invalidations;
             state.last = Some((started, started_at));
+            drop(state);
+            *lock(&self.gaps) = gaps;
+        } else if gaps.total() > 0 {
+            // Recorded by the next scan of the whole project.
+            self.invalidate();
         }
         result.duration = started.elapsed();
         if result.changed() {
@@ -380,12 +409,15 @@ impl Indexer {
         rels.retain(|rel| rel != ".");
         let skip = excluded(&self.root, &rels);
         let mut errors = Vec::new();
+        let mut left_out = false;
         for rel in &rels {
             let old = graph.get(rel);
-            let remove = if skip.contains(rel) {
+            // Whether a new file fits a budget over the whole project is for
+            // the next scan to say.
+            let remove = if skip.contains(rel) || (old.is_none() && self.budgets.project_wide()) {
                 true
             } else {
-                match self.process_file(rel, old.as_deref(), None, true) {
+                match self.process_file(rel, old.as_deref(), None, true, None) {
                     Outcome::Added(file)
                     | Outcome::Updated(file)
                     | Outcome::Touched(file)
@@ -396,8 +428,13 @@ impl Indexer {
                     }
                     Outcome::Missing | Outcome::Skipped => true,
                     Outcome::Unchanged => false,
+                    Outcome::LeftOut(_) => {
+                        left_out = true;
+                        true
+                    }
                     // Left out, as a full scan would leave it.
                     Outcome::Failed(error) => {
+                        left_out = true;
                         errors.push(format!("{rel}: {error}"));
                         true
                     }
@@ -410,6 +447,13 @@ impl Indexer {
         }
         if dirty {
             self.install_locked(graph, true);
+        }
+        // The next scan records what is left out, and picks what fits.
+        if left_out
+            || (self.budgets.project_wide() && !rels.is_empty())
+            || self.budgets.project_wide() && dirty
+        {
+            self.invalidate();
         }
         if !errors.is_empty() {
             bail!("{}", errors.join("\n"));
@@ -452,6 +496,8 @@ impl Indexer {
         dirs: Option<&Mutex<HashMap<String, bool>>>,
         // Read even when the size and times have not changed.
         force: bool,
+        // From when on only what has not changed is looked at.
+        deadline: Option<Instant>,
     ) -> Outcome {
         let language = detect_language(rel);
         if language.is_empty() {
@@ -478,6 +524,13 @@ impl Indexer {
             if !before.is_file() {
                 return Outcome::Skipped;
             }
+            if self
+                .budgets
+                .max_file_size
+                .is_some_and(|max| before.len() > max)
+            {
+                return Outcome::LeftOut(LeftOut::Size);
+            }
             let modified = before.modified().unwrap_or(UNIX_EPOCH);
             let stamp = (
                 before.len() as i64,
@@ -486,6 +539,18 @@ impl Indexer {
             );
             if !force && current.is_some_and(|p| !p.recheck && stamp_of(p) == stamp) {
                 return Outcome::Unchanged;
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                // What looks as it did is kept, to be read again another time.
+                return match previous {
+                    Some(previous) if stamp_of(previous) == stamp => Outcome::Unchanged,
+                    _ => Outcome::LeftOut(LeftOut::Time),
+                };
+            }
+            // A file already indexed is always read again: an edit must not
+            // drop it.
+            if previous.is_none() && self.budgets.out_of_memory() {
+                return Outcome::LeftOut(LeftOut::Memory);
             }
             let recheck = util::just_written(modified);
             // The file may have been replaced since it was looked at.
@@ -554,8 +619,10 @@ impl Indexer {
         };
         // A parse failure keeps the file searchable by content; it only loses
         // structure until it parses again.
-        if let Some(parsed) = parser::parse_source(&abs.to_string_lossy(), file.content.as_bytes())
-        {
+        let parsed = parser::within(self.budgets.parse_timeout, || {
+            parser::parse_source(&abs.to_string_lossy(), file.content.as_bytes())
+        });
+        if let Some(parsed) = parsed {
             if !parsed.parse_error.is_empty() {
                 log_debug!("partial parse of {rel}: {}", parsed.parse_error);
             }

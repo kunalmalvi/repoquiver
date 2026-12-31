@@ -29,6 +29,7 @@ mod text;
 mod tree;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use tree_sitter::{Language, Node};
@@ -44,6 +45,27 @@ pub use testpath::is_test_path;
 const PARSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long recovery from syntax errors may take on top of that.
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(1);
+
+thread_local! {
+    static TIME_LIMIT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Runs `parse` with `limit`, when there is one, as the time the grammar may
+/// take on a file.
+pub(crate) fn within<T>(limit: Option<Duration>, parse: impl FnOnce() -> T) -> T {
+    let before = TIME_LIMIT.replace(limit);
+    let result = parse();
+    TIME_LIMIT.set(before);
+    result
+}
+
+fn parse_timeout() -> Duration {
+    TIME_LIMIT.get().unwrap_or(PARSE_TIMEOUT)
+}
+
+fn recovery_timeout() -> Duration {
+    TIME_LIMIT.get().map_or(RECOVERY_TIMEOUT, |limit| limit / 2)
+}
 
 const PARSE_ERROR: &str = "syntax error: structure may be incomplete";
 
@@ -231,11 +253,11 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
         out.result.parse_error = PARSE_ERROR.to_string();
         return out.finish();
     }
-    let deadline = Instant::now() + PARSE_TIMEOUT;
+    let deadline = Instant::now() + parse_timeout();
     let Some(tree) = tree::parse(lang, &buffer, &[], deadline) else {
         // Possibly only a busy machine: keep what short parses find.
         out.result.degraded = true;
-        let deadline = Instant::now() + RECOVERY_TIMEOUT;
+        let deadline = Instant::now() + recovery_timeout();
         recover::recover(&source, &buffer, None, &[], &[], &mut out, deadline);
         finish(&source, &mut out);
         if matches!(lang, Lang::C | Lang::Cpp) {
@@ -257,7 +279,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     if root.has_error() {
         out.result.parse_error = PARSE_ERROR.to_string();
         if lang != Lang::Go || golang::has_package(root) {
-            let deadline = Instant::now() + RECOVERY_TIMEOUT;
+            let deadline = Instant::now() + recovery_timeout();
             if matches!(lang, Lang::C | Lang::Cpp) {
                 reread_c(&source, &buffer, root, deadline, &mut out);
             }

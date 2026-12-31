@@ -1245,3 +1245,44 @@ fn references_name_the_tests_that_reach_a_symbol_through_its_callers() {
     let direct = project.ok("find_references", json!({"symbol": "lonely"}));
     lacks(&direct, &["through these callers"]);
 }
+
+#[test]
+fn replies_say_when_a_budget_left_files_out() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.py", "def helper():\n    pass\n");
+    write_file(dir.path(), "b.py", "from a import helper\n\nhelper()\n");
+    write_file(dir.path(), "c.py", "from a import helper\n\nhelper()\n");
+    let history = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        project_path: dir.path().canonicalize().unwrap(),
+        history_dir: Some(history.path().join("history")),
+        refresh_interval: Some(Duration::ZERO),
+        ..Config::default()
+    };
+    config.set_budget("max_files", "2").unwrap();
+    let runtime = Runtime::new(&config).unwrap();
+    let call = |tool: &str, arguments: Value| {
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments must be an object");
+        };
+        runtime.call_tool(tool, &arguments).text
+    };
+    let note = "Note: the index is incomplete: 1 file left out (1 over max_files; such as c.py).";
+    for (tool, arguments) in [
+        ("find_references", json!({"symbol": "helper"})),
+        ("find_symbol", json!({"query": "nothing_of_the_name"})),
+        ("analyze_impact", json!({"file_path": "a.py"})),
+        ("search_codebase", json!({"query": "helper", "limit": 1})),
+        ("get_harness_brief", json!({})),
+        ("review_changes", json!({})),
+    ] {
+        let text = call(tool, arguments);
+        assert!(text.contains(note), "{tool}: {text}");
+    }
+    let text = call("index_project", json!({}));
+    assert!(text.contains("Incomplete: 1 file left out"), "{text}");
+    // A file's own analysis does not depend on the others.
+    let text = call("detect_patterns", json!({"file_path": "a.py"}));
+    assert!(!text.contains("incomplete"), "{text}");
+    runtime.close().unwrap();
+}

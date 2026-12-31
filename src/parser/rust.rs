@@ -246,7 +246,7 @@ fn macro_items<'t>(source: &Source<'t>, node: Node, scope: Scope<'t>, out: &mut 
             column: end.column.saturating_sub(1),
         },
     };
-    let deadline = Instant::now() + super::RECOVERY_TIMEOUT;
+    let deadline = Instant::now() + super::recovery_timeout();
     let Some(tree) = parse(Lang::Rust, source.text, &[inside], deadline) else {
         return;
     };
