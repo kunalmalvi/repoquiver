@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-31
+
+### Changed
+- `detect_patterns` and `analyze_code` report far less that is not a problem. Nesting is counted from the syntax tree, control flow and callbacks only. Go's error and resource checks keep to Go. Tests are not checked for magic numbers, printing or duplicate code. A number with a name is not magic. Optional chaining is suggested only for a guarded access in JavaScript and TypeScript. On the benchmark repositories, nesting findings fall from 2361 to 135 and null checks from 538 to 5.
+- `analyze_impact` counts the call sites in tests apart from the confirmed and likely ones it lists.
+- Existing indexes are parsed again once.
+
+### Fixed
+- Callers missed by `find_references` and `analyze_impact`: functions given to `module.exports`, renamed default imports, values bound to a symbol (`const bigint = Big.create`), and Python and JavaScript decorators, which are now calls. On the benchmark, missed calls fall from 111 to 52.
+- Wrong `likely` callers: private methods reached through a base method, and `get`, `delete`, `close` and the like on an unknown value. Likely call sites go from 37% to 71% right.
+- A name a file only exports (`export { a as b }`) was searched for inside that file.
+
 ## [3.4.0] - 2026-12-31
 
 ### Added

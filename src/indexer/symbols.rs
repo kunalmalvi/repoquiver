@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
-use self::alias::{aliases_of, Alias};
+use self::alias::{aliases_of, value_aliases, Alias};
 pub use self::impact::{CallSite, ImpactOptions, ImpactReport};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
@@ -363,6 +363,92 @@ impl Indexer {
     /// the hits that will be listed are kept, unless a server is to be asked,
     /// which has to be compared with all of them.
     fn name_search(
+        &self,
+        snapshot: &Snapshot,
+        options: &ReferenceOptions,
+        servers: bool,
+        cancel: &Cancel,
+        bounds: &Bounds,
+    ) -> NameSearch {
+        let mut search = self.search_name(snapshot, options, servers, cancel, bounds);
+        self.add_value_aliases(&mut search, snapshot, options, cancel, bounds);
+        search
+    }
+
+    /// Adds the uses of what a defining file binds the symbol to, as
+    /// `const bigint = Big.create;` does: they are uses of the symbol, and
+    /// name it nowhere.
+    fn add_value_aliases(
+        &self,
+        search: &mut NameSearch,
+        snapshot: &Snapshot,
+        options: &ReferenceOptions,
+        cancel: &Cancel,
+        bounds: &Bounds,
+    ) {
+        if search.name.is_empty() {
+            return;
+        }
+        let value = match search.parent.as_str() {
+            "" => search.name.clone(),
+            parent => format!("{parent}.{}", search.name),
+        };
+        let defines = |s: &Symbol| {
+            s.name == search.name && (search.parent.is_empty() || s.parent == search.parent)
+        };
+        let mut aliases: Vec<(usize, String, usize)> = Vec::new();
+        for (at, file) in snapshot.files.iter().enumerate() {
+            let asked = search.def_file.is_empty() || search.def_file == file.path;
+            if asked && file.symbols.iter().any(defines) {
+                let found = value_aliases(file, &value);
+                aliases.extend(found.into_iter().map(|(name, line)| (at, name, line)));
+            }
+        }
+        for (at, name, line) in aliases.into_iter().take(MAX_VALUE_ALIASES) {
+            if cancel.requested() {
+                break;
+            }
+            let options = ReferenceOptions {
+                symbol: name.clone(),
+                file_path: snapshot.files[at].path.clone(),
+                names_only: true,
+                deadline: None,
+                ..options.clone()
+            };
+            let bounds = Bounds {
+                naming: None,
+                ..*bounds
+            };
+            let found = self.search_name(snapshot, &options, false, cancel, &bounds);
+            for (position, mut hits) in found.buckets {
+                let merged = search.buckets.entry(position).or_insert_with(|| FileHits {
+                    file_path: hits.file_path.clone(),
+                    priority: hits.priority,
+                    ..FileHits::default()
+                });
+                for (list, from) in [
+                    (&mut merged.refs, &mut hits.refs),
+                    (&mut merged.tests, &mut hits.tests),
+                ] {
+                    for mut hit in from.drain(..) {
+                        let binding = position == at && hit.line == line;
+                        if binding || list.iter().any(|known| known.line == hit.line) {
+                            continue;
+                        }
+                        if hit.alias.is_empty() {
+                            hit.alias.clone_from(&name);
+                        }
+                        list.push(hit);
+                    }
+                }
+            }
+        }
+        search
+            .buckets
+            .retain(|_, hits| hits.total() > 0 || hits.ruled_out > 0);
+    }
+
+    fn search_name(
         &self,
         snapshot: &Snapshot,
         options: &ReferenceOptions,
@@ -1272,6 +1358,9 @@ fn scan_lines(
         if script && hit.kind == "call" && declares_method(code, column, name) {
             hit.kind = "reference";
         }
+        if (script || file.language == "py") && is_decorator(code, column, name) {
+            hit.kind = "call";
+        }
         if asked == Asked::Defined {
             let target = types.and_then(|(evaluator, position, _)| {
                 targets.attribute(evaluator, position, start + column)
@@ -1284,10 +1373,24 @@ fn scan_lines(
     }
 }
 
+/// The other bindings of one symbol whose uses are looked up.
+const MAX_VALUE_ALIASES: usize = 8;
+
 /// Words an alias can be spelled as that no bare use of it can be.
 fn is_reserved(language: &str, word: &str) -> bool {
     let words: &[&str] = match language {
         "js" | "ts" => &[
+            // TypeScript's types of these names.
+            "any",
+            "bigint",
+            "boolean",
+            "never",
+            "number",
+            "object",
+            "string",
+            "symbol",
+            "undefined",
+            "unknown",
             "break",
             "case",
             "catch",
@@ -1355,7 +1458,12 @@ fn scan_aliases(
         for alias in aliases {
             // A file declaring the name itself means its own, unless the
             // alias is qualified as `module.name`.
-            let own = |s: &Symbol| s.name == alias.name && s.parent.is_empty();
+            // `const name = require(…)` imports it rather than declaring it.
+            let own = |s: &Symbol| {
+                s.name == alias.name
+                    && s.parent.is_empty()
+                    && !file.line(s.location.line).contains("require(")
+            };
             if alias.text == alias.name && file.symbols.iter().any(own) {
                 continue;
             }
@@ -1373,10 +1481,13 @@ fn scan_aliases(
                 continue;
             }
             let column = at + alias.text.len() - alias.name.len();
-            let found = judge.map_or(Receiver::Target, |(evaluator, position, targets)| {
+            let mut found = judge.map_or(Receiver::Target, |(evaluator, position, targets)| {
                 let access = code_before(&code_lines, index, column).ends_with('.');
                 targets.judge_alias(evaluator, position, start + column, access, &alias.name)
             });
+            if alias.imported && found == Receiver::Unknown {
+                found = Receiver::Target;
+            }
             if found == Receiver::Other {
                 continue;
             }
@@ -1385,7 +1496,11 @@ fn scan_aliases(
                 file_path: file.path.clone(),
                 line,
                 column: column + 1,
-                kind: classify_reference(code, column, &alias.name),
+                kind: if alias.imported && code.contains("require(") {
+                    "import"
+                } else {
+                    classify_reference(code, column, &alias.name)
+                },
                 enclosing_symbol: enclosing_symbol(file, line)
                     .map(Symbol::qualified_name)
                     .unwrap_or_default(),
@@ -1651,6 +1766,23 @@ pub(super) fn find_identifier(line: &str, name: &str) -> Option<usize> {
         }
         offset = at + step;
     }
+}
+
+/// Whether the name at byte `column` is what decorates the declaration below,
+/// as in `@name` and `@app.name`: that calls it. In `@name.setter` it does not.
+fn is_decorator(code: &str, column: usize, name: &str) -> bool {
+    let after = code
+        .get(column + name.len()..)
+        .unwrap_or_default()
+        .trim_start();
+    if !(after.is_empty() || after.starts_with('(')) {
+        return false;
+    }
+    let before = code.get(..column).unwrap_or_default().trim_start();
+    before.strip_prefix('@').is_some_and(|path| {
+        path.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$'))
+    })
 }
 
 /// Whether an occurrence at byte `column` of a line of code is an import, a

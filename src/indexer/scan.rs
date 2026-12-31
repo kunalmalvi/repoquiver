@@ -29,7 +29,7 @@ use crate::{log_debug, log_info, log_warn, parser};
 
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 10;
+const PARSER_VERSION: u32 = 11;
 
 /// Tells one listing of a project from another.
 fn listing_hash(found: &Discovered) -> u64 {

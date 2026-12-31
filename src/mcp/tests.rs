@@ -1367,3 +1367,121 @@ fn an_incomplete_index_does_not_make_a_symbol_safe() {
     );
     runtime.close().unwrap();
 }
+
+#[test]
+fn a_symbol_is_followed_under_the_other_names_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "d.ts",
+        "export default function formatDate(x: number) { return x }\n",
+    );
+    write_file(
+        root,
+        "e.ts",
+        "import fmt from './d';\nexport function g() { fmt(1) }\n",
+    );
+    write_file(root, "types.ts", "export class Big {\n  static create() { return new Big() }\n}\nconst bigType = Big.create;\nexport { bigType as bigint };\nexport let size: bigint = 0n;\n");
+    write_file(
+        root,
+        "t.ts",
+        "import * as z from './types';\nexport function h() { z.bigint() }\n",
+    );
+    write_file(
+        root,
+        "noop.js",
+        "module.exports = function noopSet () { return 1 }\n",
+    );
+    write_file(
+        root,
+        "use.js",
+        "const other = require('./noop')\nfunction a() { other() }\n",
+    );
+    write_file(root, "dec.py", "def wrap(f):\n    return f\n\n@wrap\ndef one():\n    pass\n\nclass C:\n    @property\n    def size(self):\n        return 1\n\n    @size.setter\n    def size(self, value):\n        pass\n");
+    let project = Project::open(dir, "", false);
+    for (symbol, wanted) in [
+        ("formatDate", "[call in g, as fmt]"),
+        ("Big.create", "[call in h, as bigint]"),
+        ("noopSet", "[call in a, as other]"),
+        ("wrap", "[call]: @wrap"),
+    ] {
+        let text = project.ok("find_references", json!({"symbol": symbol}));
+        assert!(text.contains(wanted), "{symbol}: {text}");
+    }
+    // A name a file only exports is not one it can use: `bigint` there is the type.
+    let text = project.ok("find_references", json!({"symbol": "Big.create"}));
+    assert!(!text.contains("let size: bigint"), "{text}");
+    let text = project.ok("find_references", json!({"symbol": "C.size"}));
+    assert!(!text.contains("[call]: @size.setter"), "{text}");
+}
+
+#[test]
+fn guesses_that_cannot_be_right_are_not_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_file(
+        root,
+        "A.java",
+        "class A {\n  private void push(int x) {}\n  void go() {\n    push(1);\n  }\n}\n",
+    );
+    write_file(
+        root,
+        "B.java",
+        "class B extends A {\n  private void push(Object x) {}\n}\n",
+    );
+    write_file(
+        root,
+        "m.ts",
+        "export class Requests {\n  delete(id: number) {}\n  flushAll() {}\n}\n",
+    );
+    write_file(root, "u.ts", "import './m';\nexport function f(seen: any, other: any) {\n  seen.delete(1);\n  other.flushAll();\n}\n");
+    let project = Project::open(dir, "", false);
+    // A private method of a base class is not what a subclass overrides.
+    let text = project.ok(
+        "analyze_impact",
+        json!({"file_path": "B.java", "symbol": "B.push"}),
+    );
+    assert!(!text.contains("A.go"), "{text}");
+    // Every set has a `delete`; `flushAll` is the class's own.
+    let text = project.ok(
+        "analyze_impact",
+        json!({"file_path": "m.ts", "symbol": "Requests.delete"}),
+    );
+    assert!(!text.contains("f:3"), "{text}");
+    assert!(
+        text.contains("1 lines use the name on a receiver of unknown type"),
+        "{text}"
+    );
+    let text = project.ok(
+        "analyze_impact",
+        json!({"file_path": "m.ts", "symbol": "Requests.flushAll"}),
+    );
+    assert!(text.contains("f:4"), "{text}");
+}
+
+#[test]
+fn call_sites_in_tests_are_counted_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "a.py", "def helper():\n    pass\n");
+    write_file(
+        dir.path(),
+        "b.py",
+        "from a import helper\n\ndef use():\n    helper()\n",
+    );
+    write_file(
+        dir.path(),
+        "test_a.py",
+        "from a import helper\n\ndef test_one():\n    helper()\n\ndef test_two():\n    helper()\n",
+    );
+    let project = Project::open(dir, "", false);
+    let text = project.ok(
+        "analyze_impact",
+        json!({"file_path": "a.py", "symbol": "helper"}),
+    );
+    assert!(text.contains("Call sites: 1 confirmed"), "{text}");
+    assert!(
+        text.contains("0 likely (inferred from names); 2 more in tests"),
+        "{text}"
+    );
+}

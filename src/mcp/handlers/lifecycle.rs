@@ -158,17 +158,15 @@ fn check(runtime: &Runtime, touched: &[String]) -> Checks {
                 continue;
             }
         };
-        for m in PatternDetector::new().analyze_source(relative, &content) {
-            if m.category == "security" || m.severity == "warning" {
-                checks.findings.push(format!(
-                    "[{}/{}] {relative}:{} {}: {}",
-                    m.severity,
-                    m.category,
-                    m.line,
-                    m.pattern,
-                    truncate(&m.content, 120)
-                ));
-            }
+        for m in PatternDetector::new().analyze_problems(relative, &content) {
+            checks.findings.push(format!(
+                "[{}/{}] {relative}:{} {}: {}",
+                m.severity,
+                m.category,
+                m.line,
+                m.pattern,
+                truncate(&m.content, 120)
+            ));
         }
         if let Some(file) = runtime.indexer.get_file_info(&absolute.to_string_lossy()) {
             let importers = runtime.indexer.get_related(&file.path, 1, "dependents");

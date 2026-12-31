@@ -107,7 +107,10 @@ fn refactoring_detector_ignores_idiomatic_nil_checks() {
             .any(|r| r.title == "Explicit Null Check")
     };
     assert!(!flagged(&"if err != nil {\n\treturn err\n}\n".repeat(10)));
-    assert!(flagged("if (user === null) {\n  return;\n}\n"));
+    assert!(!flagged("if (user === null) {\n  return;\n}\n"));
+    assert!(flagged(
+        "if (user !== null && user.name) {\n  greet();\n}\n"
+    ));
 }
 
 #[test]
@@ -190,11 +193,12 @@ fn refactoring_report_groups_by_severity() {
         detector.generate_report(&[]),
         "No refactoring opportunities detected."
     );
-    let found = detector
-        .analyze_file("def f(x):\n    if x == null:\n        return\n    g()\n  return\n  h()\n");
+    let found = detector.analyze_file(
+        "def f(x):\n    if x != null && x.y:\n        return\n    g()\n  return\n  h()\n",
+    );
     assert_eq!(
         detector.generate_report(&found),
-        "Refactoring suggestions:\n\n[WARNING] (1)\n  - Unreachable Code (line 6): Code after return statement may be unreachable\n\n[SUGGESTION] (1)\n  - Explicit Null Check (line 2): Consider using optional chaining or Option/Result types for safer null handling\n\n"
+        "Refactoring suggestions:\n\n[WARNING] (1)\n  - Unreachable Code (line 6): Code after return statement may be unreachable\n\n[SUGGESTION] (1)\n  - Explicit Null Check (line 2): The check and the access can be one optional chain (?.)\n\n"
     );
     assert_eq!(
         detector.get_suggestions(&found)[1],
@@ -839,4 +843,45 @@ fn a_password_in_a_connection_string_is_reported() {
             "{harmless}"
         );
     }
+}
+
+#[test]
+fn checks_keep_to_what_they_can_be_right_about() {
+    let found = |path: &str, source: &str, pattern: &str| found_lines(path, source, pattern);
+    // Go's way with errors and resources says nothing of other languages.
+    let python = "def f():\n    echo(\n        err=True,\n    )\n";
+    assert!(found("a.py", python, "ErrorNotReturned").is_empty());
+    let node = "function f() {\n  http.get(url, (res) => {\n    res.resume()\n  })\n}\n";
+    assert!(found("a.js", node, "UnclosedResource").is_empty());
+    assert!(found("a.js", "const error = read();\n", "ErrorNotReturned").is_empty());
+    let go = "package a\n\nvar errBad = errors.New(\"bad\")\n";
+    assert!(found("a.go", go, "ErrorNotReturned").is_empty());
+    // Tests spell out values and print.
+    let test = "run(98765);\nconsole.log(x);\n";
+    for pattern in ["MagicNumber", "ConsoleLog"] {
+        assert!(found("a.test.js", test, pattern).is_empty(), "{pattern}");
+        assert_eq!(found("a.js", test, pattern).len(), 1, "{pattern}");
+    }
+    // A number with a name is not magic.
+    for line in [
+        "retryDelayMs: 1500,",
+        "this.keepAlive = 72000;",
+        "[-32603]: 'INTERNAL',",
+    ] {
+        assert!(found("a.js", line, "MagicNumber").is_empty(), "{line}");
+    }
+    assert_eq!(
+        found("a.js", "setTimeout(tick, 72000);", "MagicNumber").len(),
+        1
+    );
+}
+
+#[test]
+fn repeated_type_lists_and_tables_are_not_duplicate_code() {
+    let list = "type A = {\n  firstValue,\n  secondValue,\n  thirdValue,\n  fourthValue,\n  fifthValue,\n  sixthValue,\n};\n";
+    let found = RefactoringDetector::new().analyze_file(&list.repeat(3));
+    assert!(
+        found.iter().all(|r| r.title != "Potential Duplicate Code"),
+        "{found:?}"
+    );
 }

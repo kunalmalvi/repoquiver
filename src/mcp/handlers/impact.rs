@@ -328,8 +328,11 @@ fn write_callers(out: &mut String, report: &ImpactReport, limit: Option<usize>) 
 
 /// How sure the calls found are, and what could not be resolved at all.
 fn write_confidence(out: &mut String, report: &ImpactReport) {
-    let confirmed = report.callers.iter().filter(|s| s.confirmed).count();
-    let likely = report.callers.len() - confirmed;
+    // As the lists below, which leave tests to their own.
+    let code = report.callers.iter().filter(|s| !s.is_test);
+    let confirmed = code.clone().filter(|s| s.confirmed).count();
+    let likely = code.clone().count() - confirmed;
+    let tested = report.callers.len() - confirmed - likely;
     let unresolved = report.unverified_total + report.dispatched_total;
     if report.callers.is_empty() && unresolved == 0 {
         return;
@@ -343,6 +346,9 @@ fn write_confidence(out: &mut String, report: &ImpactReport) {
             out,
             ", {unresolved} unknown (could not be resolved; listed below)"
         );
+    }
+    if tested > 0 {
+        let _ = write!(out, "; {tested} more in tests");
     }
     out.push('\n');
 }

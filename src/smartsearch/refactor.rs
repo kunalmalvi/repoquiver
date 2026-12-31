@@ -7,8 +7,8 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::lines::{
-    brace_delta, classify_comment_line, detect_deep_nesting, indentation, is_brace_function,
-    is_python_function, python_body_end, strip_strings_and_comment,
+    brace_delta, classify_comment_line, detect_deep_nesting, indentation, indented_to,
+    is_brace_function, is_python_function, python_body_end, strip_strings_and_comment,
 };
 use super::re2;
 use crate::indexer::code_only;
@@ -16,7 +16,11 @@ use crate::model::{FileSnapshot, Symbol};
 
 static LONG_PARAMETER_LIST: LazyLock<Regex> =
     LazyLock::new(|| re2(r"(?:func|function|def|fn)\s+(?:\([^)]*\)\s*)?\w+\s*\(([^)]{70,})\)"));
-static EXPLICIT_NULL: LazyLock<Regex> = LazyLock::new(|| re2(r"if\s*\(?.*[!=]==?\s*null\b"));
+/// A check that a value is there before reading from it, which `?.` says in
+/// one go: the value checked, and the one read.
+static GUARDED_ACCESS: LazyLock<Regex> = LazyLock::new(|| {
+    re2(r"([A-Za-z_$][\w$.]*)\s*!==?\s*(?:null|undefined)\s*&&\s*([A-Za-z_$][\w$.]*)")
+});
 static TYPE_BLOCK_START: LazyLock<Regex> = LazyLock::new(|| {
     re2(concat!(
         r"^\s*(?:export\s+)?(?:public\s+|private\s+|protected\s+)?",
@@ -244,7 +248,37 @@ impl RefactoringDetector {
     /// [`RefactoringDetector::analyze_file`] for a parsed file, whose symbols
     /// say where its functions are.
     pub fn analyze_snapshot(&self, file: &FileSnapshot) -> Vec<Refactoring> {
+        let mut results = self.analyze_parsed(file);
+        let normalized = file.content.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        if !indented_to(&lines, 5) {
+            results.retain(|r| r.title != DEEPLY_NESTED);
+        } else if let Some(nested) = crate::parser::deep_nesting(&file.path, &normalized, 5) {
+            results.retain(|r| r.title != DEEPLY_NESTED);
+            results.extend(nested.into_iter().map(deeply_nested));
+            results.sort_by_key(|r| (r.line, r.title));
+        }
+        results
+    }
+
+    /// The warnings of [`RefactoringDetector::analyze_snapshot`], which is what
+    /// a change is checked for, without reading the syntax tree for the rest.
+    pub fn warnings(&self, file: &FileSnapshot) -> Vec<Refactoring> {
+        let mut results = self.analyze_parsed(file);
+        results.retain(|r| r.severity == "warning");
+        results
+    }
+
+    fn analyze_parsed(&self, file: &FileSnapshot) -> Vec<Refactoring> {
         let mut results = self.analyze_file(&file.content);
+        // Tests repeat their setup on purpose.
+        if crate::parser::is_test_path(&file.path) {
+            results.retain(|r| r.title != "Potential Duplicate Code");
+        }
+        // Optional chaining is JavaScript's and TypeScript's here.
+        if !matches!(file.language.as_str(), "js" | "ts") {
+            results.retain(|r| r.title != "Explicit Null Check");
+        }
         if functions_of(file).next().is_some() {
             results.retain(|r| r.title != HIGH_COMPLEXITY);
             check_cyclomatic_complexity(function_complexity(file), &mut results);
@@ -276,12 +310,17 @@ impl RefactoringDetector {
                     line: index + 1,
                 });
             }
-            if EXPLICIT_NULL.is_match(line) {
+            let guarded = GUARDED_ACCESS.captures_iter(line).any(|found| {
+                found[2]
+                    .strip_prefix(&found[1])
+                    .is_some_and(|rest| rest.starts_with('.'))
+            });
+            if guarded {
                 results.push(Refactoring {
                     kind: "null safety",
                     severity: "suggestion",
                     title: "Explicit Null Check",
-                    description: "Consider using optional chaining or Option/Result types for safer null handling"
+                    description: "The check and the access can be one optional chain (?.)"
                         .to_string(),
                     line: index + 1,
                 });
@@ -367,18 +406,22 @@ fn check_dead_code(lines: &[&str], results: &mut Vec<Refactoring>) {
     }
 }
 
-fn check_deep_nesting(lines: &[&str], results: &mut Vec<Refactoring>) {
-    for (line, depth) in detect_deep_nesting(lines, 5) {
-        results.push(Refactoring {
-            kind: "complexity",
-            severity: "suggestion",
-            title: "Deeply Nested Code",
-            description: format!(
-                "Control flow reaches {depth} nested levels; consider early returns or extracting helper functions"
-            ),
-            line,
-        });
+const DEEPLY_NESTED: &str = "Deeply Nested Code";
+
+fn deeply_nested((line, depth): (usize, usize)) -> Refactoring {
+    Refactoring {
+        kind: "complexity",
+        severity: "suggestion",
+        title: DEEPLY_NESTED,
+        description: format!(
+            "Control flow reaches {depth} nested levels; consider early returns or extracting helper functions"
+        ),
+        line,
     }
+}
+
+fn check_deep_nesting(lines: &[&str], results: &mut Vec<Refactoring>) {
+    results.extend(detect_deep_nesting(lines, 5).into_iter().map(deeply_nested));
 }
 
 /// Reports long types, or else a file with very many functions.
@@ -535,6 +578,14 @@ fn check_cyclomatic_complexity(functions: Vec<FunctionComplexity>, results: &mut
     }
 }
 
+/// Whether a line, without its strings, calls, assigns or branches.
+fn does_something(line: &str) -> bool {
+    const STARTS: [&str; 7] = [
+        "if ", "for ", "while ", "return ", "switch ", "case ", "await ",
+    ];
+    line.contains(['(', '=']) || STARTS.iter().any(|start| line.starts_with(start))
+}
+
 /// Reports up to five blocks of lines that repeat an earlier block.
 fn check_duplicate_code(lines: &[&str], results: &mut Vec<Refactoring>) {
     const WINDOW: usize = 6;
@@ -550,6 +601,8 @@ fn check_duplicate_code(lines: &[&str], results: &mut Vec<Refactoring>) {
         // Collapse whitespace for structural matching.
         let code = strip_strings_and_comment(trimmed);
         let normalized = code.split_whitespace().collect::<Vec<_>>().join(" ");
+        // A name, a type parameter, or a field of a table on its own repeats
+        // wherever such lists do.
         if normalized.len() >= 8 {
             cleaned.push((index + 1, normalized));
         }
@@ -562,6 +615,16 @@ fn check_duplicate_code(lines: &[&str], results: &mut Vec<Refactoring>) {
     let mut reported = 0;
     let mut index = 0;
     while index + WINDOW <= cleaned.len() {
+        // Lines that do something: a block of data or types repeating is no
+        // helper waiting to be written.
+        let doing = cleaned[index..index + WINDOW]
+            .iter()
+            .filter(|(_, text)| does_something(text))
+            .count();
+        if doing < WINDOW / 2 {
+            index += 1;
+            continue;
+        }
         let key: String = cleaned[index..index + WINDOW]
             .iter()
             .flat_map(|(_, text)| [text.as_str(), "\n"])

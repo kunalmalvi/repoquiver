@@ -108,6 +108,19 @@ pub(super) fn python_body_end(lines: &[&str], start: usize) -> usize {
     end
 }
 
+/// Whether some line is indented `levels` deep, a tab or two spaces a level:
+/// code that is laid out cannot nest that far without one, which spares
+/// parsing the rest.
+pub(super) fn indented_to(lines: &[&str], levels: usize) -> bool {
+    lines.iter().any(|line| {
+        let width: usize = line.as_bytes()[..indentation(line)]
+            .iter()
+            .map(|&b| if b == b'\t' { 2 } else { 1 })
+            .sum();
+        width >= levels * 2 && !line.trim().is_empty()
+    })
+}
+
 /// The first line of each block nested at least `threshold` braces deep, with
 /// the depth reached there.
 pub(super) fn detect_deep_nesting(lines: &[&str], threshold: usize) -> Vec<(usize, usize)> {

@@ -13,6 +13,7 @@ mod ecmascript;
 mod facts;
 mod golang;
 mod jvm;
+mod nesting;
 mod php;
 mod python;
 mod recover;
@@ -39,6 +40,7 @@ use crate::util::ext;
 use tree::{Builder, Source};
 
 pub use component::is_component;
+pub(crate) use nesting::deep_nesting;
 pub use testpath::is_test_path;
 
 /// How long the grammar may take on one file.
