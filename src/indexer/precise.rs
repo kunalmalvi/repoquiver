@@ -395,6 +395,7 @@ fn apply(
                 String::new()
             },
             by_name: false,
+            typed: true,
             alias: String::new(),
             unreported: false,
         };

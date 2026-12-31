@@ -67,6 +67,7 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     }
     let _ = writeln!(out, "Impact analysis for {target}");
     let _ = writeln!(out, "Risk level: {}", risk_line(&report));
+    write_confidence(&mut out, &report);
     write_notes(&mut out, runtime, &report);
     if report.target_symbol.is_empty() && !report.targets.is_empty() {
         let _ = writeln!(
@@ -191,7 +192,10 @@ fn risk_line(report: &ImpactReport) -> String {
     } else {
         ""
     };
-    format!("{level}: no call found in this repository{outside}")
+    format!(
+        "{level}: no call found in this repository{outside}. That is not proof that nothing \
+         depends on it: reflection and names built at run time are not seen"
+    )
 }
 
 fn write_notes(out: &mut String, runtime: &Runtime, report: &ImpactReport) {
@@ -240,6 +244,8 @@ fn write_callers(out: &mut String, report: &ImpactReport, limit: Option<usize>) 
     if code.is_empty() {
         return;
     }
+    // Only the doubtful are marked, and only where others are not.
+    let mixed = code.iter().any(|s| s.confirmed) && code.iter().any(|s| !s.confirmed);
     // Only one symbol followed: what a first-hop call uses goes without saying.
     let single = !report.target_symbol.is_empty() || report.targets.len() == 1;
     let furthest = code.iter().map(|s| s.hop).max().unwrap_or(0);
@@ -297,7 +303,7 @@ fn write_callers(out: &mut String, report: &ImpactReport, limit: Option<usize>) 
                     } else {
                         &site.caller
                     };
-                    let doubt = if site.by_name { "?" } else { "" };
+                    let doubt = if mixed && !site.confirmed { "?" } else { "" };
                     let mut place = format!("{caller}:{}{doubt}", site.line);
                     if !called.is_empty() {
                         place.push(' ');
@@ -315,9 +321,30 @@ fn write_callers(out: &mut String, report: &ImpactReport, limit: Option<usize>) 
             let _ = writeln!(out, "  ... +{} more files", files.len() - most);
         }
     }
-    if code.iter().any(|s| s.by_name) {
-        out.push_str("(? = receiver type unknown: matched by name and imports)\n");
+    if mixed {
+        out.push_str("(? = likely: matched by name and imports, not established by types)\n");
     }
+}
+
+/// How sure the calls found are, and what could not be resolved at all.
+fn write_confidence(out: &mut String, report: &ImpactReport) {
+    let confirmed = report.callers.iter().filter(|s| s.confirmed).count();
+    let likely = report.callers.len() - confirmed;
+    let unresolved = report.unverified_total + report.dispatched_total;
+    if report.callers.is_empty() && unresolved == 0 {
+        return;
+    }
+    let _ = write!(
+        out,
+        "Call sites: {confirmed} confirmed (by types, imports or a language server), {likely} likely (inferred from names)"
+    );
+    if unresolved > 0 {
+        let _ = write!(
+            out,
+            ", {unresolved} unknown (could not be resolved; listed below)"
+        );
+    }
+    out.push('\n');
 }
 
 fn write_tests(out: &mut String, report: &ImpactReport, limit: Option<usize>) {

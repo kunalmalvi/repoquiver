@@ -1,0 +1,591 @@
+{
+ "version": "3.4.0",
+ "found": 792,
+ "functions": 800,
+ "by_group": {
+  "all": {
+   "refs_confirmed": {
+    "precision": 0.9992103600758054,
+    "recall": 0.9671354325894223,
+    "listed": 6539,
+    "unjudged": 207
+   },
+   "refs_all": {
+    "precision": 0.9061575313512752,
+    "recall": 0.9830327117089575,
+    "listed": 9835,
+    "unjudged": 2738
+   },
+   "impact_confirmed": {
+    "precision": 0.9621498864496594,
+    "recall": null,
+    "listed": 1332,
+    "unjudged": 11
+   },
+   "impact_likely": {
+    "precision": 0.3695652173913043,
+    "recall": null,
+    "listed": 118,
+    "unjudged": 72
+   },
+   "impact_files": {
+    "precision": 0.8588290840415487,
+    "recall": 0.9588824459673169,
+    "listed": 4732,
+    "unjudged": 496
+   },
+   "impact_tests": {
+    "precision": 0.859036534109279,
+    "recall": 0.9679417122040073,
+    "listed": 3420,
+    "unjudged": 327
+   }
+  },
+  "Go": {
+   "refs_confirmed": {
+    "precision": 0.9982158786797503,
+    "recall": 0.9946666666666667,
+    "listed": 1135,
+    "unjudged": 14
+   },
+   "refs_all": {
+    "precision": 0.9351620947630923,
+    "recall": 1.0,
+    "listed": 2017,
+    "unjudged": 814
+   },
+   "impact_confirmed": {
+    "precision": 0.9864864864864865,
+    "recall": null,
+    "listed": 224,
+    "unjudged": 2
+   },
+   "impact_likely": {
+    "precision": 0.0,
+    "recall": null,
+    "listed": 10,
+    "unjudged": 9
+   },
+   "impact_files": {
+    "precision": 0.9458917835671342,
+    "recall": 0.9731958762886598,
+    "listed": 518,
+    "unjudged": 19
+   },
+   "impact_tests": {
+    "precision": 0.9665653495440729,
+    "recall": 0.9845201238390093,
+    "listed": 332,
+    "unjudged": 3
+   }
+  },
+  "TS/JS": {
+   "refs_confirmed": {
+    "precision": 0.9995458673932789,
+    "recall": 0.9306553911205074,
+    "listed": 2246,
+    "unjudged": 44
+   },
+   "refs_all": {
+    "precision": 0.8815533980582524,
+    "recall": 0.959830866807611,
+    "listed": 3053,
+    "unjudged": 478
+   },
+   "impact_confirmed": {
+    "precision": 0.9554455445544554,
+    "recall": null,
+    "listed": 609,
+    "unjudged": 3
+   },
+   "impact_likely": {
+    "precision": 0.43478260869565216,
+    "recall": null,
+    "listed": 61,
+    "unjudged": 38
+   },
+   "impact_files": {
+    "precision": 0.8514928266770065,
+    "recall": 0.9485961123110151,
+    "listed": 2837,
+    "unjudged": 258
+   },
+   "impact_tests": {
+    "precision": 0.8593988792664289,
+    "recall": 0.9728950403690888,
+    "listed": 2175,
+    "unjudged": 212
+   }
+  },
+  "Python": {
+   "refs_confirmed": {
+    "precision": 0.9978448275862069,
+    "recall": 0.926,
+    "listed": 590,
+    "unjudged": 126
+   },
+   "refs_all": {
+    "precision": 0.9201520912547528,
+    "recall": 0.968,
+    "listed": 798,
+    "unjudged": 272
+   },
+   "impact_confirmed": {
+    "precision": 0.9514925373134329,
+    "recall": null,
+    "listed": 270,
+    "unjudged": 2
+   },
+   "impact_likely": {
+    "precision": 0.7777777777777778,
+    "recall": null,
+    "listed": 22,
+    "unjudged": 13
+   },
+   "impact_files": {
+    "precision": 0.8189910979228486,
+    "recall": 0.92,
+    "listed": 415,
+    "unjudged": 78
+   },
+   "impact_tests": {
+    "precision": 0.7823834196891192,
+    "recall": 0.9207317073170732,
+    "listed": 245,
+    "unjudged": 52
+   }
+  },
+  "Java": {
+   "refs_confirmed": {
+    "precision": 0.999607072691552,
+    "recall": 0.9968652037617555,
+    "listed": 2568,
+    "unjudged": 23
+   },
+   "refs_all": {
+    "precision": 0.9137128535624777,
+    "recall": 1.0,
+    "listed": 3967,
+    "unjudged": 1174
+   },
+   "impact_confirmed": {
+    "precision": 0.9688888888888889,
+    "recall": null,
+    "listed": 229,
+    "unjudged": 4
+   },
+   "impact_likely": {
+    "precision": 0.0,
+    "recall": null,
+    "listed": 25,
+    "unjudged": 12
+   },
+   "impact_files": {
+    "precision": 0.8453105968331304,
+    "recall": 1.0,
+    "listed": 962,
+    "unjudged": 141
+   },
+   "impact_tests": {
+    "precision": 0.8240131578947368,
+    "recall": 0.9561068702290076,
+    "listed": 668,
+    "unjudged": 60
+   }
+  }
+ },
+ "by_repository": {
+  "gin": {
+   "language": "Go",
+   "functions": 100,
+   "found": 100,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 695,
+     "fp": 0,
+     "unsure": 7,
+     "found": 695,
+     "wanted": 701
+    },
+    "refs_all": {
+     "tp": 701,
+     "fp": 48,
+     "unsure": 450,
+     "found": 701,
+     "wanted": 701
+    },
+    "impact_confirmed": {
+     "tp": 100,
+     "fp": 1,
+     "unsure": 2,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 0,
+     "fp": 0,
+     "unsure": 4,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 170,
+     "fp": 20,
+     "unsure": 11,
+     "found": 170,
+     "wanted": 183
+    },
+    "impact_tests": {
+     "tp": 119,
+     "fp": 9,
+     "unsure": 3,
+     "found": 119,
+     "wanted": 124
+    }
+   }
+  },
+  "chi": {
+   "language": "Go",
+   "functions": 100,
+   "found": 100,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 424,
+     "fp": 2,
+     "unsure": 7,
+     "found": 424,
+     "wanted": 424
+    },
+    "refs_all": {
+     "tp": 424,
+     "fp": 30,
+     "unsure": 364,
+     "found": 424,
+     "wanted": 424
+    },
+    "impact_confirmed": {
+     "tp": 119,
+     "fp": 2,
+     "unsure": 0,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 0,
+     "fp": 1,
+     "unsure": 5,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 302,
+     "fp": 7,
+     "unsure": 8,
+     "found": 302,
+     "wanted": 302
+    },
+    "impact_tests": {
+     "tp": 199,
+     "fp": 2,
+     "unsure": 0,
+     "found": 199,
+     "wanted": 199
+    }
+   }
+  },
+  "zod": {
+   "language": "TS/JS",
+   "functions": 100,
+   "found": 100,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 1011,
+     "fp": 0,
+     "unsure": 37,
+     "found": 1011,
+     "wanted": 1073
+    },
+    "refs_all": {
+     "tp": 1012,
+     "fp": 200,
+     "unsure": 108,
+     "found": 1012,
+     "wanted": 1073
+    },
+    "impact_confirmed": {
+     "tp": 204,
+     "fp": 2,
+     "unsure": 2,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 1,
+     "fp": 0,
+     "unsure": 15,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 363,
+     "fp": 38,
+     "unsure": 25,
+     "found": 363,
+     "wanted": 390
+    },
+    "impact_tests": {
+     "tp": 263,
+     "fp": 13,
+     "unsure": 21,
+     "found": 263,
+     "wanted": 286
+    }
+   }
+  },
+  "fastify": {
+   "language": "TS/JS",
+   "functions": 100,
+   "found": 97,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 125,
+     "fp": 0,
+     "unsure": 4,
+     "found": 125,
+     "wanted": 153
+    },
+    "refs_all": {
+     "tp": 136,
+     "fp": 4,
+     "unsure": 170,
+     "found": 136,
+     "wanted": 153
+    },
+    "impact_confirmed": {
+     "tp": 156,
+     "fp": 17,
+     "unsure": 0,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 4,
+     "fp": 1,
+     "unsure": 20,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 91,
+     "fp": 216,
+     "unsure": 199,
+     "found": 91,
+     "wanted": 123
+    },
+    "impact_tests": {
+     "tp": 36,
+     "fp": 200,
+     "unsure": 166,
+     "found": 36,
+     "wanted": 46
+    }
+   }
+  },
+  "trpc": {
+   "language": "TS/JS",
+   "functions": 100,
+   "found": 95,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 1065,
+     "fp": 1,
+     "unsure": 3,
+     "found": 1065,
+     "wanted": 1139
+    },
+    "refs_all": {
+     "tp": 1122,
+     "fp": 101,
+     "unsure": 200,
+     "found": 1122,
+     "wanted": 1139
+    },
+    "impact_confirmed": {
+     "tp": 219,
+     "fp": 8,
+     "unsure": 1,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 5,
+     "fp": 12,
+     "unsure": 3,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 1742,
+     "fp": 129,
+     "unsure": 34,
+     "found": 1742,
+     "wanted": 1802
+    },
+    "impact_tests": {
+     "tp": 1388,
+     "fp": 63,
+     "unsure": 25,
+     "found": 1388,
+     "wanted": 1402
+    }
+   }
+  },
+  "flask": {
+   "language": "Python",
+   "functions": 100,
+   "found": 100,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 226,
+     "fp": 0,
+     "unsure": 120,
+     "found": 226,
+     "wanted": 251
+    },
+    "refs_all": {
+     "tp": 236,
+     "fp": 5,
+     "unsure": 176,
+     "found": 236,
+     "wanted": 251
+    },
+    "impact_confirmed": {
+     "tp": 144,
+     "fp": 5,
+     "unsure": 2,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 4,
+     "fp": 0,
+     "unsure": 11,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 158,
+     "fp": 43,
+     "unsure": 68,
+     "found": 158,
+     "wanted": 178
+    },
+    "impact_tests": {
+     "tp": 86,
+     "fp": 36,
+     "unsure": 46,
+     "found": 86,
+     "wanted": 96
+    }
+   }
+  },
+  "requests": {
+   "language": "Python",
+   "functions": 100,
+   "found": 100,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 237,
+     "fp": 1,
+     "unsure": 6,
+     "found": 237,
+     "wanted": 249
+    },
+    "refs_all": {
+     "tp": 248,
+     "fp": 37,
+     "unsure": 96,
+     "found": 248,
+     "wanted": 249
+    },
+    "impact_confirmed": {
+     "tp": 111,
+     "fp": 8,
+     "unsure": 0,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 3,
+     "fp": 2,
+     "unsure": 2,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 118,
+     "fp": 18,
+     "unsure": 10,
+     "found": 118,
+     "wanted": 122
+    },
+    "impact_tests": {
+     "tp": 65,
+     "fp": 6,
+     "unsure": 6,
+     "found": 65,
+     "wanted": 68
+    }
+   }
+  },
+  "gson": {
+   "language": "Java",
+   "functions": 100,
+   "found": 100,
+   "counts": {
+    "refs_confirmed": {
+     "tp": 2544,
+     "fp": 1,
+     "unsure": 23,
+     "found": 2544,
+     "wanted": 2552
+    },
+    "refs_all": {
+     "tp": 2552,
+     "fp": 241,
+     "unsure": 1174,
+     "found": 2552,
+     "wanted": 2552
+    },
+    "impact_confirmed": {
+     "tp": 218,
+     "fp": 7,
+     "unsure": 4,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_likely": {
+     "tp": 0,
+     "fp": 13,
+     "unsure": 12,
+     "found": 0,
+     "wanted": 0
+    },
+    "impact_files": {
+     "tp": 694,
+     "fp": 127,
+     "unsure": 141,
+     "found": 694,
+     "wanted": 694
+    },
+    "impact_tests": {
+     "tp": 501,
+     "fp": 107,
+     "unsure": 60,
+     "found": 501,
+     "wanted": 524
+    }
+   }
+  }
+ }
+}

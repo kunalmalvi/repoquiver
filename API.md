@@ -27,8 +27,10 @@ In the tables, **bold** parameters are required.
 | `get_related_files` | **`file_path`**, `depth` (2, 1–8), `direction` (`both`, `dependencies`, `dependents`) | Files connected through imports |
 | `find_symbol` | **`query`**, `kind`, `scope`, `language`, `exported_only`, `include_body`, `limit` (20) | Definitions with signatures and line ranges. `query` may be qualified, such as `Store.Save` |
 | `find_references` | **`symbol`**, `file_path`, `scope`, `include_tests` (true), `limit` (60; bounds test usages too above 60, else they stop at 40) | Usages of a name, outside comments and strings, with the enclosing symbol. `file_path` is listed first; it does not filter. Then, when its callers lead to test files that never name it, those files |
-| `analyze_impact` | **`file_path`**, `symbol`, `depth` (2), `limit` | The functions that call `symbol` (without it, the file's public and top-level symbols), then their callers, hop by hop with lines, following interface and base methods; the test files among them; a risk level from those callers, `unknown` where they cannot be told; then, apart, importers and tests with no call found, and files committed together at least twice. Says what a bound cut off. Lists are shortened (40 files of callers, 200 tests) unless `limit` asks for more. Hops past the first get 5 seconds; with `limit` over 200, every caller is followed |
+| `analyze_impact` | **`file_path`**, `symbol`, `depth` (2), `limit` | The functions that call `symbol` (without it, the file's public and top-level symbols), then their callers, hop by hop with lines, following interface and base methods; the test files among them; a risk level from those callers, `unknown` where they cannot be told; then, apart, importers and tests with no call found, and files committed together at least twice. Counts the call sites that are confirmed (types, imports or a language server) and likely (inferred from names, marked `?` where both occur). Says what a bound cut off. Lists are shortened (40 files of callers, 200 tests) unless `limit` asks for more. Hops past the first get 5 seconds; with `limit` over 200, every caller is followed |
 | `index_project` | `path` | Rescans and reports what changed |
+
+When the index does not hold every file (a [budget](README.md#-configuration), an unreadable file, or a parse that ran out of time), replies drawn from it end with a note saying so.
 
 With [type-aware references](docs/type-aware-references.md) on, `find_references` and `analyze_impact` (with `symbol`, for the first hop) use language servers. The output names the servers used and lists other name matches separately. When more than 8 definitions share a name, pass `file_path` or `Type.name`.
 
@@ -116,7 +118,9 @@ Counts are estimates fitted to common tokenizers, within about 5% on average for
 ## Command line
 
 ```text
-repoquiver [serve] [--project DIR] [--config FILE] [--watch=BOOL] [--refresh-interval D] [--tools core|all] [--lsp] [--verbose]
+repoquiver [serve] [--project DIR] [--config FILE] [--watch=BOOL] [--refresh-interval D] [--tools core|all] [--lsp] [--lsp-restricted] [--verbose]
+                   [--max-file-size N] [--max-files N] [--max-total-size N] [--max-memory N]
+                   [--index-timeout D] [--parse-timeout D]
 repoquiver init      [--project DIR] [--harness NAME] [--tools core|all] [--lsp] [--dry-run] [--json]
 repoquiver uninstall [--project DIR] [--harness NAME] [--dry-run] [--json]
 repoquiver sync      [--project DIR] [--files a,b] [--summary TEXT] [--hook]

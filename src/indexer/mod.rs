@@ -8,6 +8,7 @@
 //! demand instead of trusting a stale snapshot.
 
 mod audit;
+mod budget;
 mod changes;
 mod discover;
 mod gitignore;
@@ -20,6 +21,7 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 
+pub use budget::Budgets;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -74,7 +76,8 @@ pub struct IndexResult {
     pub unchanged: usize,
     pub skipped: usize,
     pub failed: usize,
-    pub truncated: bool,
+    /// Files that a budget left out.
+    pub left_out: usize,
     pub duration: Duration,
 }
 
@@ -292,6 +295,9 @@ pub struct Indexer {
     persist_reason: String,
     /// Another process holds the on-disk index and keeps it current.
     held_elsewhere: bool,
+    budgets: Budgets,
+    /// What the last scan of the whole project left out.
+    gaps: Mutex<budget::Gaps>,
     /// Files whose degraded parse was already repeated.
     retried: Mutex<HashSet<String>>,
     facts: Mutex<resolver::FactsCache>,
@@ -327,6 +333,7 @@ impl Indexer {
         }
         let mut indexer = Indexer::new(&root, config.workers, storage);
         indexer.persist_reason = reason.unwrap_or_default();
+        indexer.budgets = config.budgets;
         Ok(indexer)
     }
 
@@ -344,7 +351,13 @@ impl Indexer {
         let mut indexer = Indexer::new(&root, config.workers, storage);
         indexer.persist_reason = reason.unwrap_or_default();
         indexer.held_elsewhere = held;
+        indexer.budgets = config.budgets;
         Ok(indexer)
+    }
+
+    /// Limits what later scans index.
+    pub fn set_budgets(&mut self, budgets: Budgets) {
+        self.budgets = budgets;
     }
 
     /// Whether another process holds the on-disk index of this project.
@@ -409,6 +422,8 @@ impl Indexer {
             scan_state: Mutex::default(),
             persist_reason: String::new(),
             held_elsewhere: false,
+            budgets: Budgets::default(),
+            gaps: Mutex::default(),
             retried: Mutex::default(),
             facts: Mutex::default(),
             partly_watched: AtomicBool::new(false),
@@ -527,6 +542,36 @@ impl Indexer {
             return Ok(());
         }
         self.store.persist()
+    }
+
+    /// What the last scan did not index, in words, or `None` when it indexed
+    /// everything.
+    pub fn left_out(&self) -> Option<String> {
+        lock(&self.gaps).summary()
+    }
+
+    /// A note for replies that are answered from the index, when it does not
+    /// hold everything: what is missing cannot show up in them.
+    pub(crate) fn incomplete_note(&self) -> Option<String> {
+        let left_out = self.left_out();
+        let partly = self.partly_parsed();
+        if left_out.is_none() && partly.is_empty() {
+            return None;
+        }
+        let mut gaps = Vec::new();
+        gaps.extend(left_out);
+        if !partly.is_empty() {
+            let shown = partly[..partly.len().min(5)].join(", ");
+            let (count, files) = (partly.len(), budget::plural(partly.len()));
+            gaps.push(format!(
+                "{count} {files} only partly parsed (such as {shown})"
+            ));
+        }
+        Some(format!(
+            "Note: the index is incomplete: {}. Symbols and usages there may be missing above, \
+             so this does not show that something is unused. Read those files before relying on that.",
+            gaps.join("; ")
+        ))
     }
 
     /// The number of indexed files.

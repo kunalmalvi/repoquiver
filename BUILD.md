@@ -17,7 +17,7 @@ cargo clippy --all-targets -- -D warnings
 
 `make check` runs the last three. `cargo install --path . --locked` installs the binary.
 
-`python3 scripts/smoke-test.py target/release/repoquiver` drives the binary over MCP. `python3 scripts/test-claude-code.py target/release/repoquiver` drives it inside [Claude Code](https://code.claude.com) against a mock of the model's API, so it needs no API key; without `claude` installed it does nothing.
+`python3 scripts/smoke-test.py target/release/repoquiver` drives the binary over MCP, and `python3 scripts/adversarial-test.py target/release/repoquiver` opens hostile repositories with it. `python3 scripts/test-claude-code.py target/release/repoquiver` drives it inside [Claude Code](https://code.claude.com) against a mock of the model's API, so it needs no API key; without `claude` installed it does nothing.
 
 The tests in `tests/install_script.rs` run `install.sh` (macOS, Linux) and `install.ps1` (where `pwsh` is installed) against a stand-in toolchain; they install nothing.
 
@@ -29,7 +29,7 @@ Tests in `src/lsp/tests.rs` drive real language servers and are skipped when a s
 REQUIRE_LANGUAGE_SERVERS=gopls,rust-analyzer cargo test lsp::
 ```
 
-The names are `gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`, `clangd`, `jdtls` and `kotlin-language-server`. See [type-aware references](docs/type-aware-references.md#servers) for how to install them. The Java and Kotlin tests need `JAVA_HOME` set to Java 21.
+The names are `gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`, `clangd`, `jdtls`, `kotlin-language-server` and `sourcekit-lsp`. See [type-aware references](docs/type-aware-references.md#servers) for how to install them. The Java and Kotlin tests need `JAVA_HOME` set to Java 21. The restricted mode tests are skipped where a process cannot be isolated; `REQUIRE_RESTRICTED_MODE=1` makes that a failure.
 
 ## Release binaries
 
@@ -75,7 +75,7 @@ docker run --rm -i -u "$(id -u):$(id -g)" \
 
 `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests:
 
-- on Linux, macOS and Windows, one job each: format check (Linux), clippy with warnings as errors, build, the tests, including those against real language servers at pinned versions, and a smoke test of the binary (`doctor --json`, `init --dry-run`, every tool);
+- on Linux, macOS and Windows, one job each: format check (Linux), clippy with warnings as errors, build, the tests, including those against real language servers at pinned versions, a smoke test of the binary (`doctor --json`, `init --dry-run`, every tool) and the adversarial test;
 - a check with the minimum Rust version;
 - `cargo audit`, and a check that `THIRD_PARTY_NOTICES.md` matches `Cargo.lock`.
 

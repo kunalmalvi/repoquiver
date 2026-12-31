@@ -56,6 +56,17 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # Restricted mode needs unprivileged user namespaces, which this image
+      # turns off. Its tests then fail rather than skip.
+      - name: Allow restricted mode
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
+          echo "REQUIRE_RESTRICTED_MODE=1" >> "$GITHUB_ENV"
+
       # `REQUIRE_LANGUAGE_SERVERS` names the servers whose tests fail, rather
       # than skip, when the server cannot be used. See src/lsp/tests.rs.
       - name: Choose the language servers for this system
@@ -164,6 +175,7 @@ jobs:
           "$BIN" init --project . --harness all --dry-run --json
           if [ "$RUNNER_OS" = Windows ]; then python=python; else python=python3; fi
           "$python" scripts/smoke-test.py "$BIN"
+          "$python" scripts/adversarial-test.py "$BIN"
 
   msrv:
     name: minimum supported Rust version

@@ -21,6 +21,11 @@ const MAX_PARTLY_PARSED_SHOWN: usize = 10;
 
 /// What tools say about a project with nothing to index.
 pub(super) fn empty_index(index: &Indexer) -> ToolResult {
+    if index.left_out().is_some() {
+        // Why is said by the note that follows.
+        let root = index.root().display();
+        return ToolResult::text(format!("The index for {root} holds no files."));
+    }
     ToolResult::text(format!("The index for {} has no supported source files (Go, JS/TS, Vue, Svelte, Python, Rust, Java, C/C++, C#, Ruby, PHP, Kotlin, Swift, Protobuf, GraphQL, SQL).", index.root().display()))
 }
 
@@ -47,7 +52,7 @@ pub(super) fn not_indexed(index: &Indexer, path: &str) -> ToolResult {
         }
         Ok(_) => {
             message.push_str(
-                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, or minified.",
+                "\nIt exists, but is left out: ignored by git, in a hidden or dependency directory, a link, binary, minified, or over a budget.",
             );
         }
         Err(_) => {
@@ -294,6 +299,15 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             result.engines.join(", ")
         );
     }
+    let listed = result.references.iter().chain(&result.test_refs);
+    let confirmed = listed.clone().filter(|hit| hit.typed).count();
+    let likely = listed.count() - confirmed;
+    if confirmed + likely > 0 {
+        let _ = writeln!(
+            out,
+            "Usages below: {confirmed} confirmed (by types, imports or a language server), {likely} likely (inferred from names)."
+        );
+    }
     for note in &result.notes {
         let _ = writeln!(out, "Note: {note}");
     }
@@ -329,7 +343,9 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     }
     let unconfirmed = result.unconfirmed_total;
     if result.references.is_empty() && result.test_refs.is_empty() && unconfirmed == 0 {
-        out.push_str("\nNo usages found beyond the definition.\n");
+        out.push_str(
+            "\nNo usages found beyond the definition. That is not proof that nothing uses it: reflection and names built at run time are not seen.\n",
+        );
     }
     if unconfirmed > 0 {
         let _ = writeln!(
@@ -700,6 +716,9 @@ fn reindex(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     );
     if result.skipped > 0 {
         let _ = writeln!(out, "Skipped: {} (binary or minified)", result.skipped);
+    }
+    if let Some(left_out) = index.left_out() {
+        let _ = writeln!(out, "Incomplete: {left_out}");
     }
     if result.failed > 0 {
         let _ = writeln!(

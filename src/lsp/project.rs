@@ -206,6 +206,7 @@ impl Project {
                 return Ok(None);
             };
             let mut command = Command::new(rustup);
+            super::manager::withhold_secrets(&mut command);
             // Outside the project, so its files do not apply.
             command
                 .arg("default")
@@ -248,6 +249,7 @@ impl Project {
         // Asking Java where it lives sees through version manager shims. It runs
         // outside the project, so that the project does not choose the answer.
         let mut command = Command::new(program);
+        super::manager::withhold_secrets(&mut command);
         command
             .args(["-XshowSettings:properties", "-version"])
             .current_dir(std::env::temp_dir())

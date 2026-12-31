@@ -97,6 +97,9 @@ pub struct CallSite {
     /// The receiver could not be typed: the name matches, and imports or
     /// naming point at the definition.
     pub by_name: bool,
+    /// Declared types, imports or a language server establish this call, and
+    /// every call between it and the change. Otherwise it is only likely.
+    pub confirmed: bool,
     pub is_test: bool,
 }
 
@@ -178,6 +181,9 @@ struct Target {
     arities: Vec<(usize, bool)>,
     /// Nothing defines it, so the callers of its callers are not looked up.
     undefined: bool,
+    /// The call it was found by is not established, so none of its own callers
+    /// is either.
+    guessed: bool,
 }
 
 #[derive(Default)]
@@ -206,6 +212,8 @@ struct Walker<'a> {
     /// For a name: how many places define it as a function or value, and how
     /// many files export it.
     definitions: Mutex<HashMap<String, (usize, usize)>>,
+    /// The [`Nesting`] of each file asked about.
+    nesting: Mutex<HashMap<usize, Arc<Nesting>>>,
     /// Go's interfaces: their file, name, and methods.
     interfaces: OnceLock<Vec<(usize, &'a str, Vec<&'a str>)>>,
     cancel: Cancel,
@@ -316,6 +324,11 @@ impl Indexer {
                                      others of the name"
                 .to_string();
         }
+        // Nothing found in an index that lacks files is not nothing to find.
+        let no_code_caller = report.callers.iter().all(|site| site.is_test);
+        if no_code_caller && report.unknown_reason.is_empty() && self.incomplete_note().is_some() {
+            report.unknown_reason = "the index does not hold every file".to_string();
+        }
         report.risk_level = risk(&report, walked.unverified_code);
         Some(report)
     }
@@ -417,6 +430,7 @@ impl<'a> Walker<'a> {
             importers: OnceLock::new(),
             reach: Mutex::default(),
             definitions: Mutex::default(),
+            nesting: Mutex::default(),
             interfaces: OnceLock::new(),
             cancel: Cancel::current(),
         }
@@ -461,6 +475,7 @@ impl<'a> Walker<'a> {
             construction: false,
             arities: Vec::new(),
             undefined: defined.is_empty() && !elsewhere(),
+            guessed: false,
         }
     }
 
@@ -491,6 +506,7 @@ impl<'a> Walker<'a> {
             construction: false,
             arities: Vec::new(),
             undefined: false,
+            guessed: false,
         };
         if is_constructor(file, symbol) {
             target.symbol.clone_from(&symbol.parent);
@@ -500,10 +516,7 @@ impl<'a> Walker<'a> {
             return target;
         }
         // Where nothing outside can name it, nothing outside is read.
-        let first_line = || {
-            let line = symbol.location.line.saturating_sub(1);
-            file.content.split('\n').nth(line).unwrap_or_default()
-        };
+        let first_line = || file.line(symbol.location.line);
         let lower = symbol
             .name
             .starts_with(|c: char| c.is_lowercase() || c == '_');
@@ -577,7 +590,10 @@ impl<'a> Walker<'a> {
         let mut target = self.target(at, symbol);
         // A function inside another is mostly used only there; a name defined
         // nowhere else may also be handed out and used elsewhere.
-        if is_function(&symbol.kind) && is_nested(file, symbol) && self.defined(&symbol.name) > 1 {
+        if is_function(&symbol.kind)
+            && self.nesting(at).holds(symbol)
+            && self.defined(&symbol.name) > 1
+        {
             target.scope.clone_from(&file.path);
         }
         // A call passes as many arguments as the overload it means takes.
@@ -594,14 +610,21 @@ impl<'a> Walker<'a> {
         target
     }
 
+    fn nesting(&self, at: usize) -> Arc<Nesting> {
+        let mut known = self.nesting.lock().unwrap_or_else(PoisonError::into_inner);
+        let made = || Arc::new(Nesting::of(&self.files[at]));
+        known.entry(at).or_insert_with(made).clone()
+    }
+
     /// The public and top-level symbols of a file, the most called kinds
     /// first.
     fn file_targets(&self, at: usize) -> Vec<Target> {
         let file = &self.files[at];
+        let nesting = self.nesting(at);
         let mut found: Vec<(u8, usize, &Symbol)> = file
             .symbols
             .iter()
-            .filter(|s| !is_nested(file, s) && !is_implicit(file, s))
+            .filter(|s| !nesting.holds(s) && !is_implicit(file, s))
             .filter_map(|s| {
                 let function = is_function(&s.kind);
                 let value = matches!(s.kind.as_str(), "constant" | "variable");
@@ -746,8 +769,10 @@ impl<'a> Walker<'a> {
                         one_of: target.one_of,
                         declares: false,
                         by_name: hit.by_name,
+                        confirmed: hit.typed && !hit.by_name && !target.through && !target.guessed,
                         is_test: hit.is_test,
                     };
+                    let guessed = !site.confirmed;
                     // Which of many implementations runs is anyone's guess.
                     if target.one_of > 0 {
                         walked.dispatched_total += 1;
@@ -777,11 +802,14 @@ impl<'a> Walker<'a> {
                     {
                         continue;
                     }
-                    let following = self.caller_target(at, holder);
+                    let mut following = self.caller_target(at, holder);
+                    following.guessed = guessed;
                     // Overloads reached at one hop are searched together.
                     let pending = queued.get(&(at, following.symbol.clone()));
                     if let Some(&pending) = pending {
                         let pending = &mut next[pending];
+                        // One sure way to it is enough.
+                        pending.4.guessed &= following.guessed;
                         if following.arities.is_empty() {
                             pending.4.arities.clear();
                         } else if !pending.4.arities.is_empty() {
@@ -1119,6 +1147,7 @@ impl<'a> Walker<'a> {
                 construction: false,
                 arities: Vec::new(),
                 undefined: false,
+                guessed: target.guessed,
             })
             .map(|mut stand_in| {
                 let implementations = self.implementations(&stand_in).len();
@@ -1351,12 +1380,32 @@ fn function_at(file: &FileSnapshot, line: usize) -> Option<&Symbol> {
 }
 
 /// Whether a symbol is declared inside a function.
-fn is_nested(file: &FileSnapshot, symbol: &Symbol) -> bool {
-    let (start, end) = line_span(symbol);
-    file.symbols.iter().any(|outer| {
-        let (from, to) = line_span(outer);
-        is_function(&outer.kind) && from < start && end <= to
-    })
+/// Where the functions of a file are, to tell quickly what is inside one.
+struct Nesting {
+    /// Each function's first line, in order, with the furthest any function
+    /// starting there or above reaches.
+    reach: Vec<(usize, usize)>,
+}
+
+impl Nesting {
+    fn of(file: &FileSnapshot) -> Self {
+        let functions = file.symbols.iter().filter(|s| is_function(&s.kind));
+        let mut reach: Vec<(usize, usize)> = functions.map(line_span).collect();
+        reach.sort_unstable();
+        let mut furthest = 0;
+        for (_, to) in &mut reach {
+            furthest = furthest.max(*to);
+            *to = furthest;
+        }
+        Nesting { reach }
+    }
+
+    /// Whether a function that starts above `symbol` ends no earlier than it.
+    fn holds(&self, symbol: &Symbol) -> bool {
+        let (start, end) = line_span(symbol);
+        let above = self.reach.partition_point(|&(from, _)| from < start);
+        above > 0 && self.reach[above - 1].1 >= end
+    }
 }
 
 fn is_constructor(file: &FileSnapshot, symbol: &Symbol) -> bool {
@@ -1396,13 +1445,10 @@ fn is_test_entry(file: &FileSnapshot, symbol: &Symbol) -> bool {
             .any(|prefix| name.starts_with(prefix)),
         "py" => name.starts_with("test_"),
         "java" | "kt" | "cs" => {
-            let above = file
-                .content
-                .split('\n')
-                .take(symbol.location.line)
-                .collect::<Vec<_>>();
-            above.iter().rev().take(4).any(|line| line.contains("Test"))
-                && above.iter().rev().take(4).any(|line| line.contains('@'))
+            let line = symbol.location.line;
+            let mut above = line.saturating_sub(3).max(1)..=line;
+            above.clone().any(|n| file.line(n).contains("Test"))
+                && above.any(|n| file.line(n).contains('@'))
         }
         _ => false,
     }

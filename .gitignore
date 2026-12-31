@@ -34,3 +34,4 @@ __pycache__/
 
 # Left over from the 1.x web workbench
 node_modules/
+/bench/work/

@@ -41,13 +41,33 @@ Workflow:
 - Before changing shared code: analyze_impact(file_path, symbol).
 - After editing: sync_after_edit(files, summary) for checks, import cycles, affected tests and a note for later sessions.
 
-Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
+Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Usages come from static analysis: a likely one is inferred from names, and finding none is not proof that nothing uses a symbol. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
 
 /// Keeps a response to roughly 25k tokens, the most some clients accept, unless
 /// the call says how much it wants.
 const MAX_OUTPUT_CHARS: usize = 100_000;
 /// The arguments that say so.
 const SIZE_ARGUMENTS: [&str; 4] = ["limit", "max_files", "max_tokens", "end_line"];
+
+/// The tools that answer from the index, whose replies say when it does not
+/// hold everything. `index_project` words that itself.
+const INDEX_QUERIES: [&str; 15] = [
+    "analyze_impact",
+    "find_references",
+    "find_symbol",
+    "get_code_hotspots",
+    "get_file_context",
+    "get_harness_brief",
+    "get_project_graph",
+    "get_related_files",
+    "get_repo_map",
+    "get_task_context",
+    "get_token_stats",
+    "review_changes",
+    "search_codebase",
+    "semantic_search",
+    "sync_after_edit",
+];
 
 /// What a tool replies: text, possibly describing a failure.
 #[derive(Clone, Debug)]
@@ -130,6 +150,14 @@ impl Runtime {
                 if !SIZE_ARGUMENTS.iter().any(|key| args.contains_key(*key)) {
                     let hint = "narrow it, or pass limit or max_tokens for all of it";
                     result.text = cap_output(result.text, MAX_OUTPUT_CHARS, hint);
+                }
+                // After the cut, so that it is never what is cut off.
+                if INDEX_QUERIES.contains(&name) {
+                    if let Some(note) = self.indexer.incomplete_note() {
+                        result.text.truncate(result.text.trim_end().len());
+                        result.text.push_str("\n\n");
+                        result.text.push_str(&note);
+                    }
                 }
                 result.text.push_str(&tool.ignored(args));
                 result

@@ -7,6 +7,7 @@ mod client;
 mod manager;
 mod mirror;
 mod project;
+mod restricted;
 mod servers;
 mod swift;
 #[cfg(test)]

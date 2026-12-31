@@ -398,3 +398,42 @@ fn a_guess_is_not_chained_onto_another() {
     // `Job.run` may call it. What calls some `run` is a second guess.
     assert_eq!(calls(&report.callers), ["1 lib/job.js:5 Job.run?"]);
 }
+
+#[test]
+fn what_is_inside_a_function_is_told_as_by_looking_at_all_of_them() {
+    let symbol = |kind: &str, line: usize, end_line: usize| Symbol {
+        kind: kind.to_string(),
+        location: crate::model::Location {
+            line,
+            end_line,
+            ..Default::default()
+        },
+        ..Symbol::default()
+    };
+    // Nested, adjacent, sharing lines, and a class that is no function.
+    let file = FileSnapshot {
+        symbols: vec![
+            symbol("class", 1, 40),
+            symbol("function", 2, 10),
+            symbol("function", 3, 4),
+            symbol("variable", 5, 5),
+            symbol("function", 10, 12),
+            symbol("function", 13, 13),
+            symbol("variable", 13, 13),
+            symbol("method", 20, 30),
+            symbol("variable", 25, 31),
+            symbol("variable", 30, 30),
+        ],
+        ..FileSnapshot::default()
+    };
+    let nesting = Nesting::of(&file);
+    for inner in &file.symbols {
+        let (start, end) = (inner.location.line, inner.location.end_line);
+        let naive = file.symbols.iter().any(|outer| {
+            is_function(&outer.kind)
+                && outer.location.line < start
+                && end <= outer.location.end_line
+        });
+        assert_eq!(nesting.holds(inner), naive, "{start}-{end}");
+    }
+}
