@@ -1222,3 +1222,23 @@ fn review_counts_every_caller_and_leaves_shared_name_notes_out() {
     contains_all(&review, &["external callers: 120 reference(s)"]);
     lacks(&review, &["definitions share the name"]);
 }
+
+#[test]
+fn references_with_callers_say_that_indirect_tests_are_elsewhere() {
+    let project = committed(&[
+        ("lib.py", "def inner():\n    pass\n\ndef lonely():\n    pass\n"),
+        (
+            "app.py",
+            "from lib import inner\n\ndef outer():\n    inner()\n",
+        ),
+        (
+            "test_app.py",
+            "from app import outer\nfrom lib import lonely\n\ndef test_outer():\n    outer()\n    lonely()\n",
+        ),
+    ]);
+    let called = project.ok("find_references", json!({"symbol": "inner"}));
+    contains_all(&called, &["through these callers: analyze_impact"]);
+    // Only a test calls it, so there is nothing further to follow.
+    let direct = project.ok("find_references", json!({"symbol": "lonely"}));
+    lacks(&direct, &["analyze_impact"]);
+}

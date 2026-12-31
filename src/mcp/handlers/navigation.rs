@@ -345,6 +345,14 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     if result.truncated {
         out.push_str("\n[additional references omitted; pass scope or raise limit]\n");
     }
+    // Which tests a change reaches is often the next question, and these lines
+    // do not answer it: a test can get here through any of the callers.
+    let called = result.references.iter().any(|hit| hit.kind == "call");
+    if called && args::flag(args, "include_tests", true) {
+        out.push_str(
+            "\nThese are direct uses. Tests that reach it through these callers: analyze_impact.\n",
+        );
+    }
     Ok(ToolResult::text(out))
 }
 
