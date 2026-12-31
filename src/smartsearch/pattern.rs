@@ -45,7 +45,14 @@ macro_rules! token_forms {
 
 patterns! {
     ERROR_ASSIGNMENT = r"(?i)\b((?:err|error)\w*)\s*:?=(?:[^=>]|$)";
-    RESOURCE_OPEN = r"(?i)\b(os\.(Open|OpenFile|Create)|sql\.Open|net\.Dial|http\.Get)\s*\(";
+    // Go's, spelled as Go spells them: `http.get` is Node's.
+    RESOURCE_OPEN = r"\b(os\.(Open|OpenFile|Create)|sql\.Open|net\.Dial|http\.Get)\s*\(";
+    // An error that is received from a call, rather than made to be kept.
+    ERROR_RECEIVED = r"=\s*[\w.\[\]]+\(";
+    ERROR_MADE = r"=\s*(errors\.New|fmt\.Errorf)\(";
+    // A number given a name, as in `timeoutMs: 1500` and `limit = 72000`, or
+    // given to one in a table, as in `[404]: "NOT_FOUND"`.
+    NAMED_NUMBER = r#"([A-Za-z_$][\w$]{2,}['"]?\s*(:=|[:=])\s*-?\d+\s*([,;)}\]]|$)|^\[?-?\d+\]?\s*:\s*['"A-Z])"#;
     ASSIGNMENT_VAR = r"(?i)([a-z_][a-z0-9_]*)\s*,\s*[a-z_][a-z0-9_]*\s*:?=\s*";
     SECRET_PLACEHOLDER = r"(?i)(example|placeholder|changeme|dummy|sample|test[_-]?key|your[_-]|xxxx|0000000|1111111|<[^>]+>|\$\{)";
     MAGIC_NUMBER = r"\b([0-9]{3,}|0x[0-9A-Fa-f]{3,})\b";
@@ -204,6 +211,10 @@ impl PatternDetector {
         let mut matches = Vec::new();
         let mut in_block_comment = false;
         let c_source = calls::is_c_source(path, &lines);
+        // Text of no known path is checked for everything.
+        let go = path.is_empty() || path.ends_with(".go");
+        // Tests print and spell out their values as a matter of course.
+        let test = crate::parser::is_test_path(path);
         let shell = calls::ShellCalls::read(&normalized);
 
         for (index, &line) in lines.iter().enumerate() {
@@ -246,6 +257,7 @@ impl PatternDetector {
                     rule.regex.is_match(target)
                 };
                 if !found
+                    || rule.name == "ConsoleLog" && test
                     || rule.name == "SQLInjection" && !SQL_DYNAMIC.is_match(line)
                     || rule.name == "WeakCrypto" && calls::not_for_security(&lines, index)
                 {
@@ -290,7 +302,14 @@ impl PatternDetector {
             if EXCEPT_HEADER.is_match(trimmed) && only_pass_body(&lines, index) {
                 report("EmptyCatch", "warning", "quality", safe_snippet(trimmed));
             }
-            if is_error_not_handled_nearby(&lines, index) {
+            // What is declared outside functions has nowhere to be returned.
+            let received = path.is_empty()
+                || ERROR_RECEIVED.is_match(trimmed) && !ERROR_MADE.is_match(trimmed);
+            if go
+                && received
+                && !line.starts_with("var ")
+                && is_error_not_handled_nearby(&lines, index)
+            {
                 report(
                     "ErrorNotReturned",
                     "warning",
@@ -298,7 +317,7 @@ impl PatternDetector {
                     safe_snippet(trimmed),
                 );
             }
-            if is_unclosed_resource(&lines, index) {
+            if go && is_unclosed_resource(&lines, index) {
                 report(
                     "UnclosedResource",
                     "suggestion",
@@ -306,7 +325,10 @@ impl PatternDetector {
                     safe_snippet(trimmed),
                 );
             }
-            if has_suspicious_magic_number(trimmed, &stripped) {
+            if !test
+                && !NAMED_NUMBER.is_match(trimmed)
+                && has_suspicious_magic_number(trimmed, &stripped)
+            {
                 report("MagicNumber", "suggestion", "style", safe_snippet(trimmed));
             }
             if line.len() > 200 {
@@ -326,7 +348,9 @@ impl PatternDetector {
                 });
             }
         }
-        for (line, depth) in detect_deep_nesting(&lines, 5) {
+        let nested = crate::parser::deep_nesting(path, &normalized, 5)
+            .unwrap_or_else(|| detect_deep_nesting(&lines, 5));
+        for (line, depth) in nested {
             matches.push(PatternMatch {
                 pattern: "NestedCallbacks",
                 line,
