@@ -2,7 +2,7 @@
 
 .PHONY: all build test lint fmt check install notices clean windows macos linux
 
-# Each needs a toolchain for that system; see BUILD.md.
+# Each needs a toolchain for that system; see docs/BUILD.md.
 all: windows macos linux
 
 ## build: release build for this machine (target/release/repoquiver)
@@ -35,13 +35,13 @@ notices:
 	python3 scripts/third-party-notices.py
 
 windows:
-	TARGETS="x86_64-pc-windows-msvc aarch64-pc-windows-msvc" ./build.sh
+	TARGETS="x86_64-pc-windows-msvc aarch64-pc-windows-msvc" ./scripts/build.sh
 
 macos:
-	TARGETS="x86_64-apple-darwin aarch64-apple-darwin" ./build.sh
+	TARGETS="x86_64-apple-darwin aarch64-apple-darwin" ./scripts/build.sh
 
 linux:
-	TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl" ./build.sh
+	TARGETS="x86_64-unknown-linux-musl aarch64-unknown-linux-musl" ./scripts/build.sh
 
 clean:
 	cargo clean

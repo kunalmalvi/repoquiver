@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Release builds of RepoQuiver into dist/.
 #
-# Usage: ./build.sh
-#        VERSION=2.0.0 ./build.sh
-#        TARGETS="x86_64-apple-darwin aarch64-apple-darwin" ./build.sh
+# Usage: ./scripts/build.sh
+#        VERSION=2.0.0 ./scripts/build.sh
+#        TARGETS="x86_64-apple-darwin aarch64-apple-darwin" ./scripts/build.sh
 #
 # Without TARGETS it builds what a standard toolchain on this system can: on
 # Linux the static musl binary for this CPU (needs musl-tools), on macOS both
@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 VERSION=${VERSION:-$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)}
 OUTPUT_DIR="dist"

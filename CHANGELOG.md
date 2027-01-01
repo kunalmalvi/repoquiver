@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- `install.sh`, `install.ps1`, `build.sh` and `build.ps1` are now in `scripts/`: from a clone, run `./scripts/install.sh`. The one-line installers, `get.sh` and `get.ps1`, have not moved.
+- `API.md`, `ARCHITECTURE.md`, `BUILD.md` and `SETUP.md` are now in `docs/`, and the images are in `assets/`.
+
 ## [3.5.0] - 2026-12-31
 
 ### Changed

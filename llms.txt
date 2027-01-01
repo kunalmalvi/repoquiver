@@ -11,7 +11,7 @@ Ask the user before installing software or changing files.
    - `curl -fsSL https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.sh | sh` (Linux, macOS) or `irm https://raw.githubusercontent.com/kunalmalvi/repoquiver/main/get.ps1 | iex` (Windows PowerShell), which download a release binary and check its SHA-256;
    - a release binary `repoquiver-<version>-<os>-<arch>[.exe]` from https://github.com/kunalmalvi/repoquiver/releases, saved on PATH as `repoquiver` (check it against `checksums.txt`);
    - `cargo install --git https://github.com/kunalmalvi/repoquiver --locked` (needs Rust and a C compiler);
-   - from a clone, `./install.sh --project <repo>` or `.\install.ps1 -Project <repo>`, which also does steps 3 and 4.
+   - from a clone, `./scripts/install.sh --project <repo>` or `.\scripts\install.ps1 -Project <repo>`, which also does steps 3 and 4.
 3. `repoquiver init --project <repo> --dry-run --json`, show the user the files, then run it without `--dry-run`.
 4. `repoquiver doctor --project <repo> --json`
 
@@ -30,8 +30,8 @@ References are matched by name unless type-aware references are enabled. Token c
 ## Documentation
 
 - [README.md](README.md): install and overview
-- [SETUP.md](SETUP.md): per-tool setup and troubleshooting
-- [API.md](API.md): tools, resources, prompts, command line
+- [SETUP.md](docs/SETUP.md): per-tool setup and troubleshooting
+- [API.md](docs/API.md): tools, resources, prompts, command line
 - [docs/language-support.md](docs/language-support.md): languages and limits
 - [docs/type-aware-references.md](docs/type-aware-references.md): language servers and their security model
 - [docs/upgrading.md](docs/upgrading.md): upgrading from 1.x

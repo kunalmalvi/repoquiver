@@ -19,7 +19,7 @@ cargo clippy --all-targets -- -D warnings
 
 `python3 scripts/smoke-test.py target/release/repoquiver` drives the binary over MCP, and `python3 scripts/adversarial-test.py target/release/repoquiver` opens hostile repositories with it. `python3 scripts/test-claude-code.py target/release/repoquiver` drives it inside [Claude Code](https://code.claude.com) against a mock of the model's API, so it needs no API key; without `claude` installed it does nothing.
 
-The tests in `tests/install_script.rs` run `install.sh` (macOS, Linux) and `install.ps1` (where `pwsh` is installed) against a stand-in toolchain; they install nothing.
+The tests in `tests/install_script.rs` run `scripts/install.sh` (macOS, Linux) and `scripts/install.ps1` (where `pwsh` is installed) against a stand-in toolchain; they install nothing.
 
 ### Language server tests
 
@@ -29,12 +29,12 @@ Tests in `src/lsp/tests.rs` drive real language servers and are skipped when a s
 REQUIRE_LANGUAGE_SERVERS=gopls,rust-analyzer cargo test lsp::
 ```
 
-The names are `gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`, `clangd`, `jdtls`, `kotlin-language-server` and `sourcekit-lsp`. See [type-aware references](docs/type-aware-references.md#servers) for how to install them. The Java and Kotlin tests need `JAVA_HOME` set to Java 21. The restricted mode tests are skipped where a process cannot be isolated; `REQUIRE_RESTRICTED_MODE=1` makes that a failure.
+The names are `gopls`, `typescript-language-server`, `pyright`, `rust-analyzer`, `clangd`, `jdtls`, `kotlin-language-server` and `sourcekit-lsp`. See [type-aware references](type-aware-references.md#servers) for how to install them. The Java and Kotlin tests need `JAVA_HOME` set to Java 21. The restricted mode tests are skipped where a process cannot be isolated; `REQUIRE_RESTRICTED_MODE=1` makes that a failure.
 
 ## Release binaries
 
 ```bash
-./build.sh                     # or .\build.ps1
+./scripts/build.sh             # or .\scripts\build.ps1
 ```
 
 writes `dist/repoquiver-<version>-<os>-<arch>[.exe]`. Without arguments it builds what a standard toolchain on your system can: the static musl binary on Linux (needs `musl-tools`), both architectures on macOS, this machine's on Windows. Set `TARGETS` (`-Targets`) to choose; add missing targets with `rustup target add`. `make linux`, `make macos` and `make windows` build both architectures of one system.
@@ -46,7 +46,7 @@ Cross-compiling needs a C compiler and linker for the target. For Linux arm64 fr
 ```bash
 CC_aarch64_unknown_linux_musl=aarch64-linux-musl-gcc \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-musl-gcc \
-TARGETS=aarch64-unknown-linux-musl ./build.sh
+TARGETS=aarch64-unknown-linux-musl ./scripts/build.sh
 ```
 
 ## Docker

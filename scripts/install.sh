@@ -4,7 +4,7 @@
 # configures (or cleanly uninstalls) AI coding harness integrations.
 #
 # Usage:
-#   ./install.sh [--project /path/to/repo] [--harness auto|all|claude|cursor|windsurf|vscode|universal] [--dry-run] [--uninstall]
+#   ./scripts/install.sh [--project /path/to/repo] [--harness auto|all|claude|cursor|windsurf|vscode|universal] [--dry-run] [--uninstall]
 
 set -euo pipefail
 
@@ -12,7 +12,7 @@ PROJECT_DIR="${PWD}"
 HARNESS="auto"
 DRY_RUN=0
 UNINSTALL=0
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RELEASES="https://github.com/kunalmalvi/repoquiver/releases"
 
 while [[ $# -gt 0 ]]; do
@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
       shift 1
       ;;
     --help|-h)
-      echo "Usage: ./install.sh [--project <dir>] [--harness auto|all|claude|cursor|windsurf|vscode|universal] [--dry-run] [--uninstall]"
+      echo "Usage: ./scripts/install.sh [--project <dir>] [--harness auto|all|claude|cursor|windsurf|vscode|universal] [--dry-run] [--uninstall]"
       exit 0
       ;;
     *)

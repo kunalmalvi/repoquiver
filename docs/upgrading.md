@@ -20,7 +20,7 @@ RepoQuiver 2.0 is rewritten in Rust. Tool names, resources, prompts and CLI comm
 ## Steps
 
 1. Stop running 1.x servers (close or restart your AI tools).
-2. Install 2.0: a [release binary](../README.md#release-binary), `cargo install --git https://github.com/kunalmalvi/repoquiver --locked`, or `install.sh` / `install.ps1`.
+2. Install 2.0: a [release binary](../README.md#release-binary), `cargo install --git https://github.com/kunalmalvi/repoquiver --locked`, or `scripts/install.sh` / `scripts/install.ps1`.
 
    `go install` cannot install 2.x, because there is no Go module any more.
 3. Remove the old binary so that it is not found first:
