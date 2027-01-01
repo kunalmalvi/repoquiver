@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="brand/hero.svg" alt="RepoQuiver: give your AI coding agent a map of your codebase" width="100%" />
+  <img src="assets/hero.svg" alt="RepoQuiver: give your AI coding agent a map of your codebase" width="100%" />
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@
 </p>
 
 <p align="center">
-  <img src="brand/demo.svg" alt="An AI agent asks what a change could break, whether a file is dangerous and which file is riskiest, and RepoQuiver answers" width="100%" />
+  <img src="assets/demo.svg" alt="An AI agent asks what a change could break, whether a file is dangerous and which file is riskiest, and RepoQuiver answers" width="100%" />
 </p>
 <p align="center"><sub>The answers are real RepoQuiver output from a small sample app, shortened.</sub></p>
 
@@ -284,8 +284,8 @@ Needs Rust 1.91 or newer ([rustup](https://rustup.rs)) and a C compiler for the 
 From a clone, these build with Cargo and then configure your AI tools for one project:
 
 ```bash
-./install.sh --project /path/to/your/repo                 # macOS, Linux
-.\install.ps1 -Project "C:\path\to\your\repo"             # Windows PowerShell
+./scripts/install.sh --project /path/to/your/repo         # macOS, Linux
+.\scripts\install.ps1 -Project "C:\path\to\your\repo"     # Windows PowerShell
 ```
 
 Both accept a harness name (`--harness`, `-Harness`), a preview (`--dry-run`, `-DryRun`) and removal (`--uninstall`, `-Uninstall`).
@@ -306,7 +306,7 @@ Both accept a harness name (`--harness`, `-Harness`), a preview (`--dry-run`, `-
 }
 ```
 
-VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md).
+VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](docs/SETUP.md).
 
 </details>
 
@@ -319,7 +319,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 | **Windsurf** | ✅ |
 | **VS Code / GitHub Copilot** | ✅ |
 | Agents that read `AGENTS.md` | ✅ |
-| Codex CLI, Claude Desktop, Cline, Roo Code, any MCP client | ✍️ [one manual entry](SETUP.md#manual-setup) |
+| Codex CLI, Claude Desktop, Cline, Roo Code, any MCP client | ✍️ [one manual entry](docs/SETUP.md#manual-setup) |
 
 `init` adds only its own entries and leaves the rest of your files alone.
 
@@ -352,7 +352,7 @@ VS Code, Codex CLI, Claude Desktop and others are covered in [SETUP.md](SETUP.md
 | Projects and monorepos | `list_projects`, `search_projects`, `get_project_activity`, `detect_monorepo` |
 | Index and context | `index_project`, `get_token_stats` |
 
-There are also 5 resources (`repoquiver://brief`, `repo-map`, `git-status`, `sync-history`, `audit`) and 3 prompts (`autonomous-start`, `safe-change-workflow`, `post-edit-sync`). [API.md](API.md) documents every parameter.
+There are also 5 resources (`repoquiver://brief`, `repo-map`, `git-status`, `sync-history`, `audit`) and 3 prompts (`autonomous-start`, `safe-change-workflow`, `post-edit-sync`). [API.md](docs/API.md) documents every parameter.
 
 </details>
 
@@ -393,7 +393,7 @@ flowchart LR
 3. **Watch.** Edits are picked up as you work.
 4. **Answer.** Each reply is sized for a model to read.
 
-More in [ARCHITECTURE.md](ARCHITECTURE.md).
+More in [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## ⚡ Performance
 
@@ -456,7 +456,7 @@ Flags override environment variables, which override the YAML file given by `--c
 |---|---|---|---|---|
 | `--project` | `PROJECT_PATH` | `project_path` | `.` | Repository to index |
 | `--watch` | `WATCH` | `watch` | `true` | Watch files and re-index changes |
-| `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once and rely on `--watch` ([limits](API.md#conventions)) |
+| `--refresh-interval` | `REFRESH_INTERVAL` | `refresh_interval` | `2s` | How stale the index may be before a query rescans; `off` to scan once and rely on `--watch` ([limits](docs/API.md#conventions)) |
 | `--lsp` | `REPOQUIVER_LSP` | `lsp` | `false` | Type-aware references |
 | `--lsp-restricted` | `REPOQUIVER_LSP_RESTRICTED` | `lsp_restricted` | `false` | Language servers without network, credential files or other variables |
 | `--tools` | `REPOQUIVER_TOOLS` | `tools` | `all` | `core` to offer ten tools instead of 36 |
@@ -523,7 +523,7 @@ Yes. The one-command installer works on macOS as on Linux.
 
 ## 🛠️ Contributing
 
-Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test, and [BUILD.md](BUILD.md) covers releases.
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test, and [BUILD.md](docs/BUILD.md) covers releases.
 
 Good places to help:
 
@@ -538,12 +538,12 @@ Please report security problems privately, as described in [SECURITY.md](SECURIT
 
 | Read | For |
 |---|---|
-| [SETUP.md](SETUP.md) | Setting up each AI tool, and troubleshooting |
-| [API.md](API.md) | Tools, resources and prompts |
+| [SETUP.md](docs/SETUP.md) | Setting up each AI tool, and troubleshooting |
+| [API.md](docs/API.md) | Tools, resources and prompts |
 | [Language support](docs/language-support.md) | What is parsed and linked per language |
 | [Type-aware references](docs/type-aware-references.md) | Language servers and what they may run |
 | [Upgrading](docs/upgrading.md) | Moving from 1.x |
-| [ARCHITECTURE.md](ARCHITECTURE.md), [BUILD.md](BUILD.md) | How it is built |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md), [BUILD.md](docs/BUILD.md) | How it is built |
 | [CHANGELOG.md](CHANGELOG.md) | What changed |
 | [llms.txt](llms.txt) | Instructions an AI agent can follow to install it |
 

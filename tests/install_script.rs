@@ -177,7 +177,7 @@ impl Sandbox {
         match self.script {
             Script::Sh => {
                 command = Command::new("bash");
-                command.arg(repo.join("install.sh"));
+                command.arg(repo.join("scripts/install.sh"));
                 command.arg("--project").arg(project);
                 if let Some(harness) = run.harness {
                     command.args(["--harness", harness]);
@@ -197,7 +197,7 @@ impl Sandbox {
                     "-ExecutionPolicy",
                     "Bypass",
                 ]);
-                command.arg("-File").arg(repo.join("install.ps1"));
+                command.arg("-File").arg(repo.join("scripts/install.ps1"));
                 command.arg("-Project").arg(project);
                 if let Some(harness) = run.harness {
                     command.args(["-Harness", harness]);
@@ -417,7 +417,7 @@ fn a_failed_init_fails_the_installer() {
 /// not, so running the script cannot show it.
 #[test]
 fn empty_arrays_are_expanded_safely() {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
     let source = fs::read_to_string(script).unwrap();
     assert_eq!(
         source.matches(r#""${EXTRA_FLAGS[@]}""#).count(),

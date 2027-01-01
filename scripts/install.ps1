@@ -3,7 +3,7 @@
 # configures (or cleanly uninstalls) AI coding harness integrations.
 #
 # Usage:
-#   .\install.ps1 [-Project "C:\path\to\repo"] [-Harness auto] [-DryRun] [-Uninstall]
+#   .\scripts\install.ps1 [-Project "C:\path\to\repo"] [-Harness auto] [-DryRun] [-Uninstall]
 
 param(
     [string]$Project = (Get-Location).Path,
@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Action = if ($Uninstall) { "uninstall" } else { "init" }
 $Releases = "https://github.com/kunalmalvi/repoquiver/releases"
 $OnWindows = $env:OS -eq "Windows_NT"

@@ -1,6 +1,6 @@
 # Setup
 
-Install the `repoquiver` binary first ([README](README.md#-quick-start)). Then configure your AI tool for a project.
+Install the `repoquiver` binary first ([README](../README.md#-quick-start)). Then configure your AI tool for a project.
 
 ## Automatic setup
 
@@ -22,7 +22,7 @@ repoquiver doctor --project /path/to/repo           # check index, git and confi
 | `all` | All of the above | |
 | `auto` (default) | The tools detected in the project or your home directory, plus `universal` | |
 
-Add `--lsp` to turn on [type-aware references](docs/type-aware-references.md), only for projects you trust.
+Add `--lsp` to turn on [type-aware references](type-aware-references.md), only for projects you trust.
 
 The server entry that `init` writes uses the absolute path of the binary and of the project. Run `init` again after moving either.
 
@@ -38,7 +38,7 @@ repoquiver uninstall --project /path/to/repo                    # everything
 repoquiver uninstall --project /path/to/repo --harness cursor   # one tool
 ```
 
-The installer scripts (`install.sh`, `install.ps1`) build the binary with Cargo and then run these commands for you.
+The installer scripts (`scripts/install.sh`, `scripts/install.ps1`) build the binary with Cargo and then run these commands for you.
 
 ## Manual setup
 
@@ -137,7 +137,7 @@ The first reply names the server `RepoQuiver` and its version; the second lists 
 | Problem | What to do |
 |---|---|
 | The client cannot start `repoquiver` | Use the full path of the binary as the command. |
-| Old behaviour after upgrading | Check `repoquiver --version`. A 1.x binary from `go install` may come first on `PATH`; see [upgrading](docs/upgrading.md). |
+| Old behaviour after upgrading | Check `repoquiver --version`. A 1.x binary from `go install` may come first on `PATH`; see [upgrading](upgrading.md). |
 | No or few files indexed | Check `--project`. Files ignored by `.gitignore`, in hidden, `node_modules` or `vendor` directories, binary or minified are skipped. Outside git, `dist`, `build`, `target`, `out`, `coverage`, `venv` and `env` are skipped too. |
 | Git tools fail | `git` must be on `PATH` and the project inside a git repository. |
 | `doctor` reports memory-only storage | Another RepoQuiver process holds this project's index. The second one still works but does not save its index. |

@@ -2,7 +2,7 @@
 
 ## Setup
 
-You need Rust (see `rust-version` in `Cargo.toml`), a C compiler and git. [BUILD.md](BUILD.md) covers building, testing and the language server tests.
+You need Rust (see `rust-version` in `Cargo.toml`), a C compiler and git. [BUILD.md](docs/BUILD.md) covers building, testing and the language server tests.
 
 ## Before a pull request
 

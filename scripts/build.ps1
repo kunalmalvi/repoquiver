@@ -1,5 +1,5 @@
 # Release builds of RepoQuiver into dist/.
-# Usage: .\build.ps1 [-Version 2.0.0] [-OutputDir dist] [-Targets x86_64-pc-windows-msvc,aarch64-pc-windows-msvc]
+# Usage: .\scripts\build.ps1 [-Version 2.0.0] [-OutputDir dist] [-Targets x86_64-pc-windows-msvc,aarch64-pc-windows-msvc]
 #
 # Without -Targets it builds for this machine. The release workflow builds all
 # six release binaries, each on a runner of its own.
@@ -14,7 +14,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Binary = "repoquiver"
-Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
+Set-Location (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
 
 if (-not $Version) {
     $Version = (Select-String -Path Cargo.toml -Pattern '^version *= *"([^"]*)"' |

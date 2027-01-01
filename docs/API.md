@@ -30,9 +30,9 @@ In the tables, **bold** parameters are required.
 | `analyze_impact` | **`file_path`**, `symbol`, `depth` (2), `limit` | The functions that call `symbol` (without it, the file's public and top-level symbols), then their callers, hop by hop with lines, following interface and base methods; the test files among them; a risk level from those callers, `unknown` where they cannot be told; then, apart, importers and tests with no call found, and files committed together at least twice. Counts the call sites that are confirmed (types, imports or a language server) and likely (inferred from names, marked `?` where both occur). Says what a bound cut off. Lists are shortened (40 files of callers, 200 tests) unless `limit` asks for more. Hops past the first get 5 seconds; with `limit` over 200, every caller is followed |
 | `index_project` | `path` | Rescans and reports what changed |
 
-When the index does not hold every file (a [budget](README.md#-configuration), an unreadable file, or a parse that ran out of time), replies drawn from it end with a note saying so.
+When the index does not hold every file (a [budget](../README.md#-configuration), an unreadable file, or a parse that ran out of time), replies drawn from it end with a note saying so.
 
-With [type-aware references](docs/type-aware-references.md) on, `find_references` and `analyze_impact` (with `symbol`, for the first hop) use language servers. The output names the servers used and lists other name matches separately. When more than 8 definitions share a name, pass `file_path` or `Type.name`.
+With [type-aware references](type-aware-references.md) on, `find_references` and `analyze_impact` (with `symbol`, for the first hop) use language servers. The output names the servers used and lists other name matches separately. When more than 8 definitions share a name, pass `file_path` or `Type.name`.
 
 ## Search, context and analysis
 
