@@ -14,9 +14,39 @@ const MAX_DEPTH: usize = 8;
 /// each of those as many again.
 const MAX_READS: usize = 64;
 
+pub(super) struct TargetPattern {
+    pub prefix: String,
+    pub suffix: String,
+    pub wildcard: bool,
+}
+
+impl TargetPattern {
+    /// Applies this target pattern to the captured wildcard `rest`.
+    pub(super) fn apply(&self, rest: &str) -> String {
+        if !self.wildcard {
+            return self.prefix.clone();
+        }
+        clean(&format!("{}{rest}{}", self.prefix, self.suffix))
+    }
+}
+
 pub(super) struct Alias {
     pub prefix: String,
-    pub targets: Vec<String>,
+    pub suffix: String,
+    pub wildcard: bool,
+    pub targets: Vec<TargetPattern>,
+}
+
+impl Alias {
+    /// Matches `imported` against this alias pattern, returning the wildcard
+    /// capture (empty for exact matches) if it fits.
+    pub(super) fn match_import<'a>(&self, imported: &'a str) -> Option<&'a str> {
+        if !self.wildcard {
+            return (imported == self.prefix).then_some("");
+        }
+        let rest = imported.strip_prefix(&self.prefix)?;
+        rest.strip_suffix(&self.suffix)
+    }
 }
 
 /// The mapping of one config file with its extends chain applied. Directories
@@ -24,7 +54,7 @@ pub(super) struct Alias {
 pub(super) struct TsConfig {
     /// "" when unset or the project root.
     pub base_url: String,
-    /// Longest prefix first.
+    /// Exact matches first, then longest prefix+suffix first.
     pub aliases: Vec<Alias>,
 }
 
@@ -50,43 +80,99 @@ struct CompilerOptions {
     paths: Option<BTreeMap<String, Option<Vec<String>>>>,
 }
 
+/// Substitutes TypeScript 5.5 `${configDir}` placeholders with the config's directory.
+fn expand_config_dir(value: &str, config_dir: &str) -> String {
+    if !value.contains("${configDir}") {
+        return value.to_string();
+    }
+    let replacement = if config_dir.is_empty() {
+        "."
+    } else {
+        config_dir
+    };
+    value.replace("${configDir}", replacement)
+}
+
 /// The config declared in the directory `at`, if it has one.
 pub(super) fn load(root: &Path, at: &str) -> Option<TsConfig> {
     let options = ["tsconfig.json", "jsconfig.json"]
         .iter()
         .find_map(|name| read_options(root, &join(&[at, name]), &mut Chain::default()))?;
+    let config_dir = if at == "." { "" } else { at };
     // paths are relative to baseUrl, else to the file that declares them.
     let mut base = options.paths_dir;
     let mut base_url = String::new();
     if let Some(declared) = options.base_url {
-        base = declared;
+        base = clean(&expand_config_dir(&declared, config_dir));
         if base != "." {
             base_url.clone_from(&base);
         }
     }
     let mut aliases = Vec::new();
     for (alias, targets) in options.paths.unwrap_or_default() {
-        let targets: Vec<String> = targets
+        let targets: Vec<TargetPattern> = targets
             .unwrap_or_default()
             .iter()
             .map(|target| {
-                let target = crate::util::to_slash(Path::new(target));
-                let target = target.strip_suffix('*').unwrap_or(&target);
-                let target = target.strip_prefix("./").unwrap_or(target);
-                // Tolerate targets that repeat baseUrl.
-                if base == "." || !target.starts_with(&format!("{base}/")) {
-                    clean(&join(&[&base, target]))
-                } else {
-                    clean(target)
+                let expanded = expand_config_dir(target, config_dir);
+                let target = crate::util::to_slash(Path::new(&expanded));
+                let target = target.strip_prefix("./").unwrap_or(&target);
+                let resolve_base = |part: &str| {
+                    if base == "." || !part.starts_with(&format!("{base}/")) {
+                        clean(&join(&[&base, part]))
+                    } else {
+                        clean(part)
+                    }
+                };
+                match target.split_once('*') {
+                    Some((pre, suf)) => {
+                        let prefix = if pre.is_empty() {
+                            if base == "." {
+                                String::new()
+                            } else {
+                                format!("{base}/")
+                            }
+                        } else {
+                            let resolved = resolve_base(pre);
+                            if pre.ends_with('/') && !resolved.ends_with('/') {
+                                format!("{resolved}/")
+                            } else {
+                                resolved
+                            }
+                        };
+                        TargetPattern {
+                            prefix,
+                            suffix: suf.to_string(),
+                            wildcard: true,
+                        }
+                    }
+                    None => TargetPattern {
+                        prefix: resolve_base(target),
+                        suffix: String::new(),
+                        wildcard: false,
+                    },
                 }
             })
             .collect();
         if !targets.is_empty() {
-            let prefix = alias.strip_suffix('*').unwrap_or(&alias).to_string();
-            aliases.push(Alias { prefix, targets });
+            let (prefix, suffix, wildcard) = match alias.split_once('*') {
+                Some((pre, suf)) => (pre.to_string(), suf.to_string(), true),
+                None => (alias, String::new(), false),
+            };
+            aliases.push(Alias {
+                prefix,
+                suffix,
+                wildcard,
+                targets,
+            });
         }
     }
-    aliases.sort_by_key(|a| std::cmp::Reverse(a.prefix.len()));
+    aliases.sort_by_key(|a| {
+        (
+            a.wildcard,
+            std::cmp::Reverse(a.prefix.len() + a.suffix.len()),
+        )
+    });
     Some(TsConfig { base_url, aliases })
 }
 
@@ -145,13 +231,20 @@ fn read_options(root: &Path, rel: &str, chain: &mut Chain) -> Option<Options> {
         }
     }
     chain.open.pop();
+    let here = dir(rel);
     let own = config.compiler_options.unwrap_or_default();
     if let Some(base) = own.base_url {
-        options.base_url = Some(join(&[&dir(rel), &crate::util::to_slash(Path::new(&base))]));
+        let expanded = expand_config_dir(&base, &here);
+        let value = crate::util::to_slash(Path::new(&expanded));
+        options.base_url = Some(if base.contains("${configDir}") {
+            clean(&value)
+        } else {
+            join(&[&here, &value])
+        });
     }
     if own.paths.is_some() {
         options.paths = own.paths;
-        options.paths_dir = dir(rel);
+        options.paths_dir = here;
     }
     Some(options)
 }

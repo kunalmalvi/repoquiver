@@ -269,11 +269,22 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
             .resolve_path(file_path, false)
             .map_err(|e| ToolResult::error(format!("Invalid file_path: {e}")))?;
     }
+    let kind = args::string(args, "kind", "all").trim().to_lowercase();
+    let kind_filter = match kind.as_str() {
+        "" | "all" => String::new(),
+        "call" | "import" | "reference" => kind.clone(),
+        _ => {
+            return Err(ToolResult::error(
+                "kind must be one of: all, call, import, reference",
+            ));
+        }
+    };
     let symbol = args::string(args, "symbol", "");
     let mut result = index.find_references(&ReferenceOptions {
         symbol: symbol.to_string(),
         file_path: file_path.to_string(),
         scope: scope.to_string(),
+        kind: kind_filter.clone(),
         include_tests: args::flag(args, "include_tests", true),
         limit: args::bounded(args, "limit", 60, 1, args::ANY),
         ..ReferenceOptions::default()
@@ -286,8 +297,13 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
         return Ok(ToolResult::text(lines.join("\n")));
     }
 
+    let filter_label = if kind_filter.is_empty() {
+        String::new()
+    } else {
+        format!(", kind={kind_filter}")
+    };
     let mut out = format!(
-        "References for {} ({} total hits across {} files):\n",
+        "References for {} ({} total hits across {} files{filter_label}):\n",
         quote(symbol),
         result.total_hits,
         result.total_files
@@ -301,12 +317,40 @@ fn references(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> 
     }
     let listed = result.references.iter().chain(&result.test_refs);
     let confirmed = listed.clone().filter(|hit| hit.typed).count();
-    let likely = listed.count() - confirmed;
-    if confirmed + likely > 0 {
+    let total_listed = listed.clone().count();
+    let likely = total_listed - confirmed;
+    if total_listed > 0 {
         let _ = writeln!(
             out,
             "Usages below: {confirmed} confirmed (by types, imports or a language server), {likely} likely (inferred from names)."
         );
+        if kind_filter.is_empty() {
+            let calls = listed.clone().filter(|h| h.kind == "call").count();
+            let imports = listed.clone().filter(|h| h.kind == "import").count();
+            let refs = total_listed - calls - imports;
+            let mut parts = Vec::new();
+            if calls > 0 {
+                parts.push(format!(
+                    "{calls} {}",
+                    if calls == 1 { "call" } else { "calls" }
+                ));
+            }
+            if imports > 0 {
+                parts.push(format!(
+                    "{imports} {}",
+                    if imports == 1 { "import" } else { "imports" }
+                ));
+            }
+            if refs > 0 {
+                parts.push(format!(
+                    "{refs} {}",
+                    if refs == 1 { "reference" } else { "references" }
+                ));
+            }
+            if parts.len() > 1 {
+                let _ = writeln!(out, "By kind: {}.", parts.join(", "));
+            }
+        }
     }
     for note in &result.notes {
         let _ = writeln!(out, "Note: {note}");

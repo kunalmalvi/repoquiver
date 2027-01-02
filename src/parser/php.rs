@@ -59,7 +59,14 @@ fn emit<'t>(
     parent: &str,
     out: &mut Builder,
 ) {
-    let exported = has_modifier(source, node, &["public"]);
+    // Top-level PHP types and functions cannot carry a visibility modifier and
+    // are always visible; class/interface/trait methods default to public
+    // unless explicitly `private` or `protected`.
+    let exported = if parent.is_empty() {
+        true
+    } else {
+        !has_modifier(source, node, &["private", "protected"])
+    };
     let found = Declaration {
         node,
         name: source.of(name_node),

@@ -46,17 +46,23 @@ pub(crate) use changes::family as language_family;
 pub use changes::{parse_version, BrokenImport, RemovedSymbol};
 pub use discover::is_secret_file;
 pub(crate) use discover::never_read;
+pub(crate) use gitignore::IgnoreTree;
 pub use repomap::{RepoMapEntry, RepoMapOptions, RepoMapResult};
 pub use resolver::{dependency_note, dependents_unknown, language_resolved};
 pub(crate) use scan::is_binary;
+
+/// Fast stat-only check for whether `root` sits inside a git repository.
+pub(crate) fn has_git_dir(root: &Path) -> bool {
+    search::history::git_dir(root).is_some()
+}
 pub use search::{
     limit_query, LineMatch, SearchOptions, SearchResult, WeightedTerm, MAX_DISTINCT_QUERY_WORDS,
     MAX_QUERY_WORDS,
 };
 pub use symbols::{
     enclosing_symbol, extract_symbol_body, innermost_names, symbols_touching_lines, CallSite,
-    ImpactOptions, ImpactReport, ReferenceHit, ReferenceOptions, ReferenceResult, SymbolMatch,
-    SymbolSearchOptions, MAX_SYMBOL_QUERY_BYTES,
+    CalleeSite, ImpactDirection, ImpactOptions, ImpactReport, ReferenceHit, ReferenceOptions,
+    ReferenceResult, SymbolMatch, SymbolSearchOptions, MAX_SYMBOL_QUERY_BYTES,
 };
 
 /// Bounds the names listed for a file that passes on other modules' exports.
@@ -112,6 +118,7 @@ pub struct RelatedResult {
 #[derive(Clone, Debug, Default)]
 pub struct IndexStats {
     pub files: usize,
+    pub total_symbols: usize,
     pub total_bytes: u64,
     pub total_tokens: usize,
     /// File counts by display name.
@@ -153,17 +160,26 @@ impl<T> Derived<T> {
     }
 
     /// As [`Derived::get_or_build`], handing `build` the value of an earlier
-    /// generation so that it can keep what has not changed.
+    /// generation so that it can keep what has not changed. Runs `build` outside
+    /// the mutex so parallel work inside it cannot deadlock or block readers.
     pub(crate) fn get_or_update(
         &self,
         generation: u64,
         build: impl FnOnce(Option<&T>) -> T,
     ) -> Arc<T> {
+        let previous = {
+            let cached = lock(&self.0);
+            match cached.as_ref() {
+                Some((built_for, value)) if *built_for == generation => return value.clone(),
+                Some((_, value)) => Some(value.clone()),
+                None => None,
+            }
+        };
+        let value = Arc::new(build(previous.as_deref()));
         let mut cached = lock(&self.0);
         match cached.as_ref() {
-            Some((built_for, value)) if *built_for == generation => value.clone(),
-            previous => {
-                let value = Arc::new(build(previous.map(|(_, value)| value.as_ref())));
+            Some((built_for, existing)) if *built_for == generation => existing.clone(),
+            _ => {
                 *cached = Some((generation, value.clone()));
                 value
             }
@@ -183,13 +199,18 @@ struct Current {
 
 /// The graph and its persistence, shared with the background flush thread.
 struct Store {
-    /// Serializes scans, incremental updates, and persistence.
+    /// Serializes scans and incremental graph updates.
     index_lock: Mutex<()>,
+    /// Serializes on-disk saves without blocking concurrent scans or watcher updates.
+    persist_lock: Mutex<()>,
     current: RwLock<Current>,
     /// `None` once closed.
     storage: Mutex<Option<Box<dyn Storage>>>,
     persistent: bool,
-    dirty: AtomicBool,
+    /// Latest snapshot generation with unsaved changes (0 when none).
+    dirty_gen: AtomicU64,
+    /// Latest snapshot generation saved to disk.
+    saved_gen: AtomicU64,
     closed: AtomicBool,
     /// Why the last save failed, until one succeeds.
     save_error: Mutex<Option<String>>,
@@ -206,28 +227,32 @@ impl Store {
 
     /// Swaps in a new graph. The caller holds `index_lock`.
     fn replace(&self, graph: Graph) {
-        self.replace_unsaved(graph);
-        self.dirty.store(true, Ordering::SeqCst);
+        let generation = self.replace_unsaved(graph);
+        self.dirty_gen.store(generation, Ordering::SeqCst);
     }
 
     /// As [`Store::replace`], for a graph that says nothing the saved one does
-    /// not: it is written with the next change.
-    fn replace_unsaved(&self, graph: Graph) {
+    /// not: it is written with the next change. Returns the new generation.
+    fn replace_unsaved(&self, graph: Graph) -> u64 {
         let files = graph.files();
         let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
         let generation = current.snapshot.generation + 1;
         current.graph = graph;
         current.snapshot = Arc::new(Snapshot { generation, files });
+        generation
     }
 
-    /// Writes pending changes. The caller holds `index_lock`.
+    /// Writes pending changes without holding `index_lock`.
     fn persist(&self) -> Result<()> {
-        if !self.dirty.load(Ordering::SeqCst) {
+        let _guard = lock(&self.persist_lock);
+        let dirty = self.dirty_gen.load(Ordering::SeqCst);
+        if dirty == 0 || dirty <= self.saved_gen.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let snapshot = self.snapshot();
         if self.persistent {
             if let Some(storage) = lock(&self.storage).as_ref() {
-                if let Err(error) = storage.save(&self.snapshot().files) {
+                if let Err(error) = storage.save(&snapshot.files) {
                     *lock(&self.save_error) = Some(format!("{error:#}"));
                     return Err(error);
                 }
@@ -235,7 +260,7 @@ impl Store {
                 release_free_memory();
             }
         }
-        self.dirty.store(false, Ordering::SeqCst);
+        self.saved_gen.store(snapshot.generation, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -315,6 +340,7 @@ pub struct Indexer {
     history_cache: Derived<search::history::History>,
     cycle_cache: Mutex<Option<audit::CycleCache>>,
     type_index: Derived<symbols::types::TypeIndex>,
+    type_cache: Derived<symbols::types::TypeCache>,
     pub(crate) precise: RwLock<Option<Arc<dyn ReferenceProvider>>>,
     flusher: Mutex<Option<Flusher>>,
 }
@@ -365,6 +391,31 @@ impl Indexer {
         self.held_elsewhere
     }
 
+    /// Runs `work` inside the bounded index thread pool when available so
+    /// queries do not spin up a separate global Rayon pool and duplicate
+    /// allocator heaps. When already on a Rayon worker thread, runs inline to
+    /// avoid cross-pool work-stealing recursion.
+    pub(crate) fn in_pool<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+        if rayon::current_thread_index().is_some() {
+            return work();
+        }
+        match &self.pool {
+            Some(pool) => pool.install(work),
+            None => work(),
+        }
+    }
+
+    /// Returns freed allocator memory to the OS from both the calling thread
+    /// and every thread in the bounded worker pool.
+    pub(super) fn release_pool_memory(&self) {
+        release_free_memory();
+        if rayon::current_thread_index().is_none() {
+            if let Some(pool) = &self.pool {
+                pool.broadcast(|_| release_free_memory());
+            }
+        }
+    }
+
     /// An indexer for `root` with explicit storage.
     pub fn new(root: &Path, workers: usize, storage: Box<dyn Storage>) -> Indexer {
         // Components drop "." and trailing separators.
@@ -401,6 +452,7 @@ impl Indexer {
         storage.loaded(&files);
         let store = Arc::new(Store {
             index_lock: Mutex::new(()),
+            persist_lock: Mutex::new(()),
             current: RwLock::new(Current {
                 graph,
                 snapshot: Arc::new(Snapshot {
@@ -410,7 +462,8 @@ impl Indexer {
             }),
             storage: Mutex::new(Some(storage)),
             persistent,
-            dirty: AtomicBool::new(false),
+            dirty_gen: AtomicU64::new(0),
+            saved_gen: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             save_error: Mutex::default(),
         });
@@ -436,6 +489,7 @@ impl Indexer {
             history_cache: Derived::default(),
             cycle_cache: Mutex::default(),
             type_index: Derived::default(),
+            type_cache: Derived::default(),
             precise: RwLock::new(None),
             flusher: Mutex::new(flusher),
         }
@@ -537,7 +591,6 @@ impl Indexer {
     /// Writes pending changes to disk now rather than at the next flush. Once
     /// closed there is nothing left to write.
     pub fn save(&self) -> Result<()> {
-        let _guard = lock(&self.store.index_lock);
         if self.store.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -661,9 +714,7 @@ impl Indexer {
         }
         if direction != "dependencies" {
             // Built once for all the files asked about until the index changes.
-            let dependents = self
-                .dependents_cache
-                .get_or_build(snapshot.generation, || dependents(&snapshot.files));
+            let dependents = self.dependents_map(&snapshot);
             walk("dependent", start, depth, &mut results, |current| {
                 dependents.get(current).map_or_else(Vec::new, |importers| {
                     importers
@@ -674,6 +725,17 @@ impl Indexer {
             });
         }
         results
+    }
+
+    pub(crate) fn dependents_map(&self, snapshot: &Snapshot) -> Arc<HashMap<String, Vec<usize>>> {
+        self.dependents_cache
+            .get_or_build(snapshot.generation, || dependents(&snapshot.files))
+    }
+
+    pub(super) fn type_cache_for(&self, snapshot: &Snapshot) -> Arc<symbols::types::TypeCache> {
+        self.type_cache.get_or_build(snapshot.generation, || {
+            symbols::types::TypeCache::new(snapshot.files.len())
+        })
     }
 
     /// Renders imports, exports, dependencies, dependents, and symbols for one
@@ -785,13 +847,16 @@ impl Indexer {
             files: snapshot.files.len(),
             ..IndexStats::default()
         };
-        let counts: Vec<usize> = snapshot
-            .files
-            .par_iter()
-            .map(|file| estimate_tokens(&file.content))
-            .collect();
+        let counts: Vec<usize> = self.in_pool(|| {
+            snapshot
+                .files
+                .par_iter()
+                .map(|file| estimate_tokens(&file.content))
+                .collect()
+        });
         let mut all = Vec::with_capacity(snapshot.files.len());
         for (file, tokens) in snapshot.files.iter().zip(counts) {
+            stats.total_symbols += file.symbols.len();
             stats.total_bytes += u64::try_from(file.size).unwrap_or_default();
             stats.total_tokens += tokens;
             let language = language_name(&file.language).to_string();
@@ -876,7 +941,6 @@ fn spawn_flusher(store: Arc<Store>) -> Option<Flusher> {
         .name("index-flush".to_string())
         .spawn(move || {
             while stopped.recv_timeout(PERSIST_INTERVAL) == Err(RecvTimeoutError::Timeout) {
-                let _guard = lock(&store.index_lock);
                 if !store.closed.load(Ordering::SeqCst) {
                     if let Err(error) = store.persist() {
                         log_warn!("failed to save index: {error}");

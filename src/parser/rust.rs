@@ -34,6 +34,8 @@ struct Scope<'t> {
     local: bool,
     /// Enclosing item-wrapping macros.
     macros: usize,
+    /// Inside a `pub trait` or `impl Trait for Type`, where items cannot carry `pub`.
+    trait_public: bool,
 }
 
 pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder) {
@@ -105,8 +107,18 @@ fn walk<'t>(source: &Source<'t>, root: Node<'t>, scope: Scope<'t>, out: &mut Bui
         let mut body = None;
         match node.kind() {
             "use_declaration" => {
-                for path in expand_use(&use_text(source, field(node, "argument"))) {
-                    out.add_import(&outside_inline_mods(&path, scope.modules));
+                let reexport = is_public(node) && scope.modules == 0 && !scope.local;
+                let text = use_text(source, field(node, "argument"));
+                for (path, exported) in expand_use_entries(&text) {
+                    let resolved = outside_inline_mods(&path, scope.modules);
+                    out.add_import(&resolved);
+                    if reexport {
+                        if resolved.ends_with("::*") || resolved == "*" {
+                            out.add_star_export(&resolved);
+                        } else if let Some(name) = exported.filter(|n| n != "_" && n != "*") {
+                            out.add_export(&name);
+                        }
+                    }
                 }
             }
             "mod_item" => {
@@ -122,6 +134,7 @@ fn walk<'t>(source: &Source<'t>, root: Node<'t>, scope: Scope<'t>, out: &mut Bui
                         inner = Some(Scope {
                             parent: "",
                             modules: scope.modules + 1,
+                            trait_public: false,
                             ..scope
                         });
                     }
@@ -129,13 +142,22 @@ fn walk<'t>(source: &Source<'t>, root: Node<'t>, scope: Scope<'t>, out: &mut Bui
             }
             "impl_item" => {
                 let parent = base_type(source, field(node, "type"));
+                let trait_impl = field(node, "trait").is_some();
                 body = field(node, "body");
-                inner = Some(Scope { parent, ..scope });
+                inner = Some(Scope {
+                    parent,
+                    trait_public: trait_impl,
+                    ..scope
+                });
             }
             "trait_item" => {
                 let parent = declare(source, node, "trait", Scope::default(), true, out);
                 body = field(node, "body");
-                inner = Some(Scope { parent, ..scope });
+                inner = Some(Scope {
+                    parent,
+                    trait_public: is_public(node),
+                    ..scope
+                });
             }
             "struct_item" | "union_item" => {
                 declare(source, node, "struct", Scope::default(), true, out);
@@ -163,6 +185,7 @@ fn walk<'t>(source: &Source<'t>, root: Node<'t>, scope: Scope<'t>, out: &mut Bui
                 inner = Some(Scope {
                     parent: "",
                     local: true,
+                    trait_public: false,
                     ..scope
                 });
             }
@@ -177,6 +200,29 @@ fn walk<'t>(source: &Source<'t>, root: Node<'t>, scope: Scope<'t>, out: &mut Bui
 
 fn is_public(node: Node) -> bool {
     child_of_kind(node, "visibility_modifier").is_some()
+}
+
+/// Whether `#[macro_export]` appears among the attributes preceding `node`.
+fn has_macro_export(source: &Source, node: Node) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(attr) = prev {
+        match attr.kind() {
+            "attribute_item" => {
+                let compact: String = source
+                    .of(attr)
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if compact == "#[macro_export]" || compact.ends_with("::macro_export]") {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        prev = attr.prev_named_sibling();
+    }
+    false
 }
 
 /// Records an item and returns its name. Items without a parent that are `pub`
@@ -204,7 +250,9 @@ fn declare<'t>(
     }
     let header = source.snippet(node.start_byte(), end);
     let signature = header.strip_suffix(';').unwrap_or(&header).to_string();
-    let exported = is_public(node);
+    let exported = is_public(node)
+        || scope.trait_public
+        || (kind == "macro" && has_macro_export(source, node));
     let doc = source.doc_comment(start_line(node) - 1, &["///", "//"]);
     let entry = symbol(name, kind, Some(scope.parent), exported, signature, doc);
     out.add_symbol(entry, node, name_node);
@@ -325,20 +373,35 @@ pub(super) fn outside_inline_mods(imported: &str, nesting: usize) -> String {
 
 /// Turns `crate::a::{b, c::{d, e}}` into one path per leaf.
 pub(super) fn expand_use(expression: &str) -> Vec<String> {
+    expand_use_entries(expression)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Turns `crate::a::{self, b::c, d as e}` into `(import_path, exported_name)` pairs.
+fn expand_use_entries(expression: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     expand_into(expression, 0, &mut out);
     out
 }
 
-fn expand_into(expression: &str, depth: usize, out: &mut Vec<String>) {
+fn expand_into(expression: &str, depth: usize, out: &mut Vec<(String, Option<String>)>) {
     let expression = expression.trim();
     let braces = expression
         .find('{')
         .zip(expression.rfind('}'))
         .filter(|(o, e)| e > o);
     let Some((open, close)) = braces.filter(|_| depth < MAX_USE_DEPTH) else {
-        let path = expression.split(" as ").next().unwrap_or(expression);
-        out.push(path.trim().to_string());
+        let (path, alias) = match expression.split_once(" as ") {
+            Some((p, a)) => (p.trim(), Some(a.trim())),
+            None => (expression, None),
+        };
+        let exported = alias
+            .or_else(|| path.rsplit("::").next())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string);
+        out.push((path.to_string(), exported));
         return;
     };
     let prefix = expression[..open].trim();
@@ -363,10 +426,22 @@ fn expand_into(expression: &str, depth: usize, out: &mut Vec<String>) {
         if part.is_empty() {
             continue; // trailing comma
         }
-        if part == "self" || part.starts_with("self as ") {
+        if part == "self" {
             let module = prefix.strip_suffix("::").unwrap_or(prefix);
             if !module.is_empty() {
-                out.push(module.to_string());
+                let exported = module
+                    .rsplit("::")
+                    .next()
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string);
+                out.push((module.to_string(), exported));
+            }
+        } else if let Some(alias) = part.strip_prefix("self as ") {
+            let module = prefix.strip_suffix("::").unwrap_or(prefix);
+            if !module.is_empty() {
+                let alias = alias.trim();
+                let exported = (!alias.is_empty()).then(|| alias.to_string());
+                out.push((module.to_string(), exported));
             }
         } else {
             expand_into(&format!("{prefix}{part}"), depth + 1, out);

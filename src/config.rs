@@ -60,6 +60,8 @@ pub struct Config {
     pub project_path: PathBuf,
     pub watch: bool,
     pub verbose: bool,
+    /// Suppress info logs (used by standalone CLI query subcommands).
+    pub quiet: bool,
     pub workers: usize,
     /// How stale the index may get before a query rescans. `None` means the
     /// project is scanned only once per process.
@@ -112,6 +114,7 @@ impl Default for Config {
             project_path: PathBuf::from("."),
             watch: true,
             verbose: false,
+            quiet: false,
             workers: default_workers(),
             refresh_interval: Some(DEFAULT_REFRESH_INTERVAL),
             history_dir: None,

@@ -91,13 +91,23 @@ fn is_builtin(family: Family, name: &str) -> bool {
             "i8", "isize", "str", "u128", "u16", "u32", "u64", "u8", "usize",
         ],
         Family::Script => &[
+            "AbortController",
+            "AbortSignal",
             "Array",
             "ArrayBuffer",
+            "Blob",
             "Boolean",
             "Buffer",
+            "Crypto",
+            "CustomEvent",
             "Date",
             "Error",
+            "Event",
+            "EventTarget",
+            "File",
+            "FormData",
             "Function",
+            "Headers",
             "Intl",
             "JSON",
             "Map",
@@ -105,18 +115,38 @@ fn is_builtin(family: Family, name: &str) -> bool {
             "Number",
             "Object",
             "Promise",
+            "ReadableStream",
             "Reflect",
             "RegExp",
+            "Request",
+            "Response",
             "Set",
             "String",
             "Symbol",
+            "TextDecoder",
+            "TextEncoder",
+            "TransformStream",
             "TypeError",
+            "URL",
+            "URLSearchParams",
             "Uint8Array",
             "WeakMap",
             "WeakSet",
+            "WebSocket",
+            "WritableStream",
+            "clearInterval",
+            "clearTimeout",
             "console",
+            "crypto",
+            "document",
+            "fetch",
+            "globalThis",
+            "navigator",
             "performance",
             "process",
+            "setInterval",
+            "setTimeout",
+            "window",
         ],
         Family::Python => &[
             "BaseException",
@@ -242,6 +272,8 @@ type ByName = HashMap<Box<str>, Vec<u32>>;
 /// reads it.
 #[derive(Default)]
 pub(crate) struct TypeIndex {
+    /// Files declaring any symbol of the exact name (across all languages).
+    symbols: ByName,
     /// Files declaring a type of the name.
     types: ByName,
     /// Files declaring a member of an owner of the name.
@@ -261,6 +293,10 @@ pub(crate) struct TypeIndex {
     /// Java's packages, and `package.Type` for each of their types.
     packages: HashMap<String, Vec<usize>>,
     modules: HashSet<(Family, String)>,
+    /// Every directory and file stem (for Python module visibility checks).
+    module_stems: HashSet<Box<str>>,
+    /// Java type hierarchy, collected once per generation.
+    java_hierarchy: Arc<super::receiver::Hierarchy>,
     /// The source directory of each Rust library.
     crates: Vec<String>,
     paths: HashMap<String, usize>,
@@ -271,15 +307,47 @@ impl TypeIndex {
     /// pool could come back for that lock.
     pub(super) fn build(files: &[Arc<FileSnapshot>]) -> TypeIndex {
         let mut index = TypeIndex::default();
+        let mut has_java = false;
         for (at, file) in files.iter().enumerate() {
+            has_java |= file.language == "java";
             index.clauses.push(package_clause(file));
             index.add(at, file, has_blanket_impl(file));
+        }
+        if has_java {
+            index.java_hierarchy = Arc::new(super::receiver::Hierarchy::collect(files));
         }
         index
     }
 
+    /// The file positions declaring any symbol named `name`, ascending.
+    pub(super) fn files_declaring(&self, name: &str) -> &[u32] {
+        files_of(&self.symbols, name)
+    }
+
+    /// Every directory and file stem across indexed files.
+    pub(super) fn module_stems(&self) -> &HashSet<Box<str>> {
+        &self.module_stems
+    }
+
+    /// Cached Java class/interface hierarchy for this snapshot generation.
+    pub(super) fn java_hierarchy(&self) -> &Arc<super::receiver::Hierarchy> {
+        &self.java_hierarchy
+    }
+
     fn add(&mut self, at: usize, file: &FileSnapshot, blanket: bool) {
         self.paths.insert(file.path.clone(), at);
+        let number = u32::try_from(at).unwrap_or(u32::MAX);
+        for part in file.path.split('/') {
+            let stem = part.split_once('.').map_or(part, |(stem, _)| stem);
+            if !self.module_stems.contains(stem) {
+                self.module_stems.insert(Box::from(stem));
+            }
+        }
+        for symbol in &file.symbols {
+            if !symbol.name.is_empty() {
+                add(&mut self.symbols, &symbol.name, number);
+            }
+        }
         let directory = dir(&file.path);
         let directory = if directory == "." {
             String::new()
@@ -309,7 +377,6 @@ impl TypeIndex {
             .entry((family, directory))
             .or_default()
             .push(at);
-        let number = u32::try_from(at).unwrap_or(u32::MAX);
         if blanket {
             self.blanket.push(number);
         }
@@ -343,6 +410,143 @@ impl TypeIndex {
         }
         if cut {
             self.cut.push(number);
+        }
+        match family {
+            Family::Rust => {
+                for line in file.content.lines() {
+                    let trimmed = line.trim_start();
+                    let Some(rest) = trimmed
+                        .strip_prefix("impl")
+                        .or_else(|| trimmed.strip_prefix("unsafe impl"))
+                    else {
+                        continue;
+                    };
+                    if !rest.starts_with([' ', '\t', '<']) {
+                        continue;
+                    }
+                    let header = rest.split('{').next().unwrap_or(rest);
+                    let Some((before_for, _)) = header.split_once(" for ") else {
+                        continue;
+                    };
+                    // Skip leading `impl<...>` generic parameters.
+                    let after_gen = skip_leading_angles(before_for.trim_start());
+                    let trait_part = after_gen
+                        .trim()
+                        .trim_start_matches('!')
+                        .split('<')
+                        .next()
+                        .unwrap_or_default()
+                        .trim();
+                    let trait_name = trait_part.rsplit("::").next().unwrap_or(trait_part).trim();
+                    if !trait_name.is_empty()
+                        && trait_name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        add(&mut self.mentions, trait_name, number);
+                    }
+                }
+            }
+            Family::Go => {
+                let lines: Vec<&str> = file.content.lines().collect();
+                for symbol in file
+                    .symbols
+                    .iter()
+                    .filter(|s| matches!(s.kind.as_str(), "struct" | "interface"))
+                {
+                    let start = symbol.location.line;
+                    let end = symbol.location.end_line.min(lines.len());
+                    for raw in lines.get(start..end).into_iter().flatten() {
+                        let line = raw
+                            .split("//")
+                            .next()
+                            .unwrap_or_default()
+                            .split('`')
+                            .next()
+                            .unwrap_or_default()
+                            .trim();
+                        if line.is_empty()
+                            || line == "}"
+                            || line.contains(['(', ')', '{', '}', ';'])
+                        {
+                            continue;
+                        }
+                        // An embedded type has a single token (possibly `*pkg.Type[T]`).
+                        let mut parts = line.split_whitespace();
+                        let Some(first) = parts.next() else {
+                            continue;
+                        };
+                        if parts.next().is_some() {
+                            continue;
+                        }
+                        let clean = first
+                            .trim_start_matches('*')
+                            .split('[')
+                            .next()
+                            .unwrap_or_default();
+                        let name = clean.rsplit('.').next().unwrap_or(clean);
+                        if !name.is_empty()
+                            && name != symbol.name
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            add(&mut self.mentions, name, number);
+                        }
+                    }
+                }
+            }
+            Family::Java if file.content.contains("new ") && file.content.contains('{') => {
+                let bytes = file.content.as_bytes();
+                for (at, _) in file.content.match_indices("new ") {
+                    if at > 0
+                        && (bytes[at - 1].is_ascii_alphanumeric()
+                            || bytes[at - 1] == b'_'
+                            || bytes[at - 1] == b'$')
+                    {
+                        continue;
+                    }
+                    let rest = file.content[at + 4..].trim_start();
+                    // Read possibly qualified type name `pkg.Outer.Type`.
+                    let name_end = rest
+                        .bytes()
+                        .position(|b| {
+                            !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.'))
+                        })
+                        .unwrap_or(rest.len());
+                    let raw_type = &rest[..name_end];
+                    let simple = raw_type.rsplit('.').next().unwrap_or(raw_type);
+                    if simple.is_empty() || !simple.starts_with(char::is_uppercase) {
+                        continue;
+                    }
+                    let after_name = rest[name_end..].trim_start();
+                    let after_gen = skip_leading_angles(after_name).trim_start();
+                    if !after_gen.starts_with('(') {
+                        continue;
+                    }
+                    // Look for matching `)` followed by `{` within a short span.
+                    let window = &after_gen[..after_gen.len().min(256)];
+                    let mut depth = 0usize;
+                    let mut close = None;
+                    for (i, b) in window.bytes().enumerate() {
+                        match b {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    close = Some(i + 1);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(after_args) = close.and_then(|c| window.get(c..)) {
+                        if after_args.trim_start().starts_with('{') {
+                            add(&mut self.mentions, simple, number);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -468,6 +672,27 @@ fn written_name(exprs: &[TypeExpr], id: u32) -> Option<&str> {
     Some(name.rsplit(['.', ':']).next().unwrap_or(name))
 }
 
+/// Skips a leading balanced `<...>` generic parameter/argument list if present.
+fn skip_leading_angles(text: &str) -> &str {
+    if !text.starts_with('<') {
+        return text;
+    }
+    let mut depth = 0usize;
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &text[i + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
 /// What a type extends, and whether some of it is outside the project or
 /// cannot be told.
 pub(super) struct Supers {
@@ -508,8 +733,9 @@ type FileName = (usize, Box<str>);
 /// A member name of a type.
 type MemberKey = (TypeId, Box<str>);
 
-/// What one search has worked out, shared by the files read in parallel.
-pub(super) struct Shared {
+/// Target-independent type-inference caches reused across all searches of one
+/// snapshot generation.
+pub(crate) struct TypeCache {
     facts: Vec<OnceLock<Box<TypeFacts>>>,
     supers: RwLock<HashMap<TypeId, Arc<Supers>>>,
     owners: RwLock<HashMap<FileName, Option<TypeId>>>,
@@ -517,13 +743,11 @@ pub(super) struct Shared {
     lineages: RwLock<HashMap<TypeId, Arc<Lineage>>>,
     shapes: RwLock<HashMap<TypeId, Arc<Shape>>>,
     found: RwLock<HashMap<MemberKey, Arc<Found>>>,
-    /// The verdicts on `value.name` for a value of a type.
-    pub verdicts: RwLock<HashMap<(TypeId, bool, bool), Receiver>>,
 }
 
-impl Shared {
-    pub(super) fn new(files: usize) -> Shared {
-        Shared {
+impl TypeCache {
+    pub(crate) fn new(files: usize) -> TypeCache {
+        TypeCache {
             facts: std::iter::repeat_with(OnceLock::new).take(files).collect(),
             supers: RwLock::default(),
             owners: RwLock::default(),
@@ -531,8 +755,32 @@ impl Shared {
             lineages: RwLock::default(),
             shapes: RwLock::default(),
             found: RwLock::default(),
+        }
+    }
+}
+
+/// What one search has worked out, sharing generation-scoped [`TypeCache`]
+/// across searches while keeping per-target receiver verdicts isolated.
+pub(super) struct Shared {
+    cache: Arc<TypeCache>,
+    /// The verdicts on `value.name` for a value of a type.
+    pub verdicts: RwLock<HashMap<(TypeId, bool, bool), Receiver>>,
+}
+
+impl Shared {
+    pub(super) fn new(cache: Arc<TypeCache>) -> Shared {
+        Shared {
+            cache,
             verdicts: RwLock::default(),
         }
+    }
+}
+
+impl std::ops::Deref for Shared {
+    type Target = TypeCache;
+
+    fn deref(&self) -> &TypeCache {
+        &self.cache
     }
 }
 
@@ -622,6 +870,19 @@ impl<'a> Evaluator<'a> {
             TypeExpr::Name(name) => self.name(file, name, depth),
             TypeExpr::Import(spec, name) => self.import(file, spec, name, depth),
             TypeExpr::Member(base, name) => {
+                // Under multiple inheritance (e.g. Python mixins), check every
+                // supertype in order for the first one declaring `name`.
+                if let Some(TypeExpr::Super(class)) = self.facts(file).exprs.get(*base as usize) {
+                    if let Some(owner) = self.own(file, class) {
+                        for parent in &self.supertypes(&owner).types {
+                            let val =
+                                self.member(&Value::Instance(parent.clone(), true), name, depth);
+                            if val != Value::Unknown {
+                                return val;
+                            }
+                        }
+                    }
+                }
                 let base = self.receiver(file, *base, name);
                 let base = self.eval_at(file, base, depth);
                 self.member(&base, name, depth)
@@ -813,7 +1074,7 @@ impl<'a> Evaluator<'a> {
             if let Some(found) = self.submodule(file, name) {
                 return Value::Module(Arc::new(vec![found]));
             }
-            match modules::rust_crate(self.index, snapshot, facts, name) {
+            match modules::rust_crate(self.index, self.files, snapshot, facts, name) {
                 CrateRoot::Found(root) => {
                     if let Some(at) = modules::rust_module(self.index, &root) {
                         return Value::Module(Arc::new(vec![at]));
@@ -1021,6 +1282,22 @@ impl<'a> Evaluator<'a> {
                 if value != Value::Unknown {
                     return value;
                 }
+                // Java `import static pkg.Class.member;`: `spec` resolved to the
+                // file declaring `Class`, and `name` is a static member of it.
+                if self.family(file) == Some(Family::Java) {
+                    let class_name = spec.rsplit('.').next().unwrap_or(spec);
+                    if let Some(&class_file) = found.iter().find(|&&f| self.declared(f, class_name))
+                    {
+                        let class = Value::Class(TypeId {
+                            file: class_file,
+                            name: class_name.into(),
+                        });
+                        let member = self.member(&class, name, depth + 1);
+                        if member != Value::Unknown {
+                            return member;
+                        }
+                    }
+                }
                 // `from package import module`, `use a::module`.
                 let separator = match self.family(file) {
                     Some(Family::Python) => ".",
@@ -1215,12 +1492,126 @@ impl<'a> Evaluator<'a> {
             },
             // A context manager of the standard library gives itself.
             Value::External(..) if name == "__enter__" => Value::Yields(Box::new(value.clone())),
+            Value::External(kind, _)
+                if matches!(&**kind, "StringBuilder" | "StringBuffer")
+                    && matches!(name, "append" | "insert" | "delete" | "reverse") =>
+            {
+                Value::Yields(Box::new(value.clone()))
+            }
+            Value::External(kind, _)
+                if matches!(&**kind, "String" | "StringBuilder" | "StringBuffer")
+                    && matches!(
+                        name,
+                        "toString"
+                            | "trim"
+                            | "strip"
+                            | "substring"
+                            | "replace"
+                            | "toLowerCase"
+                            | "toUpperCase"
+                            | "concat"
+                    ) =>
+            {
+                Value::Yields(Box::new(Value::External("String".into(), true)))
+            }
             Value::Container(kind, element) => match name {
                 "unwrap" | "expect" | "unwrap_or" | "unwrap_or_default" | "unwrap_or_else"
                     if matches!(&**kind, "Option" | "Result") =>
                 {
                     Value::Yields(element.clone())
                 }
+                "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "cloned" | "copied"
+                | "take"
+                    if matches!(&**kind, "Option" | "Result") =>
+                {
+                    Value::Yields(Box::new(value.clone()))
+                }
+                "ok" if &**kind == "Result" => {
+                    Value::Yields(Box::new(Value::Container("Option".into(), element.clone())))
+                }
+                "lock" | "try_lock" | "read" | "try_read" | "write" | "try_write"
+                    if matches!(&**kind, "Mutex" | "RwLock") =>
+                {
+                    Value::Yields(Box::new(Value::Container("Result".into(), element.clone())))
+                }
+                "borrow" | "borrow_mut" | "try_borrow" | "try_borrow_mut" | "get"
+                    if matches!(
+                        &**kind,
+                        "RefCell" | "Cell" | "OnceCell" | "OnceLock" | "LazyLock"
+                    ) =>
+                {
+                    Value::Yields(element.clone())
+                }
+                "first" | "last" | "get" | "pop" | "pop_front" | "pop_back"
+                    if matches!(&**kind, "Vec" | "VecDeque") =>
+                {
+                    Value::Yields(Box::new(Value::Container("Option".into(), element.clone())))
+                }
+                "iter" | "iter_mut" | "into_iter"
+                    if matches!(
+                        &**kind,
+                        "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "Option"
+                    ) =>
+                {
+                    Value::Yields(Box::new(Value::Container("Iter".into(), element.clone())))
+                }
+                "next" if &**kind == "Iter" => {
+                    Value::Yields(Box::new(Value::Container("Option".into(), element.clone())))
+                }
+                "get" | "orElse" | "orElseGet" | "orElseThrow" | "remove" | "poll" | "peek"
+                | "getFirst" | "getLast"
+                    if matches!(
+                        &**kind,
+                        "List"
+                            | "ArrayList"
+                            | "LinkedList"
+                            | "Collection"
+                            | "Deque"
+                            | "Queue"
+                            | "ArrayDeque"
+                            | "Optional"
+                            | "Map"
+                            | "HashMap"
+                            | "LinkedHashMap"
+                            | "TreeMap"
+                            | "ConcurrentHashMap"
+                    ) =>
+                {
+                    Value::Yields(element.clone())
+                }
+                "next" if matches!(&**kind, "Iterator" | "ListIterator" | "Enumeration") => {
+                    Value::Yields(element.clone())
+                }
+                "iterator"
+                    if matches!(
+                        &**kind,
+                        "List"
+                            | "ArrayList"
+                            | "LinkedList"
+                            | "Set"
+                            | "HashSet"
+                            | "Collection"
+                            | "Iterable"
+                            | "Deque"
+                            | "Queue"
+                    ) =>
+                {
+                    Value::Yields(Box::new(Value::Container(
+                        "Iterator".into(),
+                        element.clone(),
+                    )))
+                }
+                "stream"
+                    if matches!(
+                        &**kind,
+                        "List" | "ArrayList" | "LinkedList" | "Set" | "HashSet" | "Collection"
+                    ) =>
+                {
+                    Value::Yields(Box::new(Value::Container("Stream".into(), element.clone())))
+                }
+                "findFirst" | "findAny" if &**kind == "Stream" => Value::Yields(Box::new(
+                    Value::Container("Optional".into(), element.clone()),
+                )),
                 "clone" => Value::Yields(Box::new(value.clone())),
                 _ if is_wrapper(kind) && !wrapper_method(name) => {
                     self.member(element, name, depth + 1)
@@ -1310,7 +1701,21 @@ impl<'a> Evaluator<'a> {
         match self.fixture_file(file, name) {
             Some((at, id)) => {
                 let function = self.eval_at(at, id, depth + 1);
-                self.call(&function, depth + 1)
+                match self.call(&function, depth + 1) {
+                    Value::Container(kind, element)
+                        if matches!(
+                            &*kind,
+                            "Iterator"
+                                | "Generator"
+                                | "AsyncIterator"
+                                | "AsyncGenerator"
+                                | "Iterable"
+                        ) =>
+                    {
+                        (*element).clone()
+                    }
+                    value => value,
+                }
             }
             None => Value::Unknown,
         }
@@ -1863,6 +2268,139 @@ impl<'a> Evaluator<'a> {
             }
         }
         Origin::Unknown
+    }
+
+    /// Follows imports, aliases (`import { a as b }`, `from m import f as g`,
+    /// `use a::b as c`), and barrel re-exports (`export * from ...`) to the
+    /// defining file and original top-level symbol name for `name` in `file`.
+    pub(super) fn resolve_callee_target(&self, file: usize, name: &str) -> Option<(usize, String)> {
+        let mut seen = HashSet::new();
+        self.resolve_callee_inner(file, name, 0, &mut seen)
+    }
+
+    /// Follows a module's exports, re-exports, and wildcard barrels to the
+    /// defining file and original symbol name for `name`.
+    pub(super) fn resolve_module_callee(
+        &self,
+        files: &[usize],
+        name: &str,
+    ) -> Option<(usize, String)> {
+        let mut seen = HashSet::new();
+        self.resolve_module_callee_inner(files, name, 0, &mut seen)
+    }
+
+    fn resolve_callee_inner(
+        &self,
+        file: usize,
+        name: &str,
+        depth: u8,
+        seen: &mut HashSet<(usize, String)>,
+    ) -> Option<(usize, String)> {
+        if depth >= MAX_DEPTH || !seen.insert((file, name.to_string())) {
+            return None;
+        }
+        let defines = |f: usize, sym: &str| {
+            self.files[f]
+                .symbols
+                .iter()
+                .any(|s| s.name == sym && s.parent.is_empty())
+        };
+        let facts = self.facts(file);
+        let bound = facts.bound(name).first();
+        let expr = bound.and_then(|&(_, id)| facts.exprs.get(id as usize));
+        match expr {
+            Some(TypeExpr::Import(spec, orig)) => {
+                if let Target::Files(found) = modules::resolve(self, file, spec) {
+                    if orig == "default" || orig.is_empty() {
+                        // Named default import (`import foo from './bar'`) or single-export module.
+                        if let Some(hit) = self.resolve_module_callee_inner(
+                            &found,
+                            if orig == "default" { name } else { orig },
+                            depth + 1,
+                            seen,
+                        ) {
+                            return Some(hit);
+                        }
+                        if orig == "default" {
+                            // Fall back to the single exported callable/class in the target file.
+                            if let &[target] = found.as_slice() {
+                                let exported: Vec<&str> = self.files[target]
+                                    .symbols
+                                    .iter()
+                                    .filter(|s| s.exported && s.parent.is_empty())
+                                    .map(|s| s.name.as_str())
+                                    .collect();
+                                if let [only] = exported.as_slice() {
+                                    return Some((target, (*only).to_string()));
+                                }
+                            }
+                        }
+                    } else {
+                        return self.resolve_module_callee_inner(&found, orig, depth + 1, seen);
+                    }
+                }
+                return None;
+            }
+            Some(TypeExpr::Member(base, member)) if !defines(file, name) => {
+                if let Value::Module(found) = self.eval(file, *base) {
+                    return self.resolve_module_callee_inner(&found, member, depth + 1, seen);
+                }
+                return None;
+            }
+            Some(TypeExpr::Name(other)) if !defines(file, name) && other != name => {
+                return self.resolve_callee_inner(file, other, depth + 1, seen);
+            }
+            _ => {}
+        }
+        if defines(file, name) {
+            return Some((file, name.to_string()));
+        }
+        for star in &facts.stars {
+            if let Target::Files(found) = modules::resolve(self, file, star) {
+                if let Some(hit) = self.resolve_module_callee_inner(&found, name, depth + 1, seen) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_module_callee_inner(
+        &self,
+        files: &[usize],
+        name: &str,
+        depth: u8,
+        seen: &mut HashSet<(usize, String)>,
+    ) -> Option<(usize, String)> {
+        if depth >= MAX_DEPTH || name.is_empty() {
+            return None;
+        }
+        for &file in files {
+            let defines = self.files[file]
+                .symbols
+                .iter()
+                .any(|s| s.name == name && s.parent.is_empty());
+            if defines {
+                return Some((file, name.to_string()));
+            }
+            if self.binds(file, name) {
+                if let Some(hit) = self.resolve_callee_inner(file, name, depth + 1, seen) {
+                    return Some(hit);
+                }
+            }
+        }
+        for &file in files {
+            for star in &self.facts(file).stars {
+                if let Target::Files(found) = modules::resolve(self, file, star) {
+                    if let Some(hit) =
+                        self.resolve_module_callee_inner(&found, name, depth + 1, seen)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        None
     }
 }
 

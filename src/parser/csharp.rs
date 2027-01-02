@@ -12,6 +12,8 @@ struct Scope<'t> {
     class: &'t str,
     /// Directly inside a type body.
     member: bool,
+    /// Directly inside an interface body, where members default to public.
+    interface: bool,
 }
 
 pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder) {
@@ -20,6 +22,7 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder
     let top = Scope {
         class: "",
         member: true,
+        interface: false,
     };
     preorder(root, top, |node, scope, next| {
         let kind = node.kind();
@@ -36,6 +39,7 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder
             | "preproc_region" => scope,
             _ => Scope {
                 member: false,
+                interface: false,
                 ..scope
             },
         };
@@ -70,39 +74,39 @@ pub(super) fn extract<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Builder
                     inner = Scope {
                         class: name,
                         member: true,
+                        interface: kind == "interface_declaration",
                     };
                 }
             }
-            "method_declaration" | "constructor_declaration" => {
-                method(source, node, scope.class, out)
-            }
-            "local_function_statement" if scope.member => method(source, node, scope.class, out),
+            "method_declaration" | "constructor_declaration" => method(source, node, scope, out),
+            "local_function_statement" if scope.member => method(source, node, scope, out),
             _ => {}
         }
         next.extend(named(node).into_iter().map(|c| (c, inner)));
     });
 }
 
-fn method(source: &Source, node: Node, class: &str, out: &mut Builder) {
+fn method(source: &Source, node: Node, scope: Scope, out: &mut Builder) {
     let Some(name_node) = field(node, "name") else {
         return;
     };
-    let exported = has_modifier(source, node, &["public"]);
+    let exported = has_modifier(source, node, &["public"])
+        || (scope.interface && !has_modifier(source, node, &["private", "protected", "internal"]));
     let found = Declaration {
         node,
         name: source.of(name_node),
         name_node,
-        kind: if class.is_empty() {
+        kind: if scope.class.is_empty() {
             "function"
         } else {
             "method"
         },
-        parent: class,
+        parent: scope.class,
         exported,
         body: field(node, "body"),
         comments: COMMENTS,
     };
-    found.emit(source, exported && class.is_empty(), out);
+    found.emit(source, exported && scope.class.is_empty(), out);
 }
 
 /// The namespace or type a `using` names, without alias or type arguments.

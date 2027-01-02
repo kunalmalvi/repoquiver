@@ -87,22 +87,24 @@ fn check_deleted(runtime: &Runtime, touched: &[String], checks: &mut Checks) {
     // Within a package no import breaks, but calls into the file still do.
     // Each file is checked against the whole index, so they are checked side by
     // side: a renamed directory deletes hundreds.
-    let removed_by_file: Vec<_> = deleted
-        .par_iter()
-        .map(|file| {
-            let index = &runtime.indexer;
-            if index.get_file_info(&file.path).is_some() {
-                return (Vec::new(), Vec::new());
-            }
-            let importers: Vec<&str> = broken_imports
-                .iter()
-                .filter(|b| b.target == file.path)
-                .map(|b| b.importer.as_str())
-                .collect();
-            let removed = index.removed_symbols(file, None, &whole, &importers);
-            (importers, removed)
-        })
-        .collect();
+    let removed_by_file: Vec<_> = runtime.indexer.in_pool(|| {
+        deleted
+            .par_iter()
+            .map(|file| {
+                let index = &runtime.indexer;
+                if index.get_file_info(&file.path).is_some() {
+                    return (Vec::new(), Vec::new());
+                }
+                let importers: Vec<&str> = broken_imports
+                    .iter()
+                    .filter(|b| b.target == file.path)
+                    .map(|b| b.importer.as_str())
+                    .collect();
+                let removed = index.removed_symbols(file, None, &whole, &importers);
+                (importers, removed)
+            })
+            .collect()
+    });
     for (file, (importers, removed)) in deleted.iter().zip(removed_by_file) {
         for mut removed in removed {
             // An importer is already reported for its import.

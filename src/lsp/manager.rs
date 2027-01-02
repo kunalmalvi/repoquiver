@@ -60,6 +60,17 @@ impl Session {
     }
 }
 
+/// How long to wait before retrying a server whose startup or staging failed
+/// transiently (e.g. a timeout or race), unlike permanent unavailability.
+const RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+struct Failure {
+    message: String,
+    /// `None` for permanent failures (restricted mode, missing binary);
+    /// `Some(when)` when a later query may retry.
+    retry_after: Option<Instant>,
+}
+
 /// One server's state. Its lock is held for the length of a query.
 struct Slot {
     session: Option<Session>,
@@ -67,7 +78,7 @@ struct Slot {
     /// are reused.
     staging: Option<Scratch>,
     /// Why the server could not start.
-    failed: Option<String>,
+    failed: Option<Failure>,
     last_used: Instant,
 }
 
@@ -211,11 +222,16 @@ impl Manager {
     pub fn close(&self) {
         self.state.closed.store(true, Ordering::SeqCst);
         lock(&self.reaper).take();
-        for slot in &self.state.slots {
-            let mut slot = lock(slot);
-            slot.session = None; // dropping a session stops its server
-            slot.staging = None;
-        }
+        // Close slots in parallel so multiple servers shut down within the stop deadline.
+        thread::scope(|scope| {
+            for slot in &self.state.slots {
+                scope.spawn(move || {
+                    let mut slot = lock(slot);
+                    slot.session = None; // dropping a session stops its server
+                    slot.staging = None;
+                });
+            }
+        });
     }
 
     fn start_reaper(&self) {
@@ -260,7 +276,13 @@ impl Manager {
         }
         if slot.session.is_none() {
             if let Some(failure) = &slot.failed {
-                bail!("{failure}");
+                if failure
+                    .retry_after
+                    .is_none_or(|until| Instant::now() < until)
+                {
+                    bail!("{}", failure.message);
+                }
+                slot.failed = None;
             }
             slot.session = Some(self.start(slot, spec, known, deadline)?);
             self.start_reaper();
@@ -284,7 +306,10 @@ impl Manager {
             .flatten()
         {
             let failure = format!("{}: restricted mode: {why}", spec.name);
-            slot.failed = Some(failure.clone());
+            slot.failed = Some(Failure {
+                message: failure.clone(),
+                retry_after: None,
+            });
             bail!(failure);
         }
         let mut run = (spec.prepare)(project).map_err(|e| anyhow!(e))?;
@@ -312,8 +337,11 @@ impl Manager {
                 run.cancelled = Box::new(move || state.closed.load(Ordering::SeqCst));
                 if let Err(e) = stage(&mut run, &private.path, &project.root, known) {
                     let failure = format!("{}: {e}", spec.name);
-                    // It would fail the same way again, after as long a wait.
-                    slot.failed = Some(failure.clone());
+                    // Transient timeouts/races can succeed later; permanent errors still back off.
+                    slot.failed = Some(Failure {
+                        message: failure.clone(),
+                        retry_after: Some(Instant::now() + RETRY_BACKOFF),
+                    });
                     bail!(failure);
                 }
                 workspace = copy.root.clone();
@@ -328,7 +356,10 @@ impl Manager {
             Ok(command) => command,
             Err(e) => {
                 let failure = format!("{}: {e}", spec.name);
-                slot.failed = Some(failure.clone());
+                slot.failed = Some(Failure {
+                    message: failure.clone(),
+                    retry_after: None,
+                });
                 bail!(failure);
             }
         };
@@ -338,8 +369,15 @@ impl Manager {
             match Client::start(command, root_uri.clone(), run.configure, Limits::default()) {
                 Ok(client) => client,
                 Err(e) => {
+                    let permanent = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    );
                     let failure = format!("{} did not start: {}", spec.name, reason(&e));
-                    slot.failed = Some(failure.clone());
+                    slot.failed = Some(Failure {
+                        message: failure.clone(),
+                        retry_after: (!permanent).then(|| Instant::now() + RETRY_BACKOFF),
+                    });
                     bail!(failure);
                 }
             };
@@ -370,7 +408,10 @@ impl Manager {
         if let Err(e) = client.call("initialize", params, deadline) {
             let failure = format!("{} did not initialize: {e}", spec.name);
             if Instant::now() < deadline {
-                slot.failed = Some(failure.clone()); // broken, not slow: do not retry
+                slot.failed = Some(Failure {
+                    message: failure.clone(),
+                    retry_after: Some(Instant::now() + RETRY_BACKOFF),
+                });
             }
             bail!(failure);
         }
@@ -383,6 +424,8 @@ impl Manager {
                 log_debug!("{}: {method}: {e}", spec.name);
             }
         }
+        // Start the settle quiet window after `initialized`, not process spawn.
+        client.status().disturbed();
         client.known_content = Some(known.clone());
         Ok(Session {
             client,

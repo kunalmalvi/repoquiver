@@ -77,15 +77,17 @@ impl<'a> PathResolver<'a> {
             "rs" => self.rust_import(from, imported),
             // #include names a file. Guessing extensions or expanding
             // directories would link <string> to a local string/ directory.
-            "c" | "cpp" => [
-                join(&[&dir(from), imported]),
-                imported.to_string(),
-                join(&["include", imported]),
-            ]
-            .iter()
-            .map(|candidate| self.exact(candidate))
-            .find(|found| !found.is_empty())
-            .unwrap_or_default(),
+            "c" | "cpp" => {
+                let direct = [
+                    join(&[&dir(from), imported]),
+                    imported.to_string(),
+                    join(&["include", imported]),
+                ]
+                .iter()
+                .map(|candidate| self.exact(candidate))
+                .find(|found| !found.is_empty());
+                direct.unwrap_or_else(|| self.c_header_by_suffix(from, imported))
+            }
             "java" | "kt" => self.jvm_import(from, imported),
             "proto" => {
                 let found = self.candidates(imported);
@@ -97,6 +99,42 @@ impl<'a> PathResolver<'a> {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Suffix fallback for C/C++ `#include "sub/foo.h"` or `"foo.h"` when the
+    /// header lives under an include directory (e.g. `src/include/`, `third_party/`).
+    fn c_header_by_suffix(&mut self, from: &str, imported: &str) -> Vec<String> {
+        let has_header_ext = matches!(
+            ext(imported).to_lowercase().as_str(),
+            ".h" | ".hpp" | ".hh" | ".hxx" | ".inc" | ".inl"
+        );
+        if !has_header_ext && !imported.contains('/') {
+            return Vec::new();
+        }
+        let rel = clean(imported.strip_prefix('/').unwrap_or(imported));
+        if rel.is_empty() || rel == "." || rel.starts_with("../") {
+            return Vec::new();
+        }
+        let files = &self.files;
+        let by_name = self.by_name.get_or_insert_with(|| {
+            let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+            for &file in files {
+                by_name.entry(base(file)).or_default().push(file);
+            }
+            by_name
+        });
+        let name = base(&rel);
+        let suffix = format!("/{rel}");
+        let matching = by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|file| *file == rel || file.ends_with(&suffix));
+        super::closest(from, matching)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 
     fn go_import(&self, imported: &str) -> Vec<String> {
@@ -122,7 +160,18 @@ impl<'a> PathResolver<'a> {
 
     fn js_import(&mut self, from: &str, imported: &str) -> Vec<String> {
         if imported.starts_with('.') {
-            return self.js_candidates(&join(&[&dir(from), imported]));
+            let target = join(&[&dir(from), imported]);
+            let found = self.js_candidates(&target);
+            if !found.is_empty() {
+                return found;
+            }
+            let workspaces = self
+                .workspaces
+                .get_or_insert_with(|| npm::load(self.root, self.dirs.keys().map(String::as_str)));
+            if let Some(file) = workspaces.resolve_dir(&target, &self.files) {
+                return vec![file];
+            }
+            return Vec::new();
         }
         // tsconfig.json / jsconfig.json path aliases come first.
         let found = self.ts_alias(from, imported);
@@ -165,11 +214,11 @@ impl<'a> PathResolver<'a> {
         loop {
             if let Some(config) = self.ts_config(&at) {
                 for alias in &config.aliases {
-                    let Some(rest) = imported.strip_prefix(&alias.prefix) else {
+                    let Some(rest) = alias.match_import(imported) else {
                         continue;
                     };
                     for target in &alias.targets {
-                        let found = self.js_candidates(&join(&[target, rest]));
+                        let found = self.js_candidates(&target.apply(rest));
                         if !found.is_empty() {
                             return found;
                         }
@@ -232,23 +281,26 @@ impl<'a> PathResolver<'a> {
                 at = dir(&at);
             }
             if rel.is_empty() {
+                if clean(&at) == "." {
+                    return self.exact("__init__.py");
+                }
                 return self.py_candidates(&at);
             }
             return self.py_candidates(&join(&[&at, &rel]));
+        }
+        let found = self.py_absolute(from, &rel);
+        if !found.is_empty() {
+            return found;
         }
         let found = self.py_candidates(&rel);
         if !found.is_empty() {
             return found;
         }
-        let found = self.py_candidates(&join(&["src", &rel]));
-        if !found.is_empty() {
-            return found;
-        }
-        self.py_absolute(from, &rel)
+        self.py_candidates(&join(&["src", &rel]))
     }
 
-    /// Finds a dotted module from the project root, src/, a directory above the
-    /// importer that is not itself a package, or any package root.
+    /// Finds a dotted module from the importer's subproject root, the project
+    /// root, src/, or any package root.
     fn py_absolute(&self, from: &str, rel: &str) -> Vec<String> {
         // Most imports name no file of the project. Trying every base for them
         // took most of the time of an update.
@@ -256,7 +308,7 @@ impl<'a> PathResolver<'a> {
         if plain && !self.py_names.contains(rel) {
             return Vec::new();
         }
-        let mut bases = vec![".".to_string(), "src".to_string()];
+        let mut bases = Vec::new();
         let mut at = dir(from);
         while at != "." && at != "/" {
             if !self.is_package(&at) {
@@ -266,6 +318,8 @@ impl<'a> PathResolver<'a> {
             }
             at = dir(&at);
         }
+        bases.push(".".to_string());
+        bases.push("src".to_string());
         // Single names (os, logging) are too ambiguous to search for elsewhere.
         if rel.contains('/') {
             bases.extend(self.py_roots.iter().cloned());
@@ -554,10 +608,10 @@ impl<'a> PathResolver<'a> {
     }
 
     fn candidates(&self, at: &str) -> Vec<String> {
-        const EXTENSIONS: [&str; 23] = [
-            ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".go", ".py", ".rs",
-            ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs", ".rb", ".php",
-            ".proto",
+        const EXTENSIONS: [&str; 25] = [
+            ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".vue", ".svelte", ".go",
+            ".py", ".rs", ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".hpp", ".cc", ".cs",
+            ".rb", ".php", ".proto",
         ];
         const INDEXES: [&str; 7] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cjs"];
         let at = clean(at.strip_prefix('/').unwrap_or(at));

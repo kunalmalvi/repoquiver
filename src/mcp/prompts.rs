@@ -117,9 +117,9 @@ fn start(task: &str) -> String {
         let _ = writeln!(body, "2. Call `get_task_context(task={})` to gather a token-budgeted context pack for this task before reading raw files.", quote(task));
     }
     body.push_str(
-        "3. Use `find_symbol` and `find_references` for exact definitions and callers.\n",
+        "3. Use `find_symbol` and `find_references` (optionally with `kind=\"call\"`) for exact definitions and callers.\n",
     );
-    body.push_str("4. After editing files, run `sync_after_edit(files, summary)` to refresh the graph, check heuristic alerts and local import cycles, and update project memory.");
+    body.push_str("4. After editing files, run `sync_after_edit(files, summary)` and `review_changes()` to refresh the graph, check breaking changes, import cycles, heuristic alerts, and affected tests, and update project memory.");
     body
 }
 
@@ -133,12 +133,12 @@ fn safe_change(file_path: &str, symbol: &str) -> String {
         format!("Before modifying `{file_path}`, run RepoQuiver's safe-change workflow:\n");
     let file = quote(file_path);
     if symbol.is_empty() {
-        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file})` to inspect callers by hop, affected test files, and importers without a call.");
+        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file}, direction=\"both\")` to inspect upstream callers by hop, downstream callees, affected test files, and importers without a call.");
         let _ = writeln!(body, "2. Call `get_file_context(file_path={file})` to review imports, exports, and recent commits.");
     } else {
         let symbol = quote(symbol);
-        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file}, symbol={symbol})` to inspect callers by hop, affected test files, and git co-change coupling.");
-        let _ = writeln!(body, "2. Call `find_references(symbol={symbol}, file_path={file})` to inspect all call sites before altering signatures.");
+        let _ = writeln!(body, "1. Call `analyze_impact(file_path={file}, symbol={symbol}, direction=\"both\")` to inspect upstream callers by hop, downstream callees, affected test files, and git co-change coupling.");
+        let _ = writeln!(body, "2. Call `find_references(symbol={symbol}, file_path={file}, kind=\"call\")` to inspect call sites before altering signatures.");
     }
     body.push_str("3. Implement the change cleanly, run the affected test suite, and finish by calling `sync_after_edit(files, summary)` and `review_changes()`.");
     body

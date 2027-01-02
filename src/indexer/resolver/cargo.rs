@@ -121,7 +121,8 @@ impl Cargo {
         let target = if spec["workspace"] == Value::Bool(true) {
             let workspace = self.above(package, "workspace")?;
             let manifest = self.manifest(&workspace)?;
-            let shared = &manifest["workspace"]["dependencies"][key];
+            let lookup = spec["package"].as_str().unwrap_or(key);
+            let shared = &manifest["workspace"]["dependencies"][lookup];
             renamed |= shared["package"].is_string();
             join(&[&workspace, &shared["path"].as_str()?.replace('\\', "/")])
         } else {

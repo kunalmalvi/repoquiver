@@ -57,9 +57,9 @@ fn complexity_is_counted_for_functions_however_they_are_written() {
     contains_all(
         &hotspots,
         &[
-            "b.c\n   churn: 1 commit(s), +5/-0 lines | size: 6 lines, 1 symbols | max complexity: 2",
+            "b.c\n   churn: 1 commit(s), +5/-0 lines | size: 5 lines, 1 symbols | max complexity: 2",
             // No function: no number, rather than zero.
-            "notes.go\n   churn: 1 commit(s), +3/-0 lines | size: 4 lines, 1 symbols | used by: 0",
+            "notes.go\n   churn: 1 commit(s), +3/-0 lines | size: 3 lines, 1 symbols | used by: 0",
         ],
     );
 }
@@ -298,6 +298,173 @@ fn metadata_matches_what_the_server_does() {
         &[
             "\"tokenEstimator\": \"fitted-unit-weights\"",
             "maintainabilityCount",
+        ],
+    );
+}
+
+#[test]
+fn analyze_impact_supports_downstream_callees_and_both() {
+    let project = committed(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        ("store/store.go", "package store\n\nfunc Save() {}\n"),
+        (
+            "svc/svc.go",
+            "package svc\n\nimport \"example.com/app/store\"\n\nfunc Put() { store.Save() }\n",
+        ),
+        (
+            "api/api.go",
+            "package api\n\nimport \"example.com/app/svc\"\n\nfunc Handle() { svc.Put() }\n",
+        ),
+    ]);
+    let callees = project.ok(
+        "analyze_impact",
+        json!({"file_path": "api/api.go", "symbol": "Handle", "direction": "callees", "depth": 2}),
+    );
+    contains_all(
+        &callees,
+        &[
+            "Downstream call trace for api/api.go :: Handle",
+            "Calls made by the target, hop 1",
+            "Put (svc/svc.go:5)",
+            "Hop 2, calls made by hop 1",
+            "Save (store/store.go:3)",
+        ],
+    );
+    let both = project.ok(
+        "analyze_impact",
+        json!({"file_path": "svc/svc.go", "symbol": "Put", "direction": "both", "depth": 1}),
+    );
+    contains_all(&both, &["Handle:5", "Save (store/store.go:3)"]);
+    let bad = project.fails(
+        "analyze_impact",
+        json!({"file_path": "api/api.go", "direction": "sideways"}),
+    );
+    contains_all(&bad, &["direction must be one of: callers, callees, both"]);
+}
+
+#[test]
+fn review_changes_flags_signature_and_unexported_breakage() {
+    let project = committed(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        (
+            "store/store.go",
+            "package store\n\nfunc Save(id string) error { return nil }\n",
+        ),
+        (
+            "app/app.go",
+            "package app\n\nimport \"example.com/app/store\"\n\nfunc Run() { _ = store.Save(\"1\") }\n",
+        ),
+        ("util.ts", "export function helper(): number { return 1 }\n"),
+        (
+            "use.ts",
+            "import { helper } from './util'\nexport const x = helper()\n",
+        ),
+    ]);
+
+    project.write(
+        "store/store.go",
+        "package store\n\nfunc Save(id string, force bool) error { return nil }\n",
+    );
+    project.write("util.ts", "function helper(): number { return 1 }\n");
+    let review = project.ok("review_changes", json!({}));
+    contains_all(
+        &review,
+        &[
+            "Risk summary: HIGH",
+            "[signature changed]",
+            "[warning/signature-changed]",
+            "[no longer exported]",
+            "[warning/unexported-symbol]",
+        ],
+    );
+}
+
+#[test]
+fn find_references_filters_by_kind_and_reports_breakdown() {
+    let project = committed(&[
+        (
+            "store.ts",
+            "export function persist(id: string) { return id }\n",
+        ),
+        (
+            "app.ts",
+            "import { persist } from './store'\n\
+             const fnRef = persist\n\
+             export function run() { return persist('1') }\n",
+        ),
+    ]);
+    let all = project.ok("find_references", json!({"symbol": "persist"}));
+    contains_all(
+        &all,
+        &[
+            "By kind: 1 call, 1 import, 1 reference.",
+            "[import]:",
+            "[call in run]:",
+            "[reference in fnRef]:",
+        ],
+    );
+
+    let calls = project.ok(
+        "find_references",
+        json!({"symbol": "persist", "kind": "call"}),
+    );
+    contains_all(&calls, &["[call in run]:"]);
+    lacks(&calls, "[import]");
+    lacks(&calls, "[reference");
+
+    let imports = project.ok(
+        "find_references",
+        json!({"symbol": "persist", "kind": "import"}),
+    );
+    contains_all(&imports, &["[import]:"]);
+    lacks(&imports, "[call");
+    lacks(&imports, "[reference");
+
+    let bad = project.fails(
+        "find_references",
+        json!({"symbol": "persist", "kind": "invalid"}),
+    );
+    contains_all(&bad, &["kind must be one of"]);
+}
+
+#[test]
+fn find_symbol_handles_multi_segment_qualified_paths() {
+    let project = committed(&[(
+        "src/store.rs",
+        "pub struct Repo;\nimpl Repo {\n    pub fn save(&self) -> usize { 1 }\n}\n",
+    )]);
+    let found = project.ok("find_symbol", json!({"query": "crate::store::Repo::save"}));
+    contains_all(&found, &["save", "src/store.rs"]);
+}
+
+#[test]
+fn review_changes_reports_import_cycles_and_risk_summary() {
+    let project = committed(&[
+        (
+            "a.ts",
+            "import { b } from './b'\nexport function a() { return b() }\n",
+        ),
+        ("b.ts", "export function b() { return 1 }\n"),
+        ("leaf.ts", "export function leaf() { return 1 }\n"),
+    ]);
+
+    // Low-risk local body edit with no breakage or cycle.
+    project.write("leaf.ts", "export function leaf() { return 2 }\n");
+    let low = project.ok("review_changes", json!({}));
+    contains_all(&low, &["Risk summary: LOW"]);
+
+    // Introduce circular import b.ts -> a.ts.
+    project.write(
+        "b.ts",
+        "import { a } from './a'\nexport function b() { return a() }\n",
+    );
+    let high = project.ok("review_changes", json!({}));
+    contains_all(
+        &high,
+        &[
+            "Risk summary: HIGH",
+            "[warning/import-cycle]",
+            "circular local import",
         ],
     );
 }

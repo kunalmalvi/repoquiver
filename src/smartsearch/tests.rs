@@ -885,3 +885,106 @@ fn repeated_type_lists_and_tables_are_not_duplicate_code() {
         "{found:?}"
     );
 }
+
+#[test]
+fn secret_placeholder_does_not_bypass_generics_or_comments() {
+    // Generic angle brackets `<string, string>` or trailing "example" comment
+    // must NOT suppress a real secret literal on the same line.
+    let generic_line =
+        r#"const secrets: Record<string, string> = { api_key: "live_secret_value_9a8b7c6d5e" };"#;
+    let found = findings(generic_line, "HardcodedSecret");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].content.contains("9a8b7c6d5e"));
+
+    let comment_line = concat!(
+        r#"token = "sk-"#,
+        r#"1234567890abcdefghijklmnop" // example config"#
+    );
+    let found = findings(comment_line, "HardcodedSecret");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].content.contains("1234567890"));
+    assert!(super::redact_secrets(comment_line).is_some_and(|r| !r.contains("1234567890")));
+
+    // Bearer and PyPI tokens are detected and redacted.
+    let bearer = concat!(r#"hdr = "Bearer "#, r#"AbCdEf1234567890GhIjKlMnOpQr""#);
+    assert_eq!(findings(bearer, "HardcodedSecret").len(), 1);
+    let pypi = concat!(
+        r#"tok = "pypi-"#,
+        r#"AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTBhYmNkZWY""#
+    );
+    assert_eq!(findings(pypi, "HardcodedSecret").len(), 1);
+}
+
+#[test]
+fn hardened_security_rules_and_language_aware_stripping() {
+    assert_eq!(
+        found_lines(
+            "app.tsx",
+            "const el = <div dangerouslySetInnerHTML={{ __html: html }} />;",
+            "XSS"
+        ),
+        [1]
+    );
+    assert_eq!(
+        found_lines(
+            "view.js",
+            "el.innerHTML = userInput;\nel.innerHTML = '';\n",
+            "XSS"
+        ),
+        [1]
+    );
+    assert_eq!(
+        found_lines(
+            "load.py",
+            "a = pickle.loads(data)\nb = yaml.load(raw)\nc = yaml.load(raw, Loader=yaml.SafeLoader)\n",
+            "UnsafeDeserialization"
+        ),
+        [1, 2]
+    );
+    assert_eq!(
+        found_lines(
+            "run.js",
+            "eval(userCode)\nmodel.eval()\nnew Function(body)\n",
+            "CodeInjection"
+        ),
+        [1, 3]
+    );
+    // Trailing comment must not trigger SQLi on a parameterized query.
+    assert!(found_lines(
+        "q.go",
+        r#"db.Query("SELECT id FROM users WHERE id = $1", id) // TODO: + extra"#,
+        "SQLInjection"
+    )
+    .is_empty());
+    // Rust attributes (#[...]) and lifetimes (&'a str) are not treated as comments/strings.
+    let rust = "#[allow(dead_code)]\nfn f<'a>(x: &'a str) { println!(\"{}\", x); }\n";
+    assert_eq!(found_lines("a.rs", rust, "ConsoleLog"), [2]);
+    // LHS assignment with null guard cannot be rewritten to optional chaining.
+    let refactor = RefactoringDetector::new();
+    let assign_hits = refactor.analyze_file("if (user !== null && user.name = 'x') {}\n");
+    assert!(assign_hits.iter().all(|r| r.title != "Explicit Null Check"));
+}
+
+#[test]
+fn semantic_stem_patterns_and_snapshot_summary_work() {
+    let semantic = SemanticSearch::new();
+    assert!(semantic
+        .detect_concepts("src/UserHandler.ts", "")
+        .contains(&"api"));
+    assert!(semantic
+        .detect_concepts("src/OrderRepository.java", "")
+        .contains(&"database"));
+    assert!(!semantic
+        .detect_concepts("src/AuthService.ts", "")
+        .contains(&"database"));
+
+    let src = "//! Token bucket rate limiter for outbound RPCs.\npub fn allow() -> bool { true }\n";
+    let snapshot = crate::indexer::parse_version("src/limiter.rs", src.as_bytes()).unwrap();
+    let summary = Summarizer::new().summarize_snapshot(&snapshot);
+    assert_eq!(summary.language, "Rust");
+    assert!(
+        summary.purpose.contains("Token bucket rate limiter"),
+        "{:?}",
+        summary.purpose
+    );
+}

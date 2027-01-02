@@ -1,8 +1,10 @@
-//! `repoquiver` is a Model Context Protocol server that gives AI coding
-//! assistants an always-current index of a codebase. It speaks MCP over stdin
-//! and stdout and logs to stderr. Its subcommands (`init`, `uninstall`, `sync`,
-//! `doctor`) set up AI harnesses and run post-edit hooks.
+//! `repoquiver` is a Model Context Protocol server and standalone codebase
+//! intelligence CLI. It speaks MCP over stdin/stdout (logging to stderr), and
+//! exposes direct CLI commands (`search`, `context`, `symbols`, `refs`,
+//! `impact`, `review`, `map`, `call`) plus harness lifecycle subcommands
+//! (`init`, `uninstall`, `sync`, `doctor`).
 
+mod cli;
 mod flags;
 
 use std::io::{self, BufReader, Write};
@@ -98,6 +100,14 @@ fn run(args: &[String]) -> i32 {
         Some("sync") => sync(rest),
         Some("doctor") => doctor(rest),
         Some("serve") => serve(rest),
+        Some("call") => cli::call(rest),
+        Some("search") => cli::search(rest),
+        Some("context") => cli::context(rest),
+        Some("symbols") => cli::symbols(rest),
+        Some("refs") => cli::refs(rest),
+        Some("impact") => cli::impact(rest),
+        Some("review") => cli::review(rest),
+        Some("map") => cli::map(rest),
         Some("help") => serve(&["--help".to_string()]),
         _ => serve(args),
     }
@@ -209,9 +219,17 @@ const SERVE_FLAGS: &[Spec] = &[
 ];
 
 fn serve_usage(set: &FlagSet) -> String {
-    format!("RepoQuiver {VERSION} - Codebase intelligence MCP server\n\n\
+    format!("RepoQuiver {VERSION} - Codebase intelligence MCP server & CLI\n\n\
          Usage:\n  \
          repoquiver [flags]                   Start MCP stdio server\n  \
+         repoquiver search [flags] <query>    Ranked codebase search (--semantic for topic search)\n  \
+         repoquiver context [flags] [task]    Pack the most relevant code for a task into a token budget\n  \
+         repoquiver symbols [flags] <query>   Find symbol definitions with signatures and ranges\n  \
+         repoquiver refs [flags] <symbol>     Find references and callers of a symbol\n  \
+         repoquiver impact [flags] <file> [s] Trace callers, callees, blast radius, and affected tests\n  \
+         repoquiver review [flags]            Review uncommitted changes or a commit range\n  \
+         repoquiver map [flags]               Print the repository skeleton map\n  \
+         repoquiver call <tool> [k=v ...]     Invoke any MCP tool directly (--args JSON or key=value)\n  \
          repoquiver init [flags]              Auto-detect and configure AI harnesses (--dry-run supported)\n  \
          repoquiver uninstall [flags]         Safely remove RepoQuiver harness config entries\n  \
          repoquiver sync [flags]              Run offline post-edit index & heuristic sync\n  \
@@ -688,9 +706,13 @@ fn sync(args: &[String]) -> i32 {
     if let Some(file) = &edited {
         arguments.insert("files".to_string(), json!([file]));
     }
-    for name in ["record_memory", "run_checks"] {
-        arguments.insert(name.to_string(), true.into());
-    }
+    arguments.insert("record_memory".to_string(), true.into());
+    // In hook mode for a known edited file, `edit_notes` runs targeted checks
+    // and affected-test analysis while `sync_after_edit`'s prose is discarded.
+    arguments.insert(
+        "run_checks".to_string(),
+        (!(hook && edited.is_some())).into(),
+    );
     let result = runtime.call_tool("sync_after_edit", &arguments);
     let note = match &edited {
         Some(file) if !result.is_error => runtime.edit_notes(file),
@@ -720,9 +742,15 @@ fn edited_file(input: impl io::Read) -> Option<String> {
     let event: Value = serde_json::from_slice(&data).ok()?;
     let input = event.get("tool_input")?;
     // Agents name it differently.
-    let path = ["file_path", "path", "targetFile"]
-        .iter()
-        .find_map(|key| input.get(key)?.as_str())?;
+    let path = [
+        "file_path",
+        "filePath",
+        "path",
+        "targetFile",
+        "notebook_path",
+    ]
+    .iter()
+    .find_map(|key| input.get(key)?.as_str())?;
     (!path.is_empty()).then(|| path.to_string())
 }
 
@@ -769,6 +797,20 @@ fn platform() -> String {
     format!("{os}/{arch}")
 }
 
+/// Returns Linux's `fs.inotify.max_user_watches` when it is low enough to risk
+/// breaking file watching on medium-to-large repositories.
+#[cfg(target_os = "linux")]
+fn low_inotify_watch_limit() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok()?;
+    let limit: usize = text.trim().parse().ok()?;
+    (limit < 65_536).then_some(limit)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn low_inotify_watch_limit() -> Option<usize> {
+    None
+}
+
 fn doctor(args: &[String]) -> i32 {
     let flags = match parse("doctor", DOCTOR_FLAGS, args) {
         Ok(flags) => flags,
@@ -786,7 +828,10 @@ fn doctor(args: &[String]) -> i32 {
         return 1;
     }
     let status = index.status();
-    let files = index.node_count();
+    let stats = index.stats();
+    let files = stats.files;
+    let symbols = stats.total_symbols;
+    let estimated_tokens = stats.total_tokens;
     let cycles = index.find_import_cycles(10).len();
     let git = Command::new("git")
         .arg("--version")
@@ -797,6 +842,11 @@ fn doctor(args: &[String]) -> i32 {
             || "unavailable".to_string(),
             |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
         );
+    let git_status = runtime.git_status();
+    let git_branch = git_status.as_ref().map(|s| s.branch.clone());
+    let git_dirty = git_status
+        .as_ref()
+        .map(|s| s.modified.len() + s.added.len() + s.deleted.len() + s.untracked.len());
     let detected = harness::detect(&project, None);
     let installed = harness::installed(&project);
     let storage = if status.persistent {
@@ -814,6 +864,28 @@ fn doctor(args: &[String]) -> i32 {
         servers.restrict();
     }
     let (ready, missing) = servers.available();
+    let mut warnings = Vec::new();
+    if let Some(limit) = low_inotify_watch_limit() {
+        warnings.push(format!(
+            "Linux inotify max_user_watches is {limit} (< 65536); watching large repositories may fail (raise fs.inotify.max_user_watches via sysctl)"
+        ));
+    }
+    if !status.persistent && !index.held_elsewhere() {
+        warnings.push(format!(
+            "index storage is memory-only ({}); check write permissions on .repoquiver/ or set HISTORY_DIR",
+            status.persist_reason
+        ));
+    }
+    if let Some(reason) = &unsaved_sessions {
+        warnings.push(format!(
+            "sessions are memory-only ({reason}); check write permissions on .repoquiver/sessions"
+        ));
+    }
+    if enabled && ready.is_empty() {
+        warnings.push(
+            "LSP is enabled but no supported language servers were found on PATH".to_string(),
+        );
+    }
     let (tools, resources, prompts) = (
         mcp::tool_names().len(),
         mcp::RESOURCE_URIS.len(),
@@ -837,7 +909,11 @@ fn doctor(args: &[String]) -> i32 {
             "runtime": platform,
             "projectRoot": project,
             "git": git,
+            "gitBranch": git_branch,
+            "gitDirtyFiles": git_dirty,
             "indexedFiles": files,
+            "indexedSymbols": symbols,
+            "estimatedTokens": estimated_tokens,
             "storagePersistent": status.persistent,
             "storageMode": storage,
             "sessionsPersistent": unsaved_sessions.is_none(),
@@ -847,6 +923,7 @@ fn doctor(args: &[String]) -> i32 {
             "promptCount": prompts,
             "detectedHarnesses": list_or_null(&detected),
             "installedHarnesses": list_or_null(&installed),
+            "warnings": list_or_null(&warnings),
         });
         match serde_json::to_string_pretty(&report) {
             Ok(text) => out(escape_html(&text)),
@@ -867,8 +944,13 @@ fn doctor(args: &[String]) -> i32 {
         ));
     }
     out(format_args!("  Git:                {git}"));
+    if let (Some(branch), Some(dirty)) = (&git_branch, git_dirty) {
+        out(format_args!(
+            "  Git workspace:      branch {branch} ({dirty} uncommitted)"
+        ));
+    }
     out(format_args!(
-        "  Indexed files:      {files} (import cycles: {cycles})"
+        "  Indexed files:      {files} ({symbols} symbols, ~{estimated_tokens} tokens, import cycles: {cycles})"
     ));
     out(format_args!(
         "  MCP surface:        {tools} tools, {resources} resources, {prompts} prompts"
@@ -898,6 +980,9 @@ fn doctor(args: &[String]) -> i32 {
     // Where no server can run it is one reason, said once.
     for why in refused.take(if ready.is_empty() { 1 } else { usize::MAX }) {
         out(format_args!("  Warning: {why}"));
+    }
+    for warning in &warnings {
+        out(format_args!("  Warning: {warning}"));
     }
     0
 }
@@ -991,6 +1076,25 @@ mod tests {
         assert_eq!(command("init", &["--transport", "http"]), 1);
         assert_eq!(command("doctor", &["--json"]), 0);
         assert_eq!(command("doctor", &[]), 0);
+        std::fs::write(
+            root.path().join("store.rs"),
+            "pub struct Store;\nimpl Store {\n    pub fn save(&self) -> usize { 1 }\n}\npub fn run() { Store.save(); }\n",
+        )
+        .unwrap();
+        assert_eq!(command("search", &["save", "--limit", "5"]), 0);
+        assert_eq!(command("search", &["--semantic", "storage"]), 0);
+        assert_eq!(command("context", &["save", "--tokens", "1000"]), 0);
+        assert_eq!(command("symbols", &["Store::save", "--exported"]), 0);
+        assert_eq!(command("refs", &["save", "--kind", "call"]), 0);
+        assert_eq!(
+            command("impact", &["store.rs", "run", "--direction", "callees"]),
+            0
+        );
+        assert_eq!(command("map", &["--tokens", "1000"]), 0);
+        assert_eq!(
+            command("call", &["find_symbol", "query=save", "limit=5", "--json"]),
+            0
+        );
         assert_eq!(command("sync", &["--summary", "cli test"]), 0);
         assert_eq!(command("uninstall", &["--json"]), 0);
         assert!(!root.path().join("AGENTS.md").exists());

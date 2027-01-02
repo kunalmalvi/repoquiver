@@ -485,6 +485,8 @@ impl Java {
                     let value = c.written(self, kind, inner);
                     let field = c.text(field);
                     c.declare_member(name, field, component, value);
+                    let accessor = c.expr(TypeExpr::Function(value));
+                    c.declare_member(name, field, component, accessor);
                     c.bind(inner, field, 0, Bind::Ready(value));
                 }
             }

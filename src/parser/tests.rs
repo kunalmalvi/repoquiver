@@ -1025,8 +1025,11 @@ function helper($a) {
         "class:UserController method:UserController.index method:UserController.secret \
          function:helper"
     );
-    assert_eq!(exported(&result), ["UserController.index"]);
-    assert!(result.exports.is_empty());
+    assert_eq!(
+        exported(&result),
+        ["UserController", "UserController.index", "helper"]
+    );
+    assert_eq!(result.exports, ["UserController", "helper"]);
     assert_eq!(result.symbols[0].doc, "Controls users.");
 }
 

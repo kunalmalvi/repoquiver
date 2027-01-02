@@ -55,18 +55,39 @@ pub(crate) fn random_u64() -> u64 {
 }
 
 /// Renames `from` over `to`. Windows refuses to replace a file that another
-/// process has open, so failures are retried briefly.
+/// process has open, so transient sharing/access failures are retried briefly.
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(from, to) {
-            Err(_) if attempt < 40 => {
+            Err(error)
+                if attempt < 40
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                            | io::ErrorKind::AlreadyExists
+                    ) =>
+            {
                 attempt += 1;
                 thread::sleep(Duration::from_millis(25));
             }
             result => return result,
         }
     }
+}
+
+/// Flushes the parent directory entry to disk on Unix after an atomic rename.
+pub(crate) fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Atomically replaces `target` with an owner-only file holding `data`, using a
@@ -79,7 +100,9 @@ pub(crate) fn write_atomic(target: &Path, prefix: &str, data: &[u8]) -> Result<(
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        rename_with_retry(&temp, target)
+        rename_with_retry(&temp, target)?;
+        sync_parent_dir(target);
+        Ok(())
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temp);

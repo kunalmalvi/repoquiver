@@ -160,7 +160,10 @@ pub(crate) fn analyze_code(runtime: &Runtime, args: &Args) -> ToolResult {
     let mut out = format!("Analysis for: {relative}\n\n");
     if args::flag(args, "include_summary", true) {
         let summarizer = Summarizer::new();
-        let summary = summarizer.summarize_file(&relative, &content, imports, exports);
+        let summary = match &file {
+            Some(parsed) => summarizer.summarize_snapshot(parsed),
+            None => summarizer.summarize_file(&relative, &content, imports, exports),
+        };
         out.push_str(&summarizer.generate_quick_summary(&summary));
         out.push('\n');
         if let Some(file) = &file {
@@ -168,13 +171,17 @@ pub(crate) fn analyze_code(runtime: &Runtime, args: &Args) -> ToolResult {
         }
     }
     if args::flag(args, "include_patterns", true) {
-        out.push_str(&format_matches(
-            &PatternDetector::new().analyze_source(&relative, &content),
-        ));
+        let patterns = match &file {
+            Some(parsed) => PatternDetector::new().analyze_snapshot(parsed, None),
+            None => PatternDetector::new().analyze_source(&relative, &content),
+        };
+        out.push_str(&format_matches(&patterns));
         let refactoring = RefactoringDetector::new();
         out.push('\n');
         let hints = match &file {
-            Some(file) => refactoring.analyze_snapshot(file),
+            // PatternDetector already ran tree-sitter deep_nesting (`NestedCallbacks`),
+            // so skip recomputing and duplicating the same nesting lines here.
+            Some(file) => refactoring.analyze_snapshot_without_nesting(file),
             None => refactoring.analyze_file(&content),
         };
         out.push_str(&refactoring.generate_report(&hints));
@@ -214,13 +221,29 @@ pub(crate) fn semantic_search(runtime: &Runtime, args: &Args) -> ToolResult {
             return ToolResult::error(format!("Invalid file path: {e}"));
         }
     }
+    let limit = args::bounded(args, "limit", 10, 1, args::ANY);
     let (query, shown, note) = limited_query(query);
     let concepts = SemanticSearch::new().search_by_concept(&query);
+    let mut extra_terms = concept_terms(&concepts);
+    // Pass 1 (rank-only): pull discriminative domain terms from top lexical/concept
+    // hits (Pseudo-Relevance Feedback) so conceptually related files that use the
+    // codebase's own vocabulary rank higher without drowning direct query hits.
+    let initial = index.search(&SearchOptions {
+        query: query.to_string(),
+        scope: scope.to_string(),
+        limit: limit.max(6),
+        extra_terms: extra_terms.clone(),
+        rank_only: true,
+        ..SearchOptions::default()
+    });
+    if initial.len() >= 2 {
+        extra_terms.extend(index.prf_terms(&query, &initial, 6));
+    }
     let results = index.search(&SearchOptions {
         query: query.to_string(),
         scope: scope.to_string(),
-        limit: args::bounded(args, "limit", 10, 1, args::ANY),
-        extra_terms: concept_terms(&concepts),
+        limit,
+        extra_terms,
         ..SearchOptions::default()
     });
     let mut title = format!(
@@ -246,7 +269,10 @@ pub(crate) fn get_code_summary(runtime: &Runtime, args: &Args) -> ToolResult {
     let file = parse_version(&relative, content.as_bytes());
     let (imports, exports) = metadata(file.as_ref());
     let summarizer = Summarizer::new();
-    let summary = summarizer.summarize_file(&relative, &content, imports, exports);
+    let summary = match &file {
+        Some(parsed) => summarizer.summarize_snapshot(parsed),
+        None => summarizer.summarize_file(&relative, &content, imports, exports),
+    };
     let mut out = summarizer.generate_quick_summary(&summary);
     if let Some(file) = file.as_ref().filter(|f| !f.symbols.is_empty()) {
         out.push_str("\nSymbols:\n");

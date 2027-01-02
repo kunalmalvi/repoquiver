@@ -81,6 +81,8 @@ impl Runtime {
         }
         logger::set_level(if config.verbose {
             Level::Debug
+        } else if config.quiet {
+            Level::Warn
         } else {
             Level::Info
         });
@@ -189,6 +191,9 @@ impl Runtime {
     /// was found, so that `git init` does not call for a restart.
     pub(super) fn git(&self) -> Option<&GitAnalyzer> {
         if self.git.get().is_none() {
+            if !crate::indexer::has_git_dir(&self.config.project_path) {
+                return None;
+            }
             let found = GitAnalyzer::new(&self.config.project_path).ok()?;
             let _ = self.git.set(found);
         }
@@ -225,7 +230,9 @@ impl Runtime {
 
     /// Turns user input into an absolute path inside the project and its
     /// project-relative form. With `must_exist`, links are resolved and must
-    /// also stay inside the project.
+    /// also stay inside the project; even when `must_exist` is false, symlinked
+    /// workspace aliases (e.g. `/var` vs `/private/var`) and escaping ancestor
+    /// symlinks are resolved against the canonical project root.
     pub(super) fn resolve_path(
         &self,
         input: &str,
@@ -236,13 +243,38 @@ impl Runtime {
             "" => base.clone(),
             path => crate::config::absolute(&base.join(path)).map_err(|e| reason(&e))?,
         };
+        let resolved_base = eval_symlinks(base)?;
         let relative = match candidate.strip_prefix(base) {
-            Ok(rest) if rest.as_os_str().is_empty() => ".".to_string(),
-            Ok(rest) => crate::util::to_slash(rest),
-            Err(_) => return Err(format!("path must stay within the project: {input}")),
+            Ok(rest) => {
+                // Even if lexically under `base`, reject escaping ancestor symlinks.
+                if !must_exist {
+                    let resolved_anc = resolve_existing_ancestor(&candidate)?;
+                    if !resolved_anc.starts_with(&resolved_base) {
+                        return Err(format!("path resolves outside the project: {input}"));
+                    }
+                }
+                if rest.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    crate::util::to_slash(rest)
+                }
+            }
+            Err(_) => {
+                // Input may reference the same project through a symlink alias
+                // (e.g. `/var/...` vs `/private/var/...` on macOS).
+                let resolved_anc = resolve_existing_ancestor(&candidate)?;
+                let rest = resolved_anc
+                    .strip_prefix(&resolved_base)
+                    .map_err(|_| format!("path must stay within the project: {input}"))?;
+                candidate = resolved_anc.clone();
+                if rest.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    crate::util::to_slash(rest)
+                }
+            }
         };
         if must_exist {
-            let resolved_base = eval_symlinks(base)?;
             let resolved = eval_symlinks(&candidate).map_err(|why| {
                 if why.ends_with("no such file or directory") {
                     format!("no such file or directory: {input}")
@@ -261,12 +293,16 @@ impl Runtime {
     /// The absolute path, relative path, and text of a project file that may be
     /// analyzed.
     pub(super) fn read_file(&self, path: &str) -> Result<(PathBuf, String, String), String> {
+        /// Default cap for direct file reads when `budgets.max_file_size` is unset.
+        const DEFAULT_MAX_READ_BYTES: u64 = 16 << 20;
+
         let (absolute, relative) = self.resolve_path(path, true)?;
         // Check the link target too: conf.txt may point at .env.
         let base = eval_symlinks(&self.config.project_path)?;
         let target = absolute
             .strip_prefix(&base)
-            .map_or_else(|_| String::new(), crate::util::to_slash);
+            .map(crate::util::to_slash)
+            .map_err(|_| format!("path resolves outside the project: {path}"))?;
         if is_secret_file(&relative) || is_secret_file(&target) {
             return Err(format!(
                 "access denied for sensitive credential/secret file: {relative}"
@@ -278,7 +314,12 @@ impl Runtime {
         if !info.is_file() {
             return Err(format!("not a regular file: {path}"));
         }
-        let data = util::read_regular(&absolute, u64::MAX).map_err(|e| failed("open", e))?;
+        let limit = self
+            .config
+            .budgets
+            .max_file_size
+            .unwrap_or(DEFAULT_MAX_READ_BYTES);
+        let data = util::read_regular(&absolute, limit).map_err(|e| failed("open", e))?;
         let text = String::from_utf8(data).unwrap_or_else(|e| super::json::lossy(e.as_bytes()));
         Ok((absolute, relative, text))
     }
@@ -290,6 +331,12 @@ impl Runtime {
     /// Why session memory does not outlive this process, if it does not.
     pub fn unsaved_sessions(&self) -> Option<&str> {
         self.sessions.persist_reason()
+    }
+
+    /// Current git branch and working-tree file counts, when inside a git
+    /// repository.
+    pub fn git_status(&self) -> Option<crate::git::RepoStatus> {
+        self.git().and_then(|git| git.get_status().ok())
     }
 
     pub(super) fn record_sync(&self, event: SyncEvent) {
@@ -333,4 +380,27 @@ pub(super) fn detect_language(project: &Path) -> &'static str {
     } else {
         "Unknown"
     }
+}
+
+/// Resolves symlinks on the longest existing ancestor of `path` and reattaches
+/// any non-existent trailing components, so symlinked workspace roots and
+/// escaping ancestor links are caught even for not-yet-created paths.
+fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
+    let mut existing = path;
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = eval_symlinks(existing)?;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
 }

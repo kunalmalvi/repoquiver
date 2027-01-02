@@ -155,20 +155,26 @@ pub struct GitAnalyzer {
 impl GitAnalyzer {
     pub fn new(repo_path: impl AsRef<Path>) -> Result<Self> {
         let repo_path = repo_path.as_ref().to_path_buf();
-        run_git(&repo_path, ["rev-parse", "--git-dir"])
-            .map_err(|error| anyhow!("not a git repository: {error}"))?;
         // A repository's `core.worktree` can point somewhere else, and diffs
         // would then show files that are not part of the project.
-        let inside = run_git(&repo_path, ["rev-parse", "--is-inside-work-tree"])
-            .map_err(|error| anyhow!("not a git repository: {error}"))?;
-        if inside.trim() != "true" {
+        let output = run_git_raw(
+            &repo_path,
+            ["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+        )
+        .map_err(|error| anyhow!("not a git repository: {error}"))?;
+        let text = lossy(output);
+        let mut lines = text.split('\n');
+        let inside = lines.next().unwrap_or("").trim();
+        if inside != "true" {
             return Err(anyhow!(
                 "not a git repository: its work tree does not contain the project"
             ));
         }
-        let prefix = run_git_raw(&repo_path, ["rev-parse", "--show-prefix"])
-            .map_err(|error| anyhow!("locate project in repository: {error}"))?;
-        let prefix = lossy(prefix).trim_end_matches(['\r', '\n']).to_string();
+        let prefix = lines
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r')
+            .to_string();
         Ok(Self { repo_path, prefix })
     }
 
@@ -457,22 +463,34 @@ impl GitAnalyzer {
         };
         let limit = if limit == 0 { 10 } else { limit };
         let window = window.to_string();
-        let hashes = self.run(&[
+        let history = self.run(&[
             "log",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-merges",
             "--follow",
-            "--format=%H",
+            "--name-only",
+            "-z",
+            "--relative",
+            "--format=COMMIT:%H",
             "-n",
             &window,
             "--",
             &file_path,
         ])?;
-        let hashes: Vec<&str> = hashes
-            .split('\n')
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .collect();
+        let mut hashes: Vec<&str> = Vec::new();
+        let mut self_paths: HashSet<String> = HashSet::from([file_path.clone()]);
+        for entry in history.split('\0') {
+            let entry = entry.trim_start_matches('\n');
+            if let Some(hash) = entry.strip_prefix("COMMIT:") {
+                let hash = hash.trim();
+                if !hash.is_empty() {
+                    hashes.push(hash);
+                }
+            } else if !entry.is_empty() {
+                self_paths.insert(native_to_slash(entry));
+            }
+        }
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
@@ -484,6 +502,7 @@ impl GitAnalyzer {
             "--no-textconv",
             "--no-walk",
             "--name-only",
+            "-z",
             "--relative",
             "--format=COMMIT:%H",
         ];
@@ -497,18 +516,19 @@ impl GitAnalyzer {
             if current.len() <= 40 {
                 let mut seen = HashSet::new();
                 for file in current.iter() {
-                    if *file != file_path && seen.insert(file) {
+                    if !self_paths.contains(file) && seen.insert(file) {
                         *counts.entry(file.clone()).or_default() += 1;
                     }
                 }
             }
             current.clear();
         };
-        for line in output.split('\n').map(str::trim) {
-            if line.starts_with("COMMIT:") {
+        for entry in output.split('\0') {
+            let entry = entry.trim_start_matches('\n');
+            if entry.starts_with("COMMIT:") {
                 flush(&mut current);
-            } else if !line.is_empty() {
-                current.push(native_to_slash(line));
+            } else if !entry.is_empty() {
+                current.push(native_to_slash(entry));
             }
         }
         flush(&mut current);
@@ -650,6 +670,76 @@ impl GitAnalyzer {
         Ok(changes)
     }
 
+    /// Single-file counterpart of [`GitAnalyzer::get_changes`] for fast
+    /// post-edit hooks: diffs only `path` against `HEAD` (or checks whether
+    /// `path` is untracked) instead of diffing the whole dirty working tree.
+    pub fn get_file_change(&self, path: &str) -> Result<Option<(String, FileDiffHunks)>> {
+        let path = safe_repo_path(path)?;
+        let base = self.resolve_commit("HEAD")?;
+        let diff = self.diff_visible(
+            std::slice::from_ref(&base),
+            &["--".to_string(), path.clone()],
+        )?;
+        if let Some(hunk) = parse_diff_hunks(&diff).into_iter().find(|h| h.path == path) {
+            return Ok(Some((base, hunk)));
+        }
+        // Check whether this single file is untracked and readable.
+        let listed = run_git_raw(
+            &self.repo_path,
+            [
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                &path,
+            ],
+        )?;
+        let Some(name) = listed
+            .split(|&b| b == 0)
+            .find(|name| !name.is_empty() && !name.ends_with(b"/"))
+        else {
+            return Ok(None);
+        };
+        let rel = lossy(name.to_vec());
+        let full = self.repo_path.join(os_arg(name));
+        if never_read(&self.repo_path, &rel) {
+            return Ok(None);
+        }
+        let Ok(meta) = full.symlink_metadata() else {
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() > MAX_OUTPUT_BYTES as u64 {
+            return Ok(None);
+        }
+        let Ok(bytes) = util::read_within(&self.repo_path, &full, MAX_OUTPUT_BYTES as u64) else {
+            return Ok(None);
+        };
+        if is_binary(&bytes) {
+            return Ok(None);
+        }
+        let lines = lossy(bytes).lines().count();
+        let ranges = (lines > 0)
+            .then_some(LineRange {
+                start: 1,
+                end: lines,
+            })
+            .into_iter()
+            .collect();
+        Ok(Some((
+            base,
+            FileDiffHunks {
+                path: rel.clone(),
+                old_path: rel,
+                status: "added".into(),
+                additions: lines,
+                deletions: 0,
+                ranges,
+                removed: Vec::new(),
+            },
+        )))
+    }
+
     /// The files of [`GitAnalyzer::get_changes`].
     pub fn get_changed_hunks(&self, from: &str, to: &str) -> Result<Vec<FileDiffHunks>> {
         Ok(self.get_changes(from, to)?.files)
@@ -785,13 +875,16 @@ impl GitAnalyzer {
 
     /// Commits per author name.
     pub fn get_contributors(&self) -> Result<BTreeMap<String, usize>> {
-        let output = self.run_scoped(&["log", "--format=%an%x1f%ae"])?;
+        let output = self.run_scoped(&["shortlog", "-sn", "HEAD"])?;
         let mut contributors = BTreeMap::new();
         for line in output.split('\n') {
             let line = line.trim();
-            let name = line.split('\x1f').next().unwrap_or("").trim();
-            if !name.is_empty() {
-                *contributors.entry(name.to_string()).or_default() += 1;
+            let Some((count, name)) = line.split_once('\t') else {
+                continue;
+            };
+            let name = name.trim();
+            if let (Ok(count), false) = (count.trim().parse::<usize>(), name.is_empty()) {
+                *contributors.entry(name.to_string()).or_default() += count;
             }
         }
         Ok(contributors)
@@ -1101,8 +1194,8 @@ fn parse_diff_hunks(diff: &str) -> Vec<FileDiffHunks> {
                 ..FileDiffHunks::default()
             };
             // "a/old b/new", either of which may be quoted.
-            if let Some(at) = rest.rfind(" \"b/").or_else(|| rest.rfind(" b/")) {
-                file.path = strip_b(git_path(&rest[at + 1..]));
+            if let Some(path) = parse_diff_git_header(rest) {
+                file.path = path;
             }
             current = Some(file);
             continue;
@@ -1135,6 +1228,45 @@ fn parse_diff_hunks(diff: &str) -> Vec<FileDiffHunks> {
         }
     }
     files
+}
+
+/// Extracts the destination path from the remainder of a `diff --git ` header,
+/// handling C-quoted paths and unquoted paths containing `" b/"`.
+fn parse_diff_git_header(rest: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        // Quoted old path: scan past its closing unescaped quote.
+        let bytes = rest.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    let after = rest.get(i + 1..)?.strip_prefix(' ')?;
+                    return Some(strip_b(git_path(after)));
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    if rest.ends_with('"') {
+        if let Some(at) = rest.find(" \"b/") {
+            return Some(strip_b(git_path(&rest[at + 1..])));
+        }
+    }
+    // Non-rename unquoted header `a/<p> b/<p>` splits cleanly at the exact midpoint
+    // even when `<p>` itself contains `" b/"`.
+    if rest.starts_with("a/") && rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes()[mid] == b' '
+            && rest[mid + 1..].starts_with("b/")
+            && rest[2..mid] == rest[mid + 3..]
+        {
+            return Some(rest[mid + 3..].to_string());
+        }
+    }
+    let at = rest.rfind(" \"b/").or_else(|| rest.rfind(" b/"))?;
+    Some(strip_b(git_path(&rest[at + 1..])))
 }
 
 /// The position inside one hunk, and the run of removed and added lines that is

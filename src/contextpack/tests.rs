@@ -395,3 +395,103 @@ fn tokens_left_over_go_to_more_code() {
         );
     }
 }
+
+#[test]
+fn compound_spellings_and_neighbor_seeding_produce_excerpts() {
+    let padding = "// padding comment line for file size\n".repeat(400);
+    let large_dep = format!(
+        "package dep\n\n{padding}\n// Exported helper used by caller.\nfunc MintReceipt(id string) string {{ return id }}\n{padding}"
+    );
+    let large_snake = format!(
+        "package web\n\n{padding}\nfunc typed_path(raw string) string {{ return raw }}\n{padding}"
+    );
+    let (_root, index) = indexed(&[
+        ("go.mod", "module ex.com/app\n\ngo 1.23\n"),
+        ("dep/dep.go", large_dep.as_str()),
+        (
+            "caller/caller.go",
+            "package caller\n\nimport \"ex.com/app/dep\"\n\nfunc Checkout(id string) string { return dep.MintReceipt(id) }\n",
+        ),
+        ("web/path.go", large_snake.as_str()),
+    ]);
+    // Query uses camelCase `typedPath`, large file uses snake_case `typed_path`:
+    // compound spelling propagation must produce an Excerpt showing `typed_path`.
+    let camel = build(&index, &task("typedPath", 1500)).unwrap();
+    let web_entry = camel
+        .entries
+        .iter()
+        .find(|e| e.path == "web/path.go")
+        .expect("web/path.go included");
+    assert_eq!(web_entry.mode, Mode::Excerpt);
+    assert!(web_entry.body.contains("typed_path"), "{}", web_entry.body);
+
+    // Query matches only `Checkout`; its large 1-hop dependency `dep/dep.go` has
+    // no direct lexical hit, yet connecting-symbol seeding produces an Excerpt
+    // showing `MintReceipt` instead of dropping to a bare outline.
+    let neighbor = build(&index, &task("Checkout", 3000)).unwrap();
+    let dep_entry = neighbor
+        .entries
+        .iter()
+        .find(|e| e.path == "dep/dep.go")
+        .expect("dep/dep.go included");
+    assert_eq!(dep_entry.mode, Mode::Excerpt);
+    assert!(dep_entry.body.contains("MintReceipt"), "{}", dep_entry.body);
+}
+
+#[test]
+fn java_src_main_pairs_with_matching_test_package() {
+    let (_root, index) = indexed(&[
+        (
+            "src/main/java/com/shop/Ledger.java",
+            "package com.shop;\npublic class Ledger { public void postEntry() {} }\n",
+        ),
+        (
+            "src/test/java/com/shop/LedgerTest.java",
+            "package com.shop;\npublic class LedgerTest {}\n",
+        ),
+        (
+            "src/test/java/com/other/LedgerTest.java",
+            "package com.other;\npublic class LedgerTest {}\n",
+        ),
+    ]);
+    let ctx = build(&index, &task("postEntry", 4000)).unwrap();
+    let test_paths: Vec<&str> = ctx.tests.iter().map(|t| t.path.as_str()).collect();
+    assert_eq!(test_paths, ["src/test/java/com/shop/LedgerTest.java"]);
+}
+
+#[test]
+fn small_gaps_bridge_and_long_symbols_skip_single_line_headers() {
+    let mut src = String::from("package billing\n\n");
+    src.push_str("func processInvoice(id string) int {\n");
+    for i in 0..30 {
+        src.push_str(&format!("    init{i} := {i}\n"));
+    }
+    // Two matches 26 lines apart inside a long function (> MAX_SYMBOL_SNAP):
+    // their +/-12 radii leave a 2-line gap that bridges into one contiguous block,
+    // and no standalone 1-line header fragment is emitted for `processInvoice`.
+    src.push_str("    auditToken := id\n");
+    for i in 0..22 {
+        src.push_str(&format!("    step{i} := {i}\n"));
+    }
+    src.push_str("    _ = auditToken\n");
+    for i in 22..220 {
+        src.push_str(&format!("    pad{i} := {i}\n"));
+    }
+    src.push_str("    return 0\n}\n");
+    let (_root, index) = indexed(&[("billing.go", src.as_str())]);
+
+    let ctx = build(&index, &task("auditToken", 1000)).unwrap();
+    let entry = &ctx.entries[0];
+    assert_eq!(entry.mode, Mode::Excerpt, "{}", entry.body);
+    assert!(entry.body.contains("auditToken := id"), "{}", entry.body);
+    assert!(entry.body.contains("_ = auditToken"), "{}", entry.body);
+    // No standalone 1-line `// ... lines 3-3` fragment for `func processInvoice`.
+    assert!(!entry.body.contains("// ... lines 3-3"), "{}", entry.body);
+    // Gap between the two windows was bridged into a single excerpt block.
+    assert_eq!(
+        entry.body.matches("(function processInvoice)").count(),
+        1,
+        "{}",
+        entry.body
+    );
+}

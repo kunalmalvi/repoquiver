@@ -117,7 +117,7 @@ enum ReadError {
     Failed(anyhow::Error),
 }
 
-type Cache = BTreeMap<String, Session>;
+type Cache = BTreeMap<String, (Option<util::Stamp>, Session)>;
 
 /// Where sessions are kept.
 enum Store {
@@ -216,7 +216,11 @@ impl SessionManager {
         self.lock()
             .and_then(|_lock| self.save_session(&session))
             .map_err(|error| anyhow!("failed to persist new session: {error}"))?;
-        cache.insert(id, session.clone());
+        let stamp = match &self.store {
+            Store::Disk(dir) => util::Stamp::of(&file_path(dir, &id)),
+            Store::Memory(_) => None,
+        };
+        cache.insert(id, (stamp, session.clone()));
         Ok(session)
     }
 
@@ -243,7 +247,10 @@ impl SessionManager {
         // process may have added messages since it was loaded.
         let current = match &self.store {
             Store::Disk(dir) => self.read_session(dir, session_id),
-            Store::Memory(_) => cache.get(session_id).cloned().ok_or(ReadError::Missing),
+            Store::Memory(_) => cache
+                .get(session_id)
+                .map(|(_, s)| s.clone())
+                .ok_or(ReadError::Missing),
         };
         let mut session = match current {
             Ok(session) => session,
@@ -263,7 +270,11 @@ impl SessionManager {
         });
         session.updated_at = now();
         self.save_session(&session)?;
-        cache.insert(session_id.to_string(), session);
+        let stamp = match &self.store {
+            Store::Disk(dir) => util::Stamp::of(&file_path(dir, session_id)),
+            Store::Memory(_) => None,
+        };
+        cache.insert(session_id.to_string(), (stamp, session));
         Ok(())
     }
 
@@ -280,7 +291,7 @@ impl SessionManager {
         if let Store::Disk(dir) = &self.store {
             self.load_sessions(dir, &mut cache, Level::Debug);
         }
-        sorted(cache.values().cloned().collect())
+        sorted(cache.values().map(|(_, s)| s.clone()).collect())
     }
 
     pub fn list_sessions_by_project(&self, project_id: &str) -> Vec<Session> {
@@ -410,26 +421,44 @@ impl SessionManager {
     /// missing file the cached copy is kept.
     fn refresh(&self, cache: &mut Cache, id: &str) -> Option<Session> {
         if let Store::Disk(dir) = &self.store {
-            match self.read_session(dir, id) {
-                Ok(session) => {
-                    cache.insert(id.to_string(), session);
+            let path = file_path(dir, id);
+            let stamp = util::Stamp::of(&path);
+            let unchanged = stamp.is_some()
+                && !path_just_written(&path)
+                && cache.get(id).is_some_and(|(old, _)| *old == stamp);
+            if !unchanged {
+                match self.read_session(dir, id) {
+                    Ok(session) => {
+                        cache.insert(id.to_string(), (stamp, session));
+                    }
+                    Err(ReadError::Missing) => {
+                        cache.remove(id);
+                    }
+                    Err(ReadError::Failed(_)) => {}
                 }
-                Err(ReadError::Missing) => {
-                    cache.remove(id);
-                }
-                Err(ReadError::Failed(_)) => {}
             }
         }
-        cache.get(id).cloned()
+        cache.get(id).map(|(_, s)| s.clone())
     }
 
-    /// Replaces the cache with what is on disk.
+    /// Replaces the cache with what is on disk, reusing parsed sessions whose
+    /// file stamp has not changed.
     fn load_sessions(&self, dir: &Path, cache: &mut Cache, report: Level) {
         let mut loaded = Cache::new();
         for id in session_ids(dir) {
+            let path = file_path(dir, &id);
+            let stamp = util::Stamp::of(&path);
+            if stamp.is_some() && !path_just_written(&path) {
+                if let Some((old, session)) = cache.get(&id) {
+                    if *old == stamp {
+                        loaded.insert(id, (stamp, session.clone()));
+                        continue;
+                    }
+                }
+            }
             match self.read_session(dir, &id) {
                 Ok(session) => {
-                    loaded.insert(id, session);
+                    loaded.insert(id, (stamp, session));
                 }
                 Err(ReadError::Missing) => logger::log(
                     report,
@@ -448,6 +477,13 @@ impl SessionManager {
         }
         *cache = loaded;
     }
+}
+
+fn path_just_written(path: &Path) -> bool {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(util::just_written)
 }
 
 fn file_path(dir: &Path, id: &str) -> PathBuf {

@@ -89,12 +89,12 @@ impl FileWatcher {
                 if matches!(&message, Ok(event) if !is_change(&event.kind)) {
                     return;
                 }
-                counted.queued.fetch_add(1, Ordering::SeqCst);
                 if let Err(error) = sender.try_send(message) {
-                    counted.queued.fetch_sub(1, Ordering::SeqCst);
                     if matches!(error, TrySendError::Full(_)) {
                         overflowed.store(true, Ordering::SeqCst);
                     }
+                } else {
+                    counted.queued.fetch_add(1, Ordering::SeqCst);
                 }
             },
             Config::default(),
@@ -330,6 +330,10 @@ impl EventLoop {
         if change != Change::Removed && !is_dir && is_editor_temp_file(path) {
             return false;
         }
+        if change == Change::Removed && !WHOLE_TREE {
+            // Release inotify watch descriptors for removed/renamed directories.
+            let _ = self.watcher.unwatch(path);
+        }
         if change == Change::Created && is_dir {
             if !WHOLE_TREE {
                 match add_tree(&mut self.watcher, &self.root, path) {
@@ -345,10 +349,23 @@ impl EventLoop {
             }
             // Files may have appeared before their directory was watched.
             let root = &self.root;
+            let mut ignores = crate::indexer::IgnoreTree::new(root);
             for entry in WalkDir::new(path)
                 .follow_root_links(false)
                 .into_iter()
-                .filter_entry(|e| !e.file_type().is_dir() || !should_ignore(root, e.path(), true))
+                .filter_entry(|e| {
+                    if !e.file_type().is_dir() {
+                        return true;
+                    }
+                    if should_ignore(root, e.path(), true) {
+                        return false;
+                    }
+                    !e.path()
+                        .strip_prefix(root)
+                        .ok()
+                        .map(to_slash)
+                        .is_some_and(|rel| !rel.is_empty() && ignores.excludes(&rel, true))
+                })
                 .flatten()
             {
                 if entry.file_type().is_file()
@@ -370,7 +387,7 @@ impl EventLoop {
     }
 
     /// Rescans in the background after events were lost. Losses reported
-    /// before that scan starts share it.
+    /// while a recovery scan is running share a single follow-up pass.
     fn recover(&self, reason: &dyn Display) {
         log_warn!("file watcher error (scheduling recovery reconciliation): {reason}");
         self.indexer.invalidate();
@@ -380,8 +397,9 @@ impl EventLoop {
         let indexer = self.indexer.clone();
         let recovering = self.recovering.clone();
         let rescan = move || {
+            let outcome = indexer.ensure_fresh(Some(Duration::ZERO));
             recovering.store(false, Ordering::SeqCst);
-            if let Err(error) = indexer.ensure_fresh(Some(Duration::ZERO)) {
+            if let Err(error) = outcome {
                 log_warn!("watcher recovery scan failed: {error}");
             }
         };
@@ -492,12 +510,13 @@ fn under_root(root: &Path, resolved: Option<&Path>, path: &Path) -> PathBuf {
     }
 }
 
-/// Watches `dir` and its subdirectories. Failing to watch a subdirectory (for
-/// example when the OS watch limit is reached) is logged and skipped; queries
-/// still rescan the project, so the index stays correct. False when one was
-/// skipped.
+/// Watches `dir` and its subdirectories, skipping hidden, dependency, and
+/// gitignored directories so build outputs do not exhaust OS watch limits.
+/// Failing to watch a subdirectory is logged and skipped; queries still rescan
+/// the project, so the index stays correct. False when one was skipped.
 fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<bool> {
     let mut warned = false;
+    let mut ignores = crate::indexer::IgnoreTree::new(root);
     let mut walk = WalkDir::new(dir).follow_root_links(false).into_iter();
     while let Some(entry) = walk.next() {
         let entry = match entry {
@@ -511,6 +530,13 @@ fn add_tree(watcher: &mut impl Watcher, root: &Path, dir: &Path) -> Result<bool>
         if should_ignore(root, entry.path(), true) {
             walk.skip_current_dir();
             continue;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(root) {
+            let rel = to_slash(relative);
+            if !rel.is_empty() && ignores.excludes(&rel, true) {
+                walk.skip_current_dir();
+                continue;
+            }
         }
         if let Err(error) = watcher.watch(entry.path(), RecursiveMode::NonRecursive) {
             if entry.path() == root {

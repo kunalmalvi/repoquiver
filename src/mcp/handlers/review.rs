@@ -179,10 +179,12 @@ fn callers(index: &Indexer, changed: &[Changed], type_aware: bool) -> Vec<Refere
     } else {
         // Each reads every file that names the symbol, so they run side by
         // side; only the listed matches of each are kept.
-        requests
-            .par_iter()
-            .flat_map_iter(|r| index.references(std::slice::from_ref(r), &cancel))
-            .collect()
+        index.in_pool(|| {
+            requests
+                .par_iter()
+                .flat_map_iter(|r| index.references(std::slice::from_ref(r), &cancel))
+                .collect()
+        })
     }
 }
 
@@ -196,21 +198,17 @@ const EDIT_ITEMS: usize = 5;
 /// The index must already hold the edit.
 pub(crate) fn edit_notes(runtime: &Runtime, path: &str) -> String {
     let index = &runtime.indexer;
-    let Some(changes) = runtime.git().and_then(|git| {
-        let changes = git.get_changes("", "").ok()?;
-        Some((git, changes))
+    let Some((git, base, hunk)) = runtime.git().and_then(|git| {
+        let (base, hunk) = git.get_file_change(path).ok()??;
+        Some((git, base, hunk))
     }) else {
         return String::new();
     };
-    let (git, changes) = changes;
-    let Some(hunk) = changes.files.iter().find(|h| h.path == path) else {
-        return String::new();
-    };
-    let before = old_versions(git, &changes.base, std::slice::from_ref(hunk))
+    let before = old_versions(git, &base, std::slice::from_ref(&hunk))
         .pop()
         .flatten();
     let change = Changed {
-        hunk,
+        hunk: &hunk,
         file: index.get_file_info(&hunk.path),
         before,
     };
@@ -380,7 +378,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     let changed_paths: HashSet<&str> = hunks.iter().map(|h| h.path.as_str()).collect();
     let references = callers(index, &changed, runtime.servers.is_some());
 
-    let mut out = format!("# Change Review ({range})\n\n");
+    let mut header = format!("# Change Review ({range})\n\n");
     if target.is_some() {
         // As the caller named it: `to`, or the right side of `a..b`.
         let right = from.rsplit_once("..").map(|(_, right)| right);
@@ -391,12 +389,12 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             .find(|name| !name.is_empty())
             .unwrap_or("HEAD");
         let _ = writeln!(
-            out,
+            header,
             "Symbols and findings are read from {named}; callers, dependents and tests are those of the working tree."
         );
     }
     let _ = writeln!(
-        out,
+        header,
         "Changed files: {} (+{added} / -{deleted} lines)",
         hunks.len()
     );
@@ -417,20 +415,20 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         }
     }
     if !engines.is_empty() {
-        let _ = writeln!(out, "Type-aware results from {}.", engines.join(", "));
+        let _ = writeln!(header, "Type-aware results from {}.", engines.join(", "));
     }
     for note in notes
         .into_iter()
         .chain(changes.notes.iter().map(String::as_str))
     {
-        let _ = writeln!(out, "Note: {note}");
+        let _ = writeln!(header, "Note: {note}");
     }
     let mut references = references.iter();
     let mut affected_tests: BTreeSet<String> = BTreeSet::new();
     let mut dependents: BTreeSet<String> = BTreeSet::new();
     let mut findings = Vec::new();
     let mut breakage = Vec::new();
-    out.push_str("\n## Modified Files & Symbols\n");
+    let mut out = String::from("\n## Modified Files & Symbols\n");
     let mut shortened = false;
     let lost_by_change: Vec<Vec<BrokenImport>> = changed
         .iter()
@@ -444,22 +442,25 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         .collect();
     // Each looks through the whole index or file, so they run side by side.
     let cancel = Cancel::current();
-    let examined: Vec<(Vec<RemovedSymbol>, Vec<PatternMatch>)> = changed
-        .par_iter()
-        .zip(&lost_by_change)
-        .map(|(change, lost)| {
-            if cancel.requested() {
-                return Default::default();
-            }
-            let found = change.file.as_ref().filter(|_| include_analysis);
-            let found = found.map_or_else(Vec::new, |file| {
-                let mut found = PatternDetector::new().analyze_problems(&file.path, &file.content);
-                found.retain(|m| change.is_changed_line(m.line));
-                found
-            });
-            (change.removed(index, lost), found)
-        })
-        .collect();
+    let examined: Vec<(Vec<RemovedSymbol>, Vec<PatternMatch>)> = index.in_pool(|| {
+        changed
+            .par_iter()
+            .zip(&lost_by_change)
+            .map(|(change, lost)| {
+                if cancel.requested() {
+                    return Default::default();
+                }
+                let found = change.file.as_ref().filter(|_| include_analysis);
+                let found = found.map_or_else(Vec::new, |file| {
+                    let mut found =
+                        PatternDetector::new().analyze_problems(&file.path, &file.content);
+                    found.retain(|m| change.is_changed_line(m.line));
+                    found
+                });
+                (change.removed(index, lost), found)
+            })
+            .collect()
+    });
     for ((change, lost), (mut removed, found)) in changed.iter().zip(&lost_by_change).zip(examined)
     {
         if cancel.requested() {
@@ -481,11 +482,72 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         let listed_up_to = out.len();
         let touched = change.touched();
         if !touched.is_empty() {
+            let language = detect_language(&hunk.path);
+            let schema = matches!(language, "proto" | "graphql" | "sql");
+            let compatible = |path: &str| {
+                schema || language_family(detect_language(path)) == language_family(language)
+            };
             out.push_str("  Modified symbols:\n");
             for symbol in touched.iter().take(SYMBOLS_PER_FILE) {
                 let label = label(symbol);
                 let label = truncate(&label, SIGNATURE_SHOWN);
-                let _ = writeln!(out, "    * {label} (L{})", symbol.location.line);
+                let name = symbol.qualified_name();
+                let sig_changed = change.before.as_ref().is_some_and(|before| {
+                    let now = declaration(symbol, language);
+                    let mut old = before.symbols.iter().filter(|s| s.qualified_name() == name);
+                    old.clone().next().is_some() && old.all(|s| declaration(s, language) != now)
+                });
+                let unexported = !symbol.exported
+                    && change.before.as_ref().is_some_and(|before| {
+                        before
+                            .symbols
+                            .iter()
+                            .any(|s| s.qualified_name() == name && s.exported)
+                    });
+                let tag = if unexported {
+                    " [no longer exported]"
+                } else if sig_changed && symbol.exported {
+                    " [signature changed]"
+                } else {
+                    ""
+                };
+                let _ = writeln!(out, "    * {label} (L{}){tag}", symbol.location.line);
+                if unexported {
+                    let found = index.find_references(&ReferenceOptions {
+                        symbol: name.clone(),
+                        file_path: hunk.path.clone(),
+                        include_tests: true,
+                        limit: 15,
+                        ..ReferenceOptions::default()
+                    });
+                    let external: usize = found
+                        .uses
+                        .iter()
+                        .filter(|f| !changed_paths.contains(f.path.as_str()) && compatible(&f.path))
+                        .map(|f| f.references)
+                        .sum();
+                    if external > 0 {
+                        let _ = writeln!(
+                            out,
+                            "      external callers of now-private symbol: {external} reference(s) outside changed files"
+                        );
+                        breakage.push(format!(
+                            "[warning/unexported-symbol] {}:{} `{name}` is no longer exported ({external} external reference(s))",
+                            hunk.path, symbol.location.line
+                        ));
+                    }
+                    affected_tests.extend(
+                        found
+                            .uses
+                            .iter()
+                            .filter(|f| {
+                                compatible(&f.path)
+                                    && (f.tests > 0 || f.unconfirmed > 0 && is_test_path(&f.path))
+                            })
+                            .map(|f| f.path.clone()),
+                    );
+                    continue;
+                }
                 if !symbol.exported {
                     continue;
                 }
@@ -494,7 +556,7 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 };
                 let outside = || {
                     let uses = refs.uses.iter();
-                    uses.filter(|f| !changed_paths.contains(f.path.as_str()))
+                    uses.filter(|f| !changed_paths.contains(f.path.as_str()) && compatible(&f.path))
                 };
                 let external: usize = outside().map(|f| f.references).sum();
                 if external > 0 {
@@ -502,6 +564,12 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                         out,
                         "      external callers: {external} reference(s) outside changed files"
                     );
+                    if sig_changed {
+                        breakage.push(format!(
+                            "[warning/signature-changed] {}:{} `{name}` signature changed ({external} external reference(s))",
+                            hunk.path, symbol.location.line
+                        ));
+                    }
                 }
                 // A server may not see every caller (a package that does not
                 // compile, say), so those matched by name are not dropped.
@@ -515,7 +583,10 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
                 affected_tests.extend(
                     refs.uses
                         .iter()
-                        .filter(|f| f.tests > 0 || f.unconfirmed > 0 && is_test_path(&f.path))
+                        .filter(|f| {
+                            compatible(&f.path)
+                                && (f.tests > 0 || f.unconfirmed > 0 && is_test_path(&f.path))
+                        })
                         .map(|f| f.path.clone()),
                 );
             }
@@ -652,6 +723,88 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             }
         }
     }
+    // For working-tree reviews, detect local import cycles touching changed files.
+    let mut cycle_alerts = 0usize;
+    if target.is_none() {
+        for cycle in index.find_import_cycles(25) {
+            if cycle.iter().any(|p| changed_paths.contains(p.as_str())) {
+                cycle_alerts += 1;
+                breakage.push(format!(
+                    "[warning/import-cycle] circular local import involving changed file(s): {}",
+                    cycle.join(" -> ")
+                ));
+            }
+        }
+    }
+    let breaking_other = breakage.len().saturating_sub(cycle_alerts);
+    let heuristic_count = findings.len();
+    let has_security = findings
+        .iter()
+        .any(|f| f.starts_with("[error/") || f.contains("/security]"));
+    let risk = if !breakage.is_empty() || has_security {
+        "HIGH"
+    } else if heuristic_count > 0 || dependents.len() >= 5 {
+        "MEDIUM"
+    } else {
+        "LOW"
+    };
+    let mut summary_parts = Vec::new();
+    if breaking_other > 0 {
+        summary_parts.push(format!(
+            "{breaking_other} breaking {}",
+            if breaking_other == 1 {
+                "change"
+            } else {
+                "changes"
+            }
+        ));
+    }
+    if cycle_alerts > 0 {
+        summary_parts.push(format!(
+            "{cycle_alerts} import {}",
+            if cycle_alerts == 1 { "cycle" } else { "cycles" }
+        ));
+    }
+    if include_analysis && heuristic_count > 0 {
+        summary_parts.push(format!(
+            "{heuristic_count} heuristic {}",
+            if heuristic_count == 1 {
+                "finding"
+            } else {
+                "findings"
+            }
+        ));
+    }
+    if !dependents.is_empty() {
+        summary_parts.push(format!(
+            "{} downstream {}",
+            dependents.len(),
+            if dependents.len() == 1 {
+                "dependent"
+            } else {
+                "dependents"
+            }
+        ));
+    }
+    if total > 0 {
+        summary_parts.push(format!(
+            "{total} {} to run",
+            if total == 1 { "test" } else { "tests" }
+        ));
+    }
+    if summary_parts.is_empty() {
+        let _ = writeln!(
+            header,
+            "Risk summary: {risk} — no breaking changes or heuristic warnings detected on changed lines"
+        );
+    } else {
+        let _ = writeln!(
+            header,
+            "Risk summary: {risk} — {}",
+            summary_parts.join(", ")
+        );
+    }
+
     if include_analysis {
         // What the change breaks comes before what merely looks wrong.
         findings.splice(0..0, breakage);
@@ -666,5 +819,6 @@ fn review(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
             let _ = writeln!(out, "  ... +{} more findings", findings.len() - 40);
         }
     }
-    Ok(ToolResult::text(out))
+    header.push_str(&out);
+    Ok(ToolResult::text(header))
 }

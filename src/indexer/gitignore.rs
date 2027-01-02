@@ -15,14 +15,14 @@ struct Rule {
     dir_only: bool,
 }
 
-pub(super) struct IgnoreTree<'a> {
+pub(crate) struct IgnoreTree<'a> {
     root: &'a Path,
     /// Rules by project-relative directory, "" for the root.
     rules: HashMap<String, Vec<Rule>>,
 }
 
 impl<'a> IgnoreTree<'a> {
-    pub(super) fn new(root: &'a Path) -> Self {
+    pub(crate) fn new(root: &'a Path) -> Self {
         IgnoreTree {
             root,
             rules: HashMap::new(),
@@ -39,7 +39,7 @@ impl<'a> IgnoreTree<'a> {
 
     /// Whether `rel` itself is ignored, assuming no parent is. The last
     /// matching rule wins, and deeper files are applied after shallower ones.
-    pub(super) fn matches(&mut self, rel: &str, is_dir: bool) -> bool {
+    pub(crate) fn matches(&mut self, rel: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         let mut start = 0;
         loop {
@@ -58,7 +58,7 @@ impl<'a> IgnoreTree<'a> {
     }
 
     /// Whether `rel` or any directory above it is ignored.
-    pub(super) fn excludes(&mut self, rel: &str, is_dir: bool) -> bool {
+    pub(crate) fn excludes(&mut self, rel: &str, is_dir: bool) -> bool {
         rel.match_indices('/')
             .any(|(at, _)| self.matches(&rel[..at], true))
             || self.matches(rel, is_dir)

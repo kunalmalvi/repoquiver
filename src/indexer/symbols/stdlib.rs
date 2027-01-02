@@ -427,7 +427,37 @@ pub(super) fn jdk_supertypes(name: &str) -> Option<&'static [&'static str]> {
         "UUID" => &["Serializable", "Comparable"],
         "URI" => &["Serializable", "Comparable"],
         "URL" => &["Serializable"],
-        "Optional" | "Pattern" | "Matcher" | "Thread" | "Class" => &[],
+        "Optional" | "Pattern" | "Matcher" | "Thread" | "Class" | "Arrays" | "Objects"
+        | "Collections" | "Files" | "Paths" | "Collectors" | "Charset" | "StandardCharsets"
+        | "Enum" | "Record" | "AtomicReference" | "AtomicBoolean" | "CountDownLatch" => &[],
+        "BaseStream" => &["AutoCloseable"],
+        "Stream" | "IntStream" | "LongStream" | "DoubleStream" => &["BaseStream"],
+        "Path" => &["Comparable", "Iterable"],
+        "Duration" | "Instant" | "LocalDate" | "LocalTime" | "LocalDateTime" | "ZonedDateTime"
+        | "OffsetDateTime" => &["Comparable", "Serializable"],
+        "Future" => &[],
+        "CompletableFuture" => &["Future"],
+        "Executor" => &[],
+        "ExecutorService" => &["Executor", "AutoCloseable"],
+        "Lock" => &[],
+        "ReentrantLock" => &["Lock", "Serializable"],
+        "AnnotatedElement" | "GenericDeclaration" | "Member" | "Annotation" => &[],
+        "AccessibleObject" => &["AnnotatedElement"],
+        "Field" => &["AccessibleObject", "Member"],
+        "Executable" => &["AccessibleObject", "Member", "GenericDeclaration"],
+        "Method" | "Constructor" => &["Executable"],
+        "Throwable" => &["Serializable"],
+        "Exception" | "Error" => &["Throwable"],
+        "IOException" | "ReflectiveOperationException" => &["Exception"],
+        "RuntimeException" => &["Exception"],
+        "IllegalArgumentException"
+        | "IllegalStateException"
+        | "NullPointerException"
+        | "UnsupportedOperationException"
+        | "IndexOutOfBoundsException"
+        | "NoSuchElementException"
+        | "ClassCastException"
+        | "NumberFormatException" => &["RuntimeException"],
         _ => return None,
     };
     Some(supers)

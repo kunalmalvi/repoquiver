@@ -74,17 +74,31 @@ pub(super) fn recent_notes(runtime: &Runtime) -> String {
     const SESSIONS: usize = 20;
     // The post-edit hook writes many alike; the newest says enough.
     const HOOK_NOTE: &str = "[sync_after_edit] PostToolUse auto-sync";
-    let committed = |id: &str| {
-        let path = format!("{}/sessions/{id}.json", crate::datadir::NAME);
-        runtime
-            .git()
-            .is_some_and(|git| git.get_file_at("HEAD", &path).is_ok())
+    let candidates: Vec<_> = runtime
+        .sessions
+        .list_sessions()
+        .into_iter()
+        .filter(|s| !s.messages.is_empty())
+        .take(SESSIONS)
+        .collect();
+    let committed: Vec<bool> = match runtime.git() {
+        Some(git) if !candidates.is_empty() => {
+            let paths: Vec<String> = candidates
+                .iter()
+                .map(|s| format!("{}/sessions/{}.json", crate::datadir::NAME, s.id))
+                .collect();
+            let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            match git.get_files_at("HEAD", &refs) {
+                Ok(files) => files.into_iter().map(|f| f.is_some()).collect(),
+                Err(_) => vec![false; candidates.len()],
+            }
+        }
+        _ => vec![false; candidates.len()],
     };
     let mut lines = Vec::new();
     let mut hooked = false;
-    let sessions = runtime.sessions.list_sessions().into_iter();
-    for session in sessions.filter(|s| !s.messages.is_empty()).take(SESSIONS) {
-        if committed(&session.id) {
+    for (session, is_committed) in candidates.iter().zip(committed) {
+        if is_committed {
             continue;
         }
         for message in session.messages.iter().rev() {

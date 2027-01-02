@@ -110,7 +110,6 @@ fn git_list_files(root: &Path, dir: &Path) -> Option<Vec<String>> {
     let mut seen = HashSet::new();
     Some(
         entries(&output)
-            .map(str::trim)
             .filter(|e| !e.is_empty() && seen.insert(*e))
             .filter(|e| !skip_path(e) && (!detect_language(e).is_empty() || is_settings_file(e)))
             .map(str::to_string)

@@ -187,12 +187,14 @@ fn score(files: &[&FileSnapshot], focus: &HashSet<String>) -> Vec<Ranked> {
         .zip(dependents)
         .enumerate()
         .map(|(at, ((file, mut rank), dependents))| {
-            // Tests and generated files matter less to the architecture.
-            if is_test_path(&file.path) {
-                rank *= 0.35;
-            }
-            if is_generated(&file.content) {
-                rank *= 0.1;
+            // Tests and generated files matter less to the architecture unless explicitly focused.
+            if !focus.contains(&file.path) {
+                if is_test_path(&file.path) {
+                    rank *= 0.45;
+                }
+                if is_generated(&file.content) {
+                    rank *= 0.15;
+                }
             }
             // Files that define exported APIs matter more.
             let exported = file.symbols.iter().filter(|s| s.exported).count();
@@ -220,14 +222,31 @@ fn page_rank(
     const ITERATIONS: usize = 20;
     const TOLERANCE: f64 = 1e-6;
 
-    let count = files.len() as f64;
-    let personalization: Vec<f64> = files
+    // Down-weight tests and generated files *inside* PageRank so large test
+    // suites do not inflate the centrality of test helpers and mocks.
+    let node_weights: Vec<f64> = files
         .iter()
         .map(|file| {
-            if focus.is_empty() {
-                return 1.0 / count;
+            if focus.contains(&file.path) {
+                1.0
+            } else if is_generated(&file.content) {
+                0.05
+            } else if is_test_path(&file.path) {
+                0.25
+            } else {
+                1.0
             }
-            let base = 0.3 / count;
+        })
+        .collect();
+    let total_base: f64 = node_weights.iter().sum::<f64>().max(f64::EPSILON);
+    let personalization: Vec<f64> = files
+        .iter()
+        .zip(&node_weights)
+        .map(|(file, &w)| {
+            if focus.is_empty() {
+                return w / total_base;
+            }
+            let base = 0.3 * (w / total_base);
             if focus.contains(&file.path) {
                 base + 0.7 / focus.len() as f64
             } else {
@@ -242,12 +261,16 @@ fn page_rank(
         for (next, p) in next.iter_mut().zip(&personalization) {
             *next = RESTART * p;
         }
-        for (targets, &rank) in outgoing.iter().zip(&ranks) {
+        for ((targets, &rank), &w) in outgoing.iter().zip(&ranks).zip(&node_weights) {
             if targets.is_empty() {
                 dangling += rank;
                 continue;
             }
-            let share = DAMPING * rank / targets.len() as f64;
+            // Non-production files transfer a reduced share of rank; the
+            // remainder redistributes via personalization to conserve mass.
+            let transmitted = rank * w;
+            dangling += rank - transmitted;
+            let share = DAMPING * transmitted / targets.len() as f64;
             for &target in targets {
                 next[target] += share;
             }

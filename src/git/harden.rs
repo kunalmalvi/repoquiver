@@ -2,15 +2,19 @@
 //! repository's own configuration names. These settings stop it. The user's
 //! system and global configuration stay in force.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use sha2::{Digest, Sha256};
 
 use super::{capture, os_arg, MAX_OUTPUT_BYTES};
+use crate::util::{self, Stamp};
 
 /// Git looks for hooks below the null device, so it finds none.
 const NO_HOOKS: &str = if cfg!(windows) {
@@ -22,6 +26,10 @@ const NO_HOOKS: &str = if cfg!(windows) {
 /// missed.
 const MAX_INDEX_LISTING_BYTES: usize = 256 << 20;
 const MAX_SUBMODULE_DEPTH: usize = 32;
+/// Maximum number of `(dir, submodules)` override entries kept in memory.
+const MAX_CACHE_ENTRIES: usize = 64;
+/// Config files larger than this are never hashed during same-second rechecks.
+const MAX_CONFIG_HASH_BYTES: u64 = 64 << 10;
 
 /// `git`, run in `dir`, with everything switched off that needs no more than a
 /// `-c` option or a variable. Every git process this program starts for a
@@ -59,6 +67,178 @@ pub(crate) fn command(dir: &Path) -> Command {
     command
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct CacheKey {
+    dir: PathBuf,
+    submodules: bool,
+    env: Vec<Option<OsString>>,
+}
+
+struct WatchedConfig {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+    hash: Option<[u8; 32]>,
+}
+
+struct WatchedIndex {
+    path: PathBuf,
+    stamp: Option<Stamp>,
+}
+
+struct CachedOverrides {
+    overrides: Vec<(Vec<u8>, Vec<u8>)>,
+    configs: Vec<WatchedConfig>,
+    indices: Vec<WatchedIndex>,
+}
+
+static OVERRIDE_CACHE: LazyLock<Mutex<HashMap<CacheKey, CachedOverrides>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cache_key(dir: &Path, submodules: bool) -> Option<CacheKey> {
+    // Dynamic config-override env vars make caching unsafe; bypass.
+    if std::env::var_os("GIT_CONFIG_COUNT").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_CONFIG").is_some()
+    {
+        return None;
+    }
+    let env = [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "HOME",
+        "XDG_CONFIG_HOME",
+    ]
+    .into_iter()
+    .map(std::env::var_os)
+    .collect();
+    Some(CacheKey {
+        dir: dir.to_path_buf(),
+        submodules,
+        env,
+    })
+}
+
+fn config_hash(path: &Path) -> Option<[u8; 32]> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_HASH_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).into())
+}
+
+fn path_just_written(path: &Path) -> bool {
+    fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .is_some_and(util::just_written)
+}
+
+impl CachedOverrides {
+    fn is_valid(&self) -> bool {
+        for watched in &self.configs {
+            let now = Stamp::of(&watched.path);
+            if now != watched.stamp {
+                return false;
+            }
+            if now.is_some() && path_just_written(&watched.path) {
+                match (watched.hash, config_hash(&watched.path)) {
+                    (Some(old), Some(cur)) if old == cur => {}
+                    _ => return false,
+                }
+            }
+        }
+        for watched in &self.indices {
+            let now = Stamp::of(&watched.path);
+            if now != watched.stamp {
+                return false;
+            }
+            if now.is_some() && path_just_written(&watched.path) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Resolves the `.git` directory (handling `.git` files in worktrees/submodules).
+fn resolve_git_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let meta = fs::metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if meta.is_file() && meta.len() <= 4096 {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        return Some(dir.join(content.strip_prefix("gitdir:")?.trim()));
+    }
+    None
+}
+
+fn collect_standard_config_paths(
+    dir: &Path,
+    configs: &mut BTreeSet<PathBuf>,
+    indices: &mut BTreeSet<PathBuf>,
+    submodules: bool,
+) {
+    if let Some(git_dir) = resolve_git_dir(dir) {
+        configs.insert(git_dir.join("config"));
+        configs.insert(git_dir.join("config.worktree"));
+        if let Ok(common) = fs::read_to_string(git_dir.join("commondir")) {
+            let common_dir = git_dir.join(common.trim());
+            configs.insert(common_dir.join("config"));
+        }
+        if submodules {
+            indices.insert(git_dir.join("index"));
+        }
+    }
+    if submodules {
+        configs.insert(dir.join(".gitmodules"));
+    }
+}
+
+fn collect_user_config_paths(configs: &mut BTreeSet<PathBuf>) {
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if !global.is_empty() {
+            configs.insert(PathBuf::from(global));
+        }
+    } else {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            configs.insert(home.join(".gitconfig"));
+            configs.insert(home.join(".config").join("git").join("config"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                configs.insert(PathBuf::from(xdg).join("git").join("config"));
+            }
+        }
+    }
+    if let Some(system) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+        if !system.is_empty() {
+            configs.insert(PathBuf::from(system));
+        }
+    } else if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none() {
+        configs.insert(PathBuf::from("/etc/gitconfig"));
+    }
+}
+
+fn apply_overrides(command: &mut Command, overrides: &[(Vec<u8>, Vec<u8>)]) {
+    // "--config-env" splits at the last "=", while "-c" splits at the first,
+    // which a filter name may contain.
+    for (index, (key, value)) in overrides.iter().enumerate() {
+        let variable = format!("REPOQUIVER_GIT_CONFIG_{index}");
+        let mut arg = OsString::from("--config-env=");
+        arg.push(os_arg(key));
+        arg.push("=");
+        arg.push(&variable);
+        command.arg(arg).env(variable, os_arg(value));
+    }
+}
+
 /// Adds to `command` an override for everything the configuration of the
 /// repository at `dir` (local, worktree, and the files those include) would
 /// have git run. With `submodules`, also for every checked-out submodule,
@@ -69,12 +249,34 @@ pub(super) fn override_repository(
     submodules: bool,
     timeout: Duration,
 ) -> Result<()> {
+    let key = cache_key(dir, submodules);
+    if let Some(key) = &key {
+        let cache = OVERRIDE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.get(key) {
+            if entry.is_valid() {
+                apply_overrides(command, &entry.overrides);
+                return Ok(());
+            }
+        }
+    }
+
     let mut settings = Settings::default();
+    let mut watched_configs = BTreeSet::new();
+    let mut watched_indices = BTreeSet::new();
+    let mut cacheable = key.is_some();
+    collect_user_config_paths(&mut watched_configs);
+
     let mut pending: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
     while let Some((dir, depth)) = pending.pop() {
+        collect_standard_config_paths(&dir, &mut watched_configs, &mut watched_indices, submodules);
         let mut list = self::command(&dir);
-        list.args(["config", "--list", "--show-scope", "-z"]);
-        settings.add(&capture(list, None, timeout, MAX_OUTPUT_BYTES)?);
+        list.args(["config", "--list", "--show-origin", "--show-scope", "-z"]);
+        let listing = capture(list, None, timeout, MAX_OUTPUT_BYTES)?;
+        if !settings.add_with_origin(&dir, &listing, &mut watched_configs) {
+            cacheable = false;
+        }
         if submodules {
             let found = checked_out_submodules(&dir, timeout)?;
             if depth >= MAX_SUBMODULE_DEPTH && !found.is_empty() {
@@ -83,15 +285,41 @@ pub(super) fn override_repository(
             pending.extend(found.into_iter().map(|sub| (sub, depth + 1)));
         }
     }
-    // "--config-env" splits at the last "=", while "-c" splits at the first,
-    // which a filter name may contain.
-    for (index, (key, value)) in settings.overrides().iter().enumerate() {
-        let variable = format!("REPOQUIVER_GIT_CONFIG_{index}");
-        let mut arg = OsString::from("--config-env=");
-        arg.push(os_arg(key));
-        arg.push("=");
-        arg.push(&variable);
-        command.arg(arg).env(variable, os_arg(value));
+    let overrides = settings.overrides();
+    apply_overrides(command, &overrides);
+
+    if cacheable {
+        if let Some(key) = key {
+            let configs = watched_configs
+                .into_iter()
+                .map(|path| {
+                    let stamp = Stamp::of(&path);
+                    let hash = stamp.as_ref().and_then(|_| config_hash(&path));
+                    WatchedConfig { path, stamp, hash }
+                })
+                .collect();
+            let indices = watched_indices
+                .into_iter()
+                .map(|path| {
+                    let stamp = Stamp::of(&path);
+                    WatchedIndex { path, stamp }
+                })
+                .collect();
+            let mut cache = OVERRIDE_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                CachedOverrides {
+                    overrides,
+                    configs,
+                    indices,
+                },
+            );
+        }
     }
     Ok(())
 }
@@ -127,28 +355,63 @@ struct Settings {
 }
 
 impl Settings {
+    fn add_entry(&mut self, scope: &[u8], entry: &[u8]) {
+        let mut parts = entry.splitn(2, |&b| b == b'\n');
+        let key = parts.next().unwrap_or_default();
+        // A key without a value is a true boolean.
+        let value = parts.next().unwrap_or(b"true");
+        if !(key.starts_with(b"filter.")
+            || key.starts_with(b"gpg.")
+            || key.starts_with(b"lfs.extension."))
+        {
+            return;
+        }
+        if !matches!(scope, b"system" | b"global" | b"command") {
+            self.repository.insert(key.to_vec());
+            return;
+        }
+        if key == b"gpg.program" || key == b"gpg.openpgp.program" {
+            self.openpgp = Some(value.to_vec());
+        }
+        self.trusted.insert(key.to_vec(), value.to_vec());
+    }
+
+    #[cfg(test)]
     fn add(&mut self, listing: &[u8]) {
         let mut fields = listing.split(|&b| b == 0);
         while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
-            let mut parts = entry.splitn(2, |&b| b == b'\n');
-            let key = parts.next().unwrap_or_default();
-            // A key without a value is a true boolean.
-            let value = parts.next().unwrap_or(b"true");
-            if !(key.starts_with(b"filter.")
-                || key.starts_with(b"gpg.")
-                || key.starts_with(b"lfs.extension."))
-            {
-                continue;
-            }
-            if !matches!(scope, b"system" | b"global" | b"command") {
-                self.repository.insert(key.to_vec());
-                continue;
-            }
-            if key == b"gpg.program" || key == b"gpg.openpgp.program" {
-                self.openpgp = Some(value.to_vec());
-            }
-            self.trusted.insert(key.to_vec(), value.to_vec());
+            self.add_entry(scope, entry);
         }
+    }
+
+    /// Parses `git config --list --show-origin --show-scope -z` output,
+    /// recording every file origin read. Returns `false` if a non-file origin
+    /// (such as a git blob) was encountered so callers skip caching.
+    fn add_with_origin(
+        &mut self,
+        dir: &Path,
+        listing: &[u8],
+        origins: &mut BTreeSet<PathBuf>,
+    ) -> bool {
+        let mut cacheable = true;
+        let mut fields = listing.split(|&b| b == 0);
+        while let (Some(scope), Some(origin), Some(entry)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            if let Some(raw_path) = origin.strip_prefix(b"file:") {
+                let path = PathBuf::from(os_arg(raw_path));
+                let full = if path.is_absolute() {
+                    path
+                } else {
+                    dir.join(path)
+                };
+                origins.insert(full);
+            } else if !origin.starts_with(b"command line:") && !origin.is_empty() {
+                cacheable = false;
+            }
+            self.add_entry(scope, entry);
+        }
+        cacheable
     }
 
     /// What to set on the command line so that no program the repository names

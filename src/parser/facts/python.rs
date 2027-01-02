@@ -25,16 +25,27 @@ const COLLECTIONS: [&str; 12] = [
     "set",
 ];
 /// Decorators that leave what calling the function returns as it was.
-const TRANSPARENT: [&str; 9] = [
+const TRANSPARENT: [&str; 20] = [
     "abstractmethod",
     "cache",
     "cached_property",
     "classmethod",
+    "dataclass",
+    "deprecated",
+    "final",
     "fixture",
     "lru_cache",
+    "no_type_check",
+    "overload",
     "override",
     "property",
+    "singledispatch",
+    "singledispatchmethod",
     "staticmethod",
+    "total_ordering",
+    "typing_override",
+    "wraps",
+    "mark",
 ];
 
 impl<'t> Language<'t> for Python {
@@ -370,7 +381,24 @@ impl Python {
                     _ => c.local(),
                 }
             }
-            "type" | "Type" => c.local(),
+            "type" | "Type" => {
+                let argument = arguments.first().copied().unwrap_or_default().trim();
+                let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+                if !argument.is_empty()
+                    && argument.chars().all(word)
+                    && !c.is_generic(scope, argument)
+                {
+                    let mut parts = argument.split('.');
+                    let first = parts.next().unwrap_or_default();
+                    let mut value = c.expr(TypeExpr::Name(first.to_string()));
+                    for part in parts {
+                        value = c.member_of(value, part);
+                    }
+                    value
+                } else {
+                    c.local()
+                }
+            }
             _ if COLLECTIONS.contains(&head_name) => {
                 let element = arguments.first().copied().unwrap_or_default();
                 let element = self.annotation_text(c, element, scope, depth + 1);
@@ -446,16 +474,18 @@ impl Python {
             })
         };
         let fixture = decorated("fixture");
-        // Other decorators may give back anything.
+        // Other decorators may wrap the body; explicit return annotations still
+        // describe the function's return type, while unannotated wrapped bodies
+        // stay unknown.
         let wrapped = decorators.iter().any(|d| {
             let head = d.split('(').next().unwrap_or(d);
             !TRANSPARENT.contains(&head.rsplit('.').next().unwrap_or(head))
         });
         let written = node.child_by_field_name("return_type");
         let returns = match written {
-            Some(t) if !wrapped => Returns::Written(t),
+            Some(t) => Returns::Written(t),
             None if !wrapped => Returns::Values(Vec::new()),
-            _ => Returns::Ready(c.local()),
+            None => Returns::Ready(c.local()),
         };
         let class = match &c.scopes[scope].kind {
             ScopeKind::Class(owner) => Some(owner.clone()),
@@ -469,9 +499,7 @@ impl Python {
                         c.declare_member(owner, name, node, value);
                     }
                     None => {
-                        // Its value is what it returns.
-                        let value = c.local();
-                        c.declare_member(owner, name, node, value);
+                        c.declare_property(owner, name, node, inner, Returns::Values(Vec::new()));
                     }
                 }
             } else {
