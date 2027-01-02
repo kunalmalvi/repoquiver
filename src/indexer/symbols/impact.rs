@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use super::types::{Evaluator, Family, Shared, TypeIndex};
+use super::types::{Evaluator, Family, Shared, TypeId, TypeIndex, Value};
 use super::{
     decorated_start, enclosing_symbol, line_span, naming, split_qualified, summarize, Bounds,
     CodeText, ReferenceHit, ReferenceOptions, ReferenceResult,
@@ -59,6 +59,18 @@ const UNBOUNDED_TIME: Duration = Duration::from_secs(60 * 60 * 24 * 365);
 /// For the test lists of a review or an edit, which must not slow it much.
 const SIDE_NOTE_TIME: Duration = Duration::from_millis(1500);
 
+/// Which call-graph direction [`Indexer::analyze_impact`] traces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImpactDirection {
+    /// Upstream callers that reach the target (default).
+    #[default]
+    Callers,
+    /// Downstream callees invoked by the target.
+    Callees,
+    /// Both upstream callers and downstream callees.
+    Both,
+}
+
 /// What [`Indexer::analyze_impact`] analyzes.
 #[derive(Clone, Debug, Default)]
 pub struct ImpactOptions {
@@ -68,11 +80,34 @@ pub struct ImpactOptions {
     pub symbol: String,
     /// Follow every caller, however long it takes.
     pub exhaustive: bool,
-    /// Caller hops to follow; 0 means 2. Importers are listed to the same
-    /// depth.
+    /// Hops to follow; 0 means 2. Importers are listed to the same depth.
     pub depth: usize,
+    /// Call-graph direction: upstream callers (default), downstream callees, or both.
+    pub direction: ImpactDirection,
     /// As [`ReferenceOptions::deadline`].
     pub deadline: Option<Instant>,
+}
+
+/// A downstream call made by the analyzed symbol/file (or by a callee at an
+/// earlier hop).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CalleeSite {
+    /// File containing the call expression.
+    pub from_file: String,
+    /// Enclosing symbol making the call, or "" at top level.
+    pub from_symbol: String,
+    /// 1-based line number of the call in `from_file`.
+    pub line: usize,
+    /// File declaring the called symbol.
+    pub target_file: String,
+    /// Qualified name of the called symbol.
+    pub target_symbol: String,
+    /// 1-based definition line in `target_file`.
+    pub target_line: usize,
+    /// 1 for a direct call made by the analyzed target.
+    pub hop: usize,
+    /// Resolved by types, imports, or same-file/package scope rather than bare-name fallback.
+    pub confirmed: bool,
 }
 
 /// A use of the change, or of a function that uses it.
@@ -116,6 +151,8 @@ pub struct ImpactReport {
     pub targets: Vec<String>,
     /// By hop, then file and line.
     pub callers: Vec<CallSite>,
+    /// Downstream calls made by the target (when `direction` is `Callees` or `Both`).
+    pub callees: Vec<CalleeSite>,
     /// Calls through a widely implemented interface or base method, which may
     /// or may not run the change; `dispatched_total` counts them all.
     pub dispatched: Vec<CallSite>,
@@ -207,7 +244,7 @@ struct Walker<'a> {
     files: &'a [Arc<FileSnapshot>],
     types: Arc<TypeIndex>,
     shared: Shared,
-    importers: OnceLock<Vec<Vec<usize>>>,
+    dependents: Arc<HashMap<String, Vec<usize>>>,
     reach: Mutex<HashMap<usize, Arc<HashSet<usize>>>>,
     /// For a name: how many places define it as a function or value, and how
     /// many files export it.
@@ -224,6 +261,10 @@ impl Indexer {
     /// into it by hop, the tests among them, and what imports the file without
     /// a call found. `None` when the file is not indexed.
     pub fn analyze_impact(&self, options: &ImpactOptions) -> Option<ImpactReport> {
+        self.in_pool(|| self.analyze_impact_inner(options))
+    }
+
+    fn analyze_impact_inner(&self, options: &ImpactOptions) -> Option<ImpactReport> {
         let file = self.get_file_info(&options.file_path)?;
         let depth = match options.depth {
             0 => DEFAULT_DEPTH,
@@ -245,6 +286,32 @@ impl Indexer {
             ..ImpactReport::default()
         };
 
+        let until = Instant::now()
+            + if options.exhaustive {
+                UNBOUNDED_TIME
+            } else {
+                ANALYSIS_TIME
+            };
+
+        if matches!(
+            options.direction,
+            ImpactDirection::Callees | ImpactDirection::Both
+        ) {
+            report.callees = walker.walk_callees(at, &report.target_symbol, depth, until);
+            if options.direction == ImpactDirection::Callees {
+                if !report.target_symbol.is_empty()
+                    && !file.symbols.iter().any(|s| {
+                        s.qualified_name() == report.target_symbol || s.name == report.target_symbol
+                    })
+                {
+                    report.symbol_missing = true;
+                    report.similar_symbols = self.similar_symbols(&report.target_symbol);
+                }
+                report.risk_level = "low";
+                return Some(report);
+            }
+        }
+
         let targets = if report.target_symbol.is_empty() {
             walker.file_targets(at)
         } else {
@@ -258,18 +325,7 @@ impl Indexer {
         // symbols would each wait for them.
         let servers = (!report.target_symbol.is_empty()).then_some(options.deadline);
         let whole_file = report.target_symbol.is_empty();
-        let walked = walker.walk(
-            targets.clone(),
-            depth,
-            Instant::now()
-                + if options.exhaustive {
-                    UNBOUNDED_TIME
-                } else {
-                    ANALYSIS_TIME
-                },
-            servers,
-            whole_file,
-        );
+        let walked = walker.walk(targets.clone(), depth, until, servers, whole_file);
 
         if let Some(references) = walked.first.filter(|_| !report.target_symbol.is_empty()) {
             if references.definitions.is_empty() {
@@ -339,41 +395,43 @@ impl Indexer {
     /// [`Indexer::analyze_impact`]. Where no call reaches a test, those that
     /// import the file or are named after it.
     pub(crate) fn tests_to_run(&self, changes: &[(String, Vec<String>)]) -> TestsToRun {
-        let until = Instant::now() + SIDE_NOTE_TIME;
-        let mut found = TestsToRun::default();
-        let snapshot = self.snapshot();
-        let walker = Walker::new(self, &snapshot);
-        for (path, symbols) in changes {
-            let Some(at) = walker.types.position(path) else {
-                continue;
-            };
-            let file = &walker.files[at];
-            let targets = if symbols.is_empty() {
-                walker.file_targets(at)
-            } else {
-                let named = symbols.iter();
-                named.map(|name| walker.named_target(at, name)).collect()
-            };
-            let walked = walker.walk(targets, DEFAULT_DEPTH, until, None, true);
-            let reached: Vec<String> = walked
-                .sites
-                .into_iter()
-                .filter(|site| site.is_test)
-                .map(|site| site.file_path)
-                .collect();
-            if reached.is_empty() {
-                let importers = self.get_related(path, DEFAULT_DEPTH, "dependents");
-                let importers = importers.into_iter().map(|d| d.file_path);
-                found.by_import.extend(
-                    importers
-                        .chain(walker.tests_by_name(file))
-                        .filter(|test| is_test_path(test)),
-                );
+        self.in_pool(|| {
+            let until = Instant::now() + SIDE_NOTE_TIME;
+            let mut found = TestsToRun::default();
+            let snapshot = self.snapshot();
+            let walker = Walker::new(self, &snapshot);
+            for (path, symbols) in changes {
+                let Some(at) = walker.types.position(path) else {
+                    continue;
+                };
+                let file = &walker.files[at];
+                let targets = if symbols.is_empty() {
+                    walker.file_targets(at)
+                } else {
+                    let named = symbols.iter();
+                    named.map(|name| walker.named_target(at, name)).collect()
+                };
+                let walked = walker.walk(targets, DEFAULT_DEPTH, until, None, true);
+                let reached: Vec<String> = walked
+                    .sites
+                    .into_iter()
+                    .filter(|site| site.is_test)
+                    .map(|site| site.file_path)
+                    .collect();
+                if reached.is_empty() {
+                    let importers = self.get_related(path, DEFAULT_DEPTH, "dependents");
+                    let importers = importers.into_iter().map(|d| d.file_path);
+                    found.by_import.extend(
+                        importers
+                            .chain(walker.tests_by_name(file))
+                            .filter(|test| is_test_path(test)),
+                    );
+                }
+                found.reached.extend(reached);
             }
-            found.reached.extend(reached);
-        }
-        found.by_import.retain(|test| !found.reached.contains(test));
-        found
+            found.by_import.retain(|test| !found.reached.contains(test));
+            found
+        })
     }
 }
 
@@ -421,13 +479,15 @@ impl<'a> Walker<'a> {
         let types = index
             .type_index
             .get_or_build(snapshot.generation, || TypeIndex::build(files));
+        let shared = Shared::new(index.type_cache_for(snapshot));
+        let dependents = index.dependents_map(snapshot);
         Walker {
             index,
             snapshot,
             files,
-            shared: Shared::new(files.len()),
+            shared,
             types,
-            importers: OnceLock::new(),
+            dependents,
             reach: Mutex::default(),
             definitions: Mutex::default(),
             nesting: Mutex::default(),
@@ -458,8 +518,9 @@ impl<'a> Walker<'a> {
         }
         // Defined elsewhere, or nowhere, or in several types of this file.
         let elsewhere = || {
-            self.files.iter().any(|f| {
-                f.symbols
+            self.types.files_declaring(name).iter().any(|&pos| {
+                self.files[pos as usize]
+                    .symbols
                     .iter()
                     .any(|s| s.name == name && (parent.is_empty() || s.parent == parent))
             })
@@ -683,7 +744,8 @@ impl<'a> Walker<'a> {
             level.extend(stand_ins);
             let bounded = hop > 1 || many;
             let names: Vec<&str> = level.iter().map(|t| t.name.as_str()).collect();
-            let naming = naming(self.files, &names, &self.cancel);
+            let search_cache = self.index.search_data_for(self.snapshot);
+            let naming = naming(self.files, Some(&search_cache), &names, &self.cancel);
             let results = self.search(&level, naming.as_deref(), hop, servers, bounded, until);
             let skipped = results.iter().filter(|r| r.is_none()).count();
             if skipped > 0 {
@@ -720,6 +782,7 @@ impl<'a> Walker<'a> {
                         || !hit.target.is_empty() && !self.is_of(&hit.target, target)
                         || lines.contains(&(at, hit.line))
                         || !self.can_use(at, target.file)
+                        || !self.go_visible(at, target)
                     {
                         continue;
                     }
@@ -887,6 +950,7 @@ impl<'a> Walker<'a> {
                     symbol: target.symbol.clone(),
                     file_path: self.files[target.file].path.clone(),
                     scope: target.scope.clone(),
+                    kind: String::new(),
                     include_tests: true,
                     limit: usize::MAX,
                     deadline: provider.as_ref().and_then(|p| p.1),
@@ -932,6 +996,17 @@ impl<'a> Walker<'a> {
             || language_family(&self.files[from].language) == language_family(defines)
     }
 
+    /// Whether a Go unexported target declared in `target.file` is visible in `at`.
+    fn go_visible(&self, at: usize, target: &Target) -> bool {
+        if self.files[target.file].language != "go" {
+            return true;
+        }
+        let unexported = target
+            .name
+            .starts_with(|c: char| c.is_lowercase() || c == '_');
+        !unexported || self.types.directory(at) == self.types.directory(target.file)
+    }
+
     /// Whether a call passes as many arguments as an overload `target` means
     /// takes; true where that cannot be told.
     fn arity_fits(
@@ -959,6 +1034,24 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// Whether `target` is declared as a Python `@property` or `@cached_property`.
+    fn is_python_property(&self, target: &Target) -> bool {
+        let file = &self.files[target.file];
+        if file.language != "py" || target.parent.is_empty() {
+            return false;
+        }
+        file.symbols
+            .iter()
+            .filter(|s| s.parent == target.parent && s.name == target.name)
+            .any(|s| {
+                let start = s.location.line.saturating_sub(4).max(1);
+                (start..s.location.line).any(|ln| {
+                    let t = file.line(ln).trim();
+                    t == "@property" || t == "@cached_property" || t.ends_with(".cached_property")
+                })
+            })
+    }
+
     /// Whether a use by name alone, on a receiver that could not be typed, is
     /// likely enough a use of `target` to follow.
     fn follows(&self, target: &Target, at: usize, hit: &ReferenceHit, name: &str) -> bool {
@@ -976,13 +1069,15 @@ impl<'a> Walker<'a> {
             // always another type's, such as the standard library's.
             Some(Family::Go | Family::Java | Family::Rust) => false,
             Some(family @ (Family::Script | Family::Python)) if method => {
+                let callable_or_prop =
+                    call || (family == Family::Python && self.is_python_property(target));
                 member
-                    && call
+                    && callable_or_prop
                     && (resembles(receiver(before), &target.parent)
                         // Every list, map, and promise has a `get` or `then`.
                         || !built_in(family, name)
                             && self.reaches(at, target.file)
-                            && (family == Family::Script || self.defined(name) == 1))
+                            && self.defined(name) == 1)
             }
             Some(Family::Script | Family::Python) => {
                 self.defined(name) == 1 && self.reaches(at, target.file)
@@ -1014,22 +1109,23 @@ impl<'a> Walker<'a> {
         if let Some(&counts) = known.unwrap_or_else(PoisonError::into_inner).get(name) {
             return counts;
         }
-        let counts = self
-            .files
-            .par_iter()
-            .map(|file| {
-                let mut parents = HashSet::new();
-                let mut exported = false;
-                for symbol in &file.symbols {
-                    let value = matches!(symbol.kind.as_str(), "constant" | "variable");
-                    if symbol.name == name && (is_function(&symbol.kind) || value) {
-                        parents.insert(symbol.parent.as_str());
-                        exported |= symbol.exported && symbol.parent.is_empty();
-                    }
+        let mut defs = 0usize;
+        let mut exported_files = 0usize;
+        for &at in self.types.files_declaring(name) {
+            let file = &self.files[at as usize];
+            let mut parents = HashSet::new();
+            let mut exported = false;
+            for symbol in &file.symbols {
+                let value = matches!(symbol.kind.as_str(), "constant" | "variable");
+                if symbol.name == name && (is_function(&symbol.kind) || value) {
+                    parents.insert(symbol.parent.as_str());
+                    exported |= symbol.exported && symbol.parent.is_empty();
                 }
-                (parents.len(), usize::from(exported))
-            })
-            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            }
+            defs += parents.len();
+            exported_files += usize::from(exported);
+        }
+        let counts = (defs, exported_files);
         self.definitions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1052,17 +1148,6 @@ impl<'a> Walker<'a> {
         {
             return found.clone();
         }
-        let importers = self.importers.get_or_init(|| {
-            let mut importers = vec![Vec::new(); self.files.len()];
-            for (at, file) in self.files.iter().enumerate() {
-                for dependency in &file.resolved_imports {
-                    if let Some(target) = self.types.position(dependency) {
-                        importers[target].push(at);
-                    }
-                }
-            }
-            importers
-        });
         let mut found = HashSet::new();
         let mut level = vec![definition];
         for _ in 0..=REACH_HOPS {
@@ -1071,7 +1156,9 @@ impl<'a> Walker<'a> {
                 if !found.insert(at) {
                     continue;
                 }
-                next.extend(importers[at].iter().copied());
+                if let Some(importers) = self.dependents.get(self.files[at].path.as_str()) {
+                    next.extend(importers.iter().copied());
+                }
                 let family = Family::of(&self.files[at].language);
                 if let Some(family @ (Family::Go | Family::Java | Family::Rust)) = family {
                     let directory = self.types.directory(at);
@@ -1132,6 +1219,27 @@ impl<'a> Walker<'a> {
             })
     }
 
+    /// Whether every declaration of `parent.name` in `at` is static or a field
+    /// (which cannot be dynamically dispatched through a base type).
+    fn non_virtual(&self, at: usize, parent: &str, name: &str) -> bool {
+        let file = &self.files[at];
+        let mut declared = file
+            .symbols
+            .iter()
+            .filter(|s| s.parent == parent && s.name == name)
+            .peekable();
+        declared.peek().is_some()
+            && declared.all(|symbol| {
+                !is_function(&symbol.kind)
+                    || matches!(file.language.as_str(), "java" | "ts" | "js")
+                        && file
+                            .line(symbol.location.line)
+                            .split(name)
+                            .next()
+                            .is_some_and(|head| head.split_whitespace().any(|w| w == "static"))
+            })
+    }
+
     fn stand_ins(&self, target: &Target) -> Vec<Target> {
         if target.parent.is_empty() || target.through || target.undefined {
             return Vec::new();
@@ -1140,8 +1248,10 @@ impl<'a> Walker<'a> {
         let Some(family) = Family::of(&file.language) else {
             return Vec::new();
         };
-        // A private method overrides nothing.
-        if self.private(target.file, &target.parent, &target.name) {
+        // A private, static, or field member overrides nothing.
+        if self.private(target.file, &target.parent, &target.name)
+            || self.non_virtual(target.file, &target.parent, &target.name)
+        {
             return Vec::new();
         }
         let mut owners: Vec<(usize, String)> = Vec::new();
@@ -1154,7 +1264,9 @@ impl<'a> Walker<'a> {
                 for base in lineage.types.iter().filter(|base| **base != class) {
                     let found = evaluator.lookup(base, &target.name);
                     if let Some(declared) = found.declarers.iter().find(|d| d.0 == *base) {
-                        if self.private(declared.1, &base.name, &target.name) {
+                        if self.private(declared.1, &base.name, &target.name)
+                            || self.non_virtual(declared.1, &base.name, &target.name)
+                        {
                             continue;
                         }
                         owners.push((declared.1, base.name.to_string()));
@@ -1176,7 +1288,7 @@ impl<'a> Walker<'a> {
                 through: true,
                 one_of: 0,
                 construction: false,
-                arities: Vec::new(),
+                arities: target.arities.clone(),
                 undefined: false,
                 guessed: target.guessed,
             })
@@ -1661,29 +1773,49 @@ fn in_import_list(file: &FileSnapshot, line: usize) -> bool {
     if !matches!(file.language.as_str(), "js" | "ts" | "py") {
         return false;
     }
-    let lines: Vec<&str> = file.content.split('\n').take(line).collect();
-    let Some((last, above)) = lines.split_last() else {
+    let text = CodeText::new(file);
+    let all_lines: Vec<&str> = text.code().split('\n').collect();
+    if line == 0 || line > all_lines.len() {
         return false;
-    };
+    }
+    let last = all_lines[line - 1];
+    let above = &all_lines[..line - 1];
     let listed = |text: &str| {
         let text = text.trim().trim_end_matches(',');
+        if text.is_empty() {
+            return true;
+        }
         text.split_whitespace().all(|word| {
             word == "as"
                 || word == "type"
                 || word
                     .chars()
-                    .all(|c| c.is_alphanumeric() || "_$".contains(c))
+                    .all(|c| c.is_alphanumeric() || "_$:".contains(c))
         }) && text.split_whitespace().count() <= 4
     };
-    if !listed(last) {
+    if last.trim().is_empty() || !listed(last) {
         return false;
     }
     let opener = above.iter().rev().take(60).find(|text| !listed(text));
-    opener.is_some_and(|text| {
+    if let Some(text) = opener {
         let text = text.trim();
-        (text.starts_with("import ") || text.starts_with("export ") || text.starts_with("from "))
+        if (text.starts_with("import ") || text.starts_with("export ") || text.starts_with("from "))
             && text.ends_with(['{', '('])
-    })
+        {
+            return true;
+        }
+        // Multi-line CommonJS `const {\n  foo,\n} = require(...)`.
+        if matches!(file.language.as_str(), "js" | "ts")
+            && (text.starts_with("const ") || text.starts_with("let ") || text.starts_with("var "))
+            && text.ends_with('{')
+        {
+            let closer = all_lines[line..].iter().take(60).find(|t| !listed(t));
+            if closer.is_some_and(|c| c.contains("require(")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the use at `column` makes an instance of the class named there.
@@ -1726,14 +1858,71 @@ fn words(name: &str) -> Vec<String> {
     found
 }
 
+/// Generic variable/class suffixes that occur across unrelated types.
+const GENERIC_RECEIVER_WORDS: [&str; 33] = [
+    "app",
+    "base",
+    "builder",
+    "cfg",
+    "client",
+    "config",
+    "context",
+    "controller",
+    "ctx",
+    "data",
+    "err",
+    "error",
+    "factory",
+    "handler",
+    "helper",
+    "impl",
+    "info",
+    "item",
+    "list",
+    "manager",
+    "map",
+    "node",
+    "obj",
+    "opt",
+    "options",
+    "opts",
+    "req",
+    "request",
+    "res",
+    "response",
+    "result",
+    "server",
+    "service",
+];
+
 /// Whether a variable's name suggests it holds a value of the type, as
 /// `wsClient` does of `WsClient`.
 fn resembles(variable: &str, class: &str) -> bool {
     if variable.is_empty() {
         return false;
     }
+    if variable.eq_ignore_ascii_case(class) {
+        return true;
+    }
     let wanted = words(class);
-    variable.eq_ignore_ascii_case(class) || words(variable).iter().any(|w| wanted.contains(w))
+    let var_words = words(variable);
+    if wanted.is_empty() || var_words.is_empty() {
+        return false;
+    }
+    // Every word of the class name appears in the variable (e.g. `myWsClient` for `WsClient`).
+    if wanted.iter().all(|w| var_words.contains(w)) {
+        return true;
+    }
+    // At least two words shared between variable and class.
+    let shared: Vec<&String> = var_words.iter().filter(|w| wanted.contains(w)).collect();
+    if shared.len() >= 2 {
+        return true;
+    }
+    // A single shared word is only meaningful if it is the class's specific
+    // (non-generic) head noun, e.g. `tokenizer` for `HtmlTokenizer`.
+    shared.len() == 1
+        && wanted.last() == Some(shared[0])
+        && !GENERIC_RECEIVER_WORDS.contains(&shared[0].as_str())
 }
 
 /// Whether an import statement of the file names `name`.
@@ -1749,4 +1938,697 @@ fn imports_name(content: &str, name: &str) -> bool {
             && (line.ends_with('{') || line.ends_with('(') || listing && line.ends_with(','));
         named
     })
+}
+
+const MAX_CALLEES: usize = 200;
+const MAX_CALLEE_FRONTIER: usize = 60;
+
+impl<'a> Walker<'a> {
+    /// Walks downstream calls made by `root_symbol` (or the callable symbols of
+    /// `root_file` when `root_symbol` is empty), resolving receivers and imports
+    /// through `Evaluator` and `TypeIndex` up to `depth` hops.
+    fn walk_callees(
+        &self,
+        root_file: usize,
+        root_symbol: &str,
+        depth: usize,
+        until: Instant,
+    ) -> Vec<CalleeSite> {
+        let mut frontier: Vec<(usize, usize)> = Vec::new();
+        let file = &self.files[root_file];
+        let normalized = root_symbol.replace("::", ".");
+        if normalized.is_empty() {
+            let mut ranked: Vec<(bool, usize)> = file
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| is_callable_kind(&s.kind))
+                .map(|(idx, s)| (!s.exported, idx))
+                .collect();
+            ranked.sort_unstable();
+            frontier.extend(ranked.into_iter().take(30).map(|(_, idx)| (root_file, idx)));
+        } else {
+            for (idx, sym) in file.symbols.iter().enumerate() {
+                if sym.qualified_name() == normalized || sym.name == normalized {
+                    if is_callable_kind(&sym.kind) {
+                        frontier.push((root_file, idx));
+                    } else {
+                        // Target is a type: seed its methods.
+                        for (m_idx, member) in file.symbols.iter().enumerate() {
+                            if member.parent == sym.name && is_callable_kind(&member.kind) {
+                                frontier.push((root_file, m_idx));
+                            }
+                        }
+                        if frontier.is_empty() {
+                            frontier.push((root_file, idx));
+                        }
+                    }
+                }
+            }
+        }
+        if frontier.is_empty() {
+            return Vec::new();
+        }
+
+        let eval = Evaluator::new(self.files, &self.types, &self.shared);
+        let mut visited: HashSet<(usize, usize)> = frontier.iter().copied().collect();
+        let mut sites: Vec<CalleeSite> = Vec::new();
+        let mut code_cache: HashMap<usize, CodeText<'a>> = HashMap::new();
+
+        for hop in 1..=depth {
+            if frontier.is_empty() || sites.len() >= MAX_CALLEES {
+                break;
+            }
+            let mut next_frontier: Vec<(usize, usize)> = Vec::new();
+            let mut seen_edges: HashSet<(usize, usize, usize, usize)> = HashSet::new();
+
+            for &(file_idx, sym_idx) in &frontier {
+                if Instant::now() >= until || self.cancel.requested() || sites.len() >= MAX_CALLEES
+                {
+                    break;
+                }
+                let caller_file = &self.files[file_idx];
+                let caller_sym = &caller_file.symbols[sym_idx];
+                let start_line = caller_sym.location.line.max(1);
+                let end_line = caller_sym.location.end_line.max(start_line);
+                let facts = eval.facts(file_idx);
+                let text = code_cache
+                    .entry(file_idx)
+                    .or_insert_with(|| CodeText::new(caller_file));
+                let code = text.code();
+                let mut line_offset = 0usize;
+
+                for (zero_idx, line) in code.split('\n').enumerate() {
+                    let line_no = zero_idx + 1;
+                    let this_offset = line_offset;
+                    line_offset += line.len() + 1;
+                    if line_no < start_line {
+                        continue;
+                    }
+                    if line_no > end_line {
+                        break;
+                    }
+                    for call in scan_line_calls(line) {
+                        if line_no == start_line
+                            && is_declaration_name(line, call.start, &caller_sym.name)
+                        {
+                            continue;
+                        }
+                        if !call.accessed && is_call_keyword(call.name) {
+                            continue;
+                        }
+                        let byte_offset = (this_offset + call.start) as u32;
+                        let Some((target_file, target_sym_idx, confirmed)) = self.resolve_callee(
+                            &eval,
+                            file_idx,
+                            sym_idx,
+                            &facts.uses,
+                            byte_offset,
+                            &call,
+                        ) else {
+                            continue;
+                        };
+                        if (target_file, target_sym_idx) == (file_idx, sym_idx) {
+                            continue;
+                        }
+                        if !seen_edges.insert((file_idx, sym_idx, target_file, target_sym_idx)) {
+                            continue;
+                        }
+                        let target = &self.files[target_file];
+                        let target_sym = &target.symbols[target_sym_idx];
+                        sites.push(CalleeSite {
+                            from_file: caller_file.path.clone(),
+                            from_symbol: caller_sym.qualified_name(),
+                            line: line_no,
+                            target_file: target.path.clone(),
+                            target_symbol: target_sym.qualified_name(),
+                            target_line: target_sym.location.line,
+                            hop,
+                            confirmed,
+                        });
+                        if visited.insert((target_file, target_sym_idx))
+                            && next_frontier.len() < MAX_CALLEE_FRONTIER
+                        {
+                            next_frontier.push((target_file, target_sym_idx));
+                        }
+                        if sites.len() >= MAX_CALLEES {
+                            break;
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        sites.sort_by(|a, b| {
+            a.hop
+                .cmp(&b.hop)
+                .then_with(|| a.from_file.cmp(&b.from_file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.target_file.cmp(&b.target_file))
+                .then_with(|| a.target_symbol.cmp(&b.target_symbol))
+        });
+        sites
+    }
+
+    fn resolve_callee(
+        &self,
+        eval: &Evaluator<'_>,
+        file_idx: usize,
+        caller_sym_idx: usize,
+        uses: &[(u32, u32)],
+        byte_offset: u32,
+        call: &ScannedCall<'_>,
+    ) -> Option<(usize, usize, bool)> {
+        let caller_file = &self.files[file_idx];
+        let caller_sym = &caller_file.symbols[caller_sym_idx];
+
+        // 1. AST TypeFacts::uses lookup at the exact byte offset of the callee name
+        //    (covers typed locals, fields, and chained calls such as `a.b().c()`).
+        if let Ok(pos) = uses.binary_search_by_key(&byte_offset, |&(off, _)| off) {
+            let expr_id = uses[pos].1;
+            let value = eval.eval(file_idx, expr_id);
+            match value {
+                Value::Outside
+                | Value::External(_, _)
+                | Value::StdPackage(_, _)
+                | Value::GoType(_)
+                | Value::Go(_)
+                | Value::GoFunc(_)
+                | Value::PyClass(_) => return None,
+                Value::Instance(id, _) | Value::Class(id) => {
+                    if let Some(found) = self.find_method_on_type(eval, &id, call.name) {
+                        return Some((found.0, found.1, true));
+                    }
+                    if id.name.as_ref() == call.name {
+                        if let Some(found) = self.find_constructor_or_type(eval, &id) {
+                            return Some((found.0, found.1, true));
+                        }
+                    }
+                }
+                Value::Module(mod_files) => {
+                    if let Some((def_file, orig_name)) =
+                        eval.resolve_module_callee(&mod_files, call.name)
+                    {
+                        if let Some(found) = self.resolve_symbol_or_ctor(eval, def_file, &orig_name)
+                        {
+                            return Some((found.0, found.1, true));
+                        }
+                    }
+                    return None;
+                }
+                Value::Function(def_file, _) => {
+                    if let Some(idx) = find_symbol_in_file(&self.files[def_file], "", call.name) {
+                        return Some((def_file, idx, true));
+                    }
+                }
+                Value::Method(id, mname) => {
+                    if let Some(found) = self.find_method_on_type(eval, &id, mname.as_ref()) {
+                        return Some((found.0, found.1, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Candidate files reachable by local import or same-package scope.
+        let reachable = self.callee_scope_files(file_idx);
+
+        // 2. Qualified call (`obj.m()`, `Type::m()`, `alias.Fn()`, `ns.Fn()`).
+        if call.accessed {
+            let qual = call.qualifier;
+            if matches!(qual, "self" | "this" | "Self" | "cls") && !caller_sym.parent.is_empty() {
+                if let Some(id) = eval.own(file_idx, &caller_sym.parent) {
+                    if let Some(found) = self.find_method_on_type(eval, &id, call.name) {
+                        return Some((found.0, found.1, true));
+                    }
+                }
+                if let Some(idx) = find_symbol_in_file(caller_file, &caller_sym.parent, call.name) {
+                    return Some((file_idx, idx, true));
+                }
+            }
+            if !qual.is_empty() {
+                // Ask the type evaluator about `qual` first so aliased modules
+                // (`import * as st`, `import store as st`, Go `st "pkg"`),
+                // barrel re-exports, and imported types (`Store::new()`) resolve cleanly.
+                match eval.name(file_idx, qual, 0) {
+                    Value::Outside
+                    | Value::External(_, _)
+                    | Value::StdPackage(_, _)
+                    | Value::GoType(_)
+                    | Value::Go(_)
+                    | Value::GoFunc(_)
+                    | Value::PyClass(_) => return None,
+                    Value::Module(mod_files) => {
+                        if let Some((def_file, orig_name)) =
+                            eval.resolve_module_callee(&mod_files, call.name)
+                        {
+                            if let Some(found) =
+                                self.resolve_symbol_or_ctor(eval, def_file, &orig_name)
+                            {
+                                return Some((found.0, found.1, true));
+                            }
+                        }
+                        return None;
+                    }
+                    Value::Instance(id, _) | Value::Class(id) => {
+                        if let Some(found) = self.find_method_on_type(eval, &id, call.name) {
+                            return Some((found.0, found.1, true));
+                        }
+                    }
+                    _ => {}
+                }
+                // Qualifier matches an imported module stem or package directory name.
+                for &cand in &reachable {
+                    if cand == file_idx {
+                        continue;
+                    }
+                    let path = &self.files[cand].path;
+                    let stem = util::base(path)
+                        .strip_suffix(util::ext(path))
+                        .unwrap_or(util::base(path));
+                    let dir = util::dir(path);
+                    let dir_name = util::base(&dir);
+                    if stem == qual || dir_name == qual {
+                        if let Some((def_file, orig_name)) =
+                            eval.resolve_module_callee(&[cand], call.name)
+                        {
+                            if let Some(found) =
+                                self.resolve_symbol_or_ctor(eval, def_file, &orig_name)
+                            {
+                                return Some((found.0, found.1, true));
+                            }
+                        }
+                    }
+                }
+                // Qualifier matches a type name in scope (`Type::method` / `Type.method`).
+                for &cand in &reachable {
+                    if let Some(idx) = find_symbol_in_file(&self.files[cand], qual, call.name) {
+                        return Some((cand, idx, true));
+                    }
+                }
+            }
+            return None;
+        }
+
+        // 3. Bare call (`foo()`, aliased `persist()`, or constructor `new Foo()` / `Foo()`):
+        //    resolve via AST imports, aliases, and barrel re-exports first.
+        if let Some((def_file, orig_name)) = eval.resolve_callee_target(file_idx, call.name) {
+            if let Some((target_file, target_idx)) =
+                self.resolve_symbol_or_ctor(eval, def_file, &orig_name)
+            {
+                if (target_file, target_idx) != (file_idx, caller_sym_idx) {
+                    return Some((target_file, target_idx, true));
+                }
+            }
+        }
+        match eval.name(file_idx, call.name, 0) {
+            Value::Outside
+            | Value::External(_, _)
+            | Value::StdPackage(_, _)
+            | Value::GoType(_)
+            | Value::Go(_)
+            | Value::GoFunc(_)
+            | Value::PyClass(_) => return None,
+            Value::Class(id) => {
+                if let Some((target_file, target_idx)) = self.find_constructor_or_type(eval, &id) {
+                    if (target_file, target_idx) != (file_idx, caller_sym_idx) {
+                        return Some((target_file, target_idx, true));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Same file, then direct imports / package.
+        if let Some(idx) = find_symbol_in_file(caller_file, "", call.name) {
+            if idx != caller_sym_idx {
+                return Some((file_idx, idx, true));
+            }
+        }
+        let mut import_hits = Vec::new();
+        for &cand in &reachable {
+            if cand == file_idx {
+                continue;
+            }
+            if let Some(idx) = find_symbol_in_file(&self.files[cand], "", call.name) {
+                import_hits.push((cand, idx));
+            }
+        }
+        if import_hits.len() == 1 {
+            let (cand, idx) = import_hits[0];
+            return Some((cand, idx, true));
+        }
+
+        // 4. Unique same-language-family definition fallback (marked unconfirmed).
+        let caller_family = language_family(&caller_file.language);
+        let caller_is_test = is_test_path(&caller_file.path);
+        let mut fallback: Option<(usize, usize)> = None;
+        for &cand_u32 in self.types.files_declaring(call.name) {
+            let cand = cand_u32 as usize;
+            let file = &self.files[cand];
+            if language_family(&file.language) != caller_family {
+                continue;
+            }
+            if !caller_is_test && is_test_path(&file.path) {
+                continue;
+            }
+            let Some(idx) = find_symbol_in_file(file, "", call.name) else {
+                continue;
+            };
+            if fallback.is_some() {
+                return None; // ambiguous bare name
+            }
+            fallback = Some((cand, idx));
+        }
+        fallback.map(|(cand, idx)| (cand, idx, false))
+    }
+
+    /// Resolves a top-level symbol in `file_idx`, preferring a callable
+    /// constructor method if `name` names a class/struct being constructed.
+    fn resolve_symbol_or_ctor(
+        &self,
+        eval: &Evaluator<'_>,
+        file_idx: usize,
+        name: &str,
+    ) -> Option<(usize, usize)> {
+        let file = &self.files[file_idx];
+        let idx = find_symbol_in_file(file, "", name)?;
+        let sym = &file.symbols[idx];
+        if !is_callable_kind(&sym.kind) {
+            let id = TypeId {
+                file: file_idx,
+                name: name.into(),
+            };
+            if let Some(ctor) = self.find_constructor(eval, &id) {
+                return Some(ctor);
+            }
+        }
+        Some((file_idx, idx))
+    }
+
+    fn find_constructor_or_type(
+        &self,
+        eval: &Evaluator<'_>,
+        id: &TypeId,
+    ) -> Option<(usize, usize)> {
+        if let Some(ctor) = self.find_constructor(eval, id) {
+            return Some(ctor);
+        }
+        find_symbol_in_file(&self.files[id.file], "", id.name.as_ref()).map(|idx| (id.file, idx))
+    }
+
+    fn find_constructor(&self, eval: &Evaluator<'_>, id: &TypeId) -> Option<(usize, usize)> {
+        for ctor_name in ["constructor", "__init__", id.name.as_ref()] {
+            if let Some(found) = self.find_method_on_type(eval, id, ctor_name) {
+                if is_callable_kind(&self.files[found.0].symbols[found.1].kind) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_method_on_type(
+        &self,
+        eval: &Evaluator<'_>,
+        id: &TypeId,
+        method: &str,
+    ) -> Option<(usize, usize)> {
+        if let Some(idx) = find_symbol_in_file(&self.files[id.file], id.name.as_ref(), method) {
+            return Some((id.file, idx));
+        }
+        // Go/Rust/C# may declare methods for a type in another file of the same package/dir.
+        if let Some(family) = Family::of(&self.files[id.file].language) {
+            let dir = self.types.directory(id.file);
+            for &peer in self.types.in_directory(family, dir) {
+                if peer != id.file {
+                    if let Some(idx) =
+                        find_symbol_in_file(&self.files[peer], id.name.as_ref(), method)
+                    {
+                        return Some((peer, idx));
+                    }
+                }
+            }
+        }
+        let lineage = eval.lineage(id);
+        for ancestor in &lineage.types {
+            if ancestor == id {
+                continue;
+            }
+            if let Some(idx) =
+                find_symbol_in_file(&self.files[ancestor.file], ancestor.name.as_ref(), method)
+            {
+                return Some((ancestor.file, idx));
+            }
+        }
+        None
+    }
+
+    /// Files directly visible from `file_idx`: itself, its resolved imports,
+    /// and same-directory package peers for package-scoped languages.
+    fn callee_scope_files(&self, file_idx: usize) -> Vec<usize> {
+        let file = &self.files[file_idx];
+        let mut scope = vec![file_idx];
+        for dep in &file.resolved_imports {
+            if let Some(pos) = self.types.position(dep) {
+                if !scope.contains(&pos) {
+                    scope.push(pos);
+                }
+            }
+        }
+        if matches!(
+            file.language.as_str(),
+            "go" | "java" | "kt" | "cs" | "swift"
+        ) {
+            if let Some(family) = Family::of(&file.language) {
+                let dir = self.types.directory(file_idx);
+                for &peer in self.types.in_directory(family, dir) {
+                    if !scope.contains(&peer) {
+                        scope.push(peer);
+                    }
+                }
+            }
+        }
+        scope
+    }
+}
+
+struct ScannedCall<'a> {
+    name: &'a str,
+    start: usize,
+    accessed: bool,
+    qualifier: &'a str,
+}
+
+fn scan_line_calls(line: &str) -> Vec<ScannedCall<'_>> {
+    let bytes = line.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let mut calls = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_start(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident(bytes[i]) {
+            i += 1;
+        }
+        let end = i;
+        // Skip optional whitespace, generic type args (`<T>` / `::<T>`), `?.`, or `!` before `(`.
+        let mut look = end;
+        while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+            look += 1;
+        }
+        if bytes.get(look..look + 2) == Some(b"::") && bytes.get(look + 2) == Some(&b'<') {
+            look += 2;
+        }
+        if bytes.get(look) == Some(&b'<') {
+            let mut depth = 0usize;
+            while look < bytes.len() {
+                match bytes[look] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth = depth.saturating_sub(1);
+                        look += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    b';' | b'{' | b'}' => break,
+                    _ => {}
+                }
+                look += 1;
+            }
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+        }
+        if bytes.get(look..look + 2) == Some(b"?.") {
+            look += 2;
+        } else if bytes.get(look) == Some(&b'!') && bytes.get(look + 1) == Some(&b'(') {
+            look += 1;
+        }
+        if bytes.get(look) != Some(&b'(') {
+            continue;
+        }
+        let before = line[..start].trim_end();
+        let (accessed, qualifier) = if let Some(rest) = before
+            .strip_suffix("?.")
+            .or_else(|| before.strip_suffix("::"))
+            .or_else(|| before.strip_suffix("->"))
+            .or_else(|| before.strip_suffix('.'))
+        {
+            let rest = rest.trim_end();
+            let q_start = rest
+                .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .map_or(0, |at| at + 1);
+            (true, &rest[q_start..])
+        } else {
+            (false, "")
+        };
+        calls.push(ScannedCall {
+            name: &line[start..end],
+            start,
+            accessed,
+            qualifier,
+        });
+    }
+    calls
+}
+
+fn is_declaration_name(line: &str, start: usize, sym_name: &str) -> bool {
+    let before = line[..start].trim_end();
+    if before.ends_with("fn")
+        || before.ends_with("func")
+        || before.ends_with("def")
+        || before.ends_with("function")
+        || before.ends_with("fun")
+        || before.ends_with("sub")
+        || before.ends_with("class")
+        || before.ends_with("struct")
+        || before.ends_with("interface")
+    {
+        return true;
+    }
+    // Method receiver or Java/C#/C++ return type before the symbol's own declaration name.
+    line[start..].starts_with(sym_name)
+        && !before.ends_with(['=', '(', ',', ':', ';', '+', '-', '*', '/', '&', '|', '!'])
+        && !before.ends_with("return")
+}
+
+fn is_callable_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function" | "method" | "async_function" | "async_method" | "rpc"
+    )
+}
+
+fn find_symbol_in_file(file: &FileSnapshot, parent: &str, name: &str) -> Option<usize> {
+    // Prefer matching parent + callable symbol, then any matching symbol.
+    if !parent.is_empty() {
+        return file
+            .symbols
+            .iter()
+            .position(|s| s.parent == parent && s.name == name && is_callable_kind(&s.kind))
+            .or_else(|| {
+                file.symbols
+                    .iter()
+                    .position(|s| s.parent == parent && s.name == name)
+            });
+    }
+    file.symbols
+        .iter()
+        .position(|s| s.parent.is_empty() && s.name == name && is_callable_kind(&s.kind))
+        .or_else(|| {
+            file.symbols
+                .iter()
+                .position(|s| s.parent.is_empty() && s.name == name)
+        })
+}
+
+fn is_call_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "for"
+            | "while"
+            | "switch"
+            | "match"
+            | "catch"
+            | "return"
+            | "sizeof"
+            | "typeof"
+            | "new"
+            | "super"
+            | "assert"
+            | "print"
+            | "println"
+            | "len"
+            | "make"
+            | "append"
+            | "cap"
+            | "delete"
+            | "close"
+            | "panic"
+            | "recover"
+            | "range"
+            | "select"
+            | "defer"
+            | "go"
+            | "func"
+            | "fn"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "pub"
+            | "async"
+            | "await"
+            | "import"
+            | "from"
+            | "require"
+            | "export"
+            | "const"
+            | "let"
+            | "var"
+            | "function"
+            | "throw"
+            | "try"
+            | "except"
+            | "with"
+            | "elif"
+            | "else"
+            | "and"
+            | "or"
+            | "not"
+            | "in"
+            | "is"
+            | "lambda"
+            | "yield"
+            | "pass"
+            | "raise"
+            | "finally"
+            | "do"
+            | "case"
+            | "default"
+            | "break"
+            | "continue"
+            | "goto"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "Vec"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "format"
+            | "vec"
+            | "println!"
+    )
 }

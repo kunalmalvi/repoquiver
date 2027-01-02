@@ -177,7 +177,12 @@ pub(super) fn value_aliases(file: &FileSnapshot, value: &str) -> Vec<(String, us
         let Some((name, bound)) = declared.unwrap_or(line).split_once('=') else {
             continue;
         };
-        let name = name.trim();
+        let name = if script {
+            name.split_once(':').map_or(name, |(n, _)| n)
+        } else {
+            name
+        }
+        .trim();
         let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
         if bound.trim() == value && !name.is_empty() && name.chars().all(word) && name != value {
             found.push((name.to_string(), at + 1));
@@ -238,67 +243,87 @@ fn names_module(specifier: &str, path: &str) -> bool {
 /// `definers` are the files that define the symbol: an alias counts when its
 /// imports lead to one of them. `naming` are the only files that hold the name,
 /// ascending, where that is known.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn aliases_of(
     files: &[Arc<FileSnapshot>],
+    type_index: &super::types::TypeIndex,
+    dependents: &HashMap<String, Vec<usize>>,
+    search_cache: Option<&super::super::search::SearchCache>,
+    name_bloom: &super::super::search::BloomQuery,
     name: &str,
     definers: &HashSet<&str>,
     naming: Option<&[usize]>,
 ) -> BTreeMap<usize, BTreeSet<Alias>> {
+    type RenameHit = (String, bool, bool);
     let mut uses: BTreeMap<usize, BTreeSet<Alias>> = BTreeMap::new();
     if definers.is_empty() {
         return uses;
     }
     // The files that rename `name`, and to what.
-    let positions: Vec<usize> = (0..files.len()).collect();
-    let renames: Vec<Vec<(String, bool, bool)>> = parallel_map(&positions, |&at| {
+    let extract = |at: usize| -> Option<(usize, Vec<RenameHit>)> {
         let file = &files[at];
-        if naming.is_some_and(|naming| naming.binary_search(&at).is_err())
-            || !may_rename(file, name)
-        {
-            return Vec::new();
+        if !may_rename(file, name) {
+            return None;
         }
         let text = CodeText::new(file);
-        entries(&file.language, text.code())
+        let found: Vec<RenameHit> = entries(&file.language, text.code())
             .into_iter()
             .filter(|e| e.imported == name && e.local != name && e.local != "default")
             .map(|e| {
                 let exported = e.exported || file.exports.iter().any(|x| x == e.local);
                 (e.local.to_string(), exported, e.bound)
             })
-            .collect()
-    });
+            .collect();
+        (!found.is_empty()).then_some((at, found))
+    };
+    let renames: Vec<(usize, Vec<RenameHit>)> = match naming {
+        Some(naming) => parallel_map(naming, |&at| extract(at))
+            .into_iter()
+            .flatten()
+            .collect(),
+        None => {
+            let positions: Vec<usize> = match search_cache {
+                Some(cache) if cache.files().len() == files.len() => cache
+                    .files()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.matches_bloom(name_bloom))
+                    .map(|(at, _)| at)
+                    .collect(),
+                _ => (0..files.len()).collect(),
+            };
+            parallel_map(&positions, |&at| extract(at))
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+    };
     // The files whose default export it is, which others may call anything.
-    let defaults: Vec<&str> = files
+    let defaults: Vec<&str> = definers
         .iter()
-        .filter(|f| definers.contains(f.path.as_str()) && exports_by_default(f, name))
-        .map(|f| f.path.as_str())
+        .filter_map(|&path| {
+            let at = type_index.position(path)?;
+            exports_by_default(&files[at], name).then_some(files[at].path.as_str())
+        })
         .collect();
-    if renames.iter().all(Vec::is_empty) && defaults.is_empty() {
+    if renames.is_empty() && defaults.is_empty() {
         return uses;
     }
 
-    let positions: HashMap<&str, usize> = files
-        .iter()
-        .enumerate()
-        .map(|(at, f)| (f.path.as_str(), at))
-        .collect();
-    let mut importers: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
-    for (at, file) in files.iter().enumerate() {
-        for dependency in &file.resolved_imports {
-            if let Some(&target) = positions.get(dependency.as_str()) {
-                importers[target].push(at);
-            }
-        }
-    }
+    let importers_of = |at: usize| -> &[usize] {
+        dependents
+            .get(files[at].path.as_str())
+            .map_or(&[], Vec::as_slice)
+    };
     let mut near: HashSet<usize> = definers
         .iter()
-        .filter_map(|path| positions.get(path).copied())
+        .filter_map(|path| type_index.position(path))
         .collect();
     let mut level: Vec<usize> = near.iter().copied().collect();
     for _ in 0..MAX_HOPS {
         level = level
             .iter()
-            .flat_map(|&at| importers[at].iter().copied())
+            .flat_map(|&at| importers_of(at).iter().copied())
             .filter(|&at| near.insert(at))
             .collect();
     }
@@ -306,10 +331,10 @@ pub(super) fn aliases_of(
     // Each file that gives an alias to others, with the alias.
     let mut pending: Vec<(usize, String)> = Vec::new();
     for definer in &defaults {
-        let Some(&source) = positions.get(definer) else {
+        let Some(source) = type_index.position(definer) else {
             continue;
         };
-        for &at in &importers[source] {
+        for &at in importers_of(source) {
             let file = &files[at];
             for found in JS_DEFAULT.captures_iter(&file.content) {
                 let (Some(local), Some(module)) =
@@ -336,7 +361,7 @@ pub(super) fn aliases_of(
             }
         }
     }
-    for (at, renamed) in renames.into_iter().enumerate() {
+    for (at, renamed) in renames {
         if !near.contains(&at) {
             continue;
         }
@@ -351,7 +376,7 @@ pub(super) fn aliases_of(
     }
     let mut seen: HashSet<(usize, String)> = pending.iter().cloned().collect();
     while let Some((source, alias)) = pending.pop() {
-        for &at in &importers[source] {
+        for &at in importers_of(source) {
             let file = &files[at];
             let text = CodeText::new(file);
             let code = text.code();

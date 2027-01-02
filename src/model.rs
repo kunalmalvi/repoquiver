@@ -136,9 +136,14 @@ impl FileSnapshot {
             symbol.location.file = String::new();
         }
         fit(&mut self.imports);
+        fit(&mut self.type_imports);
         fit(&mut self.exports);
+        fit(&mut self.star_exports);
         fit(&mut self.symbols);
         fit(&mut self.sub_imports);
+        fit(&mut self.resolved_imports);
+        fit(&mut self.weak_imports);
+        fit(&mut self.star_sources);
         fit(&mut self.non_code);
         if self.content.capacity() - self.content.len() > self.content.len() / 8 {
             // `shrink_to_fit` may leave the block in place.

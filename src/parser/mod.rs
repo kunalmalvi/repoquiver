@@ -79,21 +79,43 @@ const MAX_NESTING: usize = 1000;
 
 /// Whether brackets, or generic `<` within one statement, nest deeper than
 /// `MAX_NESTING`.
-fn nests_too_deep(text: &str) -> bool {
+fn nests_too_deep(text: &str, lang: Lang) -> bool {
+    let track_angles = matches!(
+        lang,
+        Lang::Rust
+            | Lang::TypeScript
+            | Lang::Tsx
+            | Lang::Java
+            | Lang::Kotlin
+            | Lang::Cpp
+            | Lang::CSharp
+            | Lang::Swift
+    );
+    let bytes = text.as_bytes();
     let (mut brackets, mut angles) = (0usize, 0usize);
-    text.bytes().any(|byte| {
+    for (i, &byte) in bytes.iter().enumerate() {
         match byte {
             b'(' | b'[' | b'{' => brackets += 1,
             b')' | b']' | b'}' => brackets = brackets.saturating_sub(1),
-            b'<' => angles += 1,
-            b'>' => angles = angles.saturating_sub(1),
+            b'<' if track_angles => {
+                // Ignore shift/comparison/arrow operators (`<<`, `<=`, `<-`).
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p).copied());
+                let next = bytes.get(i + 1).copied();
+                if prev != Some(b'<') && !matches!(next, Some(b'<' | b'=' | b'-')) {
+                    angles += 1;
+                }
+            }
+            b'>' if track_angles => angles = angles.saturating_sub(1),
             _ => {}
         }
         if matches!(byte, b';' | b'{' | b'}') {
             angles = 0;
         }
-        brackets + angles > MAX_NESTING
-    })
+        if brackets + angles > MAX_NESTING {
+            return true;
+        }
+    }
+    false
 }
 
 /// The languages read through a grammar.
@@ -210,7 +232,12 @@ pub fn parse_source(path: &str, content: &[u8]) -> Option<ParseResult> {
     if detect_language(path).is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(content).replace("\r\n", "\n");
+    let utf8 = String::from_utf8_lossy(content);
+    let text: Cow<'_, str> = if utf8.contains("\r\n") {
+        Cow::Owned(utf8.replace("\r\n", "\n"))
+    } else {
+        utf8
+    };
     if is_component(path) {
         return Some(component::parse(path, &text));
     }
@@ -251,7 +278,7 @@ fn parse_with_grammar(mut lang: Lang, path: &str, text: &str) -> ParseResult {
     let mut out = Builder::new(path, language_name(path));
     let piles_up =
         matches!(lang, Lang::C | Lang::Cpp | Lang::Java) && cmacros::pile_up(&buffer) > MAX_NESTING;
-    if piles_up || nests_too_deep(&buffer) {
+    if piles_up || nests_too_deep(&buffer, lang) {
         out.result.parse_error = PARSE_ERROR.to_string();
         return out.finish();
     }
@@ -381,5 +408,5 @@ pub fn blank_spans(content: &str, spans: &[u32]) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }

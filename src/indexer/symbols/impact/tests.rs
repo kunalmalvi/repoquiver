@@ -437,3 +437,194 @@ fn what_is_inside_a_function_is_told_as_by_looking_at_all_of_them() {
         assert_eq!(nesting.holds(inner), naive, "{start}-{end}");
     }
 }
+
+#[test]
+fn callees_are_walked_to_the_depth_asked() {
+    let (_root, index) = chain();
+    let report = index
+        .analyze_impact(&ImpactOptions {
+            file_path: "api/api.go".to_string(),
+            symbol: "Handle".to_string(),
+            depth: 1,
+            direction: ImpactDirection::Callees,
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    let list: Vec<String> = report
+        .callees
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {}:{} -> {}:{}",
+                s.hop, s.from_symbol, s.line, s.target_file, s.target_symbol
+            )
+        })
+        .collect();
+    assert_eq!(list, ["1 Handle:5 -> svc/svc.go:Put"]);
+
+    let deep = index
+        .analyze_impact(&ImpactOptions {
+            file_path: "api/api.go".to_string(),
+            symbol: "Handle".to_string(),
+            depth: 2,
+            direction: ImpactDirection::Both,
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    let deep_list: Vec<String> = deep
+        .callees
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {} -> {}:{}",
+                s.hop, s.from_symbol, s.target_file, s.target_symbol
+            )
+        })
+        .collect();
+    assert_eq!(
+        deep_list,
+        ["1 Handle -> svc/svc.go:Put", "2 Put -> store/store.go:Save"]
+    );
+    // Upstream callers are also populated when direction is Both.
+    assert!(deep.callers.iter().any(|c| c.caller == "TestHandle"));
+}
+
+#[test]
+fn callee_walk_terminates_on_cycles_and_skips_stdlib() {
+    let (_root, index) = project(&[
+        (
+            "a.py",
+            "import os\nfrom b import step_b\n\ndef step_a(x):\n    os.path.join('a', 'b')\n    step_b(x)\n",
+        ),
+        (
+            "b.py",
+            "from a import step_a\n\ndef step_b(x):\n    step_a(x)\n",
+        ),
+    ]);
+    let report = index
+        .analyze_impact(&ImpactOptions {
+            file_path: "a.py".to_string(),
+            symbol: "step_a".to_string(),
+            depth: 5,
+            direction: ImpactDirection::Callees,
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    let targets: Vec<(&str, usize)> = report
+        .callees
+        .iter()
+        .map(|s| (s.target_symbol.as_str(), s.hop))
+        .collect();
+    assert_eq!(targets, [("step_b", 1), ("step_a", 2)]);
+}
+
+#[test]
+fn callees_resolve_aliases_barrels_constructors_and_new_methods() {
+    // TypeScript: import alias, barrel re-export, constructor, and chained call.
+    let (_root, ts_index) = project(&[
+        (
+            "store.ts",
+            "export class Store {\n  constructor(url: string) {}\n  save() {}\n}\nexport function makeStore(): Store { return new Store('db') }\nexport function flushAll() {}\n",
+        ),
+        ("index.ts", "export * from './store'\n"),
+        (
+            "app.ts",
+            "import { flushAll as persist, Store, makeStore } from './index'\n\
+             export function run() {\n\
+               const s = new Store('x')\n\
+               makeStore().save()\n\
+               persist()\n\
+             }\n",
+        ),
+    ]);
+    let ts_report = ts_index
+        .analyze_impact(&ImpactOptions {
+            file_path: "app.ts".to_string(),
+            symbol: "run".to_string(),
+            depth: 1,
+            direction: ImpactDirection::Callees,
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    let ts_targets: Vec<(&str, &str)> = ts_report
+        .callees
+        .iter()
+        .map(|c| (c.target_file.as_str(), c.target_symbol.as_str()))
+        .collect();
+    assert!(
+        ts_targets.contains(&("store.ts", "flushAll")),
+        "expected aliased barrel callee flushAll: {ts_targets:?}"
+    );
+    assert!(
+        ts_targets.contains(&("store.ts", "Store.constructor")),
+        "expected constructor callee: {ts_targets:?}"
+    );
+    assert!(
+        ts_targets.contains(&("store.ts", "Store.save")),
+        "expected chained method callee Store.save: {ts_targets:?}"
+    );
+
+    // Rust: qualified Type::new() is no longer dropped as a call keyword, and `use ... as` alias resolves.
+    let (_root, rs_index) = project(&[
+        ("src/lib.rs", "pub mod store;\npub mod app;\n"),
+        (
+            "src/store.rs",
+            "pub struct Store;\nimpl Store {\n    pub fn new() -> Self { Store }\n}\npub fn write_disk() {}\n",
+        ),
+        (
+            "src/app.rs",
+            "use crate::store::{Store, write_disk as persist};\n\
+             pub fn start() {\n\
+                 let _s = Store::new();\n\
+                 persist();\n\
+             }\n",
+        ),
+    ]);
+    let rs_report = rs_index
+        .analyze_impact(&ImpactOptions {
+            file_path: "src/app.rs".to_string(),
+            symbol: "start".to_string(),
+            depth: 1,
+            direction: ImpactDirection::Callees,
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    let rs_targets: Vec<(&str, &str)> = rs_report
+        .callees
+        .iter()
+        .map(|c| (c.target_file.as_str(), c.target_symbol.as_str()))
+        .collect();
+    assert!(
+        rs_targets.contains(&("src/store.rs", "Store.new")),
+        "expected Store.new callee: {rs_targets:?}"
+    );
+    assert!(
+        rs_targets.contains(&("src/store.rs", "write_disk")),
+        "expected aliased Rust callee write_disk: {rs_targets:?}"
+    );
+
+    // Go: aliased package import `st "example.com/app/store"` resolves `st.Save()`.
+    let (_root, go_index) = project(&[
+        ("go.mod", "module example.com/app\n\ngo 1.23\n"),
+        ("store/store.go", "package store\n\nfunc Save() {}\n"),
+        (
+            "app/app.go",
+            "package app\n\nimport st \"example.com/app/store\"\n\nfunc Run() { st.Save() }\n",
+        ),
+    ]);
+    let go_report = go_index
+        .analyze_impact(&ImpactOptions {
+            file_path: "app/app.go".to_string(),
+            symbol: "Run".to_string(),
+            depth: 1,
+            direction: ImpactDirection::Callees,
+            ..ImpactOptions::default()
+        })
+        .unwrap();
+    let go_targets: Vec<(&str, &str)> = go_report
+        .callees
+        .iter()
+        .map(|c| (c.target_file.as_str(), c.target_symbol.as_str()))
+        .collect();
+    assert_eq!(go_targets, [("store/store.go", "Save")]);
+}

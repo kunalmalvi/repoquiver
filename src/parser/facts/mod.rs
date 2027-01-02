@@ -116,12 +116,15 @@ pub(super) enum Returns<'t> {
     Written(Node<'t>),
     /// The values it returns, with their scopes.
     Values(Vec<(Node<'t>, usize)>),
+    /// The values an `async` function returns, wrapped in `Promise<T>`.
+    AsyncValues(Vec<(Node<'t>, usize)>),
     Ready(u32),
 }
 
 /// What a member or name is filled with once every binding is known.
 enum Slot {
     Member(usize),
+    Property(usize),
     Name(String),
 }
 
@@ -456,6 +459,26 @@ impl<'a, 't> Collector<'a, 't> {
         at
     }
 
+    /// Declares a property/getter whose value is inferred from its body's return
+    /// expressions once every binding is known.
+    pub fn declare_property(
+        &mut self,
+        owner: &str,
+        name: &str,
+        node: Node,
+        scope: usize,
+        returns: Returns<'t>,
+    ) -> usize {
+        let value = self.local();
+        let at = self.declare_member(owner, name, node, value);
+        self.pending.push(Pending {
+            slot: Slot::Property(at),
+            scope,
+            returns,
+        });
+        at
+    }
+
     /// Records a module-level function and what it returns.
     pub fn declare_function(&mut self, name: &str, scope: usize, returns: Returns<'t>) {
         self.pending.push(Pending {
@@ -646,22 +669,31 @@ impl<'a, 't> Collector<'a, 't> {
         returns: &Returns<'t>,
         scope: usize,
     ) -> u32 {
+        let infer_values = |this: &mut Self, values: &[(Node<'t>, usize)]| {
+            let mut found = None;
+            for &(node, at) in values.iter().take(8) {
+                if matches!(node.kind(), "none" | "null" | "nil" | "undefined") {
+                    continue;
+                }
+                let next = language.value(this, node, at, 0);
+                if found.is_some_and(|f| f != next) {
+                    return this.local();
+                }
+                found = Some(next);
+            }
+            found.unwrap_or_else(|| this.local())
+        };
         match returns {
             Returns::Written(node) => self.written(language, *node, scope),
             Returns::Ready(id) => *id,
-            Returns::Values(values) => {
-                let mut found = None;
-                for &(node, at) in values.iter().take(8) {
-                    if matches!(node.kind(), "none" | "null" | "nil" | "undefined") {
-                        continue;
-                    }
-                    let next = language.value(self, node, at, 0);
-                    if found.is_some_and(|f| f != next) {
-                        return self.local();
-                    }
-                    found = Some(next);
+            Returns::Values(values) => infer_values(self, values),
+            Returns::AsyncValues(values) => {
+                let inner = infer_values(self, values);
+                if self.is_local(inner) {
+                    self.local()
+                } else {
+                    self.container("Promise", inner)
                 }
-                found.unwrap_or_else(|| self.local())
             }
         }
     }
@@ -700,16 +732,24 @@ impl<'a, 't> Collector<'a, 't> {
             mut returns,
         } in std::mem::take(&mut self.pending)
         {
-            if let Returns::Values(values) = &mut returns {
-                if values.is_empty() {
+            match &mut returns {
+                Returns::Values(values) | Returns::AsyncValues(values) if values.is_empty() => {
                     values.extend(self.returned.get(&scope).into_iter().flatten().copied());
                 }
+                _ => {}
             }
             let result = self.result(language, &returns, scope);
-            let value = self.expr(TypeExpr::Function(result));
             match slot {
-                Slot::Member(at) => self.facts.members[at].value = value,
-                Slot::Name(name) => self.declare_name(&name, value),
+                Slot::Member(at) => {
+                    self.facts.members[at].value = self.expr(TypeExpr::Function(result));
+                }
+                Slot::Property(at) => {
+                    self.facts.members[at].value = result;
+                }
+                Slot::Name(name) => {
+                    let value = self.expr(TypeExpr::Function(result));
+                    self.declare_name(&name, value);
+                }
             }
         }
         self.finish_fields(language);

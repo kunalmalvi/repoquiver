@@ -37,9 +37,9 @@ pub const INSTRUCTIONS: &str = "RepoQuiver is a local-first index of this codeba
 Workflow:
 - First turn in a repository: get_harness_brief (or resource repoquiver://brief) for the architecture map, session notes and git state.
 - Each task: get_task_context(task, file_path) before reading files by hand.
-- To locate code: find_symbol, find_references, search_codebase (words, globs, regex) or semantic_search (topics).
-- Before changing shared code: analyze_impact(file_path, symbol).
-- After editing: sync_after_edit(files, summary) for checks, import cycles, affected tests and a note for later sessions.
+- To locate code: find_symbol, find_references (filterable by kind=call|import|reference), search_codebase (words, globs, regex) or semantic_search (topics).
+- Before changing shared code: analyze_impact(file_path, symbol, direction=callers|callees|both).
+- After editing: sync_after_edit(files, summary) and review_changes() for breaking changes, import cycles, heuristic checks, affected tests and a note for later sessions.
 
 Token counts are estimates. Findings are heuristics, not a substitute for tests or SAST. Usages come from static analysis: a likely one is inferred from names, and finding none is not proof that nothing uses a symbol. Paths must stay inside the project, and credential files (.env, private keys) are excluded.";
 
@@ -128,6 +128,16 @@ pub fn tool_names() -> [&'static str; 36] {
     std::array::from_fn(|at| tools::TOOLS[at].name)
 }
 
+/// The schema type ("string", "number", "boolean") of `param` on `tool`, if known.
+pub fn tool_param_kind(tool: &str, param: &str) -> Option<&'static str> {
+    tools::param_kind(tool, param)
+}
+
+/// Whether `param` on `tool` accepts a JSON array of strings as well as a string.
+pub fn tool_param_accepts_list(tool: &str, param: &str) -> bool {
+    tools::param_accepts_list(tool, param)
+}
+
 impl Runtime {
     /// What the edit of `file` (absolute, or relative to the project) means for
     /// the rest of it, after a `sync_after_edit`. Empty when there is nothing
@@ -147,7 +157,10 @@ impl Runtime {
         match tools::TOOLS.iter().find(|t| t.name == name) {
             Some(tool) => {
                 let mut result = guarded(name, || (tool.handler)(self, args));
-                if !SIZE_ARGUMENTS.iter().any(|key| args.contains_key(*key)) {
+                let sized = SIZE_ARGUMENTS
+                    .iter()
+                    .any(|key| tool.has_param(key) && args.get(*key).is_some_and(|v| !v.is_null()));
+                if !sized {
                     let hint = "narrow it, or pass limit or max_tokens for all of it";
                     result.text = cap_output(result.text, MAX_OUTPUT_CHARS, hint);
                 }

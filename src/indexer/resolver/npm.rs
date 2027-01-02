@@ -17,7 +17,9 @@ const MAX_PATTERNS: usize = 128;
 const MAX_EXPORT_DEPTH: usize = 8;
 const MAX_EXPORT_TARGETS: usize = 32;
 
-const EXTENSIONS: [&str; 8] = [".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
+const EXTENSIONS: [&str; 10] = [
+    ".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".vue", ".svelte",
+];
 /// Directories of build output, which a manifest names although the project
 /// holds only the sources.
 const BUILD_DIRS: [&str; 7] = ["dist", "build", "lib", "out", "esm", "cjs", "types"];
@@ -35,6 +37,9 @@ struct Package {
 #[derive(Default)]
 pub(super) struct Workspaces {
     by_name: HashMap<String, Vec<Package>>,
+    /// Package manifests keyed by project-relative directory (for `#imports`
+    /// and directory `"main"` / `"exports"` resolution).
+    by_dir: HashMap<String, Value>,
 }
 
 /// One entry of a workspace's package list.
@@ -59,11 +64,20 @@ pub(super) fn load<'a>(root: &Path, file_dirs: impl Iterator<Item = &'a str>) ->
     };
     let manifest = |at: &str| serde_json::from_slice::<Value>(&read(at, "package.json")?).ok();
 
+    let mut manifests: HashMap<String, Value> = HashMap::new();
+    for at in &all {
+        if *at == "." || at.matches('/').count() <= MAX_ROOT_DEPTH {
+            if let Some(m) = manifest(at) {
+                manifests.insert(at.clone(), m);
+            }
+        }
+    }
+
     let workspaces: Vec<(&str, Vec<Pattern>)> = all
         .iter()
         .filter(|at| *at == "." || at.matches('/').count() < MAX_ROOT_DEPTH)
         .filter_map(|at| {
-            let mut listed = manifest(at).map_or_else(Vec::new, |m| {
+            let mut listed = manifests.get(at.as_str()).map_or_else(Vec::new, |m| {
                 let list = &m["workspaces"];
                 strings(if list.is_object() {
                     &list["packages"]
@@ -81,7 +95,25 @@ pub(super) fn load<'a>(root: &Path, file_dirs: impl Iterator<Item = &'a str>) ->
         })
         .collect();
 
-    let mut found = Workspaces::default();
+    let mut found = Workspaces {
+        by_name: HashMap::new(),
+        by_dir: manifests.clone(),
+    };
+    // Always register the root package (if named) so single-package repos
+    // resolve self-referencing imports and package `exports`.
+    if let Some(root_manifest) = manifests.get(".") {
+        if let Some(name) = root_manifest["name"].as_str() {
+            found
+                .by_name
+                .entry(name.to_string())
+                .or_default()
+                .push(Package {
+                    dir: ".".to_string(),
+                    workspace: ".".to_string(),
+                    manifest: root_manifest.clone(),
+                });
+        }
+    }
     if workspaces.is_empty() {
         return found;
     }
@@ -94,9 +126,14 @@ pub(super) fn load<'a>(root: &Path, file_dirs: impl Iterator<Item = &'a str>) ->
             if !below.is_some_and(|rel| listed(patterns, rel)) {
                 continue;
             }
-            let Some(manifest) = manifest(at) else {
+            let Some(manifest) = manifests.get(at.as_str()).cloned().or_else(|| manifest(at))
+            else {
                 continue;
             };
+            found
+                .by_dir
+                .entry(at.clone())
+                .or_insert_with(|| manifest.clone());
             let Some(name) = manifest["name"].as_str() else {
                 continue;
             };
@@ -213,13 +250,16 @@ fn segment_matches(pattern: &str, name: &str) -> bool {
 
 impl Workspaces {
     /// The source file that `imported`, a package name with an optional
-    /// subpath, loads when the file `from` imports it.
+    /// subpath or a `#subpath` package import, loads when `from` imports it.
     pub(super) fn resolve(
         &self,
         from: &str,
         imported: &str,
         files: &HashSet<&str>,
     ) -> Option<String> {
+        if imported.starts_with('#') {
+            return self.resolve_hash_import(from, imported, files);
+        }
         let scoped = usize::from(imported.starts_with('@'));
         let end = imported.match_indices('/').nth(scoped).map(|(at, _)| at);
         let name = &imported[..end.unwrap_or(imported.len())];
@@ -241,12 +281,84 @@ impl Workspaces {
             .find(|p| Some(&p.dir.as_str()) == nearest.first())?;
         entry(package, subpath, files)
     }
+
+    /// Resolves a relative directory import (such as `require('..')`) through
+    /// that directory's `package.json` `"exports"` / `"main"` entry.
+    pub(super) fn resolve_dir(&self, at: &str, files: &HashSet<&str>) -> Option<String> {
+        let key = clean(at);
+        let manifest = self.by_dir.get(&key)?;
+        entry_manifest(&key, manifest, "", files)
+    }
+
+    /// Resolves Node subpath `#imports` against the nearest ancestor `package.json`.
+    fn resolve_hash_import(
+        &self,
+        from: &str,
+        imported: &str,
+        files: &HashSet<&str>,
+    ) -> Option<String> {
+        let mut at = dir(from);
+        loop {
+            if let Some(manifest) = self.by_dir.get(&at) {
+                let targets = hash_import_targets(&manifest["imports"], imported);
+                let mut declaration = None;
+                for target in targets {
+                    match source_of(&at, &target, files) {
+                        Some(file) if file.ends_with(".d.ts") => {
+                            declaration.get_or_insert(file);
+                        }
+                        Some(file) => return Some(file),
+                        None => {}
+                    }
+                }
+                if declaration.is_some() {
+                    return declaration;
+                }
+            }
+            let parent = dir(&at);
+            if parent == at {
+                return None;
+            }
+            at = parent;
+        }
+    }
+}
+
+/// The targets `imports` lists for a `#subpath` specifier.
+fn hash_import_targets(imports: &Value, key: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let Some(map) = imports.as_object() else {
+        return targets;
+    };
+    if let Some(value) = map.get(key) {
+        conditions(value, "", 0, &mut targets);
+        return targets;
+    }
+    let pattern = map
+        .iter()
+        .filter_map(|(k, value)| {
+            let (prefix, suffix) = k.split_once('*')?;
+            let middle = key.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            Some((prefix.len(), middle, value))
+        })
+        .max_by_key(|(length, ..)| *length);
+    if let Some((_, middle, value)) = pattern {
+        conditions(value, middle, 0, &mut targets);
+    }
+    targets
 }
 
 /// The file a package loads for `subpath` ("" for the package itself).
 fn entry(package: &Package, subpath: &str, files: &HashSet<&str>) -> Option<String> {
-    let at = package.dir.as_str();
-    let manifest = &package.manifest;
+    entry_manifest(package.dir.as_str(), &package.manifest, subpath, files)
+}
+
+fn entry_manifest(
+    at: &str,
+    manifest: &Value,
+    subpath: &str,
+    files: &HashSet<&str>,
+) -> Option<String> {
     let mut targets = export_targets(&manifest["exports"], subpath);
     if subpath.is_empty() {
         let fields = ["source", "types", "typings", "module", "main"];

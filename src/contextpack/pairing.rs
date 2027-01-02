@@ -15,15 +15,24 @@ const GENERIC: [&str; 12] = [
 ];
 
 /// Files that set up the tests around them.
-const SETUP: [&str; 8] = [
+const SETUP: [&str; 17] = [
     "conftest.py",
+    "test_setup.py",
     "spec_helper.rb",
     "test_helper.rb",
     "test_helpers.go",
     "helpers_test.go",
     "setupTests.js",
     "setupTests.ts",
+    "vitest.setup.js",
+    "vitest.setup.ts",
+    "jest.setup.js",
+    "jest.setup.ts",
+    "setup.js",
+    "setup.ts",
     "test_helpers.rs",
+    "TestHelper.java",
+    "TestBase.java",
 ];
 
 pub(super) struct Tests<'a> {
@@ -92,11 +101,17 @@ impl<'a> Tests<'a> {
 }
 
 /// The directories of a path, without those that only say what kind of file it
-/// is, so that `src/a/x.py` and `tests/a/test_x.py` are side by side.
+/// is, so that `src/a/x.py` and `tests/a/test_x.py` (or `src/main/java/...`
+/// and `src/test/java/...`) are side by side.
 fn directories(path: &str) -> Vec<&str> {
     let mut parts: Vec<&str> = path.split('/').collect();
     parts.pop();
-    parts.retain(|part| !matches!(*part, "src" | "test" | "tests" | "__tests__" | "spec"));
+    parts.retain(|part| {
+        !matches!(
+            *part,
+            "src" | "main" | "test" | "tests" | "__tests__" | "spec"
+        )
+    });
     parts
 }
 
@@ -108,7 +123,7 @@ fn subject(path: &str) -> String {
     let mut stem = name.strip_suffix(ext).unwrap_or(name);
     // Java and its kin mark tests by a capitalised affix.
     if matches!(ext, ".java" | ".kt" | ".cs" | ".swift" | ".php") {
-        for affix in ["Tests", "Test", "IT"] {
+        for affix in ["TestCase", "Tests", "Test", "Spec", "IT"] {
             stem = stem.strip_suffix(affix).unwrap_or(stem);
         }
         stem = stem.strip_prefix("Test").unwrap_or(stem);
@@ -127,7 +142,8 @@ fn subject(path: &str) -> String {
 /// Files whose tests are written in the same language.
 fn family(path: &str) -> &'static str {
     match util::ext(path) {
-        ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts" => "js",
+        ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts" | ".vue"
+        | ".svelte" => "js",
         ".py" => "py",
         ".go" => "go",
         ".rs" => "rs",

@@ -87,7 +87,7 @@ fn kind(name: &str, parent: &str, field: Option<&str>) -> Kind {
 /// the file has no grammar or cannot be parsed.
 pub fn deep_nesting(path: &str, content: &str, threshold: usize) -> Option<Vec<(usize, usize)>> {
     let lang = Lang::for_path(path)?;
-    if nests_too_deep(content) {
+    if nests_too_deep(content, lang) {
         return None;
     }
     let tree = tree::parse(lang, content, &[], Instant::now() + parse_timeout())?;

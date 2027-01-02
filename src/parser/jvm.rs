@@ -17,6 +17,8 @@ struct Scope<'t> {
     member: bool,
     /// In an anonymous class, whose members nothing outside names.
     anonymous: bool,
+    /// Directly inside an interface or annotation type, where methods default to public.
+    interface: bool,
 }
 
 /// The name an anonymous class is known by: the type it is made from and the
@@ -42,6 +44,7 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
             "program" | "enum_body" | "enum_body_declarations" | "ERROR" => scope.clone(),
             _ => Scope {
                 member: false,
+                interface: false,
                 ..scope.clone()
             },
         };
@@ -60,6 +63,7 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                 class,
                 member: true,
                 anonymous: anonymous || scope.anonymous,
+                interface: false,
             };
             next.extend(named(node).into_iter().flat_map(|child| {
                 if child == body {
@@ -105,6 +109,10 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                     class: Cow::Borrowed(name),
                     member: true,
                     anonymous: scope.anonymous,
+                    interface: matches!(
+                        node.kind(),
+                        "interface_declaration" | "annotation_type_declaration"
+                    ),
                 };
                 let declared = body.into_iter().flat_map(named);
                 next.extend(declared.map(|c| (c, members.clone())));
@@ -127,10 +135,12 @@ pub(super) fn extract_java<'t>(source: &Source<'t>, root: Node<'t>, out: &mut Bu
                     return;
                 };
                 let name = source.of(name_node);
-                // An annotation's elements are public without saying so.
+                // Interface methods and annotation elements are public unless
+                // explicitly private (Java 9+ private interface methods).
                 let exported = !scope.anonymous
                     && (has_modifier(source, node, &["public"])
-                        || node.kind() == "annotation_type_element_declaration");
+                        || node.kind() == "annotation_type_element_declaration"
+                        || (scope.interface && !has_modifier(source, node, &["private"])));
                 let found = Declaration {
                     node,
                     name,

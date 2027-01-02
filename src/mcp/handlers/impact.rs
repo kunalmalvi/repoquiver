@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use super::navigation::not_indexed;
 use super::notes;
-use crate::indexer::{CallSite, ImpactOptions, ImpactReport};
+use crate::indexer::{CallSite, CalleeSite, ImpactDirection, ImpactOptions, ImpactReport};
 use crate::mcp::args::{self, Args};
 use crate::mcp::{Runtime, ToolResult};
 use crate::util::{group_paths, quote};
@@ -46,6 +46,17 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     runtime
         .resolve_path(file_path, false)
         .map_err(|e| ToolResult::error(format!("Invalid file path: {e}")))?;
+    let direction_str = args::string(args, "direction", "callers");
+    let direction = match direction_str {
+        "callers" => ImpactDirection::Callers,
+        "callees" => ImpactDirection::Callees,
+        "both" => ImpactDirection::Both,
+        _ => {
+            return Err(ToolResult::error(
+                "direction must be one of: callers, callees, both",
+            ));
+        }
+    };
     let limit = args
         .contains_key("limit")
         .then(|| args::bounded(args, "limit", args::ANY, 1, args::ANY));
@@ -55,6 +66,7 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         file_path: file_path.to_string(),
         symbol: args::string(args, "symbol", "").to_string(),
         depth: args::bounded(args, "depth", 2, 1, args::ANY),
+        direction,
         deadline: None,
     }) else {
         return Err(not_indexed(index, file_path));
@@ -65,6 +77,36 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
     if !report.target_symbol.is_empty() {
         let _ = write!(target, " :: {}", report.target_symbol);
     }
+    if direction == ImpactDirection::Callees {
+        let _ = writeln!(
+            out,
+            "Downstream call trace for {target} (depth {}):",
+            report.depth
+        );
+        if report.symbol_missing {
+            let symbol = quote(&report.target_symbol);
+            let mut line = format!("Symbol {symbol} was not found in {}.", report.target_file);
+            if !report.similar_symbols.is_empty() {
+                let _ = write!(
+                    line,
+                    " Did you mean: {}?",
+                    report.similar_symbols.join(", ")
+                );
+            }
+            let _ = writeln!(out, "{line}");
+        } else if report.callees.is_empty() {
+            let _ = writeln!(
+                out,
+                "No indexed downstream calls found within {} {}.",
+                report.depth,
+                if report.depth == 1 { "hop" } else { "hops" }
+            );
+        } else {
+            write_callees(&mut out, &report, limit);
+        }
+        return Ok(ToolResult::text(out));
+    }
+
     let _ = writeln!(out, "Impact analysis for {target}");
     let _ = writeln!(out, "Risk level: {}", risk_line(&report));
     write_confidence(&mut out, &report);
@@ -77,6 +119,9 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         );
     }
     write_callers(&mut out, &report, limit);
+    if direction == ImpactDirection::Both {
+        write_callees(&mut out, &report, limit);
+    }
     write_tests(&mut out, &report, limit);
     if !report.implementations.is_empty() {
         out.push_str("\nImplemented or overridden by (change these with the signature):\n");
@@ -121,6 +166,67 @@ fn impact(runtime: &Runtime, args: &Args) -> Result<ToolResult, ToolResult> {
         }
     }
     Ok(ToolResult::text(out))
+}
+
+/// Renders downstream callees grouped by hop and calling file.
+fn write_callees(out: &mut String, report: &ImpactReport, limit: Option<usize>) {
+    if report.callees.is_empty() {
+        return;
+    }
+    let mixed =
+        report.callees.iter().any(|s| s.confirmed) && report.callees.iter().any(|s| !s.confirmed);
+    let furthest = report.callees.iter().map(|s| s.hop).max().unwrap_or(0);
+    for hop in 1..=furthest {
+        let mut by_file: BTreeMap<&str, Vec<&CalleeSite>> = BTreeMap::new();
+        for site in report.callees.iter().filter(|s| s.hop == hop) {
+            by_file
+                .entry(site.from_file.as_str())
+                .or_default()
+                .push(site);
+        }
+        if by_file.is_empty() {
+            continue;
+        }
+        let count: usize = by_file.values().map(Vec::len).sum();
+        let _ = match hop {
+            1 => writeln!(out, "\nCalls made by the target, hop 1 ({count}):"),
+            _ => writeln!(out, "\nHop {hop}, calls made by hop {} ({count}):", hop - 1),
+        };
+        let most = limit.unwrap_or(if hop == 1 {
+            FIRST_HOP_FILES
+        } else {
+            LATER_HOP_FILES
+        });
+        let per_file = limit.unwrap_or(CALLERS_PER_FILE);
+        for (file, calls) in by_file.iter().take(most) {
+            let mut items: Vec<String> = calls
+                .iter()
+                .take(per_file)
+                .map(|site| {
+                    let from = if site.from_symbol.is_empty() {
+                        "top level"
+                    } else {
+                        &site.from_symbol
+                    };
+                    let doubt = if mixed && !site.confirmed { "?" } else { "" };
+                    format!(
+                        "{from}:{} → {}{doubt} ({}:{})",
+                        site.line, site.target_symbol, site.target_file, site.target_line
+                    )
+                })
+                .collect();
+            if calls.len() > per_file {
+                items.push(format!("+{} more", calls.len() - per_file));
+            }
+            let _ = writeln!(out, "  - {file}: {}", items.join(", "));
+        }
+        if by_file.len() > most {
+            let _ = writeln!(out, "  ... +{} more files", by_file.len() - most);
+        }
+    }
+    if mixed {
+        out.push_str("(? = likely: matched by unique name across the project, not established by imports/types)\n");
+    }
 }
 
 /// "HIGH: 12 functions outside tests call into it ..." and the like.

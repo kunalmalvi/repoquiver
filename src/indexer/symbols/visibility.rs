@@ -112,14 +112,16 @@ impl<'a> FileContext<'a> {
 
     pub(super) fn imports(&self) -> &Imports {
         self.imports.get_or_init(|| {
-            let types = |name: &str| self.visibility.types.declares(name);
-            Imports::parse(self.file, self.text, &self.visibility.modules, &types)
+            let types = |name: &str| self.visibility.types.is_some_and(|t| t.declares(name));
+            Imports::parse(self.file, self.text, self.visibility.modules, &types)
         })
     }
 
     /// Whether a call of `parent`'s method by name alone can be at a line.
     fn inherits(&self, line: usize, parent: &str) -> bool {
-        self.visibility.types.inside(self.file, line, parent)
+        self.visibility
+            .types
+            .is_some_and(|t| t.inside(self.file, line, parent))
             // An anonymous class has no symbol of its own, only its methods'.
             || enclosing_symbol(self.file, line).is_some_and(|s| s.parent == parent)
             // The members of an anonymous subclass see `parent`'s.
@@ -190,9 +192,9 @@ pub(super) struct Visibility<'a> {
     name: &'a str,
     target: Target<'a>,
     /// Names that are modules of the project, to tell external ones apart.
-    pub modules: HashSet<&'a str>,
+    pub modules: Option<&'a HashSet<Box<str>>>,
     /// How the types of the project descend from each other.
-    pub types: Hierarchy<'a>,
+    pub types: Option<&'a Hierarchy>,
     /// The directories, ending in `/`, of applications whose framework imports
     /// exported names unasked: "" for the project itself.
     auto_imports: Vec<&'a str>,
@@ -204,8 +206,8 @@ impl<'a> Visibility<'a> {
         Visibility {
             name,
             target: Target::Any,
-            modules: HashSet::new(),
-            types: Hierarchy::default(),
+            modules: None,
+            types: None,
             auto_imports: Vec::new(),
         }
     }
@@ -214,13 +216,17 @@ impl<'a> Visibility<'a> {
     /// file when it has one. `member` is the type of a `Type.name` query.
     pub(super) fn new(
         files: &'a [Arc<FileSnapshot>],
+        type_index: &'a super::types::TypeIndex,
+        dependents: &HashMap<String, Vec<usize>>,
         name: &'a str,
         def_file: &str,
         member: Option<&'a str>,
         defines: &dyn Fn(&Symbol) -> bool,
     ) -> Self {
-        let mut found: Vec<(&'a FileSnapshot, &'a Symbol)> = files
+        let declaring = type_index.files_declaring(name);
+        let mut found: Vec<(&'a FileSnapshot, &'a Symbol)> = declaring
             .iter()
+            .map(|&at| &files[at as usize])
             .flat_map(|f| f.symbols.iter().map(move |s| (f.as_ref(), s)))
             .filter(|(_, s)| s.name == name && defines(s))
             .collect();
@@ -238,10 +244,10 @@ impl<'a> Visibility<'a> {
             return visibility;
         }
         if language == "py" {
-            visibility.modules = module_names(files);
+            visibility.modules = Some(type_index.module_stems());
         }
         if language == "java" {
-            visibility.types = Hierarchy::collect(files);
+            visibility.types = Some(type_index.java_hierarchy().as_ref());
         }
         let method = |s: &Symbol| matches!(s.kind.as_str(), "method" | "async_method");
         if language == "rs" && found.iter().all(|(_, s)| s.kind == "macro") {
@@ -277,8 +283,9 @@ impl<'a> Visibility<'a> {
             return visibility;
         }
         let definers: HashSet<&str> = found.iter().map(|(f, _)| f.path.as_str()).collect();
-        let others: HashSet<&str> = files
+        let others: HashSet<&str> = declaring
             .iter()
+            .map(|&at| &files[at as usize])
             .filter(|f| !definers.contains(f.path.as_str()) && family(&f.language) == language)
             .filter(|f| {
                 f.symbols
@@ -287,7 +294,7 @@ impl<'a> Visibility<'a> {
             })
             .map(|f| f.path.as_str())
             .collect();
-        let reaching = importers(files, &definers);
+        let reaching = importers(files, dependents, &definers);
         // Frameworks such as Nuxt import a module's `export`s by themselves, so
         // where nothing imports them that way says nothing. CommonJS they leave
         // alone.
@@ -299,7 +306,7 @@ impl<'a> Visibility<'a> {
         if exported {
             visibility.auto_imports = auto_imports(files);
         }
-        let mut rivals = importers(files, &others);
+        let mut rivals = importers(files, dependents, &others);
         rivals.extend(others.iter().copied());
         let packages = if language == "go" {
             found
@@ -618,36 +625,20 @@ fn auto_imports(files: &[Arc<FileSnapshot>]) -> Vec<&str> {
 /// The files that import one of `targets`, directly or through others.
 pub(super) fn importers<'a>(
     files: &'a [Arc<FileSnapshot>],
+    dependents: &HashMap<String, Vec<usize>>,
     targets: &HashSet<&'a str>,
 ) -> HashSet<&'a str> {
-    let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
-    for file in files {
-        for dependency in &file.resolved_imports {
-            reverse.entry(dependency).or_default().push(&file.path);
-        }
-    }
     let mut found = HashSet::new();
     let mut pending: Vec<&str> = targets.iter().copied().collect();
     while let Some(at) = pending.pop() {
-        for &importer in reverse.get(at).into_iter().flatten() {
+        for &pos in dependents.get(at).into_iter().flatten() {
+            let importer = files[pos].path.as_str();
             if found.insert(importer) {
                 pending.push(importer);
             }
         }
     }
     found
-}
-
-/// Every directory and file name, without extensions: what a Python or Java
-/// import of the project's own code starts with or ends in.
-fn module_names(files: &[Arc<FileSnapshot>]) -> HashSet<&str> {
-    let mut names = HashSet::new();
-    for file in files {
-        for part in file.path.split('/') {
-            names.insert(part.split_once('.').map_or(part, |(stem, _)| stem));
-        }
-    }
-    names
 }
 
 /// Whether the line declares a method called `name` at byte `column`, as

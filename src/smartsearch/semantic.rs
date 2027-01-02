@@ -49,7 +49,13 @@ pub const CONCEPTS: &[CodeConcept] = &[
             "migration",
             "table",
         ],
-        &[r".*Query$", r".*Repository$", r".*Model$", r".*Service$"],
+        &[
+            r".*Query$",
+            r".*Repository$",
+            r".*Model$",
+            r".*Dao$",
+            r".*Migration$",
+        ],
     ),
     concept(
         "api",
@@ -406,6 +412,9 @@ impl SemanticSearch {
     }
 
     pub(super) fn detect(&self, file_path: &str, content: &str) -> Vec<Evidence> {
+        let stem_path = file_path
+            .strip_suffix(crate::util::ext(file_path))
+            .unwrap_or(file_path);
         let path_words = token_set(file_path);
         let mut counts: HashMap<String, usize> = HashMap::new();
         for word in split_words(&code_only(content)) {
@@ -441,7 +450,10 @@ impl SemanticSearch {
                     item.score += count.min(10);
                 }
             }
-            if patterns.iter().any(|pattern| pattern.is_match(file_path)) {
+            if patterns
+                .iter()
+                .any(|pattern| pattern.is_match(file_path) || pattern.is_match(stem_path))
+            {
                 item.from_path = true;
                 item.score += 10;
             }
@@ -568,7 +580,7 @@ fn keyword_matches(keyword: &str, words: &HashSet<String>, original: &str) -> bo
         return false;
     }
     if !keyword.contains([' ', '-', '_']) {
-        return words.contains(&keyword);
+        return words.contains(&normalize_token(keyword));
     }
     let padded = format!(" {} ", lower(original)).replace(['-', '_', '/', '.'], " ");
     padded.contains(&format!(" {} ", keyword.replace('-', " ")))

@@ -217,9 +217,20 @@ impl<'t> Language<'t> for Ecmascript {
             "parenthesized_expression" | "non_null_expression" => first(c),
             "as_expression" | "satisfies_expression" => {
                 let kind = node.named_child(1);
-                match kind.filter(|_| node.kind() == "as_expression") {
-                    Some(kind) if c.text(kind) != "const" => c.written(self, kind, scope),
-                    _ => first(c),
+                if node.kind() == "as_expression" {
+                    match kind {
+                        Some(kind) if c.text(kind) != "const" => c.written(self, kind, scope),
+                        _ => first(c),
+                    }
+                } else {
+                    let inner = first(c);
+                    if !c.is_local(inner) {
+                        inner
+                    } else if let Some(kind) = kind {
+                        c.written(self, kind, scope)
+                    } else {
+                        inner
+                    }
                 }
             }
             "type_assertion" => c.or_local(
@@ -237,17 +248,44 @@ impl<'t> Language<'t> for Ecmascript {
                 let base = field(c, "object");
                 c.item(base)
             }
-            "ternary_expression" => {
-                let consequence = field(c, "consequence");
-                let alternative = field(c, "alternative");
-                if consequence == alternative {
-                    consequence
+            "binary_expression" => {
+                let op = node.child_by_field_name("operator").map(|o| c.text(o));
+                if matches!(op, Some("??" | "||")) {
+                    let left = field(c, "left");
+                    let right = field(c, "right");
+                    if !c.is_local(left) && (left == right || c.is_local(right)) {
+                        left
+                    } else if c.is_local(left) {
+                        right
+                    } else {
+                        c.local()
+                    }
                 } else {
                     c.local()
                 }
             }
+            "ternary_expression" => {
+                let is_nullish = |field_name: &str| {
+                    node.child_by_field_name(field_name)
+                        .is_some_and(|n| matches!(c.text(n), "null" | "undefined"))
+                };
+                if is_nullish("alternative") {
+                    field(c, "consequence")
+                } else if is_nullish("consequence") {
+                    field(c, "alternative")
+                } else {
+                    let consequence = field(c, "consequence");
+                    let alternative = field(c, "alternative");
+                    if consequence == alternative {
+                        consequence
+                    } else {
+                        c.local()
+                    }
+                }
+            }
             "string" | "template_string" => c.builtin("string"),
-            "number" | "true" | "false" => c.builtin("number"),
+            "number" => c.builtin("number"),
+            "true" | "false" => c.builtin("boolean"),
             "regex" => c.builtin("RegExp"),
             "array" => {
                 let element = c.local();
@@ -256,7 +294,12 @@ impl<'t> Language<'t> for Ecmascript {
             "arrow_function" | "function_expression" => {
                 let result = match node.child_by_field_name("return_type") {
                     Some(t) => self.return_type(c, t, scope),
-                    None => c.local(),
+                    None => match node.child_by_field_name("body") {
+                        Some(body) if body.kind() != "statement_block" => {
+                            self.value(c, body, scope, next)
+                        }
+                        _ => c.local(),
+                    },
                 };
                 c.expr(TypeExpr::Function(result))
             }
@@ -293,6 +336,13 @@ impl<'t> Language<'t> for Ecmascript {
                     let first = arguments.first();
                     let element = c.or_local(first, |c, &a| c.written(self, a, scope));
                     return c.container(simple, element);
+                }
+                if simple == "Awaited" {
+                    let inner = c.or_local(arguments.first(), |c, &a| c.written(self, a, scope));
+                    return match c.facts.exprs.get(inner as usize) {
+                        Some(TypeExpr::Container(kind, element)) if kind == "Promise" => *element,
+                        _ => inner,
+                    };
                 }
                 if matches!(simple, "Readonly" | "NonNullable" | "Partial" | "Required") {
                     return c.or_local(arguments.first(), |c, &a| c.written(self, a, scope));
@@ -507,8 +557,15 @@ impl Ecmascript {
             let mut cursor = node.walk();
             let getter = node.children(&mut cursor).any(|n| n.kind() == "get");
             if getter {
-                let value = c.or_local(returns, |c, t| self.return_type(c, t, inner));
-                c.declare_member(&owner, text, node, value);
+                match returns {
+                    Some(t) => {
+                        let value = self.return_type(c, t, inner);
+                        c.declare_member(&owner, text, node, value);
+                    }
+                    None => {
+                        c.declare_property(&owner, text, node, inner, Returns::Values(Vec::new()));
+                    }
+                }
             } else if text != "constructor" {
                 let returns = returns_of_body(c, node, returns);
                 let member = c.declare_method(&owner, text, node, inner, returns);
@@ -545,17 +602,28 @@ impl Ecmascript {
     fn closure<'t>(&self, c: &mut Collector<'_, 't>, node: Node<'t>, scope: usize) -> usize {
         let inner = c.scope(scope, ScopeKind::Function, node);
         type_parameters(c, node, inner);
-        // Only arrows keep the outer `this`; `res.send = function () {}`
-        // gives it the object.
+        // Only arrows keep the outer `this`; `res.send = function () {}` and
+        // `Foo.prototype.m = function () {}` bind `this` to the receiver/class.
         if node.kind() != "arrow_function" {
-            let assigned = node
+            let receiver_obj = node
                 .parent()
                 .filter(|p| p.kind() == "assignment_expression")
                 .and_then(|p| p.child_by_field_name("left"))
                 .filter(|l| l.kind() == "member_expression")
-                .and_then(|l| l.child_by_field_name("object"))
-                .filter(|o| o.kind() == "identifier");
-            c.scopes[inner].this = assigned.map_or("", |o| c.text(o)).into();
+                .and_then(|l| l.child_by_field_name("object"));
+            let this_name = receiver_obj.and_then(|o| match o.kind() {
+                "identifier" => Some(c.text(o)),
+                "member_expression"
+                    if o.child_by_field_name("property")
+                        .is_some_and(|p| c.text(p) == "prototype") =>
+                {
+                    o.child_by_field_name("object")
+                        .filter(|base| base.kind() == "identifier")
+                        .map(|base| c.text(base))
+                }
+                _ => None,
+            });
+            c.scopes[inner].this = this_name.unwrap_or("").into();
         }
         if let Some(parameter) = node.child_by_field_name("parameter") {
             bind_pattern(c, parameter, inner);
@@ -598,6 +666,45 @@ impl Ecmascript {
                         let value = c.or_local(kind, |c, t| c.written(self, t, scope));
                         c.declare_member(&owner, c.text(pattern), pattern, value);
                     }
+                }
+            } else if pattern.kind() == "object_pattern" {
+                if let Some(kind) = kind {
+                    let base = c.written(self, kind, scope);
+                    for prop in children(pattern) {
+                        let (key, local) = match prop.kind() {
+                            "shorthand_property_identifier_pattern" => (prop, prop),
+                            "pair_pattern" => {
+                                let (Some(k), Some(v)) = (
+                                    prop.child_by_field_name("key"),
+                                    prop.child_by_field_name("value"),
+                                ) else {
+                                    continue;
+                                };
+                                (k, v)
+                            }
+                            _ => {
+                                bind_pattern(c, prop, scope);
+                                continue;
+                            }
+                        };
+                        let member = c.member_of(base, c.text(key));
+                        if matches!(
+                            local.kind(),
+                            "identifier" | "shorthand_property_identifier_pattern"
+                        ) {
+                            c.local_name(local, scope);
+                            let bind = if c.is_local(member) {
+                                Bind::Unknown
+                            } else {
+                                Bind::Ready(member)
+                            };
+                            c.bind(scope, c.text(local), local.start_byte(), bind);
+                        } else {
+                            bind_pattern(c, local, scope);
+                        }
+                    }
+                } else {
+                    bind_pattern(c, pattern, scope);
                 }
             } else {
                 bind_pattern(c, pattern, scope);
@@ -843,7 +950,7 @@ impl Ecmascript {
 }
 
 /// What a function with a body returns: what it declares, else what its
-/// `return`s give. An `async` one gives a promise, which is not the value.
+/// `return`s give. An `async` one wraps the returned value in `Promise<T>`.
 fn returns_of_body<'t>(
     c: &mut Collector<'_, 't>,
     function: Node<'t>,
@@ -853,7 +960,8 @@ fn returns_of_body<'t>(
     let asynchronous = function.children(&mut cursor).any(|n| n.kind() == "async");
     match written {
         Some(t) if t.kind() == "type_annotation" => Returns::Written(t),
-        None if !asynchronous => Returns::Values(Vec::new()),
+        None if asynchronous => Returns::AsyncValues(Vec::new()),
+        None => Returns::Values(Vec::new()),
         _ => Returns::Ready(c.local()),
     }
 }

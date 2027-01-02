@@ -1423,3 +1423,36 @@ fn a_literal_list_is_not_a_project_class_with_another_base() {
     let found = references(&index, "Items.extend");
     assert_eq!(lines(&found.references), "pkg/use.py:5");
 }
+
+#[test]
+fn rust_binary_and_integration_test_resolve_own_library_crate() {
+    let (_root, index) = project(&[
+        ("Cargo.toml", "[package]\nname = \"my-tool\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "pub mod api;\n"),
+        ("src/api.rs", "pub fn lookup_param(name: &str) -> bool { !name.is_empty() }\n"),
+        (
+            "src/cli.rs",
+            "use my_tool::api;\npub fn run() -> bool { api::lookup_param(\"x\") }\n",
+        ),
+        (
+            "src/main.rs",
+            "mod cli;\nfn main() { let _ = cli::run(); }\n",
+        ),
+        (
+            "tests/integration.rs",
+            "use my_tool::api::lookup_param;\n#[test]\nfn calls_lib() { assert!(lookup_param(\"ok\")); }\n",
+        ),
+    ]);
+    let found = index.find_references(&ReferenceOptions {
+        symbol: "lookup_param".to_string(),
+        include_tests: true,
+        ..ReferenceOptions::default()
+    });
+    assert_eq!(lines(&found.references), "src/cli.rs:2");
+    assert_eq!(
+        lines(&found.test_refs),
+        "tests/integration.rs:1 tests/integration.rs:3"
+    );
+    assert!(found.references.iter().all(|h| !h.by_name));
+    assert!(found.test_refs.iter().all(|h| !h.by_name));
+}

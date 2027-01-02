@@ -40,8 +40,11 @@ const MAX_TASK_CHARS: usize = 200;
 const EXCERPT_RADIUS: usize = 12;
 const MAX_OUTLINE_SYMBOLS: usize = 60;
 const MIN_EXCERPT: usize = 150;
-/// The longest symbol an excerpt window grows to cover.
+/// The longest symbol an excerpt window grows to cover; tighter snapping keeps
+/// a single long function from crowding out other matching regions in the file.
 const MAX_SYMBOL_SNAP: usize = 80;
+/// Maximum line gap between two adjacent excerpt windows to bridge into one block.
+const GAP_BRIDGE_MAX: usize = 4;
 /// The budget is shared among the best files: one for about this many tokens,
 /// and no fewer than [`MIN_SHARED_FILES`].
 const FILE_SHARE: usize = 500;
@@ -165,6 +168,9 @@ struct Candidate {
     score: f64,
     reason: String,
     hit: Option<SearchResult>,
+    /// Synthetic terms (connecting symbols or task words) used to build
+    /// excerpts for neighbors and anchors that have no direct search hit.
+    seed_terms: Vec<(String, f64)>,
     /// Whether this is the file the request is centered on.
     anchor: bool,
 }
@@ -466,8 +472,158 @@ impl Candidates<'_> {
             score,
             reason: reason.to_string(),
             hit: hit.cloned(),
+            seed_terms: Vec::new(),
             anchor: false,
         });
+    }
+
+    /// Adds capped score to an already-tracked non-hit neighbor so multiple
+    /// leading hits reinforce a shared neighbor without pushing out direct hits.
+    fn add_capped(&mut self, path: &str, delta: f64, cap: f64, reason: &str) {
+        if let Some(&at) = self.by_path.get(path) {
+            let existing = &mut self.found[at];
+            if existing.score < cap {
+                existing.score = (existing.score + delta).min(cap);
+            }
+            if !existing.reason.contains(reason) {
+                existing.reason.push_str("; ");
+                existing.reason.push_str(reason);
+            }
+        }
+    }
+
+    /// Attaches fallback excerpt-seeding terms to a candidate.
+    fn add_seeds(&mut self, path: &str, seeds: &[(String, f64)]) {
+        let Some(&at) = self.by_path.get(path) else {
+            return;
+        };
+        let existing = &mut self.found[at].seed_terms;
+        for (term, weight) in seeds {
+            if existing.len() >= 24 {
+                break;
+            }
+            if let Some(prev) = existing.iter_mut().find(|(t, _)| t == term) {
+                prev.1 = prev.1.max(*weight);
+            } else {
+                existing.push((term.clone(), *weight));
+            }
+        }
+    }
+}
+
+/// Extracts interface symbols shared between a connected neighbor and the file
+/// that pulled it in, so large neighbors without direct search hits still get
+/// targeted excerpts instead of falling back to outlines.
+fn connecting_terms(
+    neighbor: &FileSnapshot,
+    origin: &FileSnapshot,
+    neighbor_is_dependent: bool,
+) -> Vec<(String, f64)> {
+    let (provider, consumer) = if neighbor_is_dependent {
+        (origin, neighbor)
+    } else {
+        (neighbor, origin)
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for symbol in &provider.symbols {
+        if symbol.name.len() < 3 {
+            continue;
+        }
+        let lower = symbol.name.to_lowercase();
+        if !seen.insert(lower.clone()) {
+            continue;
+        }
+        if consumer.content.contains(&symbol.name) {
+            let weight = if symbol.exported { 3.0 } else { 1.5 };
+            out.push((lower, weight));
+            if out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Extracts fallback lowercase task words for excerpting files with no direct
+/// search hit (e.g. anchors or co-changed files).
+fn task_fallback_terms(task: &str) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for token in task.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let lower = token.to_lowercase();
+        if lower.len() < 3 || !seen.insert(lower.clone()) {
+            continue;
+        }
+        out.push((lower, 1.0));
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+/// Boosts files explicitly named in `task` (by path or `Type::method` / `Type.method`).
+fn boost_explicit_mentions(index: &Indexer, task: &str, top: f64, candidates: &mut Candidates<'_>) {
+    if task.trim().is_empty() {
+        return;
+    }
+    let snapshot = index.snapshot();
+    let mut path_mentions = Vec::new();
+    let mut qualified_mentions = Vec::new();
+    for raw in task.split(|c: char| c.is_whitespace() || "(),;\"'`[]{}<>".contains(c)) {
+        let token = raw.trim_matches(['.', ':', '!', '?']);
+        if token.len() < 3 {
+            continue;
+        }
+        let has_path_shape = token.contains('/')
+            || (!util::ext(token).is_empty() && !crate::parser::detect_language(token).is_empty());
+        if has_path_shape {
+            path_mentions.push(token.trim_start_matches("./").to_string());
+        } else if token.contains("::") || token.contains('.') {
+            let normalized = token.replace("::", ".");
+            if let Some((parent, member)) = normalized.rsplit_once('.') {
+                if parent.len() >= 2
+                    && member.len() >= 2
+                    && parent.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && member.chars().all(|c| c.is_alphanumeric() || c == '_')
+                {
+                    qualified_mentions.push((parent.to_string(), member.to_string(), normalized));
+                }
+            }
+        }
+    }
+    for mention in path_mentions {
+        let suffix = format!("/{mention}");
+        let matches: Vec<&str> = snapshot
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .filter(|p| *p == mention || p.ends_with(&suffix))
+            .collect();
+        if matches.len() == 1 {
+            candidates.add(matches[0], top * 0.45, "named in task", None, false);
+        }
+    }
+    for (parent, member, qualified) in qualified_mentions {
+        let mut matched_files: Vec<&str> = Vec::new();
+        for file in &snapshot.files {
+            if file
+                .symbols
+                .iter()
+                .any(|s| s.parent == parent && s.name == member)
+            {
+                matched_files.push(&file.path);
+            }
+        }
+        if matched_files.len() <= 3 {
+            let reason = format!("defines {qualified}");
+            let seeds = vec![(member.to_lowercase(), 4.0), (parent.to_lowercase(), 2.0)];
+            for path in matched_files {
+                candidates.add(path, top * 0.35, &reason, None, false);
+                candidates.add_seeds(path, &seeds);
+            }
+        }
     }
 }
 
@@ -512,51 +668,136 @@ fn rank(index: &Indexer, request: &Request, limit: usize, named: usize) -> Resul
         format!("matches {}", terms.join(", "))
     };
     let (best, further) = hits.split_at(limit.min(hits.len()));
+    let direct_hits: HashSet<&str> = best.iter().map(|h| h.file_path.as_str()).collect();
+    let floor_hit = best
+        .last()
+        .map(|h| h.score)
+        .filter(|&s| s > 0.0)
+        .unwrap_or(top * 0.25);
+    let neighbor_cap = (top * 0.35).min(floor_hit * 0.85);
     for hit in best {
         candidates.add(&hit.file_path, hit.score, &matching(hit), Some(hit), false);
     }
 
+    // Direct boosts for explicit file paths or Type.method / Type::method names in the task.
+    boost_explicit_mentions(index, &request.task, top, &mut candidates);
+
+    let snapshot = index.snapshot();
+    let dependents_map = index.dependents_map(&snapshot);
+    let task_seeds = task_fallback_terms(&request.task);
+
     // One hop from the best hits pulls in local dependencies and callers that
-    // may not repeat the words of the task.
+    // may not repeat the words of the task. High-degree utility hubs are damped
+    // and repeat links reinforce within a cap strictly below direct hits.
     for hit in hits.iter().take(3) {
         if request.exclude_tests && is_test_path(&hit.file_path) {
             continue;
         }
+        let origin_file = index.get_file_info(&hit.file_path);
         for related in index.get_related(&hit.file_path, 1, "both") {
-            // A dependent imports the hit; a dependency is imported by it.
-            let relation = if related.kind == "dependent" {
+            let is_dependent = related.kind == "dependent";
+            let relation = if is_dependent {
                 "imports"
             } else {
                 "dependency of"
             };
             let reason = format!("{relation} {}", hit.file_path);
-            // The hits are in score order, so the first neighbor score is the
-            // highest; matched files and repeat neighbors gain nothing more.
-            let score = if candidates.by_path.contains_key(&related.file_path) {
-                0.0
+            let degree = dependents_map.get(&related.file_path).map_or(0, Vec::len);
+            let damp = 1.0 / (1.0 + (degree as f64 / 6.0).ln_1p());
+            if direct_hits.contains(related.file_path.as_str()) {
+                // Modest graph tie-break for already-matched files connected to top hits.
+                candidates.add(
+                    &related.file_path,
+                    hit.score * 0.06 * damp,
+                    &reason,
+                    None,
+                    false,
+                );
+            } else if candidates.by_path.contains_key(&related.file_path) {
+                candidates.add_capped(
+                    &related.file_path,
+                    hit.score * 0.06 * damp,
+                    neighbor_cap,
+                    &reason,
+                );
             } else {
-                hit.score * NEIGHBOR_WEIGHT
-            };
-            candidates.add(&related.file_path, score, &reason, None, false);
+                let score = (hit.score * NEIGHBOR_WEIGHT * damp).min(neighbor_cap);
+                candidates.add(&related.file_path, score, &reason, None, false);
+            }
+            if let (Some(origin), Some(neighbor)) = (
+                origin_file.as_deref(),
+                index.get_file_info(&related.file_path),
+            ) {
+                let seeds = connecting_terms(&neighbor, origin, is_dependent);
+                if !seeds.is_empty() {
+                    candidates.add_seeds(&related.file_path, &seeds);
+                } else if !task_seeds.is_empty() {
+                    candidates.add_seeds(&related.file_path, &task_seeds);
+                }
+            }
+        }
+    }
+
+    // Co-change expansion from cached git history surfaces files that regularly
+    // change together with the top hits even without a direct static import edge.
+    if !request.task.trim().is_empty() && !hits.is_empty() {
+        let top_paths: Vec<&str> = hits
+            .iter()
+            .take(3)
+            .filter(|h| !(request.exclude_tests && is_test_path(&h.file_path)))
+            .map(|h| h.file_path.as_str())
+            .collect();
+        let co_cap = (top * 0.2).min(floor_hit * 0.75);
+        for (co_path, strength) in index.co_changed_with(&top_paths, 4) {
+            if strength < 0.35 {
+                continue;
+            }
+            let reason = "often changed with leading hits";
+            if direct_hits.contains(co_path.as_str()) {
+                candidates.add(&co_path, top * 0.06 * strength, reason, None, false);
+            } else if !candidates.by_path.contains_key(&co_path) {
+                candidates.add(
+                    &co_path,
+                    (top * 0.16 * strength).min(co_cap),
+                    reason,
+                    None,
+                    false,
+                );
+                if !task_seeds.is_empty() {
+                    candidates.add_seeds(&co_path, &task_seeds);
+                }
+            }
         }
     }
 
     if !request.anchor.trim().is_empty() {
         let anchor = index.resolve_path(&request.anchor)?;
-        if index.get_file_info(&anchor).is_none() {
+        let Some(anchor_file) = index.get_file_info(&anchor) else {
             bail!("anchor file is not indexed: {}", request.anchor);
-        }
+        };
         candidates.add(&anchor, top * 3.0 + 10.0, "anchor file", None, true);
         if let Some(&at) = candidates.by_path.get(&anchor) {
             candidates.found[at].anchor = true;
         }
+        if !task_seeds.is_empty() {
+            candidates.add_seeds(&anchor, &task_seeds);
+        }
         for related in index.get_related(&anchor, 1, "both") {
-            let reason = if related.kind == "dependent" {
+            let is_dependent = related.kind == "dependent";
+            let reason = if is_dependent {
                 "imports the anchor file"
             } else {
                 "imported by the anchor file"
             };
             candidates.add(&related.file_path, top * 0.6, reason, None, false);
+            if let Some(neighbor) = index.get_file_info(&related.file_path) {
+                let seeds = connecting_terms(&neighbor, &anchor_file, is_dependent);
+                if !seeds.is_empty() {
+                    candidates.add_seeds(&related.file_path, &seeds);
+                } else if !task_seeds.is_empty() {
+                    candidates.add_seeds(&related.file_path, &task_seeds);
+                }
+            }
         }
     }
 
@@ -607,14 +848,29 @@ fn pack(
         return Some(entry(Mode::Full, content.to_string(), tokens));
     }
     let excerpt_budget = available.min(excerpt_up_to);
-    if let Some(hit) = item.hit.as_ref().filter(|_| excerpt_budget >= MIN_EXCERPT) {
-        let excerpt = build_excerpt(&item.file, content, hit, excerpt_budget);
-        if !excerpt.is_empty() {
-            let tokens = estimate_tokens(&excerpt);
-            return Some(entry(Mode::Excerpt, excerpt, tokens));
+    if excerpt_budget >= MIN_EXCERPT {
+        let synthetic;
+        let hit = match item.hit.as_ref() {
+            Some(hit) => Some(hit),
+            None if !item.seed_terms.is_empty() => {
+                synthetic = SearchResult {
+                    terms: item.seed_terms.iter().map(|(t, _)| t.clone()).collect(),
+                    weights: item.seed_terms.iter().map(|(_, w)| *w).collect(),
+                    ..SearchResult::default()
+                };
+                Some(&synthetic)
+            }
+            None => None,
+        };
+        if let Some(hit) = hit {
+            let excerpt = build_excerpt(&item.file, content, hit, excerpt_budget);
+            if !excerpt.is_empty() {
+                let tokens = estimate_tokens(&excerpt);
+                return Some(entry(Mode::Excerpt, excerpt, tokens));
+            }
         }
     }
-    let outline = build_outline(&item.file);
+    let outline = build_outline_for(&item.file, item.hit.as_ref());
     let tokens = estimate_tokens(&outline);
     (!outline.is_empty() && tokens <= available).then(|| entry(Mode::Outline, outline, tokens))
 }
@@ -640,12 +896,17 @@ impl Window {
         Window::block(lines, start, end, &self.label)
     }
 
-    fn block(lines: &[&str], start: usize, end: usize, label: &str) -> String {
-        let mut block = format!("// ... lines {}-{}", start + 1, end + 1);
+    fn header_line(start: usize, end: usize, label: &str) -> String {
+        let mut header = format!("// ... lines {}-{}", start + 1, end + 1);
         if !label.is_empty() {
-            block.push_str(&format!(" ({label})"));
+            header.push_str(&format!(" ({label})"));
         }
-        block.push('\n');
+        header.push('\n');
+        header
+    }
+
+    fn block(lines: &[&str], start: usize, end: usize, label: &str) -> String {
+        let mut block = Window::header_line(start, end, label);
         for line in &lines[start..=end] {
             block.push_str(line);
             block.push('\n');
@@ -671,9 +932,20 @@ fn owner_of(file: &FileSnapshot, symbol: &Symbol) -> Option<usize> {
         &symbol.parent
     };
     let symbols = &file.symbols;
+    let line = symbol.location.line;
+    // Prefer a type whose span actually contains `symbol` (handles duplicate/nested names).
     symbols
         .iter()
-        .position(|s| &s.name == name && is_type(&s.kind))
+        .position(|s| {
+            &s.name == name
+                && is_type(&s.kind)
+                && (s.location.line..=s.location.end_line.max(s.location.line)).contains(&line)
+        })
+        .or_else(|| {
+            symbols
+                .iter()
+                .position(|s| &s.name == name && is_type(&s.kind))
+        })
 }
 
 /// The lines, 0-based and inclusive, that declare a type and its fields: those
@@ -728,39 +1000,81 @@ fn declaration_runs(file: &FileSnapshot, lines: &[&str], owner: &Symbol) -> Vec<
     runs
 }
 
+/// Scans upward from `first` (0-based) to include contiguous decorators,
+/// attributes, and leading doc comments (up to 5 lines above).
+fn decorated_start(lines: &[&str], first: usize) -> usize {
+    let floor = first.saturating_sub(5);
+    let mut start = first;
+    while start > floor {
+        let prev = lines[start - 1].trim();
+        let is_attached = prev.starts_with('@')
+            || prev.starts_with("#[")
+            || prev.starts_with("///")
+            || prev.starts_with("//!")
+            || prev.starts_with("//")
+            || prev.starts_with("/**")
+            || prev.starts_with('*')
+            || prev.starts_with("*/")
+            || prev.starts_with("# ");
+        if is_attached {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
 /// The query terms of a file and where they are.
 struct Matches {
     /// The terms, lower-cased.
     words: Vec<String>,
     /// The weight of each term.
     weights: Vec<f64>,
-    /// The terms on each line, by bit.
+    /// The terms on each line, by bit (substring match).
     lines: Vec<u64>,
+    /// The terms on each line that hit a word or camelCase boundary, by bit.
+    boundary_lines: Vec<u64>,
     /// The 1-based lines that define a symbol.
     definitions: HashSet<usize>,
 }
 
 impl Matches {
     fn new(file: &FileSnapshot, content: &str, hit: &SearchResult) -> Matches {
-        let mut terms: Vec<(&str, f64)> = hit
+        let mut merged: Vec<(&str, f64)> = hit
             .terms
             .iter()
             .map(String::as_str)
             .zip(hit.weights.iter().copied())
             .collect();
+        for (spelling, weight) in &hit.extra_spellings {
+            let sp = spelling.as_str();
+            if let Some(existing) = merged.iter_mut().find(|(t, _)| *t == sp) {
+                existing.1 = existing.1.max(*weight);
+            } else if !merged
+                .iter()
+                .any(|(t, _)| t.contains(sp) || sp.contains(*t))
+            {
+                // Skip substring/superstring variants so one occurrence never
+                // double-counts weight or steals an extra distinct-term bit.
+                merged.push((sp, *weight));
+            }
+        }
         // A long query keeps the words that say the most.
-        terms.sort_by(|a, b| b.1.total_cmp(&a.1));
-        terms.truncate(MAX_EXCERPT_TERMS);
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+        merged.truncate(MAX_EXCERPT_TERMS);
         // Lower-casing ASCII alone is much faster, and enough for ASCII terms.
-        let lower = if terms.iter().all(|term| term.0.is_ascii()) {
+        let lower = if merged.iter().all(|term| term.0.is_ascii()) {
             content.to_ascii_lowercase()
         } else {
             content.to_lowercase()
         };
+        let (lines, boundary_lines) = lines_with(content, &lower, &merged);
         Matches {
-            lines: lines_with(&lower, &terms),
-            weights: terms.iter().map(|term| term.1).collect(),
-            words: terms.iter().map(|term| term.0.to_string()).collect(),
+            lines,
+            boundary_lines,
+            weights: merged.iter().map(|term| term.1).collect(),
+            words: merged.iter().map(|term| term.0.to_string()).collect(),
             definitions: file.symbols.iter().map(|s| s.location.line).collect(),
         }
     }
@@ -783,10 +1097,13 @@ impl Matches {
     }
 
     fn line_weight(&self, at: usize) -> f64 {
-        if self.lines[at] == 0 {
+        let all = self.lines[at];
+        if all == 0 {
             return 0.0;
         }
-        let weight = self.weight(self.lines[at]);
+        let boundary = self.boundary_lines[at];
+        let mid_word = all & !boundary;
+        let weight = self.weight(boundary) + 0.35 * self.weight(mid_word);
         if self.definitions.contains(&(at + 1)) {
             weight * DEFINITION_WEIGHT
         } else {
@@ -795,7 +1112,7 @@ impl Matches {
     }
 
     /// The windows around the weightiest matching lines.
-    fn windows(&self, file: &FileSnapshot) -> Vec<Window> {
+    fn windows(&self, file: &FileSnapshot, lines: &[&str]) -> Vec<Window> {
         let last_line = self.lines.len() - 1;
         let weights: Vec<f64> = (0..=last_line).map(|at| self.line_weight(at)).collect();
         let mut seeds: Vec<usize> = (0..=last_line).filter(|&at| self.lines[at] != 0).collect();
@@ -815,8 +1132,8 @@ impl Matches {
                 let last = symbol.location.end_line.saturating_sub(1);
                 let last = last.clamp(first, last_line);
                 if last - first < MAX_SYMBOL_SNAP {
-                    // Include the two lines above, usually its documentation.
-                    (start, end) = (first.saturating_sub(2), last);
+                    // Include leading decorators, attributes, or doc comments.
+                    (start, end) = (decorated_start(lines, first), last);
                 }
                 label = format!("{} {}", symbol.kind, symbol.qualified_name());
             }
@@ -839,9 +1156,11 @@ impl Matches {
     }
 }
 
-/// Which of the terms, by bit, each line of `lower` has. One pass over the text
-/// for all of them: excerpts are cut from many large files for one task.
-fn lines_with(lower: &str, terms: &[(&str, f64)]) -> Vec<u64> {
+/// Which of the terms, by bit, each line of `lower` has, plus a second mask
+/// tracking matches that start or end on a word or camelCase boundary. One pass
+/// over the text for all of them: excerpts are cut from many large files for
+/// one task.
+fn lines_with(original: &str, lower: &str, terms: &[(&str, f64)]) -> (Vec<u64>, Vec<u64>) {
     // The terms with each first and each second byte; terms have at least two.
     let mut first = [0u64; 256];
     let mut second = [0u64; 256];
@@ -852,38 +1171,60 @@ fn lines_with(lower: &str, terms: &[(&str, f64)]) -> Vec<u64> {
         }
     }
     let bytes = lower.as_bytes();
+    let orig = original.as_bytes();
+    let same_len = orig.len() == bytes.len();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut lines = vec![0];
+    let mut boundary_lines = vec![0];
     let mut line = 0;
     for (at, &byte) in bytes.iter().enumerate() {
         if byte == b'\n' {
             lines.push(0);
+            boundary_lines.push(0);
             line += 1;
             continue;
         }
         let Some(&next) = bytes.get(at + 1) else {
             break;
         };
-        let mut unseen = first[usize::from(byte)] & second[usize::from(next)] & !lines[line];
+        let mut unseen =
+            first[usize::from(byte)] & second[usize::from(next)] & !boundary_lines[line];
         while unseen != 0 {
             let bit = unseen.trailing_zeros() as usize;
-            if bytes[at..].starts_with(terms[bit].0.as_bytes()) {
+            let needle = terms[bit].0.as_bytes();
+            if bytes[at..].starts_with(needle) {
                 lines[line] |= 1 << bit;
+                let end = at + needle.len();
+                let start_ok = at == 0
+                    || !is_ident(bytes[at - 1])
+                    || (same_len
+                        && orig[at].is_ascii_uppercase()
+                        && orig[at - 1].is_ascii_lowercase());
+                let end_ok = end >= bytes.len()
+                    || !is_ident(bytes[end])
+                    || (same_len
+                        && end > 0
+                        && orig[end].is_ascii_uppercase()
+                        && orig[end - 1].is_ascii_lowercase());
+                if start_ok || end_ok {
+                    boundary_lines[line] |= 1 << bit;
+                }
             }
             unseen &= unseen - 1;
         }
     }
-    lines
+    (lines, boundary_lines)
 }
 
 /// Windows around the lines matching the task, chosen for the rare words they
 /// add to those already shown and narrowed to the lines around the match when a
 /// whole window does not fit. They are shown in file order, merged where they
-/// overlap. A short file header is added only if room remains, so an excerpt
-/// never consists of the header alone.
+/// overlap or lie only a few lines apart. A short file header is added only if
+/// room remains, so an excerpt never consists of the header alone.
 fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget: usize) -> String {
     let lines: Vec<&str> = content.split('\n').collect();
     let matches = Matches::new(file, content, hit);
-    let mut windows = matches.windows(file);
+    let mut windows = matches.windows(file, &lines);
 
     let mut chosen: Vec<(usize, usize, String)> = Vec::new();
     // The lines in a chosen window, which cost nothing more.
@@ -967,7 +1308,8 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
         used += head_tokens + cost(start, end);
         taken[start..=end].fill(true);
         shown |= matches.lines[start..=end].iter().fold(0, |all, &l| all | l);
-        chosen.push((start, end, w.label));
+        let label = w.label;
+        chosen.push((start, end, label));
         declared.extend(owner);
         for (start, end, label) in head {
             taken[start..=end].fill(true);
@@ -994,6 +1336,42 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
                 label,
                 owner: None,
             }),
+        }
+    }
+    // Bridge tiny gaps between adjacent blocks (smallest first) when the gap
+    // minus the eliminated separator header fits in the remaining budget.
+    loop {
+        let best_gap = merged
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, pair)| {
+                let gap = pair[1].start.saturating_sub(pair[0].end + 1);
+                (1..=GAP_BRIDGE_MAX).contains(&gap).then_some((gap, i))
+            })
+            .min();
+        let Some((_, idx)) = best_gap else {
+            break;
+        };
+        let gap_start = merged[idx].end + 1;
+        let gap_end = merged[idx + 1].start - 1;
+        let gap_text: String = (gap_start..=gap_end)
+            .flat_map(|line| [lines[line], "\n"])
+            .collect();
+        let gap_tokens = estimate_tokens(&gap_text);
+        let saved = estimate_tokens(&Window::header_line(
+            merged[idx + 1].start,
+            merged[idx + 1].end,
+            &merged[idx + 1].label,
+        ));
+        let net = gap_tokens.saturating_sub(saved);
+        if net > 8 || used + net > budget {
+            break;
+        }
+        used += net;
+        let next = merged.remove(idx + 1);
+        merged[idx].end = next.end;
+        if merged[idx].label.is_empty() {
+            merged[idx].label = next.label;
         }
     }
     let mut body: String = merged
@@ -1027,18 +1405,51 @@ fn build_excerpt(file: &FileSnapshot, content: &str, hit: &SearchResult, budget:
 }
 
 /// The signatures of a file that is too large to include.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_outline(file: &FileSnapshot) -> String {
+    build_outline_for(file, None)
+}
+
+/// The signatures of a file that is too large to include, prioritizing symbols
+/// matching the search hit and exported APIs when the file exceeds `MAX_OUTLINE_SYMBOLS`.
+fn build_outline_for(file: &FileSnapshot, hit: Option<&SearchResult>) -> String {
     if file.symbols.is_empty() {
         return String::new();
     }
     let mut out = String::from("// outline (file too large to include)\n");
-    for (index, symbol) in file.symbols.iter().enumerate() {
-        if index >= MAX_OUTLINE_SYMBOLS {
-            let more = file.symbols.len() - MAX_OUTLINE_SYMBOLS;
-            out.push_str(&format!("// ... {more} more symbols\n"));
-            break;
+    if file.symbols.len() <= MAX_OUTLINE_SYMBOLS {
+        for symbol in &file.symbols {
+            out.push_str(&format!("// {}: {}\n", line_range(symbol), label(symbol)));
         }
-        out.push_str(&format!("// {}: {}\n", line_range(symbol), label(symbol)));
+    } else {
+        let terms: Vec<&str> = hit
+            .map(|h| h.terms.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let priority = |symbol: &Symbol| {
+            let name_lower = symbol.name.to_lowercase();
+            let hit_boost = if terms.iter().any(|t| name_lower.contains(t)) {
+                100usize
+            } else {
+                0
+            };
+            let export_boost = if symbol.exported { 10 } else { 0 };
+            let kind_boost = match symbol.kind.as_str() {
+                "class" | "struct" | "interface" | "trait" | "protocol" | "type" | "enum" => 3,
+                "function" | "method" | "async_function" | "async_method" | "rpc" => 2,
+                _ => 0,
+            };
+            hit_boost + export_boost + kind_boost
+        };
+        let mut chosen: Vec<usize> = (0..file.symbols.len()).collect();
+        chosen.sort_by_key(|&at| (Reverse(priority(&file.symbols[at])), at));
+        chosen.truncate(MAX_OUTLINE_SYMBOLS);
+        chosen.sort_unstable();
+        for at in chosen {
+            let symbol = &file.symbols[at];
+            out.push_str(&format!("// {}: {}\n", line_range(symbol), label(symbol)));
+        }
+        let more = file.symbols.len() - MAX_OUTLINE_SYMBOLS;
+        out.push_str(&format!("// ... {more} more symbols\n"));
     }
     out.truncate(out.trim_end_matches('\n').len());
     out

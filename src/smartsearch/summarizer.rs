@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use super::semantic::{Evidence, MIN_CONTENT_KEYWORDS};
 use super::{lower, SemanticSearch};
-use crate::model::Symbol;
+use crate::model::{FileSnapshot, Symbol};
 use crate::parser::{is_test_path, parse_source};
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -31,6 +31,17 @@ impl Summarizer {
         Self
     }
 
+    /// Summarizes an already-parsed [`FileSnapshot`] without re-running tree-sitter.
+    pub fn summarize_snapshot(&self, file: &FileSnapshot) -> FileSummary {
+        self.summarize_parts(
+            &file.path,
+            &file.content,
+            &file.imports,
+            &file.exports,
+            &file.symbols,
+        )
+    }
+
     /// Summarizes a file; `imports` and `exports` come from the index.
     pub fn summarize_file(
         &self,
@@ -39,16 +50,27 @@ impl Summarizer {
         imports: &[String],
         exports: &[String],
     ) -> FileSummary {
+        let symbols =
+            parse_source(file_path, content.as_bytes()).map_or_else(Vec::new, |r| r.symbols);
+        self.summarize_parts(file_path, content, imports, exports, &symbols)
+    }
+
+    fn summarize_parts(
+        &self,
+        file_path: &str,
+        content: &str,
+        imports: &[String],
+        exports: &[String],
+        symbols: &[Symbol],
+    ) -> FileSummary {
         let line_count = content.split('\n').count();
         let evidence = SemanticSearch::new().detect(file_path, content);
         let concepts: Vec<&'static str> = evidence.iter().map(|e| e.name).collect();
-        let symbols =
-            parse_source(file_path, content.as_bytes()).map_or_else(Vec::new, |r| r.symbols);
         FileSummary {
             file_path: file_path.to_string(),
             language: language_from_path(file_path),
-            purpose: purpose(file_path, &evidence, &symbols),
-            main_features: features(&evidence, &symbols),
+            purpose: purpose(file_path, content, &evidence, symbols),
+            main_features: features(&evidence, symbols),
             complexity: complexity(line_count, imports.len(), exports.len(), concepts.len()),
             concepts,
             dependencies: imports.to_vec(),
@@ -95,8 +117,107 @@ fn concept_purpose(concept: &str) -> Option<&'static str> {
     })
 }
 
-/// Claims a role only when the path or the entry point shows it.
-fn purpose(file_path: &str, evidence: &[Evidence], symbols: &[Symbol]) -> String {
+/// Extracts a concise leading module docstring or file-level doc comment
+/// (`//!`, Python `"""..."""`, or leading `/** ... */`), if present.
+fn module_docstring(content: &str) -> Option<String> {
+    let mut lines = content
+        .lines()
+        .skip_while(|l| {
+            let t = l.trim();
+            t.is_empty() || t.starts_with("#!") || t.starts_with("# -*-")
+        })
+        .peekable();
+    let first = lines.peek()?.trim();
+    let raw = if first.starts_with("//!") {
+        let mut parts = Vec::new();
+        for line in lines.take(4) {
+            let Some(rest) = line.trim().strip_prefix("//!") else {
+                break;
+            };
+            let rest = rest.trim();
+            if rest.is_empty() {
+                break;
+            }
+            parts.push(rest);
+        }
+        parts.join(" ")
+    } else if first.starts_with("\"\"\"") || first.starts_with("'''") {
+        let quote = &first[..3];
+        let rest = &first[3..];
+        if let Some((single, _)) = rest.split_once(quote) {
+            single.trim().to_string()
+        } else {
+            let mut parts = Vec::new();
+            if !rest.trim().is_empty() {
+                parts.push(rest.trim());
+            }
+            lines.next();
+            for line in lines.take(4) {
+                let t = line.trim();
+                if let Some((head, _)) = t.split_once(quote) {
+                    if !head.trim().is_empty() {
+                        parts.push(head.trim());
+                    }
+                    break;
+                }
+                if t.is_empty() {
+                    break;
+                }
+                parts.push(t);
+            }
+            parts.join(" ")
+        }
+    } else if first.starts_with("/**") {
+        let mut parts = Vec::new();
+        let rest = first
+            .trim_start_matches("/**")
+            .trim_end_matches("*/")
+            .trim();
+        if !rest.is_empty() {
+            parts.push(rest);
+        }
+        if !first.contains("*/") {
+            lines.next();
+            for line in lines.take(4) {
+                let t = line.trim();
+                if t.starts_with("*/") {
+                    break;
+                }
+                let cleaned = t.trim_start_matches('*').trim_end_matches("*/").trim();
+                if cleaned.is_empty() || cleaned.starts_with('@') {
+                    break;
+                }
+                parts.push(cleaned);
+                if t.contains("*/") {
+                    break;
+                }
+            }
+        }
+        parts.join(" ")
+    } else {
+        return None;
+    };
+    let clean = raw.trim();
+    if clean.len() < 8
+        || clean.to_ascii_lowercase().contains("copyright")
+        || clean.to_ascii_lowercase().contains("license")
+        || clean.to_ascii_lowercase().contains("spdx-")
+    {
+        return None;
+    }
+    let redacted = super::redact_secrets(clean);
+    let text = redacted.as_deref().unwrap_or(clean);
+    let mut chars = text.chars();
+    let capped: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        Some(format!("{capped}..."))
+    } else {
+        Some(capped)
+    }
+}
+
+/// Claims a role only when the path, entry point, or leading module doc shows it.
+fn purpose(file_path: &str, content: &str, evidence: &[Evidence], symbols: &[Symbol]) -> String {
     if is_test_path(file_path) {
         return "Test code".to_string();
     }
@@ -115,7 +236,7 @@ fn purpose(file_path: &str, evidence: &[Evidence], symbols: &[Symbol]) -> String
             );
             format!("{label} (suggested by its path)")
         }
-        None => String::new(),
+        None => module_docstring(content).unwrap_or_default(),
     }
 }
 
@@ -175,10 +296,7 @@ fn complexity(lines: usize, imports: usize, exports: usize, concepts: usize) -> 
 }
 
 fn language_from_path(path: &str) -> &'static str {
-    // From the last dot anywhere in the path.
-    let extension = path
-        .rfind('.')
-        .map_or(String::new(), |at| lower(&path[at..]));
+    let extension = lower(crate::util::ext(path));
     match extension.as_str() {
         ".go" => "Go",
         ".js" | ".mjs" | ".cjs" => "JavaScript",

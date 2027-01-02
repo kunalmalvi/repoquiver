@@ -140,7 +140,7 @@ impl Imports {
     pub(super) fn parse(
         file: &FileSnapshot,
         text: &CodeText,
-        modules: &HashSet<&str>,
+        modules: Option<&HashSet<Box<str>>>,
         types: &dyn Fn(&str) -> bool,
     ) -> Imports {
         let mut found = Imports::default();
@@ -188,7 +188,7 @@ impl Imports {
         }
     }
 
-    fn python(&mut self, code: &str, modules: &HashSet<&str>) {
+    fn python(&mut self, code: &str, modules: Option<&HashSet<Box<str>>>) {
         // Lines continued by a backslash are one; offsets stay as they were.
         let joined;
         let code = if code.contains("\\\n") {
@@ -199,7 +199,9 @@ impl Imports {
         };
         let external = |module: &str| {
             !module.starts_with('.')
-                && !modules.contains(module.split('.').next().unwrap_or_default())
+                && !modules.is_some_and(|modules| {
+                    modules.contains(module.split('.').next().unwrap_or_default())
+                })
         };
         for found in PY_FROM.captures_iter(code) {
             let module = found.get(1).map_or("", |m| m.as_str());

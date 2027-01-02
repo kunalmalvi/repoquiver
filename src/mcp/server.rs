@@ -105,6 +105,13 @@ impl InFlight {
             requests.remove(id);
         }
     }
+
+    /// Marks every currently tracked request as cancelled (used during shutdown).
+    fn cancel_all(&self) {
+        for cancelled in self.requests().values() {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// A line of input.
@@ -748,6 +755,8 @@ pub fn serve(
         resources,
         done,
         cancel,
+        in_flight,
+        wake,
         ..
     } = workers;
     drop((tools, server_tools, resources));
@@ -755,8 +764,9 @@ pub fn serve(
     let finished = !stopped && writer.wait(&done, STALL_PATIENCE, stop, &broken);
     if !finished {
         cancel.store(true, Ordering::SeqCst);
+        in_flight.cancel_all();
         // So that the calls not yet started are dropped at once.
-        let _ = workers.wake.try_send(());
+        let _ = wake.try_send(());
         let still_running = |wait| done.recv_timeout(wait) == Err(RecvTimeoutError::Timeout);
         // Idle language servers are left to be shut down politely. A call
         // still running is probably waiting on one, so they are killed.

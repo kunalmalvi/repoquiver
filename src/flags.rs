@@ -108,14 +108,28 @@ impl FlagSet {
     /// Parses up to the first argument that is not a flag, or `--`. Whatever
     /// follows is left in [`Parsed::rest`].
     pub fn parse(&self, args: &[String]) -> Result<Parsed, Stop> {
+        self.parse_impl(args, false)
+    }
+
+    /// Parses flags anywhere on the command line (before or after positional
+    /// arguments), stopping flag interpretation after `--`. Positional
+    /// arguments are preserved in order in [`Parsed::rest`].
+    pub fn parse_interspersed(&self, args: &[String]) -> Result<Parsed, Stop> {
+        self.parse_impl(args, true)
+    }
+
+    fn parse_impl(&self, args: &[String], interspersed: bool) -> Result<Parsed, Stop> {
         let mut given = HashMap::new();
         let mut unread = Vec::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let Some(rest) = arg.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
                 unread.push(arg.clone());
-                unread.extend(args.by_ref().cloned());
-                break;
+                if !interspersed {
+                    unread.extend(args.by_ref().cloned());
+                    break;
+                }
+                continue;
             };
             let name = rest.strip_prefix('-').unwrap_or(rest);
             if name.is_empty() {
@@ -246,5 +260,25 @@ mod tests {
     #[test]
     fn describes_flags_sorted() {
         assert_eq!(FlagSet { specs: SPECS }.defaults(), "  -json\n    \toutput JSON\n  -project string\n    \ttarget directory (default \".\")\n  -watch\n    \twatch (default true)\n");
+    }
+
+    #[test]
+    fn parses_interspersed_flags() {
+        let args: Vec<String> = [
+            "retry",
+            "--project",
+            "/repo",
+            "policy",
+            "--json",
+            "--",
+            "--not-a-flag",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = FlagSet { specs: SPECS }.parse_interspersed(&args).unwrap();
+        assert_eq!(parsed.text("project"), "/repo");
+        assert!(parsed.flag("json"));
+        assert_eq!(parsed.rest(), &["retry", "policy", "--not-a-flag"]);
     }
 }

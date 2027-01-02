@@ -66,6 +66,8 @@ pub(super) struct NameSearch {
     /// The note that several definitions answer to the name.
     pub shared: Option<String>,
     pub scope: String,
+    /// Optional usage-kind filter ("call", "import", "reference"), empty for all.
+    pub kind: String,
     pub include_tests: bool,
     pub limit: usize,
     pub deadline: Option<Instant>,

@@ -239,7 +239,7 @@ fn hotspots(runtime: &Runtime, args: &Args) -> Reply {
     let days = args::bounded(args, "days", 90, 1, 36_500);
     let limit = args::bounded(args, "limit", 15, 1, args::ANY);
     let churn = git
-        .get_file_churn(days, limit * 3)
+        .get_file_churn(days, limit.saturating_mul(10).max(100))
         .map_err(failed("compute git churn"))?;
     if churn.is_empty() {
         return Ok(ToolResult::text(format!(
@@ -257,7 +257,7 @@ fn hotspots(runtime: &Runtime, args: &Args) -> Reply {
                     .max()
                     .unwrap_or(0);
                 (
-                    file.content.matches('\n').count() + 1,
+                    file.content.lines().count(),
                     file.symbols.len(),
                     complexity,
                     index.get_related(&file.path, 1, "dependents").len(),
@@ -275,6 +275,11 @@ fn hotspots(runtime: &Runtime, args: &Args) -> Reply {
             }
         })
         .collect();
+    // Avoid letting lockfiles, docs, or deleted files crowd out indexed source
+    // files when indexed code exists in the churn window.
+    if spots.iter().any(|s| s.indexed.is_some()) {
+        spots.retain(|s| s.indexed.is_some());
+    }
     spots.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
@@ -356,6 +361,8 @@ pub(crate) fn get_diff(runtime: &Runtime, args: &Args) -> ToolResult {
     diff(runtime, args).unwrap_or_else(|reply| reply)
 }
 
+const MAX_DIFF_CHARS: usize = 60_000;
+
 fn diff(runtime: &Runtime, args: &Args) -> Reply {
     let git = analyzer(runtime)?;
     let file_path = args::string(args, "file_path", "");
@@ -374,6 +381,11 @@ fn diff(runtime: &Runtime, args: &Args) -> Reply {
     if diff.trim().is_empty() {
         return Ok(ToolResult::text("No differences."));
     }
+    let diff = crate::mcp::cap_output(
+        diff,
+        MAX_DIFF_CHARS,
+        "pass file_path to narrow to a file or directory",
+    );
     Ok(ToolResult::text(diff))
 }
 

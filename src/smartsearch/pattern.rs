@@ -7,10 +7,12 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::lines::{
-    brace_delta, classify_comment_line, detect_deep_nesting, indentation, indented_to,
+    brace_delta, classify_comment_line_for, detect_deep_nesting_for, indentation, indented_to,
     is_brace_function, is_python_function, python_body_end, strip_strings_and_comment,
+    strip_strings_and_comment_for, uses_hash_comments,
 };
 use super::{calls, re2, secrets};
+use crate::model::FileSnapshot;
 
 macro_rules! patterns {
     ($($name:ident = $pattern:expr;)*) => {
@@ -33,6 +35,7 @@ macro_rules! token_forms {
             r"|\b[sr]k_(?:live|test)_[0-9A-Za-z]{10,}|\bwhsec_[0-9A-Za-z]{20,}",
             r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}",
             r"|\bglpat-[A-Za-z0-9_-]{20,}|\bhf_[A-Za-z0-9]{30,}|\bnpm_[A-Za-z0-9]{36}",
+            r"|\bpypi-[A-Za-z0-9_-]{30,}|\bdop_v1_[a-f0-9]{64}|\bdapi[a-f0-9]{32}",
             r"|\bsk-[A-Za-z0-9_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}",
             r"|https://hooks\.slack\.com/services/[A-Za-z0-9/]{20,}",
             r"|\bAIza[0-9A-Za-z_-]{30,}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
@@ -81,6 +84,7 @@ patterns! {
         ")"
     );
 
+    HARDCODED_NAMED = r#"(?i)(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"]([^'"\s]{16,})['"]"#;
     HARDCODED_SECRET = concat!(
         "((?i)",
         r#"(api[_-]?key|secret|password|passwd|token|auth[_-]?token|private[_-]?key)[^\n]{0,30}['"]?\s*[=:]\s*['"][^'"\s]{16,}['"]"#,
@@ -96,6 +100,27 @@ patterns! {
     SECRET_QUOTED = r#"([=:]>?\s*)(['"])([^'"\s]{8,})(['"])"#;
     // A value whose closing quote was cut off with the rest of a long line.
     CUT_VALUE = r#"(['"`])[^'"`\s]{6,}$"#;
+    SAFE_YAML_LOADER = r"\b(?:SafeLoader|CSafeLoader|BaseLoader|CBaseLoader)\b";
+}
+
+/// Checks whether `target` holds a non-placeholder hardcoded token or named
+/// long secret, evaluating `SECRET_PLACEHOLDER` strictly on the captured secret
+/// value rather than the whole line (so generics like `Map<string, string>` or
+/// comments containing "example" cannot suppress real secrets).
+fn has_hardcoded_secret_value(target: &str) -> bool {
+    if SECRET_TOKEN
+        .find_iter(target)
+        .any(|m| !SECRET_PLACEHOLDER.is_match(m.as_str()))
+    {
+        return true;
+    }
+    HARDCODED_NAMED.captures_iter(target).any(|cap| {
+        let (Some(name), Some(val)) = (cap.get(1), cap.get(2)) else {
+            return false;
+        };
+        let value = val.as_str();
+        !SECRET_PLACEHOLDER.is_match(value) && secrets::is_secret_value(name.as_str(), value)
+    })
 }
 
 /// A pattern matched against single lines.
@@ -170,10 +195,44 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
         ),
         rule(
             "WeakCrypto",
-            r#"(?i)(\b(?:md5|sha1)\.(?:New|Sum)\b|hashlib\.(?:md5|sha1)\b|createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\))"#,
+            concat!(
+                r#"(?i)(\b(?:md5|sha1)\.(?:New|Sum)\b"#,
+                r#"|\b(?:des|rc4)\.NewCipher\b"#,
+                r#"|hashlib\.(?:md5|sha1)\b"#,
+                r#"|createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)"#,
+                r#"|MessageDigest\.getInstance\s*\(\s*['"](?:MD5|SHA-?1)['"]\s*\)"#,
+                r#"|\b(?:MD5|SHA1)\.Create\s*\(\s*\)"#,
+                r#"|['"]AES/ECB/|MODE_ECB\b)"#,
+            ),
             "warning",
             "security",
         ),
+        rule(
+            "XSS",
+            concat!(
+                r#"(\bdangerouslySetInnerHTML\b"#,
+                r#"|\.(?:innerHTML|outerHTML)\s*\+?=\s*[^'"`\s;]"#,
+                r#"|\bdocument\.write(?:ln)?\s*\("#,
+                r#"|\bv-html\s*=)"#,
+            ),
+            "warning",
+            "security",
+        ),
+        rule(
+            "UnsafeDeserialization",
+            r"\b(?:pickle|cPickle|marshal)\.loads?\s*\(|\byaml\.load\s*\(|\bshelve\.open\s*\(",
+            "warning",
+            "security",
+        ),
+        Rule {
+            match_stripped: true,
+            ..rule(
+                "CodeInjection",
+                r"(?:^|[^\w.])(?:eval\s*\(\s*[^)\s]|new\s+Function\s*\()",
+                "warning",
+                "security",
+            )
+        },
     ]
 });
 
@@ -206,23 +265,48 @@ impl PatternDetector {
     /// [`PatternDetector::analyze_file`] for a file of known path, whose
     /// extension says which language's rules apply.
     pub fn analyze_source(&self, path: &str, content: &str) -> Vec<PatternMatch> {
-        self.analyze(path, content, true)
+        self.analyze(path, content, None, true, None)
+    }
+
+    /// [`PatternDetector::analyze_source`] backed by an already-parsed
+    /// [`FileSnapshot`], using its exact symbol spans for `LongFunction` and
+    /// optionally reusing precomputed deep-nesting locations.
+    pub fn analyze_snapshot(
+        &self,
+        file: &FileSnapshot,
+        precomputed_nesting: Option<&[(usize, usize)]>,
+    ) -> Vec<PatternMatch> {
+        self.analyze(
+            &file.path,
+            &file.content,
+            Some(file),
+            true,
+            precomputed_nesting,
+        )
     }
 
     /// Those of [`PatternDetector::analyze_source`] that concern security or
     /// are warnings: what a change is checked for, without the work of finding
     /// the rest.
     pub fn analyze_problems(&self, path: &str, content: &str) -> Vec<PatternMatch> {
-        let mut found = self.analyze(path, content, false);
+        let mut found = self.analyze(path, content, None, false, None);
         found.retain(|m| m.category == "security" || m.severity == "warning");
         found
     }
 
-    fn analyze(&self, path: &str, content: &str, suggestions: bool) -> Vec<PatternMatch> {
+    fn analyze(
+        &self,
+        path: &str,
+        content: &str,
+        snapshot: Option<&FileSnapshot>,
+        suggestions: bool,
+        precomputed_nesting: Option<&[(usize, usize)]>,
+    ) -> Vec<PatternMatch> {
         let normalized = content.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
         let mut matches = Vec::new();
         let mut in_block_comment = false;
+        let hash_comments = uses_hash_comments(path);
         let c_source = calls::is_c_source(path, &lines);
         // Text of no known path is checked for everything.
         let go = path.is_empty() || path.ends_with(".go");
@@ -233,13 +317,20 @@ impl PatternDetector {
         for (index, &line) in lines.iter().enumerate() {
             let number = index + 1;
             let trimmed = line.trim();
-            let (comment_only, next_block) = classify_comment_line(trimmed, in_block_comment);
+            let (comment_only, next_block) =
+                classify_comment_line_for(trimmed, in_block_comment, hash_comments);
             in_block_comment = next_block;
-            let stripped = strip_strings_and_comment(line);
+            let stripped = strip_strings_and_comment_for(line, hash_comments);
+            let comment_tail = if comment_only {
+                ""
+            } else {
+                trailing_comment(line)
+            };
+            let no_comment = &line[..line.len().saturating_sub(comment_tail.len())];
             let secrets = if comment_only {
                 Vec::new()
             } else {
-                secrets::named_secrets(line)
+                secrets::named_secrets(no_comment)
             };
             let mut command_injection = false;
             let mut report = |pattern, severity, category, content| {
@@ -257,22 +348,29 @@ impl PatternDetector {
                     continue;
                 }
                 let target = if rule.match_comments && !comment_only {
-                    trailing_comment(line)
+                    comment_tail
                 } else if rule.match_stripped {
                     &stripped
+                } else if matches!(
+                    rule.name,
+                    "SQLInjection" | "XSS" | "UnsafeDeserialization" | "HardcodedSecret"
+                ) {
+                    no_comment
                 } else {
                     line
                 };
                 let found = if rule.name == "HardcodedSecret" {
-                    !secrets.is_empty()
-                        || rule.regex.is_match(target) && !SECRET_PLACEHOLDER.is_match(line)
+                    !secrets.is_empty() || has_hardcoded_secret_value(target)
                 } else {
                     rule.regex.is_match(target)
                 };
                 if !found
                     || rule.name == "ConsoleLog" && test
-                    || rule.name == "SQLInjection" && !SQL_DYNAMIC.is_match(line)
+                    || rule.name == "SQLInjection" && !SQL_DYNAMIC.is_match(no_comment)
                     || rule.name == "WeakCrypto" && calls::not_for_security(&lines, index)
+                    || rule.name == "UnsafeDeserialization"
+                        && no_comment.contains("yaml.load")
+                        && SAFE_YAML_LOADER.is_match(no_comment)
                 {
                     continue;
                 }
@@ -355,7 +453,11 @@ impl PatternDetector {
             matches.sort_by_key(|m| (m.line, m.pattern));
             return matches;
         }
-        for (line, length) in function_lengths(&lines) {
+        let lengths = snapshot
+            .filter(|f| !f.symbols.is_empty())
+            .map(snapshot_function_lengths)
+            .unwrap_or_else(|| function_lengths(&lines));
+        for (line, length) in lengths {
             if length > 100 {
                 matches.push(PatternMatch {
                     pattern: "LongFunction",
@@ -366,12 +468,19 @@ impl PatternDetector {
                 });
             }
         }
-        let nested = indented_to(&lines, 5).then(|| {
-            crate::parser::deep_nesting(path, &normalized, 5)
-                .unwrap_or_else(|| detect_deep_nesting(&lines, 5))
-        });
-        let nested = nested.unwrap_or_default();
-        for (line, depth) in nested {
+        let owned_nested;
+        let nested: &[(usize, usize)] = if let Some(pre) = precomputed_nesting {
+            pre
+        } else {
+            owned_nested = if indented_to(&lines, 5) {
+                crate::parser::deep_nesting(path, &normalized, 5)
+                    .unwrap_or_else(|| detect_deep_nesting_for(&lines, 5, hash_comments))
+            } else {
+                Vec::new()
+            };
+            &owned_nested
+        };
+        for &(line, depth) in nested {
             matches.push(PatternMatch {
                 pattern: "NestedCallbacks",
                 line,
@@ -394,6 +503,27 @@ impl PatternDetector {
     pub fn get_quality_issues(&self, matches: &[PatternMatch]) -> Vec<PatternMatch> {
         in_category(matches, "quality")
     }
+}
+
+fn snapshot_function_lengths(file: &FileSnapshot) -> Vec<(usize, usize)> {
+    let mut lengths: Vec<(usize, usize)> = file
+        .symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind.as_str(),
+                "function" | "method" | "async_function" | "async_method"
+            )
+        })
+        .map(|s| {
+            let start = s.location.line;
+            let end = s.location.end_line.max(start);
+            (start, end - start + 1)
+        })
+        .collect();
+    lengths.sort_unstable();
+    lengths.dedup();
+    lengths
 }
 
 fn in_category(matches: &[PatternMatch], category: &str) -> Vec<PatternMatch> {
@@ -647,26 +777,68 @@ fn hands_over(line: &str, name: &str) -> bool {
     })
 }
 
+/// Fast ASCII prefilter returning true only when `text` contains at least one
+/// keyword or token prefix required by `KEY_BLOCK`, `secrets::maskable`,
+/// `HARDCODED_SECRET`, `SECRET_TOKEN`, or `CREDENTIAL_NAME`.
+fn may_hold_secret(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let contains_ci = |needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    const KEYWORDS_CI: [&[u8]; 7] = [
+        b"pass", b"pwd", b"secret", b"token", b"key", b"://", b"bearer",
+    ];
+    if KEYWORDS_CI.into_iter().any(contains_ci) {
+        return true;
+    }
+    const PREFIXES: [&str; 22] = [
+        "AKIA",
+        "ASIA",
+        "sk_",
+        "rk_",
+        "whsec_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "dop_v1_",
+        "dapi",
+        "sk-",
+        "xox",
+        "AIza",
+        "SG.",
+        "eyJ",
+    ];
+    PREFIXES.iter().any(|prefix| text.contains(prefix))
+}
+
 /// A declaration or comment with secrets masked, or `None` when none is seen.
 /// Used on what is shown without the rest of a file.
 pub(crate) fn redact_secrets(text: &str) -> Option<String> {
-    // Every secret is quoted, a token with a shape of its own, in a URL, or
-    // given to a name. This is asked of every symbol, so ask cheaply first.
-    if !text.contains(['"', '\'', '`'])
-        && !text.contains("://")
-        && !text.contains(['=', ':'])
-        && !SECRET_TOKEN.is_match(text)
-    {
+    // Asked of every symbol and doc comment during indexing: skip regex DFAs
+    // completely when none of the required credential keywords or token
+    // prefixes appear.
+    if !may_hold_secret(text) {
         return None;
     }
     let whole = KEY_BLOCK.replace_all(text, "[REDACTED]");
     let named = secrets::mask(&whole, &secrets::maskable(&whole));
-    let mut redacted: Cow<str> =
-        if HARDCODED_SECRET.is_match(&named) && !SECRET_PLACEHOLDER.is_match(&named) {
-            redact_secret_line(&named).into()
-        } else {
-            SECRET_TOKEN.replace_all(&named, "[REDACTED]")
-        };
+    let mut redacted: Cow<str> = if has_hardcoded_secret_value(&named) {
+        redact_secret_line(&named).into()
+    } else {
+        SECRET_TOKEN.replace_all(&named, "[REDACTED]")
+    };
     if CREDENTIAL_NAME.is_match(&redacted) {
         redacted = CUT_VALUE
             .replace_all(&redacted, "${1}[REDACTED]")

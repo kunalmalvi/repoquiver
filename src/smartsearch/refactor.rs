@@ -7,8 +7,9 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::lines::{
-    brace_delta, classify_comment_line, detect_deep_nesting, indentation, indented_to,
-    is_brace_function, is_python_function, python_body_end, strip_strings_and_comment,
+    brace_delta, classify_comment_line_for, detect_deep_nesting, indentation, indented_to,
+    is_brace_function, is_python_function, python_body_end, strip_strings_and_comment_for,
+    uses_hash_comments,
 };
 use super::re2;
 use crate::indexer::code_only;
@@ -233,7 +234,7 @@ fn when_branches(code: &str) -> Vec<usize> {
 pub fn compute_cyclomatic_complexity(content: &str) -> Vec<FunctionComplexity> {
     let normalized = content.replace("\r\n", "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
-    complexity_of(&lines)
+    complexity_of(&lines, true)
 }
 
 /// Finds refactoring opportunities.
@@ -246,56 +247,74 @@ impl RefactoringDetector {
     }
 
     /// [`RefactoringDetector::analyze_file`] for a parsed file, whose symbols
-    /// say where its functions are.
+    /// say where its functions and types are.
     pub fn analyze_snapshot(&self, file: &FileSnapshot) -> Vec<Refactoring> {
-        let mut results = self.analyze_parsed(file);
+        self.analyze_snapshot_inner(file, true)
+    }
+
+    /// [`RefactoringDetector::analyze_snapshot`] without deep-nesting findings,
+    /// for callers that already ran `PatternDetector::analyze_snapshot`.
+    pub fn analyze_snapshot_without_nesting(&self, file: &FileSnapshot) -> Vec<Refactoring> {
+        self.analyze_snapshot_inner(file, false)
+    }
+
+    fn analyze_snapshot_inner(
+        &self,
+        file: &FileSnapshot,
+        include_nesting: bool,
+    ) -> Vec<Refactoring> {
+        let mut results = self.analyze_parsed(file, include_nesting);
+        if include_nesting {
+            let normalized = file.content.replace("\r\n", "\n");
+            let lines: Vec<&str> = normalized.split('\n').collect();
+            if !indented_to(&lines, 5) {
+                results.retain(|r| r.title != DEEPLY_NESTED);
+            } else if let Some(nested) = crate::parser::deep_nesting(&file.path, &normalized, 5) {
+                results.retain(|r| r.title != DEEPLY_NESTED);
+                results.extend(nested.into_iter().map(deeply_nested));
+                results.sort_by_key(|r| (r.line, r.title));
+            }
+        }
+        results
+    }
+
+    /// The warnings of [`RefactoringDetector::analyze_snapshot`], running only
+    /// warning-level checks without computing suggestions or syntax-tree nesting.
+    pub fn warnings(&self, file: &FileSnapshot) -> Vec<Refactoring> {
         let normalized = file.content.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
-        if !indented_to(&lines, 5) {
-            results.retain(|r| r.title != DEEPLY_NESTED);
-        } else if let Some(nested) = crate::parser::deep_nesting(&file.path, &normalized, 5) {
-            results.retain(|r| r.title != DEEPLY_NESTED);
-            results.extend(nested.into_iter().map(deeply_nested));
-            results.sort_by_key(|r| (r.line, r.title));
-        }
-        results
-    }
-
-    /// The warnings of [`RefactoringDetector::analyze_snapshot`], which is what
-    /// a change is checked for, without reading the syntax tree for the rest.
-    pub fn warnings(&self, file: &FileSnapshot) -> Vec<Refactoring> {
-        let mut results = self.analyze_parsed(file);
-        results.retain(|r| r.severity == "warning");
-        results
-    }
-
-    fn analyze_parsed(&self, file: &FileSnapshot) -> Vec<Refactoring> {
-        let mut results = self.analyze_file(&file.content);
-        // Tests repeat their setup on purpose.
-        if crate::parser::is_test_path(&file.path) {
-            results.retain(|r| r.title != "Potential Duplicate Code");
-        }
-        // Optional chaining is JavaScript's and TypeScript's here.
-        if !matches!(file.language.as_str(), "js" | "ts") {
-            results.retain(|r| r.title != "Explicit Null Check");
+        let hash_comments = uses_hash_comments(&file.path);
+        let mut results = Vec::new();
+        check_dead_code(&lines, &mut results);
+        if !file.symbols.is_empty() {
+            check_god_object_snapshot(file, &mut results);
+        } else {
+            check_god_object(&lines, &mut results);
         }
         if functions_of(file).next().is_some() {
-            results.retain(|r| r.title != HIGH_COMPLEXITY);
             check_cyclomatic_complexity(function_complexity(file), &mut results);
-            results.sort_by_key(|r| (r.line, r.title));
+        } else {
+            check_cyclomatic_complexity(complexity_of(&lines, hash_comments), &mut results);
         }
+        if !crate::parser::is_test_path(&file.path) {
+            check_duplicate_code(&lines, hash_comments, &mut results);
+        }
+        results.retain(|r| r.severity == "warning");
+        results.sort_by_key(|r| (r.line, r.title));
         results
     }
 
-    /// Hints ordered by line, then title.
-    pub fn analyze_file(&self, content: &str) -> Vec<Refactoring> {
-        let normalized = content.replace("\r\n", "\n");
+    fn analyze_parsed(&self, file: &FileSnapshot, include_nesting: bool) -> Vec<Refactoring> {
+        let hash_comments = uses_hash_comments(&file.path);
+        let normalized = file.content.replace("\r\n", "\n");
         let lines: Vec<&str> = normalized.split('\n').collect();
         let mut results = Vec::new();
         let mut in_block = false;
+        let check_null = matches!(file.language.as_str(), "js" | "ts");
 
         for (index, line) in lines.iter().enumerate() {
-            let (is_comment, next_block) = classify_comment_line(line.trim(), in_block);
+            let (is_comment, next_block) =
+                classify_comment_line_for(line.trim(), in_block, hash_comments);
             in_block = next_block;
             if is_comment {
                 continue;
@@ -310,12 +329,65 @@ impl RefactoringDetector {
                     line: index + 1,
                 });
             }
-            let guarded = GUARDED_ACCESS.captures_iter(line).any(|found| {
-                found[2]
-                    .strip_prefix(&found[1])
-                    .is_some_and(|rest| rest.starts_with('.'))
-            });
-            if guarded {
+            if check_null && has_guarded_access(line) {
+                results.push(Refactoring {
+                    kind: "null safety",
+                    severity: "suggestion",
+                    title: "Explicit Null Check",
+                    description: "The check and the access can be one optional chain (?.)"
+                        .to_string(),
+                    line: index + 1,
+                });
+            }
+        }
+
+        check_dead_code(&lines, &mut results);
+        if include_nesting {
+            check_deep_nesting(&lines, &mut results);
+        }
+        if !file.symbols.is_empty() {
+            check_god_object_snapshot(file, &mut results);
+        } else {
+            check_god_object(&lines, &mut results);
+        }
+        if functions_of(file).next().is_some() {
+            check_cyclomatic_complexity(function_complexity(file), &mut results);
+        } else {
+            check_cyclomatic_complexity(complexity_of(&lines, hash_comments), &mut results);
+        }
+        if !crate::parser::is_test_path(&file.path) {
+            check_duplicate_code(&lines, hash_comments, &mut results);
+        }
+        check_branch_density(&lines, &mut results);
+
+        results.sort_by_key(|r| (r.line, r.title));
+        results
+    }
+
+    /// Hints ordered by line, then title.
+    pub fn analyze_file(&self, content: &str) -> Vec<Refactoring> {
+        let normalized = content.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        let mut results = Vec::new();
+        let mut in_block = false;
+
+        for (index, line) in lines.iter().enumerate() {
+            let (is_comment, next_block) = classify_comment_line_for(line.trim(), in_block, true);
+            in_block = next_block;
+            if is_comment {
+                continue;
+            }
+            if LONG_PARAMETER_LIST.is_match(line) {
+                results.push(Refactoring {
+                    kind: "maintainability",
+                    severity: "suggestion",
+                    title: "Long Parameter List",
+                    description: "Consider grouping parameters into a struct or options object"
+                        .to_string(),
+                    line: index + 1,
+                });
+            }
+            if has_guarded_access(line) {
                 results.push(Refactoring {
                     kind: "null safety",
                     severity: "suggestion",
@@ -330,8 +402,8 @@ impl RefactoringDetector {
         check_dead_code(&lines, &mut results);
         check_deep_nesting(&lines, &mut results);
         check_god_object(&lines, &mut results);
-        check_cyclomatic_complexity(complexity_of(&lines), &mut results);
-        check_duplicate_code(&lines, &mut results);
+        check_cyclomatic_complexity(complexity_of(&lines, true), &mut results);
+        check_duplicate_code(&lines, true, &mut results);
         check_branch_density(&lines, &mut results);
 
         results.sort_by_key(|r| (r.line, r.title));
@@ -382,6 +454,35 @@ impl RefactoringDetector {
     }
 }
 
+/// Checks whether a guarded property read (`x !== null && x.y`) can legally be
+/// replaced with optional chaining (`x?.y`), skipping assignment/mutation LHS
+/// targets (`x !== null && x.y = 1`, `x.y++`) where `x?.y = ...` is invalid JS/TS.
+fn has_guarded_access(line: &str) -> bool {
+    GUARDED_ACCESS.captures_iter(line).any(|found| {
+        let Some(whole) = found.get(0) else {
+            return false;
+        };
+        let valid_access = found[2]
+            .strip_prefix(&found[1])
+            .is_some_and(|rest| rest.starts_with('.'));
+        if !valid_access {
+            return false;
+        }
+        let after = line[whole.end()..].trim_start();
+        let is_mutation = (after.starts_with('=') && !after.starts_with("=="))
+            || after.starts_with("+=")
+            || after.starts_with("-=")
+            || after.starts_with("*=")
+            || after.starts_with("/=")
+            || after.starts_with("??=")
+            || after.starts_with("||=")
+            || after.starts_with("&&=")
+            || after.starts_with("++")
+            || after.starts_with("--");
+        !is_mutation
+    })
+}
+
 fn check_dead_code(lines: &[&str], results: &mut Vec<Refactoring>) {
     for (index, pair) in lines.windows(2).enumerate() {
         let current = pair[0].trim();
@@ -422,6 +523,51 @@ fn deeply_nested((line, depth): (usize, usize)) -> Refactoring {
 
 fn check_deep_nesting(lines: &[&str], results: &mut Vec<Refactoring>) {
     results.extend(detect_deep_nesting(lines, 5).into_iter().map(deeply_nested));
+}
+
+/// Reports long types or crowded files using exact parsed symbol spans.
+fn check_god_object_snapshot(file: &FileSnapshot, results: &mut Vec<Refactoring>) {
+    let god_object = |description, line| Refactoring {
+        kind: "complexity",
+        severity: "warning",
+        title: "Potential God Object",
+        description,
+        line,
+    };
+    let mut found_type = false;
+    let mut functions = 0usize;
+    for symbol in &file.symbols {
+        match symbol.kind.as_str() {
+            "class" | "struct" | "interface" | "trait" | "enum" | "record" | "protocol"
+            | "object" | "actor" => {
+                let start = symbol.location.line;
+                let end = symbol.location.end_line.max(start);
+                let span = end - start + 1;
+                if span > 200 {
+                    found_type = true;
+                    results.push(god_object(
+                        format!(
+                            "Type/class `{}` spans {span} lines (>200); consider splitting responsibilities",
+                            symbol.qualified_name()
+                        ),
+                        start,
+                    ));
+                }
+            }
+            "function" | "method" | "async_function" | "async_method" => {
+                functions += 1;
+            }
+            _ => {}
+        }
+    }
+    if functions > 25 && !found_type {
+        results.push(god_object(
+            format!(
+                "File defines {functions} functions/methods (>25); consider splitting into focused modules"
+            ),
+            1,
+        ));
+    }
 }
 
 /// Reports long types, or else a file with very many functions.
@@ -510,7 +656,7 @@ fn block_ends(lines: &[&str], starts: &[usize]) -> Vec<(usize, usize)> {
     ends
 }
 
-fn complexity_of(lines: &[&str]) -> Vec<FunctionComplexity> {
+fn complexity_of(lines: &[&str], hash_comments: bool) -> Vec<FunctionComplexity> {
     let mut results = Vec::new();
     let mut start = 0;
     while start < lines.len() {
@@ -539,10 +685,13 @@ fn complexity_of(lines: &[&str]) -> Vec<FunctionComplexity> {
         let mut complexity = 1;
         let mut in_block = false;
         for line in &lines[start + 1..=end] {
-            let (is_comment, next_block) = classify_comment_line(line.trim(), in_block);
+            let (is_comment, next_block) =
+                classify_comment_line_for(line.trim(), in_block, hash_comments);
             in_block = next_block;
             if !is_comment {
-                complexity += DECISION.find_iter(&strip_strings_and_comment(line)).count();
+                complexity += DECISION
+                    .find_iter(&strip_strings_and_comment_for(line, hash_comments))
+                    .count();
             }
         }
         results.push(FunctionComplexity {
@@ -587,19 +736,19 @@ fn does_something(line: &str) -> bool {
 }
 
 /// Reports up to five blocks of lines that repeat an earlier block.
-fn check_duplicate_code(lines: &[&str], results: &mut Vec<Refactoring>) {
+fn check_duplicate_code(lines: &[&str], hash_comments: bool, results: &mut Vec<Refactoring>) {
     const WINDOW: usize = 6;
     let mut cleaned: Vec<(usize, String)> = Vec::new();
     let mut in_block = false;
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        let (is_comment, next_block) = classify_comment_line(trimmed, in_block);
+        let (is_comment, next_block) = classify_comment_line_for(trimmed, in_block, hash_comments);
         in_block = next_block;
         if is_comment || matches!(trimmed, "" | "{" | "}" | ");") {
             continue;
         }
         // Collapse whitespace for structural matching.
-        let code = strip_strings_and_comment(trimmed);
+        let code = strip_strings_and_comment_for(trimmed, hash_comments);
         let normalized = code.split_whitespace().collect::<Vec<_>>().join(" ");
         // A name, a type parameter, or a field of a table on its own repeats
         // wherever such lists do.

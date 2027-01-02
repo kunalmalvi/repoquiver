@@ -616,3 +616,68 @@ fn minified_and_served_scripts_rank_below_source() {
         paths(&results)
     );
 }
+
+#[test]
+fn morphological_variants_undouble_ied_and_nominalizations() {
+    let (_root, index) = project(&[
+        (
+            "src/pool.rs",
+            "pub fn drop_idle_conn() {}\npub fn run_worker() {}\n",
+        ),
+        (
+            "src/resolve.rs",
+            "pub fn qualify_symbol() {}\npub fn rename_target() {}\n",
+        ),
+        (
+            "src/search.rs",
+            "pub fn run_queries() {\n    // executes prepared queries\n}\n",
+        ),
+        (
+            "src/lint.rs",
+            "pub fn suggest_fix() {}\npub fn implement_rule() {}\npub fn restrict_path() {}\n",
+        ),
+    ]);
+    assert_eq!(search(&index, "dropped")[0].file_path, "src/pool.rs");
+    assert_eq!(search(&index, "running")[0].file_path, "src/pool.rs");
+    assert_eq!(search(&index, "qualified")[0].file_path, "src/resolve.rs");
+    assert_eq!(search(&index, "renamed")[0].file_path, "src/resolve.rs");
+    assert_eq!(search(&index, "queries")[0].file_path, "src/search.rs");
+    assert_eq!(search(&index, "suggestions")[0].file_path, "src/lint.rs");
+    assert_eq!(
+        search(&index, "implementations")[0].file_path,
+        "src/lint.rs"
+    );
+    assert_eq!(search(&index, "restrictions")[0].file_path, "src/lint.rs");
+}
+
+#[test]
+fn quoted_phrases_and_qualified_mentions_boost_exact_matches() {
+    let (_root, index) = project(&[
+        (
+            "src/scattered.rs",
+            "pub fn run() {\n    // retry logic here\n    let x = 1;\n    // backoff settings there\n}\n",
+        ),
+        (
+            "src/exact.rs",
+            "pub fn run() {\n    // retry backoff policy\n}\n",
+        ),
+        (
+            "src/cache.rs",
+            "// interacts with Store\npub struct Cache;\nimpl Cache {\n    pub fn save(&self) {}\n}\n",
+        ),
+        (
+            "src/store.rs",
+            "pub struct Store;\nimpl Store {\n    pub fn save(&self) {}\n}\n",
+        ),
+    ]);
+    let phrase = search(&index, "\"retry backoff\"");
+    assert_eq!(phrase[0].file_path, "src/exact.rs", "{:?}", paths(&phrase));
+
+    let qualified = search(&index, "Store::save");
+    assert_eq!(
+        qualified[0].file_path,
+        "src/store.rs",
+        "{:?}",
+        paths(&qualified)
+    );
+}

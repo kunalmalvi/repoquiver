@@ -99,6 +99,24 @@ const ALGORITHMS: [&str; 16] = [
     "es256", "utf-8", "oauth2", "pbkdf2", "argon2", "aes-256",
 ];
 
+/// A hardcoded `Bearer <token>` literal (e.g. in an Authorization header).
+static BEARER_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| re2(r"\bBearer\s+([A-Za-z0-9._~+/=-]{20,})\b"));
+
+/// Whether the token after `Bearer ` looks like a real credential rather than
+/// a placeholder, template, or single repeated character.
+fn is_bearer_secret(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    value.len() >= 20
+        && value.chars().any(|c| c.is_ascii_alphabetic())
+        && value
+            .chars()
+            .any(|c| c.is_ascii_digit() || "._~+/=-".contains(c))
+        && !is_reference(value, &lower)
+        && !ALGORITHMS.contains(&lower.as_str())
+        && !PLACEHOLDERS.iter().any(|word| lower.contains(word))
+}
+
 /// The byte ranges of the literal credentials on a line, those that are
 /// reported.
 pub(super) fn named_secrets(line: &str) -> Vec<Range<usize>> {
@@ -110,19 +128,36 @@ pub(super) fn named_secrets(line: &str) -> Vec<Range<usize>> {
         let value = found.get(1).or(found.get(2))?;
         is_secret_value("password", value.as_str()).then(|| value.range())
     });
-    named.chain(connections).collect()
+    let bearers = BEARER_TOKEN.captures_iter(line).filter_map(|found| {
+        let value = found.get(1)?;
+        is_bearer_secret(value.as_str()).then(|| value.range())
+    });
+    named.chain(connections).chain(bearers).collect()
 }
 
 /// The byte ranges to mask when a line or comment is shown: the reported
 /// credentials and the forms too uncertain to report. In order, without
 /// overlaps.
 pub(super) fn maskable(text: &str) -> Vec<Range<usize>> {
-    let mut spans = named_secrets(text);
+    let mut spans: Vec<Range<usize>> = NAMED_CREDENTIAL
+        .captures_iter(text)
+        .filter_map(|found| {
+            let value = found.get(2).or(found.get(3)).or(found.get(4))?;
+            is_secret_value(&found[1], value.as_str()).then(|| value.range())
+        })
+        .collect();
     for found in CONNECTION_PASSWORD.captures_iter(text) {
         if let Some(value) = found.get(1).or(found.get(2)) {
-            if !value.as_str().starts_with(['$', '{', '<', '%']) {
+            if is_secret_value("password", value.as_str())
+                || !value.as_str().starts_with(['$', '{', '<', '%'])
+            {
                 spans.push(value.range());
             }
+        }
+    }
+    for found in BEARER_TOKEN.captures_iter(text) {
+        if let Some(value) = found.get(1).filter(|v| is_bearer_secret(v.as_str())) {
+            spans.push(value.range());
         }
     }
     for pattern in [&*UNQUOTED_CREDENTIAL, &*KEYED_VALUE] {
@@ -170,7 +205,7 @@ fn looks_random(value: &str) -> bool {
 
 /// Whether a literal looks like a real credential rather than a placeholder,
 /// a reference to one kept elsewhere, or a label such as "current-password".
-fn is_secret_value(credential: &str, value: &str) -> bool {
+pub(super) fn is_secret_value(credential: &str, value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     if PLACEHOLDERS.iter().any(|word| lower.contains(word))
         || ALGORITHMS.contains(&lower.as_str())

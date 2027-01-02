@@ -29,7 +29,7 @@ use crate::{log_debug, log_info, log_warn, parser};
 
 /// Raised whenever parsing changes, so persisted entries for unchanged files
 /// are parsed again.
-const PARSER_VERSION: u32 = 11;
+const PARSER_VERSION: u32 = 12;
 
 /// Tells one listing of a project from another.
 fn listing_hash(found: &Discovered) -> u64 {
@@ -237,6 +237,11 @@ impl Indexer {
                 Outcome::Missing => continue,
                 Outcome::LeftOut(why) => {
                     gaps.add(why, rel);
+                    // A modified file that hit the scan time budget should keep
+                    // its previous snapshot rather than vanishing as deleted.
+                    if why == LeftOut::Time && graph.get(rel).is_some() {
+                        seen.insert(rel.as_str());
+                    }
                     continue;
                 }
                 Outcome::Failed(error) => {
@@ -293,6 +298,7 @@ impl Indexer {
         }
         result.duration = started.elapsed();
         if result.changed() {
+            self.release_pool_memory();
             log_info!(
                 "index updated in {}: {} added, {} updated, {} removed ({} files)",
                 format_duration(result.duration),
@@ -314,10 +320,7 @@ impl Indexer {
                 resolver::resolve_all(&self.root, &files, &mut lock(&self.facts))
             })
         };
-        let (resolved, reads) = match &self.pool {
-            Some(pool) => pool.install(resolve),
-            None => resolve(),
-        };
+        let (resolved, reads) = self.in_pool(resolve);
         drop(files);
         lock(&self.inputs).reads = Some(reads);
         if graph.set_resolved(resolved) || files_changed {
@@ -410,38 +413,63 @@ impl Indexer {
         let skip = excluded(&self.root, &rels);
         let mut errors = Vec::new();
         let mut left_out = false;
-        for rel in &rels {
-            let old = graph.get(rel);
-            // Whether a new file fits a budget over the whole project is for
-            // the next scan to say.
-            let remove = if skip.contains(rel) || (old.is_none() && self.budgets.project_wide()) {
-                true
-            } else {
-                match self.process_file(rel, old.as_deref(), None, true, None) {
+        let project_wide = self.budgets.project_wide();
+        let work: Vec<(String, Option<Arc<FileSnapshot>>, bool)> = rels
+            .into_iter()
+            .map(|rel| {
+                let old = graph.get(&rel);
+                let drop_it = skip.contains(&rel) || (old.is_none() && project_wide);
+                (rel, old, drop_it)
+            })
+            .collect();
+        let had_rels = !work.is_empty();
+        let outcomes: Vec<(String, bool, Option<Outcome>)> = if work.len() > 1 {
+            self.in_pool(|| {
+                work.par_iter()
+                    .map(|(rel, old, drop_it)| {
+                        let outcome = (!*drop_it)
+                            .then(|| self.process_file(rel, old.as_deref(), None, true, None));
+                        (rel.clone(), old.is_some(), outcome)
+                    })
+                    .collect()
+            })
+        } else {
+            work.iter()
+                .map(|(rel, old, drop_it)| {
+                    let outcome = (!*drop_it)
+                        .then(|| self.process_file(rel, old.as_deref(), None, true, None));
+                    (rel.clone(), old.is_some(), outcome)
+                })
+                .collect()
+        };
+        for (rel, had_old, outcome) in outcomes {
+            let remove = match outcome {
+                None => true,
+                Some(
                     Outcome::Added(file)
                     | Outcome::Updated(file)
                     | Outcome::Touched(file)
-                    | Outcome::Rechecked(file) => {
-                        graph.upsert(*file);
-                        dirty = true;
-                        false
-                    }
-                    Outcome::Missing | Outcome::Skipped => true,
-                    Outcome::Unchanged => false,
-                    Outcome::LeftOut(_) => {
-                        left_out = true;
-                        true
-                    }
-                    // Left out, as a full scan would leave it.
-                    Outcome::Failed(error) => {
-                        left_out = true;
-                        errors.push(format!("{rel}: {error}"));
-                        true
-                    }
+                    | Outcome::Rechecked(file),
+                ) => {
+                    graph.upsert(*file);
+                    dirty = true;
+                    false
+                }
+                Some(Outcome::Missing | Outcome::Skipped) => true,
+                Some(Outcome::Unchanged) => false,
+                Some(Outcome::LeftOut(_)) => {
+                    left_out = true;
+                    true
+                }
+                // Left out, as a full scan would leave it.
+                Some(Outcome::Failed(error)) => {
+                    left_out = true;
+                    errors.push(format!("{rel}: {error}"));
+                    true
                 }
             };
-            if remove && old.is_some() {
-                graph.remove(rel);
+            if remove && had_old {
+                graph.remove(&rel);
                 dirty = true;
             }
         }
@@ -449,10 +477,7 @@ impl Indexer {
             self.install_locked(graph, true);
         }
         // The next scan records what is left out, and picks what fits.
-        if left_out
-            || (self.budgets.project_wide() && !rels.is_empty())
-            || self.budgets.project_wide() && dirty
-        {
+        if left_out || (project_wide && had_rels) || project_wide && dirty {
             self.invalidate();
         }
         if !errors.is_empty() {
@@ -541,9 +566,10 @@ impl Indexer {
                 return Outcome::Unchanged;
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                // What looks as it did is kept, to be read again another time.
-                return match previous {
-                    Some(previous) if stamp_of(previous) == stamp => Outcome::Unchanged,
+                // What looks as it did at the current parser version is kept,
+                // to be read again another time.
+                return match current {
+                    Some(current) if stamp_of(current) == stamp => Outcome::Unchanged,
                     _ => Outcome::LeftOut(LeftOut::Time),
                 };
             }

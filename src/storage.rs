@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::datadir;
 use crate::datadir::files::{
-    create_private, io_message, path_error, rename_with_retry, write_atomic,
+    create_private, io_message, path_error, rename_with_retry, sync_parent_dir, write_atomic,
 };
 use crate::model::FileSnapshot;
 use crate::{project, util};
@@ -52,6 +52,10 @@ const KEY_BYTES: usize = 32;
 
 /// How much file content goes into one chunk.
 const CHUNK_CONTENT_BYTES: usize = 4 << 20;
+/// Upper bound on an on-disk index file read into memory.
+const MAX_INDEX_FILE_BYTES: u64 = 512 << 20;
+/// Upper bound on one decompressed JSON chunk (protects against gzip bombs).
+const MAX_CHUNK_DECOMPRESSED_BYTES: u64 = 128 << 20;
 
 /// Another process has the index open.
 #[derive(Debug)]
@@ -198,7 +202,7 @@ impl DiskStorage {
         let current = (!written.is_empty())
             .then(|| {
                 let path = self.dir.join(INDEX_FILE);
-                util::read_within(&self.project, &path, u64::MAX).ok()
+                util::read_within(&self.project, &path, MAX_INDEX_FILE_BYTES).ok()
             })
             .flatten();
         let old_body = current
@@ -262,8 +266,10 @@ impl Storage for DiskStorage {
         let mut written = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let temp = self.dir.join(TEMP_FILE);
         let _ = fs::remove_file(&temp);
+        let target = self.dir.join(INDEX_FILE);
         let saved = self.write_temp(&temp, &sorted, &written).and_then(|next| {
-            rename_with_retry(&temp, &self.dir.join(INDEX_FILE))?;
+            rename_with_retry(&temp, &target)?;
+            sync_parent_dir(&target);
             Ok(next)
         });
         match saved {
@@ -283,7 +289,7 @@ impl Storage for DiskStorage {
     /// before indexing again.
     fn load(&self) -> Result<Vec<FileSnapshot>> {
         let path = self.dir.join(INDEX_FILE);
-        let data = match util::read_within(&self.project, &path, u64::MAX) {
+        let data = match util::read_within(&self.project, &path, MAX_INDEX_FILE_BYTES) {
             Ok(data) => data,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(path_error("open", &path, &error)),
@@ -517,8 +523,12 @@ fn decode(body: &[u8]) -> Result<(Vec<Vec<FileSnapshot>>, Vec<u64>)> {
         .map(|chunk| {
             let mut json = Vec::new();
             GzDecoder::new(chunk)
+                .take(MAX_CHUNK_DECOMPRESSED_BYTES + 1)
                 .read_to_end(&mut json)
                 .map_err(|error| anyhow!("failed to decompress graph entry: {error}"))?;
+            if json.len() as u64 > MAX_CHUNK_DECOMPRESSED_BYTES {
+                bail!("failed to decompress graph entry: chunk exceeds size limit");
+            }
             let length = json.len() as u64;
             let mut files = serde_json::from_slice::<Vec<FileSnapshot>>(&json)
                 .map_err(|error| anyhow!("failed to decode graph entry: {error}"))?;

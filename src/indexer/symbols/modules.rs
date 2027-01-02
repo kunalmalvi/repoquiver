@@ -15,8 +15,8 @@ pub(super) enum Target {
     Unknown,
 }
 
-const JS_EXTENSIONS: [&str; 10] = [
-    "ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs", "mts", "cts", "vue",
+const JS_EXTENSIONS: [&str; 11] = [
+    "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "d.ts", "vue", "svelte",
 ];
 
 /// Modules Node provides itself.
@@ -98,7 +98,23 @@ fn script(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
         let Some(path) = join(&dir(&file.path), spec) else {
             return Target::Unknown;
         };
-        return one(script_file(index, &path));
+        if let Some(found) = script_file(index, &path) {
+            return Target::Files(vec![found]);
+        }
+        // Directory imports such as `require('..')` may resolve via package.json
+        // `"main"` (already computed in `file.resolved_imports`).
+        let mut in_dir = file
+            .resolved_imports
+            .iter()
+            .filter(|resolved| {
+                let d = dir(resolved);
+                (path.is_empty() && d == ".") || d == path
+            })
+            .filter_map(|resolved| index.position(resolved));
+        if let (Some(first), None) = (in_dir.next(), in_dir.next()) {
+            return Target::Files(vec![first]);
+        }
+        return Target::Unknown;
     }
     let name = spec.split('/').next().unwrap_or_default();
     if spec.starts_with("node:") || NODE_MODULES.contains(&name) {
@@ -144,12 +160,38 @@ fn script(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Target {
 }
 
 /// The entry of the workspace package a scoped `spec` names, among those the
-/// indexer resolved the file's imports to: `@scope/name` is usually kept in a
-/// directory `name`.
+/// indexer resolved the file's imports to: `@scope/name` or `@scope/name/sub`
+/// is usually kept in a directory `name`.
 fn packaged(index: &TypeIndex, file: &FileSnapshot, spec: &str) -> Option<usize> {
-    let (scope, name) = spec.strip_prefix('@')?.split_once('/')?;
-    if scope.is_empty() || name.is_empty() || name.contains('/') {
+    let (scope, rest) = spec.strip_prefix('@')?.split_once('/')?;
+    if scope.is_empty() || rest.is_empty() {
         return None;
+    }
+    let (name, subpath) = match rest.split_once('/') {
+        Some((name, sub)) => (name, Some(sub)),
+        None => (rest, None),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(subpath) = subpath {
+        // Match `@scope/name/subpath` against resolved imports like
+        // `packages/name/src/subpath/index.ts` or `packages/name/src/subpath.ts`.
+        let suffix = format!("/{name}/{subpath}");
+        let mut found = file.resolved_imports.iter().filter(|path| {
+            let path = without_extension(path);
+            let path = path.strip_suffix("/index").unwrap_or(path);
+            let trimmed = path.replace("/src/", "/");
+            let trimmed = trimmed.strip_suffix("/src").unwrap_or(&trimmed);
+            [path, trimmed]
+                .iter()
+                .any(|p| *p == rest || p.ends_with(&suffix))
+        });
+        let first = found.next()?;
+        return match found.next() {
+            Some(_) => None,
+            None => index.position(first),
+        };
     }
     // A relative import of the same name would be taken for it.
     let relative = file.imports.iter().any(|other| {
@@ -353,12 +395,20 @@ pub(super) enum CrateRoot {
 /// imports resolved to are asked first.
 pub(super) fn rust_crate(
     index: &TypeIndex,
+    files: &[std::sync::Arc<FileSnapshot>],
     file: &FileSnapshot,
     facts: &TypeFacts,
     name: &str,
 ) -> CrateRoot {
     let matches = |directory: &str| matches_crate(directory, name);
     let own = crate_root(index, &file.path);
+    // If Cargo's manifest resolver already linked an import of `name::...` to
+    // a file inside a local crate root (for example, `src/main.rs`, `src/cli.rs`,
+    // or `tests/*.rs` importing the package's own `src/lib.rs`, or a renamed
+    // workspace dependency), return that crate root directly.
+    if let Some(found) = resolved_rust_crate(index, files, file, own.as_deref(), name) {
+        return CrateRoot::Found(found);
+    }
     // The first segments the file's imports are written with.
     let written: Vec<&str> = facts
         .exprs
@@ -405,6 +455,90 @@ pub(super) fn rust_crate(
     } else {
         CrateRoot::External
     }
+}
+
+/// Checks whether `file.resolved_imports` already proves which local crate root
+/// `name` refers to, based on `name::<segment>` imports in `file.imports`.
+fn resolved_rust_crate(
+    index: &TypeIndex,
+    files: &[std::sync::Arc<FileSnapshot>],
+    file: &FileSnapshot,
+    own: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    if matches!(name, "crate" | "self" | "super" | "std" | "core" | "alloc") {
+        return None;
+    }
+    let prefix = format!("{name}::");
+    let mut segments: Vec<&str> = Vec::new();
+    let mut local_segments: Vec<&str> = Vec::new();
+    for import in &file.imports {
+        if let Some(rest) = import.strip_prefix(&prefix) {
+            if let Some(seg) = rest
+                .split("::")
+                .next()
+                .filter(|s| !s.is_empty() && *s != "*")
+            {
+                if !segments.contains(&seg) {
+                    segments.push(seg);
+                }
+            }
+        } else if let Some(rest) = import
+            .strip_prefix("crate::")
+            .or_else(|| import.strip_prefix("super::"))
+            .or_else(|| import.strip_prefix("self::"))
+            .or_else(|| import.strip_prefix("mod:"))
+        {
+            if let Some(seg) = rest.split("::").next().filter(|s| !s.is_empty()) {
+                if !local_segments.contains(&seg) {
+                    local_segments.push(seg);
+                }
+            }
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    for path in &file.resolved_imports {
+        let Some(directory) = crate_root(index, path) else {
+            continue;
+        };
+        let is_own = own == Some(directory.as_str());
+        let mod_path = module_of(path);
+        for &seg in &segments {
+            if is_own && local_segments.contains(&seg) {
+                continue;
+            }
+            let expected = if directory.is_empty() {
+                seg.to_string()
+            } else {
+                format!("{directory}/{seg}")
+            };
+            if mod_path == expected || mod_path.starts_with(&format!("{expected}/")) {
+                return Some(directory);
+            }
+        }
+        // Root-level exports from `lib.rs` (e.g. `use my_crate::RootItem;`),
+        // verified against `lib.rs`'s actual exports/symbols so external crates
+        // can never match an unrelated workspace library.
+        if (path == "lib.rs" || path.ends_with("/lib.rs")) && path != &file.path {
+            if let Some(at) = index.position(path) {
+                let target = &files[at];
+                let exports_seg = segments.iter().any(|&seg| {
+                    !(is_own && local_segments.contains(&seg))
+                        && (target.exports.iter().any(|e| e == seg)
+                            || target
+                                .symbols
+                                .iter()
+                                .any(|s| s.exported && s.parent.is_empty() && s.name == seg))
+                });
+                if exports_seg {
+                    return Some(directory);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether the crate with sources in `directory` may be called `name`.
@@ -509,7 +643,7 @@ fn rust(evaluator: &Evaluator, from: usize, spec: &str) -> Target {
             if rust_module(index, &below).is_some() {
                 Some(below)
             } else {
-                match rust_crate(index, file, evaluator.facts(from), first) {
+                match rust_crate(index, evaluator.files, file, evaluator.facts(from), first) {
                     CrateRoot::Found(root) => Some(root),
                     CrateRoot::Unknown => None,
                     CrateRoot::External => return Target::External,

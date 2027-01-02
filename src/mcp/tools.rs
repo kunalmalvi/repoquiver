@@ -97,9 +97,10 @@ pub(super) const TOOLS: [Tool; 36] = [
         params: &[
             text("file_path", "Defining file, listed first with its importers. Type.name also picks one of several definitions"),
             flag("include_tests", "Include references inside test files (default true)"),
+            text("kind", "Filter usages: all (default), call, import, or reference"),
             number("limit", "Maximum references to return outside tests, and in tests (default 60 and 40)"),
             text("scope", "Optional directory to restrict the search to"),
-            text("symbol", "Name or qualified name (Save, Store.Save)"),
+            text("symbol", "Name or qualified name (Save, Store.Save, Store::Save)"),
         ],
         required: &["symbol"],
         handler: navigation::find_references,
@@ -107,9 +108,10 @@ pub(super) const TOOLS: [Tool; 36] = [
     Tool {
         name: "analyze_impact",
         access: Access::Read,
-        description: "Which tests cover a symbol and what breaks if you change it; call this before changing shared code. Lists the functions that call it (or the file's public and top-level symbols) and their callers, hop by hop with lines; every test file that reaches it, directly or through them; a risk level; then importers with no call found. Follows interface and base methods.",
+        description: "Trace call graphs and blast radius for a file or symbol: upstream callers hop by hop with affected tests and risk level (default), downstream callees invoked by the target (direction='callees'), or both (direction='both'). Follows interface and base methods.",
         params: &[
-            number("depth", "Caller hops to follow (default 2)"),
+            number("depth", "Call hops to follow (default 2)"),
+            text("direction", "callers (default), callees (downstream calls made by the target), or both"),
             text("file_path", "Target file to analyze"),
             number("limit", "List up to this many of each kind; over 200, also wait until every caller is followed"),
             text("symbol", "Optional symbol in the file, such as Save or Store.Save; without it, the file's symbols are followed together"),
@@ -511,7 +513,26 @@ const LISTS: [&str; 3] = ["exclude", "files", "focus_files"];
 /// Arguments a handler reads that are not listed: older names it still takes.
 const UNLISTED: [(&str, &str); 1] = [("semantic_search", "scope")];
 
+/// The schema type ("string", "number", "boolean") of `param` on `tool`, if known.
+pub(super) fn param_kind(tool: &str, param: &str) -> Option<&'static str> {
+    let tool = TOOLS.iter().find(|t| t.name == tool)?;
+    tool.params
+        .iter()
+        .find(|p| p.name == param)
+        .map(|p| p.kind)
+        .or_else(|| UNLISTED.contains(&(tool.name, param)).then_some("string"))
+}
+
+/// Whether `param` on `tool` accepts a JSON array of strings as well as a string.
+pub(super) fn param_accepts_list(tool: &str, param: &str) -> bool {
+    TOOLS.iter().any(|t| t.name == tool && t.has_param(param)) && LISTS.contains(&param)
+}
+
 impl Tool {
+    pub(super) fn has_param(&self, name: &str) -> bool {
+        self.params.iter().any(|p| p.name == name)
+    }
+
     /// A note naming the arguments of a call that have no effect, or "".
     pub(super) fn ignored(&self, args: &Args) -> String {
         let mut unused = Vec::new();

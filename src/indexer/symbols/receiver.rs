@@ -72,21 +72,24 @@ const JAVA_FINAL: [&str; 10] = [
 
 /// What each Java type of the project extends and implements.
 #[derive(Default)]
-pub(super) struct Hierarchy<'a> {
-    supers: HashMap<&'a str, Vec<&'a str>>,
+pub(super) struct Hierarchy {
+    supers: HashMap<Box<str>, Vec<Box<str>>>,
     /// Types whose signature was cut before their supertypes ended.
-    cut: HashSet<&'a str>,
+    cut: HashSet<Box<str>>,
 }
 
-impl<'a> Hierarchy<'a> {
-    pub(super) fn collect(files: &'a [Arc<FileSnapshot>]) -> Self {
+impl Hierarchy {
+    pub(super) fn collect(files: &[Arc<FileSnapshot>]) -> Self {
         let mut found = Hierarchy::default();
         for file in files.iter().filter(|f| f.language == "java") {
             for symbol in file.symbols.iter().filter(|s| is_type(s)) {
-                let supers = found.supers.entry(&symbol.name).or_default();
-                supers.extend(supertypes(&symbol.signature));
+                let supers = found
+                    .supers
+                    .entry(Box::from(symbol.name.as_str()))
+                    .or_default();
+                supers.extend(supertypes(&symbol.signature).into_iter().map(Box::from));
                 if symbol.signature.ends_with('…') {
-                    found.cut.insert(&symbol.name);
+                    found.cut.insert(Box::from(symbol.name.as_str()));
                 }
             }
         }
@@ -107,7 +110,7 @@ impl<'a> Hierarchy<'a> {
             open |= self.cut.contains(at);
             match self.supers.get(at) {
                 Some(supers) => {
-                    pending.extend(supers.iter().copied().filter(|&s| found.insert(s)));
+                    pending.extend(supers.iter().map(Box::as_ref).filter(|&s| found.insert(s)));
                 }
                 None => open |= at != "Object",
             }
@@ -311,8 +314,13 @@ impl<'a> Member<'a> {
     /// subtype or implementation of it.
     fn judge(&self, language: &str, context: &FileContext, found: &str, exact: bool) -> Receiver {
         // Java's types say which they can stand for.
-        let unrelated =
-            || language == "java" && !context.visibility.types.may_be(self.parent, found);
+        let unrelated = || {
+            language == "java"
+                && context
+                    .visibility
+                    .types
+                    .is_some_and(|t| !t.may_be(self.parent, found))
+        };
         if found == self.parent {
             Receiver::Target
         } else if exact && self.owners.get(found) == Some(&true) || unrelated() {
@@ -419,7 +427,7 @@ impl<'a> Member<'a> {
             "java" => {
                 root == word
                     && word.starts_with(char::is_uppercase)
-                    && !context.visibility.types.declares(word)
+                    && !context.visibility.types.is_some_and(|t| t.declares(word))
                     && (imports.external(word) || JAVA_LANG.contains(&word))
             }
             _ => false,
@@ -614,7 +622,7 @@ impl<'a> Member<'a> {
         exact: bool,
     ) -> Binding<'l> {
         let java = language == "java"
-            && (context.visibility.types.declares(name)
+            && (context.visibility.types.is_some_and(|t| t.declares(name))
                 || context.imports().external(name)
                 || JAVA_LANG.contains(&name));
         if self.knows(name) || java {

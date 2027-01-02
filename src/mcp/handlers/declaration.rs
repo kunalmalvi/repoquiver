@@ -11,8 +11,17 @@ pub(super) fn declaration(symbol: &Symbol, language: &str) -> String {
     if let Some(definition) = signature.strip_prefix("#define ") {
         return format!("#define {}", macro_head(definition.trim_start()));
     }
-    let value = matches!(symbol.kind.as_str(), "constant" | "variable" | "export");
+    // CommonJS `exports.foo = function(a)` / `exports.foo = (a) =>` carry
+    // `kind == "export"`, whose RHS is a callable signature rather than a value.
+    let callable_export = symbol.kind == "export" && is_callable_assignment(signature);
+    let value = matches!(symbol.kind.as_str(), "constant" | "variable")
+        || (symbol.kind == "export" && !callable_export);
+    let track_angles = matches!(
+        language,
+        "ts" | "rs" | "cpp" | "java" | "cs" | "kt" | "swift"
+    );
     let mut depth = 0usize;
+    let mut angles = 0usize;
     let mut out = String::new();
     let mut space = false;
     let mut chars = signature.char_indices().peekable();
@@ -25,11 +34,14 @@ pub(super) fn declaration(symbol: &Symbol, language: &str) -> String {
         }
         let next = chars.peek().map_or(' ', |&(_, c)| c);
         let ends = depth == 0
+            && angles == 0
             && match c {
                 // `=`, but not as part of `==`, `=>`, `<=`, `>=` or `!=`.
                 '=' if value || language == "kt" => {
                     !matches!(next, '=' | '>') && !matches!(previous, '=' | '!' | '<' | '>')
                 }
+                // Arrow function expression body in a CommonJS export: keep parameters.
+                '=' if callable_export && next == '>' => false,
                 // The end of a Python header.
                 ':' => language == "py" && !value,
                 // `def f(a) = a` and `def f(a); a; end`, unlike `def x=(a)`.
@@ -43,6 +55,12 @@ pub(super) fn declaration(symbol: &Symbol, language: &str) -> String {
         match c {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '<' if track_angles && previous != '<' && !matches!(next, '<' | '=' | '-') => {
+                angles += 1;
+            }
+            '>' if track_angles && !matches!(previous, '=' | '-') => {
+                angles = angles.saturating_sub(1);
+            }
             _ => {}
         }
         // A trailing comma comes and goes with the layout.
@@ -53,13 +71,23 @@ pub(super) fn declaration(symbol: &Symbol, language: &str) -> String {
             out.push(' ');
         }
         space = false;
+        let prev_char = previous;
         previous = c;
         out.push(c);
+        // Stop right after `=>` for callable CommonJS arrow exports so body
+        // edits on single-line arrows don't look like signature changes.
+        if callable_export && depth == 0 && angles == 0 && prev_char == '=' && c == '>' {
+            break;
+        }
         // A string is copied whole, whatever it holds. In Rust a lone quote
-        // names a lifetime.
+        // names a lifetime, and in C++ `1'000` is a digit separator.
         let quoted = match c {
             '"' | '`' => true,
-            '\'' => language != "rs" || signature[at + 1..].chars().take(3).any(|c| c == '\''),
+            '\'' => match language {
+                "rs" => is_rust_char_literal(&signature[at + 1..]),
+                "cpp" => !prev_char.is_ascii_alphanumeric(),
+                _ => true,
+            },
             _ => false,
         };
         if quoted {
@@ -74,6 +102,70 @@ pub(super) fn declaration(symbol: &Symbol, language: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `signature` assigns a function or arrow function after its top-level `=`.
+fn is_callable_assignment(signature: &str) -> bool {
+    let Some((_, rhs)) = signature.split_once('=') else {
+        return false;
+    };
+    let rhs = rhs.trim_start();
+    if rhs.starts_with("function")
+        || rhs.starts_with("async function")
+        || rhs.starts_with("async (")
+        || rhs.starts_with("async(")
+    {
+        return true;
+    }
+    if rhs.starts_with('(') {
+        return rhs.contains("=>");
+    }
+    // Single-parameter arrow: `exports.f = x => ...` or `async x => ...`.
+    let candidate = rhs.strip_prefix("async ").map_or(rhs, str::trim_start);
+    let ident_end = candidate
+        .find(|c: char| !is_word(c))
+        .unwrap_or(candidate.len());
+    ident_end > 0 && candidate[ident_end..].trim_start().starts_with("=>")
+}
+
+/// Whether `after_quote` (immediately following `'`) begins a Rust char literal
+/// such as `'a'`, `'\n'`, `'\''`, `'\x7f'`, or `'\u{1F600}'`, rather than a
+/// lifetime like `'a, 'b`.
+fn is_rust_char_literal(after_quote: &str) -> bool {
+    let mut chars = after_quote.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first == '\\' {
+        // Escaped char literal: look for closing `'` after the escape sequence.
+        let Some(esc) = chars.next() else {
+            return false;
+        };
+        return match esc {
+            'x' => chars.nth(2) == Some('\''),
+            'u' => {
+                if chars.next() != Some('{') {
+                    return false;
+                }
+                let mut digits = 0;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        return digits > 0 && chars.next() == Some('\'');
+                    }
+                    if !c.is_ascii_hexdigit() && c != '_' {
+                        return false;
+                    }
+                    digits += 1;
+                    if digits > 12 {
+                        return false;
+                    }
+                }
+                false
+            }
+            _ => chars.next() == Some('\''),
+        };
+    }
+    first != '\'' && chars.next() == Some('\'')
 }
 
 fn is_word(c: char) -> bool {

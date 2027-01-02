@@ -19,13 +19,15 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use self::alias::{aliases_of, value_aliases, Alias};
-pub use self::impact::{CallSite, ImpactOptions, ImpactReport};
+pub use self::impact::{CallSite, CalleeSite, ImpactDirection, ImpactOptions, ImpactReport};
 use self::receiver::{Member, Receiver};
 use self::types::{Evaluator, Family, Shared, TypeIndex};
 use self::verdict::Targets;
 use self::visibility::{code_before, declares_method, importers, FileContext, Visibility};
 use super::precise::{self, FileHits, NameSearch};
-use super::search::{identifier_parts, is_letter_or_digit, snippet, squash, stem};
+use super::search::{
+    identifier_parts, is_letter_or_digit, snippet, squash, stem, BloomQuery, SearchCache,
+};
 use super::{in_scope, normalize_language_filter, parallel_map, Indexer, Snapshot};
 use rayon::prelude::*;
 use regex::Regex;
@@ -91,6 +93,8 @@ pub struct ReferenceOptions {
     /// The defining file: disambiguates the name and ranks its importers first.
     pub file_path: String,
     pub scope: String,
+    /// Optional usage-kind filter: `"call"`, `"import"`, `"reference"`, or empty/`"all"`.
+    pub kind: String,
     pub include_tests: bool,
     /// 0 means 60; at most 300. It bounds the uses outside tests, and those in
     /// tests where it is over 60 (else they stop at half of it and 10). It also
@@ -192,50 +196,68 @@ impl Indexer {
         let language = normalize_language_filter(&options.language);
         let kind = options.kind.trim().to_lowercase();
         let (parent, name) = split_qualified(query);
-        let parent = parent.to_lowercase();
+        // Handle multi-segment qualified names such as `crate::store::Repo::save`.
+        let parent_leaf = parent
+            .rsplit_once("::")
+            .or_else(|| parent.rsplit_once('.'))
+            .map_or(parent, |(_, tail)| tail.trim());
+        let parent = parent_leaf.to_lowercase();
+        let squashed_parent = if parent.is_empty() {
+            String::new()
+        } else {
+            squash(&parent)
+        };
         let wanted = NameQuery::new(name);
 
-        let snapshot = self.snapshot();
-        let found: Vec<_> = snapshot
-            .files
-            .par_iter()
-            .map(|file| {
-                let mut matches: Vec<(f64, &Arc<FileSnapshot>, &Symbol)> = Vec::new();
-                if !in_scope(&file.path, &scope)
-                    || (!language.is_empty() && file.language != language)
-                {
-                    return matches;
-                }
-                let test_penalty = if is_test_path(&file.path) { 0.85 } else { 1.0 };
-                for symbol in &file.symbols {
-                    if (options.exported_only && !symbol.exported)
-                        || (!kind.is_empty() && !matches_kind(&symbol.kind, &kind))
+        let cache = self.search_data();
+        let found: Vec<_> = self.in_pool(|| {
+            cache
+                .files()
+                .par_iter()
+                .map(|prepared| {
+                    let file = &prepared.file;
+                    let mut matches: Vec<(f64, &Arc<FileSnapshot>, &Symbol)> = Vec::new();
+                    if !in_scope(&file.path, &scope)
+                        || (!language.is_empty() && file.language != language)
                     {
-                        continue;
+                        return matches;
                     }
-                    let lower_parent = symbol.parent.to_lowercase();
-                    if !parent.is_empty()
-                        && (lower_parent.is_empty()
-                            || (!lower_parent.contains(&parent)
-                                && squash(&lower_parent) != squash(&parent)))
-                    {
-                        continue;
+                    let test_penalty = if is_test_path(&file.path) { 0.85 } else { 1.0 };
+                    for (symbol, lower, squashed) in prepared.symbols() {
+                        if (options.exported_only && !symbol.exported)
+                            || (!kind.is_empty() && !matches_kind(&symbol.kind, &kind))
+                        {
+                            continue;
+                        }
+                        let mut exact_parent = false;
+                        if !parent.is_empty() {
+                            if symbol.parent.is_empty() {
+                                continue;
+                            }
+                            let lower_parent = symbol.parent.to_lowercase();
+                            if !lower_parent.contains(&parent)
+                                && squash(&lower_parent) != squashed_parent
+                            {
+                                continue;
+                            }
+                            exact_parent = lower_parent == parent;
+                        }
+                        let mut score = wanted.score(symbol, lower, squashed);
+                        if score <= 0.0 {
+                            continue;
+                        }
+                        if exact_parent {
+                            score += 40.0;
+                        }
+                        if symbol.exported {
+                            score += 3.0;
+                        }
+                        matches.push((score * test_penalty, file, symbol));
                     }
-                    let mut score = wanted.score(symbol);
-                    if score <= 0.0 {
-                        continue;
-                    }
-                    if !parent.is_empty() && lower_parent == parent {
-                        score += 40.0;
-                    }
-                    if symbol.exported {
-                        score += 3.0;
-                    }
-                    matches.push((score * test_penalty, file, symbol));
-                }
-                matches
-            })
-            .collect();
+                    matches
+                })
+                .collect()
+        });
         let mut matches: Vec<_> = found.into_iter().flatten().collect();
         matches.sort_by(|a, b| {
             b.0.total_cmp(&a.0)
@@ -317,43 +339,44 @@ impl Indexer {
         requests: &[ReferenceOptions],
         cancel: &Cancel,
     ) -> Vec<ReferenceResult> {
-        let snapshot = self.snapshot();
-        let files = &snapshot.files;
-        let provider = self
-            .precise
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        // Many searches share one reading of the project for where their names
-        // are, rather than each reading all of it.
-        let names: Vec<&str> = requests
-            .iter()
-            .map(|options| split_qualified(options.symbol.trim()).1)
-            .collect();
-        let named = (requests.len() >= BATCH_NAMED && names.iter().all(|n| !n.is_empty()))
-            .then(|| naming(files, &names, cancel))
-            .flatten();
-        let mut searches: Vec<NameSearch> = requests
-            .iter()
-            .enumerate()
-            .map(|(at, options)| {
-                let bounds = Bounds {
-                    naming: named.as_ref().map(|named| named[at].as_slice()),
-                    ..Bounds::LISTED
-                };
-                self.name_search(&snapshot, options, provider.is_some(), cancel, &bounds)
-            })
-            .collect();
-        if let Some(provider) = provider {
-            self.refine(provider, files, &mut searches, cancel);
-        }
-        let read: usize = searches.iter().map(|s| s.files_read).sum();
-        let results = searches.into_iter().map(summarize).collect();
+        let (results, read) = self.in_pool(|| {
+            let snapshot = self.snapshot();
+            let files = &snapshot.files;
+            let provider = self
+                .precise
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            // Many searches share one reading of the project for where their names
+            // are, rather than each reading all of it.
+            let names: Vec<&str> = requests
+                .iter()
+                .map(|options| split_qualified(options.symbol.trim()).1)
+                .collect();
+            let search_cache = self.search_data_for(&snapshot);
+            let named = (requests.len() >= BATCH_NAMED && names.iter().all(|n| !n.is_empty()))
+                .then(|| naming(files, Some(&search_cache), &names, cancel))
+                .flatten();
+            let mut searches: Vec<NameSearch> = requests
+                .iter()
+                .enumerate()
+                .map(|(at, options)| {
+                    let bounds = Bounds {
+                        naming: named.as_ref().map(|named| named[at].as_slice()),
+                        ..Bounds::LISTED
+                    };
+                    self.name_search(&snapshot, options, provider.is_some(), cancel, &bounds)
+                })
+                .collect();
+            if let Some(provider) = provider {
+                self.refine(provider, files, &mut searches, cancel);
+            }
+            let read: usize = searches.iter().map(|s| s.files_read).sum();
+            let results = searches.into_iter().map(summarize).collect();
+            (results, read)
+        });
         if read > RELEASE_AFTER_FILES {
-            // The allocator keeps what each thread freed for that thread. Not
-            // waited for: a thread of the pool may wait on the caller.
-            rayon::spawn_broadcast(|_| super::release_free_memory());
-            super::release_free_memory();
+            self.release_pool_memory();
         }
         results
     }
@@ -396,8 +419,13 @@ impl Indexer {
         let defines = |s: &Symbol| {
             s.name == search.name && (search.parent.is_empty() || s.parent == search.parent)
         };
+        let types = self
+            .type_index
+            .get_or_build(snapshot.generation, || TypeIndex::build(&snapshot.files));
         let mut aliases: Vec<(usize, String, usize)> = Vec::new();
-        for (at, file) in snapshot.files.iter().enumerate() {
+        for &pos in types.files_declaring(&search.name) {
+            let at = pos as usize;
+            let file = &snapshot.files[at];
             let asked = search.def_file.is_empty() || search.def_file == file.path;
             if asked && file.symbols.iter().any(defines) {
                 let found = value_aliases(file, &value);
@@ -458,8 +486,13 @@ impl Indexer {
     ) -> NameSearch {
         let files = &snapshot.files;
         let symbol = options.symbol.trim();
+        let kind_filter = match options.kind.trim().to_lowercase().as_str() {
+            "" | "all" => String::new(),
+            other => other.to_string(),
+        };
         let mut search = NameSearch {
             symbol: symbol.to_string(),
+            kind: kind_filter,
             include_tests: options.include_tests,
             limit: match options.limit {
                 0 => DEFAULT_REFERENCE_LIMIT,
@@ -488,6 +521,12 @@ impl Indexer {
         search.parent = parent.to_string();
         search.scope = scope;
 
+        let types = self
+            .type_index
+            .get_or_build(snapshot.generation, || TypeIndex::build(files));
+        let dependents = self.dependents_map(snapshot);
+        let search_cache = self.search_data_for(snapshot);
+        let name_bloom = BloomQuery::for_exact(name);
         let member = (!parent.is_empty()).then(|| Member::collect(files, parent, name));
         // In "lib.Add" the qualifier may name a package or module instead.
         let module = member.as_ref().is_some_and(|m| !m.parent_is_type);
@@ -496,11 +535,13 @@ impl Indexer {
             s.name == name
                 && (parent.is_empty() || s.parent == parent || module && s.parent.is_empty())
         };
-        let asked = self.asked(files, &search.def_file, &defines);
+        let asked = self.asked(files, &types, &dependents, name, &search.def_file, &defines);
         // The defining files and their importers are listed first.
         let definers: HashSet<&str> = if search.def_file.is_empty() {
-            files
+            types
+                .files_declaring(name)
                 .iter()
+                .map(|&at| &files[at as usize])
                 .filter(|f| f.symbols.iter().any(defines))
                 .map(|f| f.path.as_str())
                 .collect()
@@ -515,23 +556,39 @@ impl Indexer {
         let visibility = if asked == Asked::Unindexed {
             Visibility::open(name)
         } else {
-            Visibility::new(files, name, &search.def_file, type_name, &defines)
+            Visibility::new(
+                files,
+                &types,
+                &dependents,
+                name,
+                &search.def_file,
+                type_name,
+                &defines,
+            )
         };
-        let types = self
-            .type_index
-            .get_or_build(snapshot.generation, || TypeIndex::build(files));
-        let shared = Shared::new(files.len());
+        let shared = Shared::new(self.type_cache_for(snapshot));
         let mut targets = targets(files, &types, &shared, name, &search.def_file, &defines);
         if asked == Asked::Unindexed {
             targets.cover_all();
         }
         // Only what is imported by name can be renamed, not a type's members.
         let aliases = if parent.is_empty() || module {
-            aliases_of(files, name, &definers, bounds.naming)
+            aliases_of(
+                files,
+                &types,
+                &dependents,
+                Some(&search_cache),
+                &name_bloom,
+                name,
+                &definers,
+                bounds.naming,
+            )
         } else {
             BTreeMap::new()
         };
         // The files to read, with the priority of each, in the order listed.
+        let prepared = search_cache.files();
+        let has_bloom = prepared.len() == files.len();
         let positions: Vec<usize> = match bounds.naming {
             // Those naming it, and those using an alias of it.
             Some(naming) => {
@@ -540,6 +597,9 @@ impl Indexer {
                     .filter(|at| naming.binary_search(at).is_err());
                 naming.iter().chain(others).copied().collect()
             }
+            None if has_bloom => (0..files.len())
+                .filter(|&at| prepared[at].matches_bloom(&name_bloom) || aliases.contains_key(&at))
+                .collect(),
             None => (0..files.len()).collect(),
         };
         let mut order: Vec<(u8, usize)> = parallel_map(&positions, |&at| {
@@ -548,7 +608,9 @@ impl Indexer {
                 return None;
             }
             let is_test = is_test_path(&file.path);
-            let priority = if !file.content.contains(name) {
+            let contains = (!has_bloom || prepared[at].matches_bloom(&name_bloom))
+                && file.content.contains(name);
+            let priority = if !contains {
                 // Only an alias of the name can be here.
                 aliases.get(&at)?;
                 if is_test {
@@ -583,7 +645,7 @@ impl Indexer {
         }
 
         let keep_all = servers && !options.names_only && precise::may_be_asked(files, &search);
-        let mut room = if keep_all {
+        let mut room = if keep_all || !search.kind.is_empty() {
             Room::ALL
         } else {
             Room::listed(search.limit)
@@ -661,6 +723,9 @@ impl Indexer {
     fn asked(
         &self,
         files: &[Arc<FileSnapshot>],
+        types: &TypeIndex,
+        dependents: &HashMap<String, Vec<usize>>,
+        name: &str,
         def_file: &str,
         defines: &dyn Fn(&Symbol) -> bool,
     ) -> Asked {
@@ -681,13 +746,15 @@ impl Indexer {
         if file.symbols.iter().any(defines) {
             return Asked::Defined;
         }
-        let definers: HashSet<&str> = files
+        let definers: HashSet<&str> = types
+            .files_declaring(name)
             .iter()
+            .map(|&at| &files[at as usize])
             .filter(|f| f.symbols.iter().any(defines))
             .map(|f| f.path.as_str())
             .collect();
         // A file that passes a definition on stands for it.
-        if definers.is_empty() || importers(files, &definers).contains(def_file) {
+        if definers.is_empty() || importers(files, dependents, &definers).contains(def_file) {
             Asked::Defined
         } else {
             Asked::Elsewhere
@@ -705,28 +772,30 @@ impl Indexer {
             _ => 3,
         };
         let snapshot = self.snapshot();
-        let mut close: Vec<_> = snapshot
-            .files
-            .par_iter()
-            .flat_map_iter(|file| {
-                file.symbols.iter().filter_map(|symbol| {
-                    if symbol.name.chars().count().abs_diff(wanted.len()) > most {
-                        return None;
-                    }
-                    let distance = edit_distance(&wanted, &symbol.name.to_lowercase(), most)?;
-                    let elsewhere =
-                        !parent.is_empty() && !symbol.parent.eq_ignore_ascii_case(parent);
-                    let line = symbol.location.line;
-                    Some((
-                        distance,
-                        elsewhere,
-                        symbol.qualified_name(),
-                        &file.path,
-                        line,
-                    ))
+        let mut close: Vec<_> = self.in_pool(|| {
+            snapshot
+                .files
+                .par_iter()
+                .flat_map_iter(|file| {
+                    file.symbols.iter().filter_map(|symbol| {
+                        if symbol.name.chars().count().abs_diff(wanted.len()) > most {
+                            return None;
+                        }
+                        let distance = edit_distance(&wanted, &symbol.name.to_lowercase(), most)?;
+                        let elsewhere =
+                            !parent.is_empty() && !symbol.parent.eq_ignore_ascii_case(parent);
+                        let line = symbol.location.line;
+                        Some((
+                            distance,
+                            elsewhere,
+                            symbol.qualified_name(),
+                            &file.path,
+                            line,
+                        ))
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        });
         close.sort_unstable();
         let mut names = HashSet::new();
         let mut found: Vec<String> = close
@@ -810,8 +879,7 @@ impl<'a> NameQuery<'a> {
     }
 
     /// How well a symbol's name matches, 0 for not at all.
-    fn score(&self, symbol: &Symbol) -> f64 {
-        let name = symbol.name.to_lowercase();
+    fn score(&self, symbol: &Symbol, name: &str, squashed: &str) -> f64 {
         let extra = || name.len() as f64 - self.lower.len() as f64;
         if symbol.name == self.raw {
             return 100.0;
@@ -819,13 +887,16 @@ impl<'a> NameQuery<'a> {
         if name == self.lower {
             return 92.0;
         }
-        if symbol.qualified_name().to_lowercase() == self.lower {
+        if !symbol.parent.is_empty()
+            && self.lower.contains('.')
+            && symbol.qualified_name().to_lowercase() == self.lower
+        {
             return 90.0;
         }
         if name.starts_with(&self.lower) {
             return 75.0 - extra() * 0.2;
         }
-        if !self.squashed.is_empty() && squash(&symbol.name) == self.squashed {
+        if !self.squashed.is_empty() && squashed == self.squashed {
             return 70.0;
         }
         if name.contains(&self.lower) {
@@ -835,11 +906,25 @@ impl<'a> NameQuery<'a> {
             return 0.0;
         }
         // Splitting every name into parts would dominate the search.
-        let qualified = symbol.qualified_name();
+        let qualified = if symbol.parent.is_empty() {
+            Cow::Borrowed(symbol.name.as_str())
+        } else {
+            Cow::Owned(symbol.qualified_name())
+        };
         if qualified.is_ascii() {
-            let qualified = qualified.to_ascii_lowercase();
-            if !self.needles.iter().any(|n| qualified.contains(n.as_str())) {
-                return 0.0;
+            if symbol.parent.is_empty() {
+                if !self.needles.iter().any(|n| name.contains(n.as_str())) {
+                    return 0.0;
+                }
+            } else {
+                let qualified_lower = qualified.to_ascii_lowercase();
+                if !self
+                    .needles
+                    .iter()
+                    .any(|n| qualified_lower.contains(n.as_str()))
+                {
+                    return 0.0;
+                }
             }
         }
         let mut known = HashSet::new();
@@ -1188,10 +1273,13 @@ fn targets(
     def_file: &str,
     defines: &dyn Fn(&Symbol) -> bool,
 ) -> Targets {
-    let mut found: Vec<(usize, &Symbol)> = files
+    let mut found: Vec<(usize, &Symbol)> = types
+        .files_declaring(name)
         .iter()
-        .enumerate()
-        .flat_map(|(at, f)| f.symbols.iter().map(move |s| (at, s)))
+        .flat_map(|&pos| {
+            let at = pos as usize;
+            files[at].symbols.iter().map(move |s| (at, s))
+        })
         .filter(|(_, s)| s.name == name && defines(s))
         .collect();
     if found.iter().any(|&(at, _)| files[at].path == def_file) {
@@ -1232,21 +1320,20 @@ fn scan_lines(
         let line = index + 1;
         let start = offset;
         offset += code.len() + 1;
-        let mut hit = ReferenceHit {
-            file_path: file.path.clone(),
-            line,
-            is_test,
-            ..ReferenceHit::default()
-        };
         if declared.definitions.contains(&line) {
             if hits.defs.len() >= room.definitions {
                 hits.more_defs += 1;
                 continue;
             }
-            hit.column = raw.find(name).map_or(0, |at| at + 1);
-            hit.kind = "definition";
-            hit.text = snippet(raw);
-            hits.defs.push(hit);
+            hits.defs.push(ReferenceHit {
+                file_path: file.path.clone(),
+                line,
+                column: raw.find(name).map_or(0, |at| at + 1),
+                kind: "definition",
+                text: snippet(raw),
+                is_test,
+                ..ReferenceHit::default()
+            });
             continue;
         }
         let Some(mut column) = find_identifier(code, name) else {
@@ -1322,7 +1409,7 @@ fn scan_lines(
             }
             _ => verdict,
         };
-        match verdict {
+        let by_name = match verdict {
             None | Some(Receiver::Other) => {
                 hits.ruled_out += usize::from(ruled_out || verdict.is_some());
                 continue;
@@ -1335,41 +1422,52 @@ fn scan_lines(
                 if elsewhere {
                     continue;
                 }
-                hit.by_name = true;
+                true
             }
-            Some(Receiver::Target) => {}
-        }
-        hit.typed = types.is_some() && !hit.by_name;
+            Some(Receiver::Target) => false,
+        };
         let (kept, more, room) = if is_test {
             (&mut hits.tests, &mut hits.more_tests, room.tests)
         } else {
             (&mut hits.refs, &mut hits.more_refs, room.references)
         };
-        let doubt = usize::from(hit.by_name);
+        let doubt = usize::from(by_name);
         let count = &mut kept_count[usize::from(is_test)][doubt];
         if *count >= room[doubt] {
             *more += 1;
             continue;
         }
         *count += 1;
-        hit.column = column + 1;
-        hit.kind = classify_reference(code, column, name);
+        let mut kind = classify_reference(code, column, name);
         let script = matches!(file.language.as_str(), "js" | "ts");
-        if script && hit.kind == "call" && declares_method(code, column, name) {
-            hit.kind = "reference";
+        if script && kind == "call" && declares_method(code, column, name) {
+            kind = "reference";
         }
         if (script || file.language == "py") && is_decorator(code, column, name) {
-            hit.kind = "call";
+            kind = "call";
         }
-        if asked == Asked::Defined {
-            let target = types.and_then(|(evaluator, position, _)| {
-                targets.attribute(evaluator, position, start + column)
-            });
-            hit.target = target.unwrap_or_default();
-        }
-        hit.enclosing_symbol = enclosing.map(Symbol::qualified_name).unwrap_or_default();
-        hit.text = snippet(raw);
-        kept.push(hit);
+        let target = if asked == Asked::Defined {
+            types
+                .and_then(|(evaluator, position, _)| {
+                    targets.attribute(evaluator, position, start + column)
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        kept.push(ReferenceHit {
+            file_path: file.path.clone(),
+            line,
+            column: column + 1,
+            kind,
+            enclosing_symbol: enclosing.map(Symbol::qualified_name).unwrap_or_default(),
+            text: snippet(raw),
+            is_test,
+            by_name,
+            typed: types.is_some() && !by_name,
+            target,
+            ..ReferenceHit::default()
+        });
     }
 }
 
@@ -1439,6 +1537,23 @@ fn scan_aliases(
     judge: Option<(&Evaluator, usize, &Targets)>,
     hits: &mut FileHits,
 ) {
+    // A file declaring the name itself means its own, unless the alias is
+    // qualified as `module.name`. `const name = require(…)` imports it rather
+    // than declaring it.
+    let active: Vec<&Alias> = aliases
+        .iter()
+        .filter(|alias| {
+            alias.text != alias.name
+                || !file.symbols.iter().any(|s| {
+                    s.name == alias.name
+                        && s.parent.is_empty()
+                        && !file.line(s.location.line).contains("require(")
+                })
+        })
+        .collect();
+    if active.is_empty() {
+        return;
+    }
     let is_test = is_test_path(&file.path);
     let text = CodeText::new(file);
     let mut listed: HashSet<usize> = hits
@@ -1455,18 +1570,7 @@ fn scan_aliases(
         let line = index + 1;
         let start = offset;
         offset += code.len() + 1;
-        for alias in aliases {
-            // A file declaring the name itself means its own, unless the
-            // alias is qualified as `module.name`.
-            // `const name = require(…)` imports it rather than declaring it.
-            let own = |s: &Symbol| {
-                s.name == alias.name
-                    && s.parent.is_empty()
-                    && !file.line(s.location.line).contains("require(")
-            };
-            if alias.text == alias.name && file.symbols.iter().any(own) {
-                continue;
-            }
+        for &alias in &active {
             let Some(at) = find_identifier(code, &alias.text) else {
                 continue;
             };
@@ -1531,7 +1635,12 @@ const BATCH_NAMED: usize = 4;
 /// For each name, the files holding it as a word, ascending: one reading of
 /// the project for all the searches of a hop. `None` where the pattern for
 /// them cannot be built, and each search reads for itself.
-fn naming(files: &[Arc<FileSnapshot>], names: &[&str], cancel: &Cancel) -> Option<Vec<Vec<usize>>> {
+fn naming(
+    files: &[Arc<FileSnapshot>],
+    search_cache: Option<&SearchCache>,
+    names: &[&str],
+    cancel: &Cancel,
+) -> Option<Vec<Vec<usize>>> {
     let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     let mut wanted: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, name) in names.iter().enumerate() {
@@ -1560,12 +1669,29 @@ fn naming(files: &[Arc<FileSnapshot>], names: &[&str], cancel: &Cancel) -> Optio
         true => None,
         false => Some(Regex::new(&pattern.join("|")).ok()?),
     };
+    let prepared = search_cache
+        .map(SearchCache::files)
+        .filter(|prepared| prepared.len() == files.len());
+    let blooms: Option<Vec<BloomQuery>> =
+        (prepared.is_some() && !many && wanted.len() <= 32).then(|| {
+            wanted
+                .keys()
+                .map(|name| BloomQuery::for_exact(name))
+                .collect()
+        });
     let held: Vec<Vec<usize>> = files
         .par_iter()
-        .map(|file| {
+        .enumerate()
+        .map(|(file_at, file)| {
             let mut held: Vec<usize> = Vec::new();
             if cancel.requested() {
                 return held;
+            }
+            if let (Some(prepared), Some(blooms)) = (prepared, &blooms) {
+                let entry = &prepared[file_at];
+                if !blooms.iter().any(|b| entry.matches_bloom(b)) {
+                    return held;
+                }
             }
             let mut seen: HashSet<usize> = HashSet::new();
             let mut hold = |at: &Vec<usize>| {
@@ -1637,6 +1763,7 @@ pub(super) fn declared_column(line: &str, name: &str) -> Option<usize> {
 /// Orders the files of a search and applies its limits.
 fn summarize(search: NameSearch) -> ReferenceResult {
     let limit = search.limit;
+    let kind_filter = search.kind;
     let listed = Room::listed(limit);
     let mut result = ReferenceResult {
         symbol: search.symbol,
@@ -1655,7 +1782,12 @@ fn summarize(search: NameSearch) -> ReferenceResult {
     let (mut named, mut named_tests) = (Vec::new(), Vec::new());
     // Those a server asked did not report, listed after those it did.
     let (mut missed, mut missed_tests) = (Vec::new(), Vec::new());
-    for bucket in buckets {
+    for mut bucket in buckets {
+        if !kind_filter.is_empty() {
+            bucket.refs.retain(|h| h.kind == kind_filter);
+            bucket.tests.retain(|h| h.kind == kind_filter);
+            bucket.unconfirmed.retain(|h| h.kind == kind_filter);
+        }
         result.ruled_out += bucket.ruled_out;
         let dropped = bucket.dropped();
         let uses = FileUses {
@@ -1793,16 +1925,56 @@ pub(super) fn classify_reference(code: &str, column: usize, name: &str) -> &'sta
     if imports.iter().any(|word| trimmed.starts_with(word)) {
         return "import";
     }
+    // CommonJS `const { foo } = require(...)` or `const foo = require(...)`.
+    if let Some(after_occ) = code.get(column + name.len()..) {
+        if let Some((_, rhs)) = after_occ.split_once('=') {
+            let rhs = rhs.trim_start();
+            if !rhs.starts_with('=') && rhs.starts_with("require(") {
+                return "import";
+            }
+        }
+    }
     let after = code
         .as_bytes()
         .get(column + name.len()..)
         .unwrap_or_default();
     let spaces = after.iter().take_while(|&&b| matches!(b, b' ' | b'\t'));
     let rest = &after[spaces.count()..];
-    match rest.first() {
-        Some(b'(') => "call",
-        // A generic call such as foo<T>(x) or foo[T](x).
-        Some(b'[' | b'<') if rest.contains(&b'(') => "call",
-        _ => "reference",
+    // Unwrap TypeScript/JS optional chaining `fn?.(` and non-null `fn!(`.
+    let call_rest = rest
+        .strip_prefix(b"?.")
+        .or_else(|| rest.strip_prefix(b"!"))
+        .unwrap_or(rest);
+    match call_rest.first() {
+        Some(b'(') => return "call",
+        // Tagged template literal: `` tag`...` ``.
+        Some(b'`') if rest.starts_with(b"`") => return "call",
+        // Generic call such as `foo<T>(x)`, `foo[T](x)`, or multi-line `foo<\n`.
+        Some(b'[') if call_rest.contains(&b'(') => return "call",
+        Some(b'<')
+            if call_rest.contains(&b'(')
+                || (call_rest.len() == 1
+                    || call_rest[1..].iter().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b' ' | b'\t' | b'_' | b',' | b'.' | b':' | b'&' | b'<')
+                    })) =>
+        {
+            return "call";
+        }
+        _ => {}
     }
+    // JSX component instantiation: `<Component ...` / `<Component/>` / `<Component>`.
+    if name.starts_with(char::is_uppercase) {
+        let before = code.get(..column).unwrap_or_default().trim_end();
+        if before.ends_with('<')
+            && !before.ends_with("<<")
+            && !before.ends_with("</")
+            && rest
+                .first()
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'/' | b'>'))
+        {
+            return "call";
+        }
+    }
+    "reference"
 }

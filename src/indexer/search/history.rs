@@ -127,6 +127,61 @@ impl History {
         }
         files
     }
+
+    /// Files that frequently change in the same commits as `seeds`, normalized
+    /// to `(0, 1]` and sorted strongest first. Uses only cached commit history.
+    pub(in crate::indexer) fn co_changed(
+        &self,
+        seeds: &[&str],
+        limit: usize,
+    ) -> Vec<(String, f64)> {
+        if seeds.is_empty() || limit == 0 || self.commits.is_empty() {
+            return Vec::new();
+        }
+        let seed_set: BTreeSet<&str> = seeds.iter().copied().collect();
+        let min_commits = if self.commits.len() >= 20 { 2usize } else { 1 };
+        let mut totals: HashMap<&str, (f64, usize)> = HashMap::new();
+        for (at, commit) in self.commits.iter().enumerate() {
+            let n = commit.files.len();
+            if !(2..=MAX_SIMILAR_FILES).contains(&n) {
+                continue;
+            }
+            let matched = commit
+                .files
+                .iter()
+                .filter(|f| seed_set.contains(f.as_str()))
+                .count();
+            if matched == 0 {
+                continue;
+            }
+            // Small, recent commits that touch multiple seeds say the most.
+            let recency = 1.0 / (1.0 + at as f64 / 200.0);
+            let weight = (matched as f64) * recency / (n as f64).sqrt();
+            for file in &commit.files {
+                if seed_set.contains(file.as_str()) {
+                    continue;
+                }
+                let entry = totals.entry(file.as_str()).or_insert((0.0, 0));
+                entry.0 += weight;
+                entry.1 += 1;
+            }
+        }
+        let mut ranked: Vec<(&str, f64)> = totals
+            .into_iter()
+            .filter(|&(_, (_, count))| count >= min_commits)
+            .map(|(path, (score, _))| (path, score))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        ranked.truncate(limit);
+        let best = ranked.first().map_or(0.0, |&(_, s)| s);
+        if best <= 0.0 {
+            return Vec::new();
+        }
+        ranked
+            .into_iter()
+            .map(|(path, score)| (path.to_string(), score / best))
+            .collect()
+    }
 }
 
 /// The stemmed words of a text, identifiers also by their parts.
@@ -145,23 +200,107 @@ fn each_word(text: &str, mut add: impl FnMut(String)) {
                 add(stem(part));
             }
         }
-        add(stem(&lower));
+        let stemmed = stem(&lower);
+        // Normalize long nominalizations (-ation, -ction/-stion/-ption/-rtion)
+        // consistently between commit messages and queries.
+        let normalized = if stemmed.len() >= 9 && stemmed.ends_with("ation") {
+            let mut base = &stemmed[..stemmed.len() - 5];
+            if base.ends_with("ll") && base.len() >= 6 {
+                base = &base[..base.len() - 1];
+            }
+            if base.len() >= 5 {
+                base.to_string()
+            } else {
+                stemmed
+            }
+        } else if stemmed.len() >= 8
+            && (stemmed.ends_with("ction")
+                || stemmed.ends_with("stion")
+                || stemmed.ends_with("ption")
+                || stemmed.ends_with("rtion"))
+        {
+            stemmed[..stemmed.len() - 3].to_string()
+        } else {
+            stemmed
+        };
+        add(normalized);
     }
 }
 
-/// A number that changes whenever HEAD moves, from the size and time of its
-/// log, without running git. 0 when there is no log to look at.
+/// A number that changes whenever HEAD moves, without running git.
+/// Uses `.git/logs/HEAD` when available, falling back to `HEAD` plus its
+/// target ref (or `packed-refs`) for shallow clones and repos with reflogs off.
+/// Returns 0 only when there is no git HEAD to inspect.
 pub(in crate::indexer) fn head_stamp(root: &Path) -> u64 {
-    let Some(meta) = git_dir(root).and_then(|dir| fs::metadata(dir.join("logs").join("HEAD")).ok())
-    else {
+    let Some(dir) = git_dir(root) else {
         return 0;
     };
+    if let Ok(meta) = fs::metadata(dir.join("logs").join("HEAD")) {
+        let stamp = meta_stamp(&meta);
+        if stamp != 0 {
+            return stamp;
+        }
+    }
+    let head_path = dir.join("HEAD");
+    let Ok(head_bytes) = fs::read(&head_path) else {
+        return 0;
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &head_bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if let Ok(meta) = fs::metadata(&head_path) {
+        hash ^= meta_stamp(&meta).rotate_left(7);
+    }
+    if let Ok(text) = std::str::from_utf8(&head_bytes) {
+        if let Some(ref_name) = text.trim().strip_prefix("ref:") {
+            let ref_name = ref_name.trim();
+            // Linked worktrees store shared refs in the common git directory.
+            let common = fs::read_to_string(dir.join("commondir"))
+                .ok()
+                .map(|c| dir.join(c.trim()));
+            let ref_path = [Some(&dir), common.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|base| base.join(ref_name))
+                .find(|p| p.exists());
+            if let Some(ref_path) = ref_path {
+                if let Ok(ref_bytes) = fs::read(&ref_path) {
+                    for &b in &ref_bytes {
+                        hash ^= u64::from(b);
+                        hash = hash.wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+                if let Ok(meta) = fs::metadata(&ref_path) {
+                    hash ^= meta_stamp(&meta).rotate_left(13);
+                }
+            } else {
+                let packed = [Some(&dir), common.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|base| base.join("packed-refs"))
+                    .find_map(|p| fs::metadata(p).ok());
+                if let Some(meta) = packed {
+                    hash ^= meta_stamp(&meta).rotate_left(13);
+                }
+            }
+        }
+    }
+    // Never return 0 once a valid HEAD was read.
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+fn meta_stamp(meta: &fs::Metadata) -> u64 {
     let modified = meta
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_nanos() as u64);
-    // The log only grows, except when it is expired.
     modified.rotate_left(20) ^ meta.len()
 }
 

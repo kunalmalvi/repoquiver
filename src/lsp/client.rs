@@ -104,6 +104,7 @@ impl Default for Status {
 impl Status {
     pub fn notified(&self, method: &str, params: &Value) {
         let mut progress = lock(&self.progress);
+        let mut changed = false;
         match method {
             "window/logMessage" => {
                 // Pyright: "Found 3 source files" or "No source files found."
@@ -113,6 +114,7 @@ impl Status {
                 {
                     progress.scanned = true;
                     progress.quiet_since = Instant::now();
+                    changed = true;
                 }
             }
             "$/progress" => {
@@ -128,17 +130,24 @@ impl Status {
                     _ => {}
                 }
                 progress.quiet_since = Instant::now();
+                changed = true;
             }
             "language/status" => {
                 progress.service_ready |= params["type"] == "ServiceReady";
                 progress.quiet_since = Instant::now();
+                changed = true;
             }
             "experimental/serverStatus" => {
                 progress.status_seen = true;
                 progress.quiescent = params["quiescent"].as_bool().unwrap_or(false);
                 progress.quiet_since = Instant::now();
+                changed = true;
             }
             _ => {}
+        }
+        drop(progress);
+        if changed {
+            self.changed.notify_all();
         }
     }
 
@@ -165,12 +174,9 @@ impl Status {
         scan_wait: Duration,
         deadline: Instant,
     ) -> Result<(), String> {
-        let start = Instant::now();
         let mut progress = lock(&self.progress);
         loop {
-            let mut idle = progress.busy.is_empty()
-                && progress.quiet_since.elapsed() >= quiet
-                && start.elapsed() >= quiet;
+            let mut idle = progress.busy.is_empty() && progress.quiet_since.elapsed() >= quiet;
             idle &= match need {
                 Readiness::Quiet => true,
                 Readiness::Status => progress.status_seen && progress.quiescent,
@@ -181,7 +187,8 @@ impl Status {
             if idle {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!(
                     "the server is still loading the project: {DEADLINE}"
                 ));
@@ -189,9 +196,14 @@ impl Status {
             if progress.done {
                 return Err("the server exited".to_string());
             }
+            let wait = quiet
+                .saturating_sub(progress.quiet_since.elapsed())
+                .max(Duration::from_millis(5))
+                .min(Duration::from_millis(50))
+                .min(deadline.saturating_duration_since(now));
             progress = self
                 .changed
-                .wait_timeout(progress, Duration::from_millis(50))
+                .wait_timeout(progress, wait)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
